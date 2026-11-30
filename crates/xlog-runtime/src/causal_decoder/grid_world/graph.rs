@@ -1,6 +1,7 @@
 //! Registry definitions shared by full-transition training and menu inference.
 
 use super::super::grid::append;
+use super::encoding::{cell_features, PATCH_CELLS};
 use super::*;
 use xlog_ir::tensor::{TensorOperation as Op, TensorParameter};
 
@@ -8,11 +9,8 @@ pub(super) const ENCODE: &str = "encode_grid_history";
 pub(super) const REFINE: &str = "predict_grid_transition";
 pub(super) const WORLD: &str = "grid_world";
 pub(super) const HEAD: &str = "grid.outcome.weight";
-pub(super) const WIDTH: usize = 512;
 pub(super) const DEPTHS: usize = 4;
-pub(super) const PATCH_FEATURES: usize = 4 * (GRID_COLORS + 1);
-const HEADS: usize = 8;
-const FEED_FORWARD: usize = 4 * WIDTH;
+const HEAD_DIM: usize = 64;
 
 fn spatial(widths: &[usize], width: usize) -> TensorProgram {
     TensorProgram {
@@ -50,6 +48,7 @@ fn add(body: &mut TensorProgram, left: usize, right: usize) -> usize {
 
 /// A physical parameter ID is reused on every invocation of a tied block.
 struct Block {
+    heads: usize,
     query: usize,
     key: usize,
     value: usize,
@@ -59,16 +58,17 @@ struct Block {
 }
 
 impl Block {
-    fn new(body: &mut TensorProgram, name: &str) -> Self {
+    fn new(body: &mut TensorProgram, name: &str, width: usize) -> Self {
         let mut matrix =
             |part, rows, columns| weight(body, format!("{name}.{part}.weight"), rows, columns);
         Self {
-            query: matrix("query", WIDTH, WIDTH),
-            key: matrix("key", WIDTH, WIDTH),
-            value: matrix("value", WIDTH, WIDTH),
-            projection: matrix("attention", WIDTH, WIDTH),
-            expand: matrix("expand", FEED_FORWARD, WIDTH),
-            contract: matrix("contract", WIDTH, FEED_FORWARD),
+            heads: width / HEAD_DIM,
+            query: matrix("query", width, width),
+            key: matrix("key", width, width),
+            value: matrix("value", width, width),
+            projection: matrix("attention", width, width),
+            expand: matrix("expand", 4 * width, width),
+            contract: matrix("contract", width, 4 * width),
         }
     }
 
@@ -113,9 +113,9 @@ impl Block {
                 key,
                 value,
                 bidirectional: true,
-                heads: HEADS,
-                kv_heads: HEADS,
-                head_dim: WIDTH / HEADS,
+                heads: self.heads,
+                kv_heads: self.heads,
+                head_dim: HEAD_DIM,
             },
         );
         let attended = append(body, Op::Float32 { input: attended });
@@ -129,40 +129,65 @@ impl Block {
     }
 }
 
-pub(super) fn definitions(loops: usize) -> Result<FunctionRegistry> {
+pub(super) fn definitions(loops: usize, encoding: GridEncoding) -> Result<FunctionRegistry> {
     if !matches!(loops, 1 | DEPTHS) {
         return Err(invalid("grid refinement loops must be one or four"));
     }
-    let frames = [PATCH_FEATURES, PATCH_FEATURES, PATCH_FEATURES, WIDTH];
-    let mut encoder = spatial(&frames, WIDTH);
-    let patch = weight(
-        &mut encoder,
-        "grid.patch.weight".into(),
-        WIDTH,
-        PATCH_FEATURES,
-    );
-    let recurrent = weight(&mut encoder, "grid.history.weight".into(), WIDTH, WIDTH);
-    let first = linear(&mut encoder, 0, patch);
+    let width = encoding.width();
+    let action_width = encoding.action_width();
+    let frames = [
+        encoding.frame_width(),
+        encoding.frame_width(),
+        encoding.frame_width(),
+        width,
+    ];
+    let mut encoder = spatial(&frames, width);
+    let (outputs, inputs) = encoding.projection_shape();
+    let name = match encoding {
+        GridEncoding::PackedCells => "grid.patch.weight",
+        GridEncoding::CellNeighborhoods => "grid.cell.weight",
+    };
+    let projection = weight(&mut encoder, name.into(), outputs, inputs);
+    let recurrent = weight(&mut encoder, "grid.history.weight".into(), width, width);
+    let project_frame = |body: &mut TensorProgram, frame| match encoding {
+        GridEncoding::PackedCells => linear(body, frame, projection),
+        GridEncoding::CellNeighborhoods => {
+            let cells = (0..PATCH_CELLS)
+                .map(|sub| {
+                    let input = append(
+                        body,
+                        Op::GatherColumns {
+                            input: frame,
+                            indices: cell_features(sub),
+                        },
+                    );
+                    linear(body, input, projection)
+                })
+                .collect();
+            append(body, Op::ConcatColumns { inputs: cells })
+        }
+    };
+    let first = project_frame(&mut encoder, 0);
     let mut state = append(&mut encoder, Op::Tanh { input: first });
     for frame in 1..3 {
         let previous = linear(&mut encoder, state, recurrent);
-        let current = linear(&mut encoder, frame, patch);
+        let current = project_frame(&mut encoder, frame);
         let joined = add(&mut encoder, previous, current);
         state = append(&mut encoder, Op::Tanh { input: joined });
     }
     state = add(&mut encoder, state, 3);
-    for layer in 0..6 {
-        let block = Block::new(&mut encoder, &format!("grid.encoder.{layer}"));
+    for layer in 0..encoding.history_blocks() {
+        let block = Block::new(&mut encoder, &format!("grid.encoder.{layer}"), width);
         state = block.apply(&mut encoder, state, None);
     }
     encoder.output = state;
 
-    let mut decoder = spatial(&[WIDTH, ACTION_WIDTH, GRID_READOUT], DEPTHS * GRID_READOUT);
+    let mut decoder = spatial(&[width, action_width, GRID_READOUT], DEPTHS * GRID_READOUT);
     let action = weight(
         &mut decoder,
         "grid.action.weight".into(),
-        WIDTH,
-        ACTION_WIDTH,
+        width,
+        action_width,
     );
     let embedding = linear(&mut decoder, 1, action);
     let mut state = add(&mut decoder, 0, embedding);
@@ -177,17 +202,17 @@ pub(super) fn definitions(loops: usize) -> Result<FunctionRegistry> {
         let matrix = weight(
             &mut decoder,
             format!("grid.condition.{name}.weight"),
-            WIDTH,
-            WIDTH,
+            width,
+            width,
         );
         let row = linear(&mut decoder, cls, matrix);
         append(&mut decoder, Op::Broadcast { input: row })
     };
     let condition = Some((modulation("scale"), modulation("shift")));
-    let head = weight(&mut decoder, HEAD.into(), GRID_READOUT, WIDTH);
+    let head = weight(&mut decoder, HEAD.into(), GRID_READOUT, width);
     let mut outputs = Vec::with_capacity(DEPTHS);
     for layer in 0..DEPTHS / loops {
-        let block = Block::new(&mut decoder, &format!("grid.refinement.{layer}"));
+        let block = Block::new(&mut decoder, &format!("grid.refinement.{layer}"), width);
         for _ in 0..loops {
             state = block.apply(&mut decoder, state, condition);
             let residual = linear(&mut decoder, state, head);
@@ -204,7 +229,7 @@ pub(super) fn definitions(loops: usize) -> Result<FunctionRegistry> {
     decoder.output = append(&mut decoder, Op::ConcatColumns { inputs: outputs });
 
     let mut widths = frames.to_vec();
-    widths.extend([ACTION_WIDTH, GRID_READOUT]);
+    widths.extend([action_width, GRID_READOUT]);
     let mut full = spatial(&widths, DEPTHS * GRID_READOUT);
     full.parameters.extend_from_slice(&encoder.parameters);
     full.parameters.extend_from_slice(&decoder.parameters);

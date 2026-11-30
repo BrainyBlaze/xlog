@@ -103,19 +103,37 @@ python scripts/install_pyxlog_for_python.py --python /usr/local/bin/python \
 initializes a native spatial transformer. Each input frame is 4,096 bytes in row-major
 order. Supply three frames from oldest to newest, using colour 16 for padding or
 missing history. Colours 0 through 15 are observable. The optional `prior_counts`
-is a 16-by-16 table of played colour transitions with add-one smoothing. Omitting
-the table gives each observed cell a copy probability of 0.99 and distributes the
-remaining probability equally across the other fifteen colours.
+is a 16-by-16 table of played colour transitions with one pseudocount per entry.
+By default the initial distribution uses the row for the observed colour.
+Pass `symmetric_prior=True` to pool the diagonal and off-diagonal counts. The
+initial probability of change is then the total off-diagonal mass divided by the
+total mass. Each alternative colour receives one fifteenth of this probability.
+Omitting the table gives every observed cell a copy probability of 0.99 and
+distributes the remaining probability equally across the other fifteen colours.
+
+The encoder applies the same learned projection to a 3-by-3 window around every
+cell in each frame. Its 163 inputs include nine one-hot colours, eight
+neighbour-to-centre equality indicators, a change indicator relative to the
+preceding frame and an equality indicator relative to two frames earlier. A
+comparison requires both cells to be visible. The window uses padding at the
+board edge. Four projected cells form each 2-by-2 patch. The three frames share
+the projection and feed a recurrent update followed by global attention.
 
 `predict_batch(frames, available_actions, actions)` encodes the history once.
 Each action is a dictionary with a legal `id`. Action 6 also requires integer
-`x` and `y` coordinates in the observed board. Each result contains
+`x` and `y` coordinates in the observed board. The global action token includes
+the clicked colour. Each patch receives its signed horizontal and vertical
+offsets from the clicked patch divided by 31, indicators for Chebyshev radii one and
+two, inverse distance `1/(1+|dx|+|dy|)` in patch units, and a colour-match flag
+for each of its four cells. The clicked cell is marked within its patch. Each
+result contains
 `p_changed[4096]`, `color_log_probs[4096][16]` and `expected_progress`.
 The original colour receives the probability of keeping the cell. The other
 colours share its change probability. Padded output positions carry zero change
 probability and a uniform colour distribution and are excluded from scoring.
 Optional `role_features` supply one vector per 2-by-2 patch, in raster order.
-The model adds these values to the first coordinates of its spatial embedding.
+The model adds these values to the first coordinates of its spatial embedding,
+up to the model width.
 
 `fit_batch(examples, learning_rate=rate, changed_weight=None, weight_decay=0.01)`
 takes dictionaries containing `frames`, `available_actions`, the played `action`,
@@ -134,16 +152,20 @@ kept NLL, the joint gradient norm and the update count. An absent cell group has
 NLL `None`. `last_gradient_norms` exposes the mean data gradient by physical
 parameter before clipping or weight decay.
 
-Both choices of `loops` use six history blocks and four action-conditioned
-refinement steps at width 512 with eight attention heads. A value of 1 gives
-four independent refinement blocks. A value of 4 shares one block at all four
-steps. Use `episode = model.fork()` to start an independent episode on the same
-device. Both models initially share the resident weights and AdamW moments at
-the current step. Fitting either model publishes new weights and moments only
-to that model. `save(path)` returns the SHA-256 digest of the registered definitions,
+Both choices of `loops` use four history blocks and four action-conditioned
+refinement steps at width 256 with four attention heads and a feed-forward width
+of 1,024. A value of 1 gives four independent refinement blocks (54 trainable
+tensors). A value of 4 shares one block at all four steps (36 trainable tensors).
+Use `episode = model.fork()` to continue from the same resident weights, AdamW
+moments and step on the same device. Use `model.fork(reset_optimizer=True)` to
+keep the weights and start with zero moments and update count. The first update
+on that fork returns step 1. Fitting either model publishes new weights and
+moments only to that model. `save(path)` returns the SHA-256 digest of the registered definitions,
 weights, optimizer state and prior in a new snapshot file. Pass that digest to
 `NativeGridWorldModel.restore(path, snapshot_identity=digest, device=0,
-memory_budget_bytes=budget)` to continue training or prediction.
+memory_budget_bytes=budget)` to continue training or prediction. Snapshots from
+the original width-512 model restore their six history blocks, packed-cell input
+and original prior.
 
 ### Native causal decoder
 

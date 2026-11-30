@@ -5,7 +5,7 @@ use super::*;
 use std::collections::BTreeMap;
 use xlog_runtime::causal_decoder::grid_world::{
     GridPriorCounts, GridWorldExample, GridWorldFit, GridWorldFrame, GridWorldPrediction,
-    NativeGridWorldModel,
+    GridWorldPrior, NativeGridWorldModel,
 };
 
 type FitMetrics = (f32, Option<f64>, Option<f64>, f32, u64);
@@ -74,17 +74,27 @@ pub(crate) struct PyNativeGridWorldModel {
 impl PyNativeGridWorldModel {
     /// Initialize either four independent refinement layers (loops=1) or one tied layer (loops=4).
     #[staticmethod]
-    #[pyo3(signature = (*, device, seed, loops, prior_counts=None, memory_budget_bytes=8_589_934_592))]
+    #[pyo3(signature = (*, device, seed, loops, prior_counts=None, symmetric_prior=false, memory_budget_bytes=8_589_934_592))]
     fn create(
         py: Python<'_>,
         device: usize,
         seed: u64,
         loops: usize,
         prior_counts: Option<GridPriorCounts>,
+        symmetric_prior: bool,
         memory_budget_bytes: u64,
     ) -> PyResult<Self> {
         py.detach(|| {
-            NativeGridWorldModel::create(device, memory_budget_bytes, seed, loops, prior_counts)
+            NativeGridWorldModel::create(
+                device,
+                memory_budget_bytes,
+                seed,
+                loops,
+                GridWorldPrior {
+                    counts: prior_counts,
+                    symmetric: symmetric_prior,
+                },
+            )
         })
         .map(|inner| Self { inner })
         .map_err(xlog_err)
@@ -206,11 +216,18 @@ impl PyNativeGridWorldModel {
         self.inner.last_gradient_norms().clone()
     }
 
-    /// Start an independently trainable copy at the current resident weights and optimizer step.
-    fn fork(&self) -> Self {
-        Self {
-            inner: self.inner.fork(),
-        }
+    /// Fork resident weights and optionally start AdamW with zero moments and update count.
+    #[pyo3(signature = (*, reset_optimizer=false))]
+    fn fork(&self, py: Python<'_>, reset_optimizer: bool) -> PyResult<Self> {
+        py.detach(|| {
+            if reset_optimizer {
+                self.inner.fork_with_fresh_optimizer()
+            } else {
+                Ok(self.inner.fork())
+            }
+        })
+        .map(|inner| Self { inner })
+        .map_err(xlog_err)
     }
 
     /// Store the full immutable model and optimizer, returning the SHA-256 identity.
