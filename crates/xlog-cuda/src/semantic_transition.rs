@@ -14805,8 +14805,8 @@ fn plan_step_inputs(
                 && slot == other_slot
                 && span == other_span
                 && matches!(*role, 1 | 16 | 17);
-            let same_model =
-                bank == other_bank && matches!(*role, 18..=25) && matches!(*other_role, 18..=25);
+            // Both banks can reference the same immutable model backing.
+            let same_model = matches!(*role, 18..=25) && matches!(*other_role, 18..=25);
             if slot == other_slot
                 && span.start < other_span.end
                 && other_span.start < span.end
