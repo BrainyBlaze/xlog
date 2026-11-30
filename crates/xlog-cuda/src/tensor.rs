@@ -11,7 +11,7 @@ use xlog_ir::tensor::{TensorOperation as Op, TensorProgram, TensorSignature, Ten
 use crate::device_runtime::StreamId;
 use crate::dlpack::{export_slice_managed_tensor, DLDataType, DlpackManagedTensor};
 use crate::launch::{LaunchEnqueueError, LaunchRecorder};
-use crate::memory::TrackedCudaSlice;
+use crate::memory::{DeviceMemoryView, TrackedCudaSlice};
 use crate::{CudaFunction, CudaKernelProvider, LaunchAsync, LaunchConfig};
 
 const BLAS_WORKSPACE_BYTES: usize = 4 * 1024 * 1024;
@@ -531,6 +531,10 @@ impl TensorExecutor {
         let value = values[program.output]
             .take()
             .ok_or_else(|| failure("missing numerical output"))?;
+        self.require_finite(&value, "program output")?;
+        if attention_key.is_some() && mass.is_none() {
+            return Err(failure("requested attention layer was not executed"));
+        }
         let mass = mass
             .map(|mass| self.read_logits(&mass, &[0]).map(|values| values[0]))
             .transpose()?;
@@ -803,37 +807,34 @@ impl TensorExecutor {
                 }
             }
         }
-        let output = values[program.output]
-            .as_ref()
-            .ok_or_else(|| failure("missing numerical output"))?;
-        self.require_finite(output, "program output")?;
-        if attention_key.is_some() && attention_mass.is_none() {
-            return Err(failure("requested attention layer was not executed"));
-        }
         Ok((values, attention_mass))
     }
 
-    fn is_finite(&self, tensor: &NativeTensor) -> Result<bool> {
-        let mut invalid = self.provider.memory().alloc::<u32>(1)?;
-        self.provider
-            .htod_sync_copy_into_tracked(&[0u32], &mut invalid)?;
+    fn flag_nonfinite(&self, tensor: &NativeTensor, invalid: &DeviceMemoryView<f32>) -> Result<()> {
         let mut recorder = LaunchRecorder::new_strict(self.stream);
         recorder.read(tensor.storage.as_ref());
-        recorder.read_write(&invalid);
+        recorder.read_write(invalid);
         self.launch(
             recorder,
             "tensor_check_finite_f32",
             grid(tensor.elements().div_ceil(256))?,
             (
                 tensor.pointer(),
-                invalid.device_ptr_value(),
+                *invalid.device_ptr(),
                 tensor.elements() as u64,
             ),
-        )?;
-        let mut flag = [0u32];
+        )
+    }
+
+    fn is_finite(&self, tensor: &NativeTensor) -> Result<bool> {
+        let mut invalid = self.provider.memory().alloc::<f32>(1)?;
+        self.provider
+            .htod_sync_copy_into_tracked(&[0.0], &mut invalid)?;
+        self.flag_nonfinite(tensor, &invalid.view())?;
+        let mut flag = [0.0];
         self.provider
             .dtoh_sync_copy_into_tracked(&invalid, &mut flag)?;
-        Ok(flag[0] == 0)
+        Ok(flag[0] == 0.0)
     }
 
     fn require_finite(&self, tensor: &NativeTensor, role: &str) -> Result<()> {

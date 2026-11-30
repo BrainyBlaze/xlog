@@ -427,10 +427,10 @@ extern "C" __global__ void tensor_categorical_reduce_f32(
 }
 
 extern "C" __global__ void tensor_check_finite_f32(
-    const float* input, uint32_t* invalid, uint64_t elements
+    const float* input, float* invalid, uint64_t elements
 ) {
     const uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < elements && !isfinite(input[i])) atomicOr(invalid, 1U);
+    if (i < elements && !isfinite(input[i])) atomicExch(invalid, 1.0f);
 }
 
 // Cotangents and optimizer state stay FP32. Casts in the BF16 forward use the
@@ -764,18 +764,26 @@ extern "C" __global__ void tensor_adam_f32(
 
 extern "C" __global__ void tensor_check_adam_state_f32(
     const void* forward, const float* master, const float* first, const float* second,
-    uint32_t* invalid, uint64_t elements, uint64_t step, uint32_t float32
+    uint32_t* invalid, uint64_t elements, uint64_t step, uint32_t float32, uint32_t slot
 ) {
     const uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= elements) return;
-    const float view = float32 ? static_cast<const float*>(forward)[i] : from_bf16(static_cast<const uint16_t*>(forward)[i]);
-    const bool same = float32 ? __float_as_uint(master[i]) == __float_as_uint(view)
-        : to_bf16(master[i]) == static_cast<const uint16_t*>(forward)[i];
-    bool bad = !isfinite(master[i]) || !isfinite(first[i]) || !isfinite(second[i])
-        || !isfinite(view) || second[i] < 0.0f || !same;
-    if (step == 0) bad = bad || first[i] != 0.0f || second[i] != 0.0f
-        || __float_as_uint(master[i]) != __float_as_uint(view);
-    if (bad) atomicOr(invalid, 1U);
+    const float weight = master[i], first_moment = first[i], second_moment = second[i];
+    uint32_t field;
+    if (!isfinite(weight)) field = 0;
+    else if (!isfinite(first_moment) || (step == 0 && first_moment != 0.0f)) field = 1;
+    else if (!isfinite(second_moment) || second_moment < 0.0f || (step == 0 && second_moment != 0.0f)) field = 2;
+    else {
+        if (float32 && forward == master) return;
+        const float view = float32 ? static_cast<const float*>(forward)[i]
+            : from_bf16(static_cast<const uint16_t*>(forward)[i]);
+        const bool same = (float32 || step == 0) ? __float_as_uint(weight) == __float_as_uint(view)
+            : to_bf16(weight) == static_cast<const uint16_t*>(forward)[i];
+        if (isfinite(view) && same) return;
+        field = 3;
+    }
+    // Keep the first parameter and field in roster order, regardless of block completion order.
+    atomicMin(invalid, slot * 4 + field);
 }
 
 extern "C" __global__ void tensor_token_indicators_f32(

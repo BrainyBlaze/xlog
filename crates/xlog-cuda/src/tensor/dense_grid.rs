@@ -92,7 +92,8 @@ impl TensorExecutor {
         &self,
         logits: &NativeTensor,
         target: DenseGridTarget<'_>,
-    ) -> Result<(NativeTensor, [f32; 3])> {
+        totals: &DeviceMemoryView<f32>,
+    ) -> Result<NativeTensor> {
         let stages = self.grid_stages(logits)?;
         if [
             target.progress,
@@ -135,25 +136,18 @@ impl TensorExecutor {
                 target.progress_weight,
             ),
         )?;
-        let totals = self.provider.memory().alloc::<f32>(3)?;
         let mut recorder = LaunchRecorder::new_strict(self.stream);
-        recorder.read(&partials).write(&totals);
+        recorder.read(&partials).write(totals);
         self.launch(
             recorder,
             "tensor_grid_loss_totals_f32",
             grid(3)?,
             (
                 partials.device_ptr_value(),
-                totals.device_ptr_value(),
+                *totals.device_ptr(),
                 count as u32,
             ),
         )?;
-        let mut values = [0.0f32; 3];
-        self.provider
-            .dtoh_sync_copy_into_tracked(&totals, &mut values)?;
-        if values.iter().any(|x| !x.is_finite()) {
-            return Err(failure("nonfinite dense grid loss"));
-        }
-        Ok((seed, values))
+        Ok(seed)
     }
 }

@@ -147,13 +147,13 @@ impl PyNativeGridWorldModel {
     }
 
     /// Fit played transitions with one AdamW update. NLL is absent for unobserved cell groups.
-    #[pyo3(signature = (examples, *, learning_rate, changed_weight=0.5, weight_decay=0.01))]
+    #[pyo3(signature = (examples, *, learning_rate, changed_weight=None, weight_decay=0.01))]
     fn fit_batch(
         &mut self,
         py: Python<'_>,
         examples: Vec<Example>,
         learning_rate: f32,
-        changed_weight: f32,
+        changed_weight: Option<f32>,
         weight_decay: f32,
     ) -> PyResult<FitMetrics> {
         let examples = examples
@@ -169,7 +169,7 @@ impl PyNativeGridWorldModel {
     }
 
     /// Fit one played action through the same whole-frame minibatch objective.
-    #[pyo3(signature = (frames, available_actions, action, next_frame, progress, *, learning_rate, role_features=None, changed_weight=0.5, weight_decay=0.01))]
+    #[pyo3(signature = (frames, available_actions, action, next_frame, progress, *, learning_rate, role_features=None, changed_weight=None, weight_decay=0.01))]
     fn fit(
         &mut self,
         py: Python<'_>,
@@ -180,7 +180,7 @@ impl PyNativeGridWorldModel {
         progress: Option<f32>,
         learning_rate: f32,
         role_features: Option<Vec<Vec<f32>>>,
-        changed_weight: f32,
+        changed_weight: Option<f32>,
         weight_decay: f32,
     ) -> PyResult<FitMetrics> {
         let example = Example {

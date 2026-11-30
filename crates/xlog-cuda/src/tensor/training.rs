@@ -2,10 +2,13 @@
 
 use super::*;
 
+// Loss, changed NLL sum, kept NLL sum, and a flag for any nonfinite forward output.
+const EXAMPLE_SCALARS: usize = 4;
+
 /// A supervised loss on a native numerical output row.
 #[derive(Clone, Copy)]
 pub enum TensorLoss<'a> {
-    /// Balanced whole-frame event and conditional-colour NLL at every refinement depth.
+    /// Whole-frame event and conditional-colour NLL at every refinement depth.
     DenseGrid(DenseGridTarget<'a>),
     /// Cross entropy over every original vocabulary coordinate.
     Token {
@@ -167,45 +170,64 @@ impl TensorExecutor {
                 "restored optimizer storage differs from its physical parameter",
             ));
         }
-        let mut invalid = self.provider.memory().alloc::<u32>(1)?;
-        self.provider
-            .htod_sync_copy_into_tracked(&[0u32], &mut invalid)?;
-        let mut recorder = LaunchRecorder::new_strict(self.stream);
-        for tensor in [forward, &master, &first, &second] {
-            recorder.read(tensor.storage.as_ref());
-        }
-        recorder.read_write(&invalid);
-        self.launch(
-            recorder,
-            "tensor_check_adam_state_f32",
-            grid(master.elements().div_ceil(256))?,
-            (
-                forward.pointer(),
-                master.pointer(),
-                first.pointer(),
-                second.pointer(),
-                invalid.device_ptr_value(),
-                master.elements() as u64,
-                step,
-                u32::from(forward.shape.float32),
-            ),
-        )?;
-        let mut flag = [0u32];
-        self.provider
-            .dtoh_sync_copy_into_tracked(&invalid, &mut flag)?;
-        if flag[0] != 0 {
-            return Err(failure(
-                "snapshot optimizer/master/forward bytes violate the numerical state contract",
-            ));
-        }
-        Ok(TensorAdamState {
+        let state = TensorAdamState {
             parameter,
             forward: forward.clone(),
             master,
             first,
             second,
             step,
-        })
+        };
+        let invalid = self.adam_error_flag()?;
+        self.check_adam_state(&state, &invalid, 0)?;
+        let mut flag = [u32::MAX];
+        self.provider
+            .dtoh_sync_copy_into_tracked(&invalid, &mut flag)?;
+        if flag[0] != u32::MAX {
+            return Err(failure(
+                "snapshot optimizer/master/forward bytes violate the numerical state contract",
+            ));
+        }
+        Ok(state)
+    }
+
+    fn adam_error_flag(&self) -> Result<TrackedCudaSlice<u32>> {
+        let mut flag = self.provider.memory().alloc::<u32>(1)?;
+        self.provider
+            .htod_sync_copy_into_tracked(&[u32::MAX], &mut flag)?;
+        Ok(flag)
+    }
+
+    fn check_adam_state(
+        &self,
+        state: &TensorAdamState,
+        invalid: &TrackedCudaSlice<u32>,
+        slot: u32,
+    ) -> Result<()> {
+        let mut recorder = LaunchRecorder::new_strict(self.stream);
+        for tensor in [&state.master, &state.first, &state.second] {
+            recorder.read(tensor.storage.as_ref());
+        }
+        if !Arc::ptr_eq(&state.forward.storage, &state.master.storage) {
+            recorder.read(state.forward.storage.as_ref());
+        }
+        recorder.read_write(invalid);
+        self.launch(
+            recorder,
+            "tensor_check_adam_state_f32",
+            grid(state.master.elements().div_ceil(256))?,
+            (
+                state.forward.pointer(),
+                state.master.pointer(),
+                state.first.pointer(),
+                state.second.pointer(),
+                invalid.device_ptr_value(),
+                state.master.elements() as u64,
+                state.step,
+                u32::from(state.forward.shape.float32),
+                slot,
+            ),
+        )
     }
 
     pub(super) fn float_shape(&self, shape: TensorValueShape) -> Result<NativeTensor> {
@@ -444,7 +466,8 @@ impl TensorExecutor {
         prediction_position: usize,
         history_span: Option<(usize, usize)>,
         loss: TensorLoss<'_>,
-    ) -> Result<(Vec<NativeTensor>, [f32; 3])> {
+        scalars: &DeviceMemoryView<f32>,
+    ) -> Result<Vec<NativeTensor>> {
         let mut active = vec![false; program.operations.len()];
         for (id, operation) in program.operations.iter().enumerate() {
             active[id] = operation
@@ -475,19 +498,16 @@ impl TensorExecutor {
         let logits = values[program.output]
             .as_ref()
             .ok_or_else(|| failure("missing training logits"))?;
-        let (seed, losses) = if let TensorLoss::DenseGrid(target) = loss {
-            self.dense_grid_loss(logits, target)?
+        self.flag_nonfinite(logits, &scalars.slice(3..4))?;
+        let losses = scalars.slice(..3);
+        let seed = if let TensorLoss::DenseGrid(target) = loss {
+            self.dense_grid_loss(logits, target, &losses)?
         } else {
             let seed = self.float_shape(logits.shape)?;
-            let scalar = self.float_shape(TensorValueShape {
-                rows: 1,
-                columns: 1,
-                float32: true,
-            })?;
             let width = logits.elements();
             let (kind, target, negative, positive, regression) = loss.arguments(width)?;
             let mut recorder = self.recorder(&[logits], &seed);
-            recorder.write(scalar.storage.as_ref());
+            recorder.write(&losses.slice(..1));
             self.launch(
                 recorder,
                 "tensor_loss_f32",
@@ -495,7 +515,7 @@ impl TensorExecutor {
                 (
                     logits.pointer(),
                     seed.pointer(),
-                    scalar.pointer(),
+                    *losses.device_ptr(),
                     u32::try_from(width)
                         .map_err(|_| failure("supervised output width exceeds u32"))?,
                     kind,
@@ -506,11 +526,7 @@ impl TensorExecutor {
                     loss.normalization_weight(),
                 ),
             )?;
-            let loss = self.read_logits(&scalar, &[0])?[0];
-            if !loss.is_finite() {
-                return Err(failure("nonfinite supervised loss"));
-            }
-            (seed, [loss, 0.0, 0.0])
+            seed
         };
         let mut cotangents: Vec<Option<NativeTensor>> = vec![None; program.operations.len()];
         cotangents[program.output] = Some(seed);
@@ -692,19 +708,11 @@ impl TensorExecutor {
                 }
             }
         }
-        let gradients = parameter_gradients
+        parameter_gradients
             .into_iter()
             .zip(trainable)
-            .map(|(gradient, &id)| {
-                let gradient = match gradient {
-                    Some(gradient) => gradient,
-                    None => self.zeros(parameters[id].shape)?,
-                };
-                self.require_finite(&gradient, &format!("parameter {id} gradient"))?;
-                Ok(gradient)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok((gradients, losses))
+            .map(|(gradient, &id)| gradient.map_or_else(|| self.zeros(parameters[id].shape), Ok))
+            .collect()
     }
 
     /// Initialize an FP32 master and zero moments from the actual physical parameter.
@@ -792,6 +800,10 @@ impl TensorExecutor {
         if batch.is_empty() || states.is_empty() {
             return Err(failure("training requires data and selected parameters"));
         }
+        // The shared Adam status encodes four possible failing fields per parameter.
+        if states.len() > u32::MAX as usize / 4 {
+            return Err(failure("too many optimizer states for a minibatch"));
+        }
         let mut mass = 0.0f64;
         for (_, _, _, _, loss) in batch {
             let weight = loss.normalization_weight();
@@ -829,11 +841,26 @@ impl TensorExecutor {
                 .checked_add(1)
                 .ok_or_else(|| failure("optimizer step overflow"))?;
         }
+        let loss_slots = batch
+            .len()
+            .checked_mul(EXAMPLE_SCALARS)
+            .ok_or_else(|| failure("minibatch scalar count overflow"))?;
+        let slots = loss_slots
+            .checked_add(ids.len())
+            .ok_or_else(|| failure("minibatch scalar count overflow"))?;
+        let scalars = self.provider.memory().alloc::<f32>(slots)?;
+        let mut clear = LaunchRecorder::new_strict(self.stream);
+        clear.write(&scalars);
+        self.launch(
+            clear,
+            "tensor_fill_f32",
+            grid(slots.div_ceil(256))?,
+            (scalars.device_ptr_value(), slots as u64),
+        )?;
+
         let mut sums: Vec<Option<NativeTensor>> = vec![None; ids.len()];
-        let mut mean_loss = 0.0f32;
-        let mut grid_nll_sums = [0.0f64; 2];
-        for &(program, tokens, position, history_span, loss) in batch {
-            let (gradients, losses) = self.gradients(
+        for (i, &(program, tokens, position, history_span, loss)) in batch.iter().enumerate() {
+            let gradients = self.gradients(
                 program,
                 parameters,
                 &ids,
@@ -841,21 +868,14 @@ impl TensorExecutor {
                 position,
                 history_span,
                 loss,
+                &scalars.slice(i * EXAMPLE_SCALARS..(i + 1) * EXAMPLE_SCALARS),
             )?;
             for (sum, gradient) in sums.iter_mut().zip(gradients) {
                 self.accumulate(sum, gradient)?;
             }
-            mean_loss += losses[0] * inverse_mass;
-            grid_nll_sums[0] += f64::from(losses[1]);
-            grid_nll_sums[1] += f64::from(losses[2]);
-        }
-        if !mean_loss.is_finite() {
-            return Err(failure("nonfinite minibatch loss"));
         }
         let mut gradients = Vec::with_capacity(ids.len());
-        let mut squared_norm = 0.0f32;
-        let mut parameter_gradient_norms = Vec::with_capacity(ids.len());
-        for (&id, sum) in ids.iter().zip(sums) {
+        for (slot, sum) in sums.into_iter().enumerate() {
             let sum = sum.ok_or_else(|| failure("empty gradient accumulation"))?;
             let gradient = self.float_shape(sum.shape)?;
             self.launch(
@@ -884,32 +904,64 @@ impl TensorExecutor {
                     gradient.elements() as u64,
                 ),
             )?;
-            let sum = self.float_shape(TensorValueShape {
-                rows: 1,
-                columns: 1,
-                float32: true,
-            })?;
+            let square = scalars.slice(loss_slots + slot..loss_slots + slot + 1);
+            let mut reduce = LaunchRecorder::new_strict(self.stream);
+            reduce.read(partials.storage.as_ref()).write(&square);
             self.launch(
-                self.recorder(&[&partials], &sum),
+                reduce,
                 "tensor_sum_f32",
                 grid(1)?,
                 (
                     partials.pointer(),
-                    sum.pointer(),
+                    *square.device_ptr(),
                     partials.elements() as u64,
                 ),
             )?;
-            let square = self.read_logits(&sum, &[0])?[0];
+            gradients.push(gradient);
+        }
+
+        // A nonfinite contribution remains nonfinite through gradient addition, scaling
+        // and the sum of squares. Check it together with the losses before clipping.
+        let mut host = vec![0.0f32; slots];
+        self.provider
+            .dtoh_sync_copy_into_tracked(&scalars, &mut host)?;
+        let (losses, squares) = host.split_at(loss_slots);
+        let mut mean_loss = 0.0f32;
+        let mut grid_nll_sums = [0.0f64; 2];
+        for (i, values) in losses.chunks_exact(EXAMPLE_SCALARS).enumerate() {
+            if values[3] != 0.0 {
+                return Err(failure(format!(
+                    "nonfinite program output in minibatch example {i}"
+                )));
+            }
+            if values[..3].iter().any(|v| !v.is_finite()) {
+                return Err(failure(format!("nonfinite loss in minibatch example {i}")));
+            }
+            mean_loss += values[0] * inverse_mass;
+            grid_nll_sums[0] += f64::from(values[1]);
+            grid_nll_sums[1] += f64::from(values[2]);
+        }
+        if !mean_loss.is_finite() {
+            return Err(failure("nonfinite minibatch loss"));
+        }
+        let mut squared_norm = 0.0f32;
+        let mut parameter_gradient_norms = Vec::with_capacity(ids.len());
+        for (&id, &square) in ids.iter().zip(squares) {
+            if !square.is_finite() {
+                return Err(failure(format!(
+                    "nonfinite gradient norm for parameter {id}"
+                )));
+            }
             squared_norm += square;
             parameter_gradient_norms.push((id, square.sqrt()));
-            gradients.push(gradient);
         }
         let gradient_norm = squared_norm.sqrt();
         if !gradient_norm.is_finite() {
             return Err(failure("nonfinite global gradient norm"));
         }
         let mut updates = Vec::with_capacity(states.len());
-        for ((state, rate), gradient) in states.iter().zip(gradients) {
+        let invalid = self.adam_error_flag()?;
+        for (slot, ((state, rate), gradient)) in states.iter().zip(gradients).enumerate() {
             let step = state.step + 1;
             let master = self.float_shape(state.master.shape)?;
             let forward = if parameters[state.parameter].shape.float32 {
@@ -964,12 +1016,17 @@ impl TensorExecutor {
                     ),
                 )?;
             }
-            let role = format!("parameter {} Adam", state.parameter);
-            self.require_finite(&next.master, &format!("{role} master"))?;
-            self.require_finite(&next.first, &format!("{role} first moment"))?;
-            self.require_finite(&next.second, &format!("{role} second moment"))?;
-            self.require_finite(&self.as_float(&forward)?, &format!("{role} forward view"))?;
+            self.check_adam_state(&next, &invalid, slot as u32)?;
             updates.push((state.parameter, forward, next));
+        }
+        let mut flag = [u32::MAX];
+        self.provider
+            .dtoh_sync_copy_into_tracked(&invalid, &mut flag)?;
+        if flag[0] != u32::MAX {
+            let id = ids[flag[0] as usize / 4];
+            let field =
+                ["master", "first moment", "second moment", "forward view"][flag[0] as usize % 4];
+            return Err(failure(format!("invalid Adam {field} for parameter {id}")));
         }
         Ok((
             updates,

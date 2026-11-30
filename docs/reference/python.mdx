@@ -117,13 +117,17 @@ probability and a uniform colour distribution and are excluded from scoring.
 Optional `role_features` supply one vector per 2-by-2 patch, in raster order.
 The model adds these values to the first coordinates of its spatial embedding.
 
-`fit_batch(examples, learning_rate=rate, changed_weight=0.5, weight_decay=0.01)`
+`fit_batch(examples, learning_rate=rate, changed_weight=None, weight_decay=0.01)`
 takes dictionaries containing `frames`, `available_actions`, the played `action`,
 `next_frame`, observed nonnegative `progress` and optional `role_features`.
 Use `progress=None` when its horizon is censored. Only observed progress targets
-contribute to the mean squared-error term. One call makes one AdamW update. It averages NLL within each cell group across
-the minibatch and excludes cells padded in either frame. Conditional colour
-loss is incurred only on changed cells. Training supervises all four refinement
+contribute to the mean squared-error term. One call makes one AdamW update.
+By default the loss averages NLL equally across all cells visible in both frames
+of each transition in the minibatch. An explicit `changed_weight` from 0 to 1
+weights the changed-cell mean by that fraction and the kept-cell mean by its
+complement, renormalizing over the observed groups with positive weight.
+Passing `0.5` gives both groups equal weight. `fit` uses the same convention.
+Conditional colour loss is incurred only on changed cells. Training supervises all four refinement
 steps, including their progress predictions, and differentiates through all three
 history frames. The result is a tuple of total loss, final-depth changed and
 kept NLL, the joint gradient norm and the update count. An absent cell group has

@@ -446,7 +446,7 @@ impl NativeGridWorldModel {
         &mut self,
         example: &GridWorldExample,
         learning_rate: f32,
-        changed_weight: f32,
+        changed_weight: impl Into<Option<f32>>,
         weight_decay: f32,
     ) -> Result<GridWorldFit> {
         self.fit_batch(
@@ -458,17 +458,18 @@ impl NativeGridWorldModel {
     }
 
     /// Backpropagate the dense objective through all three frames and all four depths.
-    /// Average within each nonempty cell group across the complete minibatch before AdamW.
+    /// Average over all visible cells, or give the changed and kept groups explicit weights.
     pub fn fit_batch(
         &mut self,
         examples: &[GridWorldExample],
         learning_rate: f32,
-        changed_weight: f32,
+        changed_weight: impl Into<Option<f32>>,
         weight_decay: f32,
     ) -> Result<GridWorldFit> {
-        if examples.is_empty() || !(0.0..=1.0).contains(&changed_weight) {
+        let changed_weight = changed_weight.into();
+        if examples.is_empty() || changed_weight.is_some_and(|w| !(0.0..=1.0).contains(&w)) {
             return Err(invalid(
-                "a nonempty batch and changed weight in [0,1] are required",
+                "training requires a nonempty batch and any explicit changed weight in [0,1]",
             ));
         }
         if !learning_rate.is_finite()
@@ -510,26 +511,36 @@ impl NativeGridWorldModel {
             inputs.push(self.prior_input(current)?);
             observations.push(inputs);
         }
-        let group_mass = [changed_weight, 1.0 - changed_weight];
-        let mass: f64 = counts
-            .iter()
-            .zip(group_mass)
-            .filter(|(count, _)| **count != 0)
-            .map(|(_, w)| f64::from(w))
-            .sum();
-        if mass == 0.0 && progress_count == 0 {
+        let batch_size = examples.len() as f64;
+        let weights = if let Some(changed) = changed_weight {
+            let group_mass = [changed, 1.0 - changed];
+            let mass: f64 = counts
+                .iter()
+                .zip(group_mass)
+                .filter(|(count, _)| **count != 0)
+                .map(|(_, w)| f64::from(w))
+                .sum();
+            std::array::from_fn(|i| {
+                if counts[i] == 0 || mass == 0.0 {
+                    0.0
+                } else {
+                    (batch_size * f64::from(group_mass[i]) / (mass * counts[i] as f64)) as f32
+                }
+            })
+        } else {
+            let visible = counts[0] + counts[1];
+            let per_cell = if visible == 0 {
+                0.0
+            } else {
+                (batch_size / visible as f64) as f32
+            };
+            [per_cell; 2]
+        };
+        if weights == [0.0; 2] && progress_count == 0 {
             return Err(invalid(
                 "minibatch contains no positively weighted observed target",
             ));
         }
-        let weights = std::array::from_fn::<_, 2, _>(|i| {
-            if counts[i] == 0 || mass == 0.0 {
-                0.0
-            } else {
-                (examples.len() as f64 * f64::from(group_mass[i]) / (mass * counts[i] as f64))
-                    as f32
-            }
-        });
         let batch = examples
             .iter()
             .zip(&observations)
