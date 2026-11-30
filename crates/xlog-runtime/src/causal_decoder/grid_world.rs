@@ -64,7 +64,7 @@ pub struct GridWorldFit {
     pub step: u64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Configuration {
     seed: u64,
@@ -107,9 +107,9 @@ pub struct NativeGridWorldModel {
     config: Configuration,
     prior: [[f32; GRID_COLORS + 1]; GRID_COLORS],
     positions: NativeTensor,
-    encoder: TensorProgram,
-    decoder: TensorProgram,
-    training: TensorProgram,
+    encoder: Arc<TensorProgram>,
+    decoder: Arc<TensorProgram>,
+    training: Arc<TensorProgram>,
     last_gradient_norms: BTreeMap<String, f32>,
 }
 
@@ -257,11 +257,25 @@ impl NativeGridWorldModel {
             config,
             prior,
             positions,
-            encoder,
-            decoder,
-            training,
+            encoder: Arc::new(encoder),
+            decoder: Arc::new(decoder),
+            training: Arc::new(training),
             last_gradient_norms: BTreeMap::new(),
         })
+    }
+
+    /// Fork this resident version on the same device, including its AdamW moments and step.
+    pub fn fork(&self) -> Self {
+        Self {
+            model: self.model.fork_candidate(),
+            config: self.config.clone(),
+            prior: self.prior,
+            positions: self.positions.clone(),
+            encoder: Arc::clone(&self.encoder),
+            decoder: Arc::clone(&self.decoder),
+            training: Arc::clone(&self.training),
+            last_gradient_norms: self.last_gradient_norms.clone(),
+        }
     }
 
     /// Save graph, weights, exact optimizer moments, training step and calibrated prior.
@@ -531,7 +545,7 @@ impl NativeGridWorldModel {
                     kept_weight: weights[1],
                 });
                 (
-                    &self.training,
+                    self.training.as_ref(),
                     TensorInputs::Observations(inputs),
                     0,
                     None,

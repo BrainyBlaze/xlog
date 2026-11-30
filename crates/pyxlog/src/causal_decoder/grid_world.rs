@@ -206,6 +206,13 @@ impl PyNativeGridWorldModel {
         self.inner.last_gradient_norms().clone()
     }
 
+    /// Start an independently trainable copy at the current resident weights and optimizer step.
+    fn fork(&self) -> Self {
+        Self {
+            inner: self.inner.fork(),
+        }
+    }
+
     /// Store the full immutable model and optimizer, returning the SHA-256 identity.
     #[cfg(feature = "host-io")]
     fn save(&self, py: Python<'_>, path: PathBuf) -> PyResult<String> {
