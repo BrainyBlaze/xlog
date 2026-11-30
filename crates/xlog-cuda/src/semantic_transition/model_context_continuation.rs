@@ -1570,6 +1570,7 @@ impl SemanticTransitionSession {
                     .output_content
                     .take()
                     .expect("authenticated original output content"),
+                _external_slab: stage.external_memory.and_then(|memory| memory.slab),
                 record: InitialPrefillRecord {
                     predecessor: identity,
                     semantic_root: header.semantic_digest,

@@ -21968,6 +21968,13 @@ impl PySemanticPublishedParent {
     }
 }
 
+#[cfg(feature = "semantic-policy")]
+enum InitialPrefillAdmission<'a> {
+    RegisteredModel,
+    Recorded(&'a xlog_cuda::SemanticColdModelWork),
+    ExternalMemory(xlog_cuda::SemanticSegmentColdCapacity),
+}
+
 fn issue_initial_prefill_stage(
     py: Python<'_>,
     task_use: Py<PySemanticTransitionTaskUse>,
@@ -21975,7 +21982,7 @@ fn issue_initial_prefill_stage(
     layout: SemanticInitialSourceLayout,
     layout_parts: Py<PyTuple>,
     model_generation: u64,
-    #[cfg(feature = "semantic-policy")] work: Option<&xlog_cuda::SemanticColdModelWork>,
+    #[cfg(feature = "semantic-policy")] admission: InitialPrefillAdmission<'_>,
 ) -> PyResult<Py<PySemanticInitialPrefillStage>> {
     let prefix_len = layout.prefill_tokens.len();
     let session = task_use.borrow(py).session.clone_ref(py);
@@ -21983,9 +21990,16 @@ fn issue_initial_prefill_stage(
         let session_ref = session.borrow(py);
         let mut owner = session_ref.owner()?;
         #[cfg(feature = "semantic-policy")]
-        let begun = match work {
-            Some(work) => owner.begin_prepared_initial_prefill(work, layout, model_generation),
-            None => owner.begin_initial_prefill(layout, model_generation),
+        let begun = match admission {
+            InitialPrefillAdmission::RegisteredModel => {
+                owner.begin_initial_prefill(layout, model_generation)
+            }
+            InitialPrefillAdmission::Recorded(work) => {
+                owner.begin_prepared_initial_prefill(work, layout, model_generation)
+            }
+            InitialPrefillAdmission::ExternalMemory(capacity) => {
+                owner.begin_initial_prefill_with_external_memory(layout, model_generation, capacity)
+            }
         };
         #[cfg(not(feature = "semantic-policy"))]
         let begun = owner.begin_initial_prefill(layout, model_generation);
@@ -22105,7 +22119,7 @@ impl PySemanticTransitionTaskUse {
             parts,
             model_generation,
             #[cfg(feature = "semantic-policy")]
-            None,
+            InitialPrefillAdmission::RegisteredModel,
         )
     }
 
