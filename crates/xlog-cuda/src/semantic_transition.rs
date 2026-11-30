@@ -16428,6 +16428,8 @@ struct PreparedStepStorage {
     observed_parent: Option<PublicationHeader>,
     #[cfg(feature = "semantic-policy")]
     observed_result: Option<PreparedStepResult>,
+    #[cfg(feature = "semantic-policy")]
+    observed_execution_work: Option<ExecutionWork>,
     result: TrackedCudaSlice<PreparedStepResult>,
     training_origin: Option<DeviceMemoryView<SemanticTrainingViewOriginRecord>>,
     training_view: Option<Arc<SemanticSelectedTrainingView>>,
@@ -23213,6 +23215,7 @@ impl SemanticTransitionSession {
                 {
                     prepared.observed_parent = Some(parent);
                     prepared.observed_result = Some(result);
+                    prepared.observed_execution_work = Some(state.execution_work);
                     prepared.observed_outcome = Some(outcome.clone());
                 }
                 outcomes.push(outcome);
@@ -23315,6 +23318,7 @@ impl SemanticTransitionSession {
                     .expect("retained original prepared owner");
                 prepared.observed_parent = Some(parent);
                 prepared.observed_result = Some(result);
+                prepared.observed_execution_work = Some(state.execution_work);
                 prepared.observed_outcome = Some(outcome.clone());
             }
             outcomes.push(outcome);
@@ -26583,6 +26587,8 @@ impl SemanticTransitionSession {
                     observed_parent: None,
                     #[cfg(feature = "semantic-policy")]
                     observed_result: None,
+                    #[cfg(feature = "semantic-policy")]
+                    observed_execution_work: None,
                     result,
                     training_origin: training_origins
                         .as_ref()
@@ -28014,6 +28020,7 @@ impl SemanticTransitionSession {
             .clone();
         let original_parent = prepared.observed_parent;
         let original_result = prepared.observed_result;
+        let original_work = prepared.observed_execution_work;
         let reader = prepared.reader.view();
         let result = prepared.result.view();
         let mut streams = original.consumer_streams.clone();
@@ -28138,20 +28145,11 @@ impl SemanticTransitionSession {
                 return Err(SemanticTransitionError::ObservationMismatch);
             }
             let work = state.execution_work;
-            if work.overflow != 0
+            // Completion has already checked this bank's combined model and
+            // child work against every original recording and device receipt.
+            if original_work != Some(work)
+                || work.overflow != 0
                 || work.model_once.checked_add(work.native_attempt) != Some(work.raw)
-                || (transition != SemanticTransitionKind::Drain
-                    && !work.validate_model(
-                        &self.steps[&step.token]
-                            .prepared
-                            .as_ref()
-                            .expect("retained original step")
-                            .model_work
-                            .as_ref()
-                            .expect("original work checked above")
-                            .recording,
-                        false,
-                    ))
             {
                 return Err(SemanticTransitionError::ObservationMismatch);
             }
