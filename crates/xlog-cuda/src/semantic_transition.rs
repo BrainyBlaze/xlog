@@ -4000,6 +4000,8 @@ struct InitialPrefillStage {
     model_content: Option<InitialPrefillTensorOwners>,
     output_content: Option<InitialPrefillTensorOwners>,
     consumer_stream: Option<u64>,
+    #[cfg(feature = "semantic-policy")]
+    external_memory: Option<initial_model::InitialPrefillExternalMemory>,
 }
 
 /// Storage needed by the original forward after the one-use prefill stage has
@@ -4013,6 +4015,8 @@ struct RetainedInitialPrefillContent {
     model: InitialPrefillTensorOwners,
     #[cfg(feature = "semantic-policy")]
     output: InitialPrefillTensorOwners,
+    #[cfg(feature = "semantic-policy")]
+    _external_slab: Option<PreparedSemanticTensor>,
     #[cfg(feature = "semantic-policy")]
     record: InitialPrefillRecord,
 }
@@ -33336,6 +33340,8 @@ impl SemanticTransitionSession {
             model_content: None,
             output_content: None,
             consumer_stream: None,
+            #[cfg(feature = "semantic-policy")]
+            external_memory: None,
         });
         Ok(SemanticInitialPrefillLease {
             issuer: Arc::clone(&self.publication_issuer),
@@ -33448,6 +33454,16 @@ impl SemanticTransitionSession {
                 "initial prefill roster belongs to another stage, stream or forward order",
             ));
         }
+        #[cfg(feature = "semantic-policy")]
+        if stage
+            .external_memory
+            .as_ref()
+            .is_some_and(|memory| !memory.is_bound())
+        {
+            return Err(publication_input_error(
+                "initial prefill requires its admitted external memory before model execution",
+            ));
+        }
         if tensors.is_empty()
             || tensors.iter().any(|tensor| {
                 if model {
@@ -33534,6 +33550,16 @@ impl SemanticTransitionSession {
                 "nonempty initial prefix requires its original model prefill stage",
             )
         })?;
+        #[cfg(feature = "semantic-policy")]
+        if stage
+            .external_memory
+            .as_ref()
+            .is_some_and(|memory| !memory.is_joined())
+        {
+            return Err(publication_input_error(
+                "initial parent requires the original external prefill stream join",
+            ));
+        }
         let model = stage.model_content.as_ref().ok_or_else(|| {
             publication_input_error("initial prefill has no original model-content witness")
         })?;
@@ -34108,6 +34134,8 @@ impl SemanticTransitionSession {
                             .output_content
                             .take()
                             .expect("verified output content"),
+                        #[cfg(feature = "semantic-policy")]
+                        _external_slab: stage.external_memory.and_then(|memory| memory.slab),
                         #[cfg(feature = "semantic-policy")]
                         record: InitialPrefillRecord {
                             predecessor,

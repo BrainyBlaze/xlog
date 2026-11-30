@@ -2,6 +2,214 @@
 
 use super::*;
 
+#[cfg(feature = "semantic-policy")]
+pub(super) struct InitialPrefillExternalMemory {
+    authority: actor_refresh_program::InitialPrefillProgramAuthority,
+    capacity: SemanticSegmentColdCapacity,
+    pub(super) slab: Option<PreparedSemanticTensor>,
+    joined: bool,
+}
+
+#[cfg(feature = "semantic-policy")]
+impl InitialPrefillExternalMemory {
+    pub(super) fn is_bound(&self) -> bool {
+        self.slab.is_some()
+    }
+
+    pub(super) fn is_joined(&self) -> bool {
+        self.joined
+    }
+
+    fn require_budget(
+        &self,
+        owned_bytes: u64,
+        slab_bytes: u64,
+    ) -> Result<(), SemanticTransitionError> {
+        let peak = owned_bytes
+            .checked_add(self.capacity.other_external_cuda_bytes)
+            .and_then(|bytes| bytes.checked_add(slab_bytes))
+            .ok_or(SemanticTransitionError::GenerationExhausted)?;
+        if peak > self.authority.budget[1] || self.authority.budget[2] == 0 {
+            return Err(publication_input_error(
+                "external initial prefill exceeds its original memory or invocation allowance",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "semantic-policy")]
+impl SemanticTransitionSession {
+    /// Admit the original prefill and its physical model reserve on the session stream.
+    pub fn begin_initial_prefill_with_external_memory(
+        &mut self,
+        layout: SemanticInitialSourceLayout,
+        model_generation: u64,
+        capacity: SemanticSegmentColdCapacity,
+    ) -> Result<SemanticInitialPrefillLease, SemanticTransitionError> {
+        self.ensure_rebindable_with_prefill()?;
+        self.require_initial_model_origin(self.initial_model.as_ref().ok_or_else(|| {
+            publication_input_error("initial preparation requires its registered original model")
+        })?)?;
+        capacity.external_floor()?;
+        let authority = self.initial_prefill_program_authority(
+            capacity.segment_capacity_bytes,
+            capacity.other_external_cuda_bytes,
+        )?;
+        let memory = InitialPrefillExternalMemory {
+            authority,
+            capacity,
+            slab: None,
+            joined: false,
+        };
+        memory.require_budget(
+            self.provider.memory().allocated_bytes(),
+            capacity.segment_capacity_bytes,
+        )?;
+        let lease = self.begin_initial_prefill(layout, model_generation)?;
+        let stage = self
+            .initial_prefill
+            .as_mut()
+            .expect("original prefill stage");
+        stage.consumer_stream = Some(self.stream.cu_stream() as u64);
+        stage.external_memory = Some(memory);
+        Ok(lease)
+    }
+
+    fn original_external_prefill(
+        &self,
+        lease: &SemanticInitialPrefillLease,
+    ) -> Result<&InitialPrefillStage, SemanticTransitionError> {
+        let stage = self
+            .initial_prefill
+            .as_ref()
+            .ok_or(SemanticTransitionError::NotBound)?;
+        let memory = stage
+            .external_memory
+            .as_ref()
+            .ok_or(SemanticTransitionError::NotBound)?;
+        self.require_initial_prefill_program_authority(&memory.authority)?;
+        if !Arc::ptr_eq(&self.publication_issuer, &lease.issuer)
+            || !Arc::ptr_eq(&stage.scope, &lease.scope)
+            || self.publication.is_some()
+            || stage.task_epoch != self.task_epoch
+            || self.task_evaluation_identity() != Some(stage.task_identity)
+            || stage.consumer_stream != Some(self.stream.cu_stream() as u64)
+        {
+            return Err(SemanticTransitionError::ObservationMismatch);
+        }
+        Ok(stage)
+    }
+
+    /// Return the concrete CUDA stream of the admitted original prefill.
+    pub fn initial_prefill_external_stream(
+        &self,
+        lease: &SemanticInitialPrefillLease,
+    ) -> Result<u64, SemanticTransitionError> {
+        let stage = self.original_external_prefill(lease)?;
+        stage
+            .consumer_stream
+            .ok_or(SemanticTransitionError::ObservationMismatch)
+    }
+
+    /// Retain the actual UInt8 backing allocation before entering the model.
+    pub fn bind_initial_prefill_external_memory(
+        &mut self,
+        lease: &SemanticInitialPrefillLease,
+        slab: DlpackManagedTensor,
+    ) -> Result<(), SemanticTransitionError> {
+        self.ensure_quiescent()?;
+        let stage = self.original_external_prefill(lease)?;
+        let memory = stage
+            .external_memory
+            .as_ref()
+            .expect("external prefill owner");
+        if memory.is_bound() || stage.model_content.is_some() {
+            return Err(publication_input_error(
+                "initial prefill memory can bind only before its original model",
+            ));
+        }
+        let bytes = memory.capacity.segment_capacity_bytes;
+        let slab = SemanticTensorInput {
+            layout: SemanticTensorLayout {
+                role: 0,
+                index: 0,
+                element_bytes: 1,
+                scalar_type: 1,
+                rank: 1,
+                logical_axis: u64::MAX,
+                dimensions: [bytes, 0, 0, 0],
+                strides_bytes: [1, 0, 0, 0],
+            },
+            logical_begin: 0,
+            logical_end: 0,
+            tensor: slab,
+            native_allocation: None,
+        };
+        let mut slabs = prepare_semantic_tensors(&self.provider, vec![slab])?;
+        let slab = slabs.pop().expect("one original prefill reserve");
+        let (_, reserved) = accounted_tensor_allocations(&[], &slab)?;
+        memory.require_budget(self.provider.memory().allocated_bytes(), reserved)?;
+        self.initial_prefill
+            .as_mut()
+            .expect("original prefill stage")
+            .external_memory
+            .as_mut()
+            .expect("external prefill owner")
+            .slab = Some(slab);
+        Ok(())
+    }
+
+    /// Join the admitted provider stream after its original input and output hooks.
+    pub fn finish_initial_prefill_external(
+        &mut self,
+        lease: &SemanticInitialPrefillLease,
+    ) -> Result<(), SemanticTransitionError> {
+        let stage = self.original_external_prefill(lease)?;
+        let memory = stage
+            .external_memory
+            .as_ref()
+            .expect("external prefill owner");
+        if memory.joined {
+            return Ok(());
+        }
+        let slab = memory
+            .slab
+            .as_ref()
+            .ok_or(SemanticTransitionError::NotBound)?;
+        if stage.input.is_none() || stage.model_content.is_none() || stage.output_content.is_none()
+        {
+            return Err(publication_input_error(
+                "initial prefill needs its completed original model input and outputs",
+            ));
+        }
+        let (_, reserved) = accounted_tensor_allocations(&[], slab)?;
+        memory.require_budget(self.provider.memory().allocated_bytes(), reserved)?;
+        self.stream
+            .context()
+            .bind_to_thread()
+            .and_then(|_| self.stream.synchronize())
+            .map_err(|error| {
+                let error = native_runtime_error("original external prefill stream join", error);
+                if cold_model_work::cold_completion_is_pending(&error) {
+                    SemanticTransitionError::NativeCompletionPending {
+                        operation: "original external prefill stream join",
+                    }
+                } else {
+                    error
+                }
+            })?;
+        self.initial_prefill
+            .as_mut()
+            .expect("original prefill stage")
+            .external_memory
+            .as_mut()
+            .expect("external prefill owner")
+            .joined = true;
+        Ok(())
+    }
+}
+
 pub(super) struct InitialModelContent {
     task_identity: Identity256,
     task_epoch: u64,

@@ -1601,6 +1601,7 @@ impl SemanticTransitionSession {
                 model_content: Some(model_content),
                 output_content: Some(output_content),
                 consumer_stream: None,
+                external_memory: None,
             });
         }
         while original.copy_cursor < original.cache_copies.len() {
