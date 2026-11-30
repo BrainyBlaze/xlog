@@ -4,11 +4,6 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
-### Added
-
-- Native grid-world prediction and AdamW fitting on three public frames, with
-  bidirectional attention, tied or independent refinement, and cold restoration.
-
 ### Changed
 
 - Epistemic execution classifies modal dependencies before single-pass planning.
