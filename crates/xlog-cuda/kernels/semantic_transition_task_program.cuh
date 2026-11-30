@@ -1,13 +1,17 @@
 #pragma once
 
 struct WorldOriginalRange { const uint64_t* words=nullptr;uint64_t bytes=0; };
+struct InitialPublicationDirectory { const PublicationRange* ranges;uint64_t count; };
+
 // A prepared step captures these exact original ranges before a later sole
 // publication can recycle either bank. Feedback instead supplies its acquired
-// publication lease explicitly. Neither path resolves a mutable CURRENT root.
+// publication lease explicitly. Initialization supplies the checked directory
+// of its private bank before any reader can acquire it.
 __device__ WorldOriginalRange task_world_original(const Descriptor& d,uint64_t role,
-        semantic_world::Measure& world,const PublicationLease* acquired=nullptr) {
+        semantic_world::Measure& world,const PublicationLease* acquired=nullptr,
+        const InitialPublicationDirectory* initial=nullptr) {
     const auto& copy=d.replay.parent;
-    if(!acquired && copy.count) {
+    if(!initial && !acquired && copy.count) {
         if(!copy.actual || !copy.bank || !copy.directory || !copy.rows ||
            world.read(reinterpret_cast<const uint64_t*>(copy.actual),2)!=1)return {};
         const auto& bank=*reinterpret_cast<const PublicationBank*>(copy.bank);
@@ -31,13 +35,23 @@ __device__ WorldOriginalRange task_world_original(const Descriptor& d,uint64_t r
         }
         return {};
     }
-    if(!d.publication.control || (!acquired && !d.publication.lease))return {};
+    if(!d.publication.control)return {};
     const auto& control=*reinterpret_cast<const PublicationControl*>(d.publication.control);
-    const auto& lease=acquired ? *acquired : *reinterpret_cast<const PublicationLease*>(d.publication.lease);
-    const auto* bank=publication_acquired_bank(control,lease);
-    if(!bank || !world.charge())return {};
-    const auto* ranges=reinterpret_cast<const PublicationRange*>(control.directories[lease.bank]);
-    for(uint64_t index=0;index<bank->header.range_count;++index) {
+    const PublicationRange* ranges=nullptr;
+    uint64_t count=0;
+    if(initial) {
+        ranges=initial->ranges;
+        count=initial->count;
+    } else {
+        if(!acquired && !d.publication.lease)return {};
+        const auto& lease=acquired ? *acquired : *reinterpret_cast<const PublicationLease*>(d.publication.lease);
+        const auto* bank=publication_acquired_bank(control,lease);
+        if(!bank)return {};
+        ranges=reinterpret_cast<const PublicationRange*>(control.directories[lease.bank]);
+        count=bank->header.range_count;
+    }
+    if(!ranges || !world.charge())return {};
+    for(uint64_t index=0;index<count;++index) {
         if(!world.charge())return {};
         const auto& range=ranges[index];
         if(range.role!=role || range.index)continue;
@@ -51,7 +65,8 @@ __device__ semantic_program::Result task_program_closure(const Descriptor& descr
         const TaskProgramBank& bank,const semantic_task_ground::Plane& plane,uint32_t slot,
         semantic_program::DualSupport* support,semantic_program::Fact** output,
         semantic_world::Measure* world,ExecutionWork* work=nullptr,
-        semantic_graph::NativeWorkTally* native_work=nullptr,const PublicationLease* acquired=nullptr) {
+        semantic_graph::NativeWorkTally* native_work=nullptr,const PublicationLease* acquired=nullptr,
+        const InitialPublicationDirectory* initial=nullptr) {
     ProgramWorkspace workspace{};
     semantic_program::DualSupport entry{},block{};
     if(slot>2 || !support || !output || !world || !program_workspace(descriptor,bank,plane,&workspace) ||
@@ -59,8 +74,8 @@ __device__ semantic_program::Result task_program_closure(const Descriptor& descr
         return {semantic_program::Status::InvalidProgram,0,0,0};
     uint64_t charged=0;
     world->spent=&charged;world->fuel=PROGRAM_FUEL;
-    const auto original=task_world_original(descriptor,SEMANTIC_WORLD_SOURCE_ROLE,*world,acquired);
-    const auto cells=task_world_original(descriptor,SEMANTIC_WORLD_STATE_ROLE,*world,acquired);
+    const auto original=task_world_original(descriptor,SEMANTIC_WORLD_SOURCE_ROLE,*world,acquired,initial);
+    const auto cells=task_world_original(descriptor,SEMANTIC_WORLD_STATE_ROLE,*world,acquired,initial);
     semantic_world::Source source{};semantic_world::Context context{};
     auto read=[&](const uint64_t* words,uint64_t index) { return world->read(words,index); };
     bool initialized=cells.words && cells.bytes>=16*8 &&
@@ -215,7 +230,7 @@ __device__ semantic_program::Status task_program_rebase_entry(const Descriptor& 
 }
 
 __device__ TaskProgramQueryOutcome task_program_queries(const Descriptor& descriptor,const uint64_t* task,
-        const TaskProgramBank& bank,uint32_t slot,State* state) {
+        const TaskProgramBank& bank,uint32_t slot,State* state,const InitialPublicationDirectory* initial=nullptr) {
     if(!bank.editable || slot>2)return TaskProgramQueryOutcome::Failure;
     const auto& view=bank.task;
     semantic_task_ground::Plane plane{};
@@ -229,7 +244,7 @@ __device__ TaskProgramQueryOutcome task_program_queries(const Descriptor& descri
     }
     semantic_program::Fact* output=nullptr;
     const auto closure=task_program_closure(descriptor,bank,plane,slot,
-        &support,&output,&world,&state->execution_work);
+        &support,&output,&world,&state->execution_work,nullptr,nullptr,initial);
     semantic_graph::NativeWorkTally work{};
     if(state->execution_work.overflow)return TaskProgramQueryOutcome::Failure;
     if(closure.status!=semantic_program::Status::Ok) {

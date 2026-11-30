@@ -3796,7 +3796,8 @@ __device__ uint64_t publication_initialize(const Descriptor& descriptor,Publicat
             if(!semantic_task_ground::decode_plane(initial.task_ground,initial.task_ground_bytes,program.task,&plane) ||
                task_program_rebase_entry(initial,program.task,plane,root,native_work)!=semantic_program::Status::Ok)return 6;
             if(native_work)checked->execution_work=semantic_work;
-            if(task_program_queries(initial,task,program,0,checked)!=TaskProgramQueryOutcome::Ok)return 6;
+            const InitialPublicationDirectory initial_directory{ranges,bank.header.range_count};
+            if(task_program_queries(initial,task,program,0,checked,&initial_directory)!=TaskProgramQueryOutcome::Ok)return 6;
             if(native_work)semantic_work=checked->execution_work;
             if(!publication_charge_native_work(native_work,semantic_work,charged))return 6;
         }
