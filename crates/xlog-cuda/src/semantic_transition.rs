@@ -6138,7 +6138,7 @@ struct PublicationStorageEntry {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct PublicationRange {
+pub(crate) struct PublicationRange {
     role: u64,
     index: u64,
     storage_slot: u64,
@@ -42838,16 +42838,12 @@ impl SemanticTransitionSession {
                 "publication replay reservation differs from its retained original training arena",
             ));
         }
-        // SAFETY: the native control, directory and storage ABIs contain only u64 words.
+        // SAFETY: the native control and storage ABIs contain only u64 words.
         let control = unsafe { storage.control.view().cast::<u64>() }
             .ok_or(SemanticTransitionError::ObservationMismatch)?;
         let word = control
             .try_slice(1..2)
             .ok_or(SemanticTransitionError::ObservationMismatch)?;
-        let directory = |bank: usize| {
-            unsafe { storage.directories[bank].view().cast::<u64>() }
-                .ok_or(SemanticTransitionError::ObservationMismatch)
-        };
         let allocation = |bank: usize, role: SemanticStateRole| {
             let range = storage.bank_templates[bank]
                 .iter()
@@ -42868,7 +42864,7 @@ impl SemanticTransitionSession {
         };
         arena.bind_publication(
             word,
-            [directory(0)?, directory(1)?],
+            storage.directories.each_ref().map(TrackedCudaSlice::view),
             unsafe { storage.storage.view().cast::<u64>() }
                 .ok_or(SemanticTransitionError::ObservationMismatch)?,
             [
