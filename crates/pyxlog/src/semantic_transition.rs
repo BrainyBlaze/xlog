@@ -26447,6 +26447,7 @@ impl PySemanticTransitionController {
         session.install_checkpoint_prefix(py, &pending)?;
         let checkpoint = session.seal_owned_checkpoint(py, &pool, &pending)?;
         session.complete_checkpoint_export(&pending)?;
+        task_use.state()?.snapshot = snapshot;
         Ok(checkpoint)
     }
 
