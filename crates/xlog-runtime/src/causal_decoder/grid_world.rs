@@ -551,7 +551,7 @@ impl NativeGridWorldModel {
                     progress: example.progress.unwrap_or_default(),
                     progress_weight: example
                         .progress
-                        .map_or(0.0, |_| examples.len() as f32 / progress_count as f32),
+                        .map_or(0.0, |_| 0.05 * batch_size as f32 / progress_count as f32),
                     changed_weight: weights[0],
                     kept_weight: weights[1],
                 });
