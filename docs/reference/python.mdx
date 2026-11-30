@@ -133,7 +133,10 @@ parameter before clipping or weight decay.
 Both choices of `loops` use six history blocks and four action-conditioned
 refinement steps at width 512 with eight attention heads. A value of 1 gives
 four independent refinement blocks. A value of 4 shares one block at all four
-steps. `save(path)` returns the SHA-256 digest of the registered definitions,
+steps. Use `episode = model.fork()` to start an independent episode on the same
+device. Both models initially share the resident weights and AdamW moments at
+the current step. Fitting either model publishes new weights and moments only
+to that model. `save(path)` returns the SHA-256 digest of the registered definitions,
 weights, optimizer state and prior in a new snapshot file. Pass that digest to
 `NativeGridWorldModel.restore(path, snapshot_identity=digest, device=0,
 memory_budget_bytes=budget)` to continue training or prediction.
