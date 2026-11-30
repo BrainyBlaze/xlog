@@ -30327,27 +30327,26 @@ impl PySemanticTransitionController {
                 };
                 self.check_import_callback(py, &issued, &acquired, import, &expected)?;
                 let arguments = object_sequence(&continuation, &mut budget)?;
-                let (blocks, schema, identity, tensors_index, owner_index) = if kind
-                    == SemanticTransitionKind::Proposal
-                {
-                    if arguments.len() != 11 {
-                        return Err(invalid("final proposal continuation requires seven CUDA services, sealed model identities, tensors and its retained tensor owner"));
+                let (blocks, schema, identity, tensors_index) = match (kind, arguments.len()) {
+                    (_, 8) => (None, None, None, 6),
+                    (SemanticTransitionKind::Proposal, 11) => {
+                        let blocks = (!arguments[6].is_none()).then_some(&arguments[6]);
+                        (
+                            blocks,
+                            blocks.map(|_| &arguments[7]),
+                            blocks.map(|_| &arguments[8]),
+                            9,
+                        )
                     }
-                    (
-                        Some(&arguments[6]),
-                        Some(&arguments[7]),
-                        Some(&arguments[8]),
-                        9,
-                        10,
-                    )
-                } else {
-                    if arguments.len() != 8 {
+                    (SemanticTransitionKind::Proposal, _) => {
+                        return Err(invalid("final proposal continuation requires six CUDA services, tensors and their retained owner, plus both sealed model identities when numerical blocks are supplied"));
+                    }
+                    _ => {
                         return Err(invalid("final non-drawing continuation requires six CUDA services, tensors and its retained tensor owner"));
                     }
-                    (None, None, None, 6, 7)
                 };
                 let tensor_owner =
-                    arguments[owner_index].extract::<PyRef<'_, PySemanticTensorOwner>>()?;
+                    arguments[tensors_index + 1].extract::<PyRef<'_, PySemanticTensorOwner>>()?;
                 self.bind_continuation_in_execution(
                     py,
                     &issued,
