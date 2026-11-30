@@ -33746,7 +33746,9 @@ impl SemanticTransitionSession {
             .as_ref()
             .ok_or(SemanticTransitionError::NotBound)?
             .layout;
-        if parent.role_counts[15] != ground_layout.queries as u64 {
+        if parent.role_counts[SemanticStateRole::FeedbackStatements as usize - 1]
+            != ground_layout.queries as u64
+        {
             return Err(publication_input_error(
                 "feedback statement count differs from the original task query roster",
             ));
@@ -33839,11 +33841,19 @@ impl SemanticTransitionSession {
                 payload: PublicationPayload::Metadata(record.bytes.clone().into()),
             });
         }
-        let statements = self
+        let feedback_statements = self
             .feedback_statement_bytes()?
             .into_iter()
-            .map(<[u8]>::to_vec)
-            .collect::<Vec<_>>();
+            .enumerate()
+            .map(|(index, statement)| {
+                (
+                    SemanticStateRole::FeedbackStatements as u64,
+                    index as u64,
+                    statement.to_vec(),
+                    statement.len(),
+                    0,
+                )
+            });
         let layout_rows: Vec<_> = layouts.values().copied().collect();
         let prefix_capacity = usize::try_from(parent.prefix_capacity)
             .ok()
@@ -33872,9 +33882,6 @@ impl SemanticTransitionSession {
                 0,
             ),
             (15, 0, vec![0; feedback_capacity], feedback_capacity, 0),
-            (16, 0, statements[0].clone(), statements[0].len(), 0),
-            (16, 1, statements[1].clone(), statements[1].len(), 0),
-            (16, 2, statements[2].clone(), statements[2].len(), 0),
             (
                 33,
                 0,
@@ -33903,7 +33910,10 @@ impl SemanticTransitionSession {
                 tensor_table_capacity(layout_rows.len(), 32 + parent.feedback_capacity)?,
                 0,
             ),
-        ] {
+        ]
+        .into_iter()
+        .chain(feedback_statements)
+        {
             plans.push(PublicationAllocationPlan {
                 role,
                 index,
@@ -43673,7 +43683,7 @@ impl SemanticTransitionSession {
         Ok(task.spec())
     }
 
-    /// Native learned-value projection for the three fixed queries, in query order.
+    /// Native learned-value projection for the admitted queries, in query order.
     /// Each payload is a length-delimited canonical predicate/arity/argument
     /// byte sequence followed by the ordered, length-delimited qualifier values.
     /// Encoding-domain and schema-digest service headers are excluded. The
