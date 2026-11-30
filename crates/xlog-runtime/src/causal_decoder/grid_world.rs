@@ -8,17 +8,32 @@ use xlog_cuda::tensor::{
     DenseGridTarget, GRID_CELLS, GRID_COLORS, GRID_READOUT, GRID_SIDE, GRID_TOKENS,
 };
 
+mod encoding;
 mod graph;
-use graph::{DEPTHS, ENCODE, HEAD, PATCH_FEATURES, REFINE, WIDTH, WORLD};
-
-const ACTION_TYPES: usize = ACTIONS - 1;
-// Action, legal menu, global click coordinates and its four in-patch offsets.
-const ACTION_WIDTH: usize = 2 * ACTION_TYPES + 2 + 4;
+use encoding::{patch_coordinate, ActionFeatures, GridEncoding};
+use graph::{DEPTHS, ENCODE, HEAD, REFINE, WORLD};
 
 /// Last public frame of one observation, in raster order; 16 is padding.
 pub type GridWorldFrame = [u8; GRID_CELLS];
 /// Counts indexed by current colour and observed next colour.
 pub type GridPriorCounts = [[u64; GRID_COLORS]; GRID_COLORS];
+
+/// Calibration for the untrained colour head of a new spatial model.
+pub struct GridWorldPrior {
+    /// Observed transition counts. Omission gives every visible cell a 1% change probability.
+    pub counts: Option<GridPriorCounts>,
+    /// Pool keep and change counts across the palette and distribute change mass uniformly.
+    pub symmetric: bool,
+}
+
+impl From<Option<GridPriorCounts>> for GridWorldPrior {
+    fn from(counts: Option<GridPriorCounts>) -> Self {
+        Self {
+            counts,
+            symmetric: false,
+        }
+    }
+}
 
 fn invalid(message: impl std::fmt::Display) -> XlogError {
     XlogError::Compilation(format!("grid world model: {message}"))
@@ -70,10 +85,31 @@ struct Configuration {
     seed: u64,
     loops: usize,
     prior_counts: Option<GridPriorCounts>,
+    #[serde(default, skip_serializing_if = "GridEncoding::is_packed")]
+    encoding: GridEncoding,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    symmetric_prior: bool,
 }
 
 impl Configuration {
     fn prior(&self) -> [[f32; GRID_COLORS + 1]; GRID_COLORS] {
+        if let (true, Some(table)) = (self.symmetric_prior, self.prior_counts.as_ref()) {
+            // Add one observation to each of the sixteen by sixteen entries before pooling.
+            let mut kept = GRID_COLORS as u128;
+            let mut changed = (GRID_COLORS * (GRID_COLORS - 1)) as u128;
+            for (before, row) in table.iter().enumerate() {
+                for (after, &count) in row.iter().enumerate() {
+                    if before == after {
+                        kept += u128::from(count);
+                    } else {
+                        changed += u128::from(count);
+                    }
+                }
+            }
+            let mut row = [-((GRID_COLORS - 1) as f32).ln(); GRID_COLORS + 1];
+            row[0] = ((changed as f64).ln() - (kept as f64).ln()) as f32;
+            return [row; GRID_COLORS];
+        }
         std::array::from_fn(|before| {
             let counts = std::array::from_fn::<_, GRID_COLORS, _>(|after| {
                 self.prior_counts.as_ref().map_or_else(
@@ -113,13 +149,13 @@ pub struct NativeGridWorldModel {
     last_gradient_norms: BTreeMap<String, f32>,
 }
 
-fn position_rows() -> Vec<f32> {
-    let mut result = vec![0.0; GRID_TOKENS * WIDTH];
-    for (patch, row) in result[WIDTH..].chunks_exact_mut(WIDTH).enumerate() {
+fn position_rows(width: usize) -> Vec<f32> {
+    let mut result = vec![0.0; GRID_TOKENS * width];
+    for (patch, row) in result[width..].chunks_exact_mut(width).enumerate() {
         let coords = [patch / (GRID_SIDE / 2), patch % (GRID_SIDE / 2)];
-        for (axis, features) in row.chunks_exact_mut(WIDTH / 2).enumerate() {
+        for (axis, features) in row.chunks_exact_mut(width / 2).enumerate() {
             for (i, pair) in features.chunks_exact_mut(2).enumerate() {
-                let phase = coords[axis] as f32 / 10_000.0f32.powf(i as f32 / (WIDTH / 4) as f32);
+                let phase = coords[axis] as f32 / 10_000.0f32.powf(i as f32 / (width / 4) as f32);
                 (pair[0], pair[1]) = phase.sin_cos();
             }
         }
@@ -141,54 +177,6 @@ fn upload(executor: &TensorExecutor, values: &[f32], width: usize) -> Result<Nat
     Ok(tensor)
 }
 
-fn patch_coordinate(cell: usize) -> (usize, usize) {
-    let (y, x) = (cell / GRID_SIDE, cell % GRID_SIDE);
-    (1 + y / 2 * (GRID_SIDE / 2) + x / 2, 2 * (y % 2) + x % 2)
-}
-
-struct ActionFeatures {
-    global: [f32; ACTION_WIDTH],
-    marker: Option<(usize, usize)>,
-}
-
-impl ActionFeatures {
-    fn new(frame: &GridWorldFrame, available: &[usize], action: GridAction) -> Result<Self> {
-        action.validate(GRID_SIDE, GRID_SIDE)?;
-        let mut global = [0.0; ACTION_WIDTH];
-        for &id in available {
-            if !(1..=ACTION_TYPES).contains(&id) || global[ACTION_TYPES + id - 1] != 0.0 {
-                return Err(invalid("invalid or duplicate legal action"));
-            }
-            global[ACTION_TYPES + id - 1] = 1.0;
-        }
-        if global[ACTION_TYPES + action.id - 1] == 0.0 {
-            return Err(invalid("action is absent from the legal menu"));
-        }
-        global[action.id - 1] = 1.0;
-        let marker = if let Some((x, y)) = action.click {
-            let cell = y * GRID_SIDE + x;
-            if frame[cell] as usize == GRID_COLORS {
-                return Err(invalid("click selects a padded cell"));
-            }
-            global[2 * ACTION_TYPES] = x as f32 / (GRID_SIDE - 1) as f32;
-            global[2 * ACTION_TYPES + 1] = y as f32 / (GRID_SIDE - 1) as f32;
-            Some(patch_coordinate(cell))
-        } else {
-            None
-        };
-        Ok(Self { global, marker })
-    }
-
-    fn upload(&self, executor: &TensorExecutor) -> Result<NativeTensor> {
-        let mut rows = vec![0.0; GRID_TOKENS * ACTION_WIDTH];
-        rows[..ACTION_WIDTH].copy_from_slice(&self.global);
-        if let Some((patch, offset)) = self.marker {
-            rows[patch * ACTION_WIDTH + 2 * ACTION_TYPES + 2 + offset] = 1.0;
-        }
-        upload(executor, &rows, ACTION_WIDTH)
-    }
-}
-
 impl NativeGridWorldModel {
     /// Initialize standalone registered weights on one budgeted native provider.
     pub fn create(
@@ -196,14 +184,17 @@ impl NativeGridWorldModel {
         memory_budget_bytes: u64,
         seed: u64,
         loops: usize,
-        prior_counts: Option<GridPriorCounts>,
+        prior: impl Into<GridWorldPrior>,
     ) -> Result<Self> {
+        let prior = prior.into();
         let config = Configuration {
             seed,
             loops,
-            prior_counts,
+            prior_counts: prior.counts,
+            encoding: GridEncoding::CellNeighborhoods,
+            symmetric_prior: prior.symmetric,
         };
-        let functions = Arc::new(graph::definitions(loops)?);
+        let functions = Arc::new(graph::definitions(loops, config.encoding)?);
         let program = functions.numerical(WORLD)?;
         let weight_bytes = program
             .parameters
@@ -250,7 +241,8 @@ impl NativeGridWorldModel {
         let encoder = compile(ENCODE)?;
         let decoder = compile(REFINE)?;
         let training = compile(WORLD)?;
-        let positions = upload(&model.executor, &position_rows(), WIDTH)?;
+        let width = config.encoding.width();
+        let positions = upload(&model.executor, &position_rows(width), width)?;
         let prior = config.prior();
         Ok(Self {
             model,
@@ -278,6 +270,20 @@ impl NativeGridWorldModel {
         }
     }
 
+    /// Keep the resident weights and definitions, with a new AdamW history and update count.
+    pub fn fork_with_fresh_optimizer(&self) -> Result<Self> {
+        let mut child = self.fork();
+        for (&id, state) in &mut child.model.optimizers {
+            *state = child
+                .model
+                .executor
+                .optimizer(id, &child.model.parameters[id])?;
+        }
+        child.model.adaptation.completed_updates = 0;
+        child.last_gradient_norms.clear();
+        Ok(child)
+    }
+
     /// Save graph, weights, exact optimizer moments, training step and calibrated prior.
     pub fn save(&self, path: &Path) -> Result<[u8; 32]> {
         self.model
@@ -294,7 +300,7 @@ impl NativeGridWorldModel {
         let (model, bytes) =
             NativeCausalModel::from_snapshot(path, snapshot_identity, device, memory_budget_bytes)?;
         let config: Configuration = serde_json::from_slice(&bytes).map_err(invalid)?;
-        let expected = graph::definitions(config.loops)?;
+        let expected = graph::definitions(config.loops, config.encoding)?;
         for name in [WORLD, ENCODE, REFINE] {
             if model.functions.numerical(name)? != expected.numerical(name)? {
                 return Err(invalid(
@@ -316,38 +322,31 @@ impl NativeGridWorldModel {
         roles: Option<&[Vec<f32>]>,
     ) -> Result<Vec<NativeTensor>> {
         let mut inputs = Vec::with_capacity(4);
-        for frame in frames {
-            let mut rows = vec![0.0; GRID_TOKENS * PATCH_FEATURES];
-            for (cell, &colour) in frame.iter().enumerate() {
-                if colour as usize > GRID_COLORS {
-                    return Err(invalid(
-                        "public frame requires a colour from 0 to 15 or pad 16",
-                    ));
-                }
-                let (patch, sub) = patch_coordinate(cell);
-                rows[patch * PATCH_FEATURES + sub * (GRID_COLORS + 1) + colour as usize] = 1.0;
-            }
-            inputs.push(upload(&self.model.executor, &rows, PATCH_FEATURES)?);
+        let encoding = self.config.encoding;
+        for time in 0..frames.len() {
+            let rows = encoding.frame_rows(frames, time)?;
+            inputs.push(upload(&self.model.executor, &rows, encoding.frame_width())?);
         }
         let positions = if let Some(roles) = roles {
-            let width = roles.first().map_or(0, Vec::len);
+            let width = encoding.width();
+            let role_width = roles.first().map_or(0, Vec::len);
             if roles.len() != GRID_TOKENS - 1
-                || !(1..=WIDTH).contains(&width)
+                || !(1..=width).contains(&role_width)
                 || roles
                     .iter()
-                    .any(|row| row.len() != width || row.iter().any(|x| !x.is_finite()))
+                    .any(|row| row.len() != role_width || row.iter().any(|x| !x.is_finite()))
             {
-                return Err(invalid(
-                    "role features require 1024 equal-width finite rows of at most 512 values",
-                ));
+                return Err(invalid(format!(
+                    "role features require 1024 equal-width finite rows of at most {width} values"
+                )));
             }
-            let mut positions = position_rows();
-            for (row, role) in positions[WIDTH..].chunks_exact_mut(WIDTH).zip(roles) {
+            let mut positions = position_rows(width);
+            for (row, role) in positions[width..].chunks_exact_mut(width).zip(roles) {
                 for (value, feature) in row.iter_mut().zip(role) {
                     *value += feature;
                 }
             }
-            upload(&self.model.executor, &positions, WIDTH)?
+            upload(&self.model.executor, &positions, width)?
         } else {
             self.positions.clone()
         };
@@ -367,7 +366,7 @@ impl NativeGridWorldModel {
         upload(&self.model.executor, &rows, GRID_READOUT)
     }
 
-    /// Encode history and the six base blocks once, then refine each legal action.
+    /// Encode the history once, then refine each legal action.
     pub fn predict_batch(
         &self,
         frames: [&GridWorldFrame; 3],
@@ -381,7 +380,7 @@ impl NativeGridWorldModel {
         let current = frames[2];
         let actions = actions
             .iter()
-            .map(|&action| ActionFeatures::new(current, available, action))
+            .map(|&action| ActionFeatures::new(self.config.encoding, current, available, action))
             .collect::<Result<Vec<_>>>()?;
         let inputs = self.history_inputs(frames, roles)?;
         let prior = self.prior_input(current)?;
@@ -505,8 +504,13 @@ impl NativeGridWorldModel {
                 example.role_features.as_deref(),
             )?;
             inputs.push(
-                ActionFeatures::new(current, &example.available_actions, example.action)?
-                    .upload(&self.model.executor)?,
+                ActionFeatures::new(
+                    self.config.encoding,
+                    current,
+                    &example.available_actions,
+                    example.action,
+                )?
+                .upload(&self.model.executor)?,
             );
             inputs.push(self.prior_input(current)?);
             observations.push(inputs);

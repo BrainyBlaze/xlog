@@ -1,0 +1,235 @@
+//! Public observations supplied to the registered history encoder and action decoder.
+
+use super::*;
+
+const CELL_COLORS: usize = GRID_COLORS + 1;
+const PATCH_SIDE: usize = 2;
+pub(super) const PATCH_CELLS: usize = PATCH_SIDE * PATCH_SIDE;
+const PATCHES_PER_SIDE: usize = GRID_SIDE / PATCH_SIDE;
+const WINDOW_SIDE: usize = 3;
+const HALO_SIDE: usize = PATCH_SIDE + WINDOW_SIDE - 1;
+const NEIGHBORS: usize = WINDOW_SIDE * WINDOW_SIDE - 1;
+const RELATIONS: usize = NEIGHBORS + 2;
+const HALO_COLORS: usize = HALO_SIDE * HALO_SIDE * CELL_COLORS;
+
+const ACTION_TYPES: usize = ACTIONS - 1;
+const CLICK_XY: usize = 2 * ACTION_TYPES;
+const CLICK_SUBCELL: usize = CLICK_XY + 2;
+const CLICK_COLOR: usize = CLICK_SUBCELL + PATCH_CELLS;
+const CLICK_DISTANCE: usize = CLICK_COLOR + GRID_COLORS;
+const MATCH_CLICK: usize = CLICK_DISTANCE + 5;
+const ACTION_FEATURES: usize = MATCH_CLICK + PATCH_CELLS;
+
+/// The encoding is part of the snapshot: it determines both the graph and its input bytes.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum GridEncoding {
+    #[default]
+    PackedCells,
+    CellNeighborhoods,
+}
+
+impl GridEncoding {
+    pub(super) fn is_packed(&self) -> bool {
+        *self == Self::PackedCells
+    }
+
+    pub(super) fn width(self) -> usize {
+        match self {
+            Self::PackedCells => 512,
+            Self::CellNeighborhoods => 256,
+        }
+    }
+
+    pub(super) fn history_blocks(self) -> usize {
+        match self {
+            Self::PackedCells => 6,
+            Self::CellNeighborhoods => 4,
+        }
+    }
+
+    pub(super) fn action_width(self) -> usize {
+        match self {
+            Self::PackedCells => CLICK_COLOR,
+            Self::CellNeighborhoods => ACTION_FEATURES,
+        }
+    }
+
+    pub(super) fn frame_width(self) -> usize {
+        match self {
+            Self::PackedCells => PATCH_CELLS * CELL_COLORS,
+            Self::CellNeighborhoods => HALO_COLORS + PATCH_CELLS * RELATIONS,
+        }
+    }
+
+    pub(super) fn projection_shape(self) -> (usize, usize) {
+        match self {
+            Self::PackedCells => (self.width(), self.frame_width()),
+            Self::CellNeighborhoods => (
+                self.width() / PATCH_CELLS,
+                WINDOW_SIDE * WINDOW_SIDE * CELL_COLORS + RELATIONS,
+            ),
+        }
+    }
+
+    pub(super) fn frame_rows(self, frames: [&GridWorldFrame; 3], time: usize) -> Result<Vec<f32>> {
+        let frame = frames[time];
+        if frame.iter().any(|&color| color as usize > GRID_COLORS) {
+            return Err(invalid(
+                "public frame requires a colour from 0 to 15 or pad 16",
+            ));
+        }
+        let width = self.frame_width();
+        let mut rows = vec![0.0; GRID_TOKENS * width];
+        let side = if self.is_packed() {
+            PATCH_SIDE
+        } else {
+            HALO_SIDE
+        };
+        let halo = (side - PATCH_SIDE) / 2;
+        for (patch, row) in rows[width..].chunks_exact_mut(width).enumerate() {
+            let x = patch % PATCHES_PER_SIDE * PATCH_SIDE;
+            let y = patch / PATCHES_PER_SIDE * PATCH_SIDE;
+            let mut colors = [GRID_COLORS as u8; HALO_SIDE * HALO_SIDE];
+            for (position, color) in colors[..side * side].iter_mut().enumerate() {
+                let px = x + position % side;
+                let py = y + position / side;
+                let on_board = halo..GRID_SIDE + halo;
+                if on_board.contains(&px) && on_board.contains(&py) {
+                    *color = frame[(py - halo) * GRID_SIDE + px - halo];
+                }
+                row[position * CELL_COLORS + usize::from(*color)] = 1.0;
+            }
+            if self == Self::CellNeighborhoods {
+                for (sub, relations) in row[HALO_COLORS..].chunks_exact_mut(RELATIONS).enumerate() {
+                    let cell = cell_in_patch(patch, sub);
+                    let center = frame[cell];
+                    if center as usize == GRID_COLORS {
+                        continue;
+                    }
+                    let neighbors = window(sub)
+                        .enumerate()
+                        .filter(|(i, _)| *i != NEIGHBORS / 2)
+                        .map(|(_, i)| colors[i]);
+                    for (bit, color) in relations[..NEIGHBORS].iter_mut().zip(neighbors) {
+                        *bit = f32::from(color == center);
+                    }
+                    if time >= 1 {
+                        let previous = frames[time - 1][cell];
+                        relations[NEIGHBORS] =
+                            f32::from((previous as usize) < GRID_COLORS && previous != center);
+                    }
+                    if time >= 2 {
+                        relations[NEIGHBORS + 1] = f32::from(frames[time - 2][cell] == center);
+                    }
+                }
+            }
+        }
+        Ok(rows)
+    }
+}
+
+/// Each cell in a 2-by-2 patch selects its own 3-by-3 window in a single 4-by-4 halo.
+fn window(sub: usize) -> impl Iterator<Item = usize> {
+    let start = sub / PATCH_SIDE * HALO_SIDE + sub % PATCH_SIDE;
+    (0..WINDOW_SIDE * WINDOW_SIDE)
+        .map(move |i| start + i / WINDOW_SIDE * HALO_SIDE + i % WINDOW_SIDE)
+}
+
+pub(super) fn cell_features(sub: usize) -> Vec<usize> {
+    let relations = HALO_COLORS + sub * RELATIONS;
+    window(sub)
+        .flat_map(|i| i * CELL_COLORS..(i + 1) * CELL_COLORS)
+        .chain(relations..relations + RELATIONS)
+        .collect()
+}
+
+pub(super) fn patch_coordinate(cell: usize) -> (usize, usize) {
+    let (y, x) = (cell / GRID_SIDE, cell % GRID_SIDE);
+    (
+        1 + y / PATCH_SIDE * PATCHES_PER_SIDE + x / PATCH_SIDE,
+        PATCH_SIDE * (y % PATCH_SIDE) + x % PATCH_SIDE,
+    )
+}
+
+fn cell_in_patch(patch: usize, sub: usize) -> usize {
+    let y = patch / PATCHES_PER_SIDE * PATCH_SIDE + sub / PATCH_SIDE;
+    let x = patch % PATCHES_PER_SIDE * PATCH_SIDE + sub % PATCH_SIDE;
+    y * GRID_SIDE + x
+}
+
+pub(super) struct ActionFeatures<'a> {
+    encoding: GridEncoding,
+    global: [f32; ACTION_FEATURES],
+    click: Option<(usize, usize)>,
+    frame: &'a GridWorldFrame,
+}
+
+impl<'a> ActionFeatures<'a> {
+    pub(super) fn new(
+        encoding: GridEncoding,
+        frame: &'a GridWorldFrame,
+        available: &[usize],
+        action: GridAction,
+    ) -> Result<Self> {
+        action.validate(GRID_SIDE, GRID_SIDE)?;
+        let mut global = [0.0; ACTION_FEATURES];
+        for &id in available {
+            if !(1..=ACTION_TYPES).contains(&id) || global[ACTION_TYPES + id - 1] != 0.0 {
+                return Err(invalid("invalid or duplicate legal action"));
+            }
+            global[ACTION_TYPES + id - 1] = 1.0;
+        }
+        if global[ACTION_TYPES + action.id - 1] == 0.0 {
+            return Err(invalid("action is absent from the legal menu"));
+        }
+        global[action.id - 1] = 1.0;
+        if let Some((x, y)) = action.click {
+            let color = usize::from(frame[y * GRID_SIDE + x]);
+            if color >= GRID_COLORS {
+                return Err(invalid("click must select an observed colour"));
+            }
+            global[CLICK_XY] = x as f32 / (GRID_SIDE - 1) as f32;
+            global[CLICK_XY + 1] = y as f32 / (GRID_SIDE - 1) as f32;
+            global[CLICK_COLOR + color] = 1.0;
+        }
+        Ok(Self {
+            encoding,
+            global,
+            click: action.click,
+            frame,
+        })
+    }
+
+    pub(super) fn upload(&self, executor: &TensorExecutor) -> Result<NativeTensor> {
+        let width = self.encoding.action_width();
+        let mut rows = vec![0.0; GRID_TOKENS * width];
+        rows[..width].copy_from_slice(&self.global[..width]);
+        if let Some((x, y)) = self.click {
+            let cell = y * GRID_SIDE + x;
+            let (target, sub) = patch_coordinate(cell);
+            rows[target * width + CLICK_SUBCELL + sub] = 1.0;
+            if self.encoding == GridEncoding::CellNeighborhoods {
+                let clicked = self.frame[cell];
+                for (patch, row) in rows[width..].chunks_exact_mut(width).enumerate() {
+                    let (px, py) = (patch % PATCHES_PER_SIDE, patch / PATCHES_PER_SIDE);
+                    let dx = px as i32 - (x / PATCH_SIDE) as i32;
+                    let dy = py as i32 - (y / PATCH_SIDE) as i32;
+                    let radius = dx.abs().max(dy.abs());
+                    let scale = (PATCHES_PER_SIDE - 1) as f32;
+                    row[CLICK_DISTANCE..MATCH_CLICK].copy_from_slice(&[
+                        dx as f32 / scale,
+                        dy as f32 / scale,
+                        f32::from(radius <= 1),
+                        f32::from(radius <= 2),
+                        1.0 / (1 + dx.abs() + dy.abs()) as f32,
+                    ]);
+                    for (sub, value) in row[MATCH_CLICK..].iter_mut().enumerate() {
+                        *value = f32::from(self.frame[cell_in_patch(patch, sub)] == clicked);
+                    }
+                }
+            }
+        }
+        upload(executor, &rows, width)
+    }
+}
