@@ -7399,8 +7399,11 @@ trait PublicationByteStorage:
         self,
     ) -> Result<SemanticLearningPhaseAdmission, SemanticTransitionError>;
     fn learning_admission_decode_bound(bytes: usize) -> Result<usize, SemanticTransitionError>;
-    fn reserve_decode(&self, _bytes: usize) -> Result<(), SemanticTransitionError> {
-        Ok(())
+    fn reserve_decode(
+        &self,
+        _bytes: usize,
+    ) -> Result<Option<SemanticReplayMaterialReservation>, SemanticTransitionError> {
+        Ok(None)
     }
     fn evaluation_origin_budget(&self) -> Option<&SemanticReplayMaterialBudget> {
         None
@@ -7792,7 +7795,6 @@ impl SemanticReplayMaterialReservation {
                     bytes: PublicationMaterialByteAllocation::Owned(bytes),
                     reservation: Some(self),
                     readback_reservation: None,
-                    decode_reservation: Mutex::new(None),
                     _metadata_reservation: Some(metadata),
                     _shared_metadata: None,
                 }),
@@ -7824,7 +7826,6 @@ impl SemanticReplayMaterialReservation {
                     bytes: PublicationMaterialByteAllocation::Shared(bytes),
                     reservation: Some(self),
                     readback_reservation: None,
-                    decode_reservation: Mutex::new(None),
                     _metadata_reservation: None,
                     _shared_metadata: None,
                 }),
@@ -8322,7 +8323,6 @@ impl SemanticReplayLoadedMaterial {
                 bytes: PublicationMaterialByteAllocation::Retained(self.bytes),
                 reservation: None,
                 readback_reservation: None,
-                decode_reservation: Mutex::new(None),
                 _metadata_reservation: Some(owner_metadata),
                 _shared_metadata: Some(metadata),
             }),
@@ -8349,7 +8349,7 @@ impl SemanticReplayLoadedMaterial {
     }
 
     /// A checked view of the same original payload allocation and reservation.
-    /// Keep one mutable view for the canonical decoded-material cache.
+    /// The decoded cache and its reservation belong to the view that reads it.
     pub fn slice_payload(
         &self,
         range: std::ops::Range<usize>,
@@ -8534,7 +8534,6 @@ struct PublicationMaterialBytesOwner {
     bytes: PublicationMaterialByteAllocation,
     reservation: Option<SemanticReplayMaterialReservation>,
     readback_reservation: Option<Arc<SemanticReplayMaterialReservation>>,
-    decode_reservation: Mutex<Option<SemanticReplayMaterialReservation>>,
     _metadata_reservation: Option<SemanticReplayMaterialReservation>,
     _shared_metadata: Option<Arc<SemanticReplayMaterialReservation>>,
 }
@@ -8564,7 +8563,6 @@ impl PublicationMaterialBytes {
                 bytes: PublicationMaterialByteAllocation::Owned(bytes),
                 reservation,
                 readback_reservation: None,
-                decode_reservation: Mutex::new(None),
                 _metadata_reservation: None,
                 _shared_metadata: None,
             }),
@@ -8599,7 +8597,6 @@ impl PublicationMaterialBytes {
                 bytes: PublicationMaterialByteAllocation::Owned(bytes),
                 reservation: None,
                 readback_reservation: reservation,
-                decode_reservation: Mutex::new(None),
                 _metadata_reservation: None,
                 _shared_metadata: None,
             }),
@@ -8703,24 +8700,16 @@ impl PublicationByteStorage for PublicationMaterialBytes {
     fn learning_admission_decode_bound(_bytes: usize) -> Result<usize, SemanticTransitionError> {
         Ok(0)
     }
-    fn reserve_decode(&self, bytes: usize) -> Result<(), SemanticTransitionError> {
+    fn reserve_decode(
+        &self,
+        bytes: usize,
+    ) -> Result<Option<SemanticReplayMaterialReservation>, SemanticTransitionError> {
         let Some(budget) = self.budget() else {
-            return Ok(());
+            return Ok(None);
         };
-        let mut original = self
-            .owner
-            .decode_reservation
-            .lock()
-            .map_err(|_| SemanticTransitionError::Poisoned)?;
-        if original.is_some() {
-            return Err(publication_input_error(
-                "loaded replay material cannot repeat its original decoder",
-            ));
-        }
         let bytes =
             u64::try_from(bytes).map_err(|_| SemanticTransitionError::GenerationExhausted)?;
-        *original = Some(budget.reserve_owned(bytes, bytes)?);
-        Ok(())
+        budget.reserve_owned(bytes, bytes).map(Some)
     }
 }
 
@@ -11741,6 +11730,7 @@ struct PublicationMaterialStorage<B> {
     graph: SemanticRootMaterial,
     learning_phases: Vec<SemanticLearningPhaseRecord>,
     evaluation_fork: Option<SemanticEvaluationForkOrigin>,
+    _decode_reservation: Option<SemanticReplayMaterialReservation>,
 }
 
 impl OwnedPublicationMaterial {
@@ -12862,7 +12852,7 @@ impl<B: PublicationByteStorage> PublicationMaterialStorage<B> {
         mode: &PublicationMaterialMode<'_, B>,
     ) -> Result<Self, SemanticTransitionError> {
         let bytes = owner.as_ref();
-        owner.reserve_decode(Self::decode_allocation_bound(bytes)?)?;
+        let decode_reservation = owner.reserve_decode(Self::decode_allocation_bound(bytes)?)?;
         let mut reader = SemanticMaterialReader::new(bytes);
         if reader.take(26).map_err(SemanticTransitionError::Semantic)?
             != b"XLOG-PUBLICATION-MATERIAL\0"
@@ -12998,6 +12988,7 @@ impl<B: PublicationByteStorage> PublicationMaterialStorage<B> {
             graph,
             learning_phases,
             evaluation_fork,
+            _decode_reservation: decode_reservation,
         };
         material.validate_mode(mode)?;
 
@@ -38875,6 +38866,7 @@ impl SemanticTransitionSession {
             graph,
             learning_phases: original.learning_phases.clone(),
             evaluation_fork: self.evaluation_fork.clone(),
+            _decode_reservation: None,
         };
         (|| {
             if original.control.is_some() {
@@ -51553,6 +51545,7 @@ mod text_parent_tests {
             model_allocations.push(bytes);
         }
         let mut material = PublicationMaterial {
+            _decode_reservation: None,
             bank: PublicationBank {
                 header,
                 source: [SemanticTextSlot::default(); 32],

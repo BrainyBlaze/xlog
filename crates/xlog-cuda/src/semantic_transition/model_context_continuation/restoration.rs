@@ -1938,6 +1938,7 @@ impl SemanticTransitionSession {
                     graph,
                     learning_phases: target.learning_phases.clone(),
                     evaluation_fork: target.evaluation_fork.clone(),
+                    _decode_reservation: None,
                 },
                 Arc::clone(&original.source),
             )?);

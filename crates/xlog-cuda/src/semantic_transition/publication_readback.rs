@@ -847,6 +847,7 @@ impl SemanticTransitionSession {
                 graph: metadata.graph,
                 learning_phases: original.learning_phases.clone(),
                 evaluation_fork: self.evaluation_fork.clone(),
+                _decode_reservation: None,
             };
             material.validate()?;
             if original.control.is_some() {
