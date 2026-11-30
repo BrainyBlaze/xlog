@@ -97,6 +97,47 @@ python scripts/install_pyxlog_for_python.py --python /usr/local/bin/python \
   --features extension-module,host-io,arrow-device-import
 ```
 
+### Native whole-frame grid model
+
+`NativeGridWorldModel.create(device=0, seed=seed, loops=4, prior_counts=counts)`
+initializes a native spatial transformer. Each input frame is 4,096 bytes in row-major
+order. Supply three frames from oldest to newest, using colour 16 for padding or
+missing history. Colours 0 through 15 are observable. The optional `prior_counts`
+is a 16-by-16 table of played colour transitions with add-one smoothing. Omitting
+the table gives each observed cell a copy probability of 0.99 and distributes the
+remaining probability equally across the other fifteen colours.
+
+`predict_batch(frames, available_actions, actions)` encodes the history once.
+Each action is a dictionary with a legal `id`. Action 6 also requires integer
+`x` and `y` coordinates in the observed board. Each result contains
+`p_changed[4096]`, `color_log_probs[4096][16]` and `expected_progress`.
+The original colour receives the probability of keeping the cell. The other
+colours share its change probability. Padded output positions carry zero change
+probability and a uniform colour distribution and are excluded from scoring.
+Optional `role_features` supply one vector per 2-by-2 patch, in raster order.
+The model adds these values to the first coordinates of its spatial embedding.
+
+`fit_batch(examples, learning_rate=rate, changed_weight=0.5, weight_decay=0.01)`
+takes dictionaries containing `frames`, `available_actions`, the played `action`,
+`next_frame`, observed nonnegative `progress` and optional `role_features`.
+Use `progress=None` when its horizon is censored. Only observed progress targets
+contribute to the mean squared-error term. One call makes one AdamW update. It averages NLL within each cell group across
+the minibatch and excludes cells padded in either frame. Conditional colour
+loss is incurred only on changed cells. Training supervises all four refinement
+steps, including their progress predictions, and differentiates through all three
+history frames. The result is a tuple of total loss, final-depth changed and
+kept NLL, the joint gradient norm and the update count. An absent cell group has
+NLL `None`. `last_gradient_norms` exposes the mean data gradient by physical
+parameter before clipping or weight decay.
+
+Both choices of `loops` use six history blocks and four action-conditioned
+refinement steps at width 512 with eight attention heads. A value of 1 gives
+four independent refinement blocks. A value of 4 shares one block at all four
+steps. `save(path)` returns the SHA-256 digest of the registered definitions,
+weights, optimizer state and prior in a new snapshot file. Pass that digest to
+`NativeGridWorldModel.restore(path, snapshot_identity=digest, device=0,
+memory_budget_bytes=budget)` to continue training or prediction.
+
 ### Native causal decoder
 
 `NativeCausalModel` imports a local dense Qwen3 checkpoint and executes its

@@ -20,6 +20,7 @@ from pyxlog._native import (
     SemanticTransitionTaskUse as SemanticTransitionTaskUse,
     NativeTensorAllocation as NativeTensorAllocation,
     NativeCausalModel as NativeCausalModel,
+    NativeGridWorldModel as NativeGridWorldModel,
     NativeFunctionResultNonFiniteError as NativeFunctionResultNonFiniteError,
     NativeAcquisitionMask as NativeAcquisitionMask,
     NativeGridMemory as NativeGridMemory,

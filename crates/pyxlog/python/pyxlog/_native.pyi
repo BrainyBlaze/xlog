@@ -79,6 +79,54 @@ class _GridPrediction(_GridProgress):
     color_log_probs: list[float]
     attention_mass: float
 
+class _GridWorldExampleRequired(TypedDict):
+    frames: Sequence[bytes]
+    available_actions: Sequence[int]
+    action: dict[str, int]
+    next_frame: bytes
+    progress: Optional[float]
+
+class _GridWorldExample(_GridWorldExampleRequired, total=False):
+    role_features: Optional[Sequence[Sequence[float]]]
+
+class _GridWorldPrediction(TypedDict):
+    p_changed: list[float]
+    color_log_probs: list[list[float]]
+    expected_progress: float
+
+_GridWorldFit = tuple[float, Optional[float], Optional[float], float, int]
+
+class NativeGridWorldModel:
+    @staticmethod
+    def create(
+        *, device: int, seed: int, loops: Literal[1, 4], prior_counts: Optional[Sequence[Sequence[int]]] = None,
+        memory_budget_bytes: int = 8589934592,
+    ) -> NativeGridWorldModel: ...
+    def predict_batch(
+        self, frames: Sequence[bytes], available_actions: Sequence[int], actions: Sequence[dict[str, int]],
+        *, role_features: Optional[Sequence[Sequence[float]]] = None,
+    ) -> list[_GridWorldPrediction]: ...
+    def predict(
+        self, frames: Sequence[bytes], available_actions: Sequence[int], action: dict[str, int],
+        *, role_features: Optional[Sequence[Sequence[float]]] = None,
+    ) -> _GridWorldPrediction: ...
+    def fit_batch(
+        self, examples: Sequence[_GridWorldExample], *, learning_rate: float,
+        changed_weight: float = 0.5, weight_decay: float = 0.01,
+    ) -> _GridWorldFit: ...
+    def fit(
+        self, frames: Sequence[bytes], available_actions: Sequence[int], action: dict[str, int],
+        next_frame: bytes, progress: Optional[float], *, learning_rate: float, role_features: Optional[Sequence[Sequence[float]]] = None,
+        changed_weight: float = 0.5, weight_decay: float = 0.01,
+    ) -> _GridWorldFit: ...
+    @property
+    def last_gradient_norms(self) -> dict[str, float]: ...
+    def save(self, path: Union[str, PathLike[str]]) -> str: ...
+    @staticmethod
+    def restore(
+        path: Union[str, PathLike[str]], *, snapshot_identity: str, device: int, memory_budget_bytes: int,
+    ) -> NativeGridWorldModel: ...
+
 class NativeCausalModel:
     """Native decoder with canonical acquired definitions and atomic candidate training."""
 

@@ -978,6 +978,11 @@ pub enum FunctionDimension {
         /// Number of elements along this axis.
         size: usize,
     },
+    /// Positions in an observed field with bidirectional visibility.
+    SpatialPositions {
+        /// Maximum admitted number of positions including global tokens.
+        maximum: usize,
+    },
     /// The complete causal sequence, with no implicit truncation.
     CausalSequence {
         /// Maximum admitted number of original tokens.
@@ -1505,8 +1510,14 @@ impl FuncDef {
             element: FunctionElement::F32,
             dimensions: vec![rows, FunctionDimension::Fixed { size: width }],
         };
-        let sequence = FunctionDimension::CausalSequence {
-            maximum: max_context,
+        let sequence = if matches!(signature, TensorSignature::Spatial { .. }) {
+            FunctionDimension::SpatialPositions {
+                maximum: max_context,
+            }
+        } else {
+            FunctionDimension::CausalSequence {
+                maximum: max_context,
+            }
         };
         let one = FunctionDimension::Fixed { size: 1 };
         let mut params = Vec::new();
@@ -1525,7 +1536,11 @@ impl FuncDef {
         let result = match signature {
             TensorSignature::Observations {
                 input_widths,
-                output_rows,
+                output_width,
+                ..
+            }
+            | TensorSignature::Spatial {
+                input_widths,
                 output_width,
             } => {
                 for (id, &width) in input_widths.iter().enumerate() {
@@ -1534,14 +1549,18 @@ impl FuncDef {
                         typ: Some(tensor(sequence.clone(), width)),
                     });
                 }
-                params.push(FuncParam {
-                    name: "prediction_position".into(),
-                    typ: Some(ScalarType::U32.into()),
-                });
-                tensor(
-                    FunctionDimension::Fixed { size: *output_rows },
-                    *output_width,
-                )
+                if let TensorSignature::Observations { output_rows, .. } = signature {
+                    params.push(FuncParam {
+                        name: "prediction_position".into(),
+                        typ: Some(ScalarType::U32.into()),
+                    });
+                    tensor(
+                        FunctionDimension::Fixed { size: *output_rows },
+                        *output_width,
+                    )
+                } else {
+                    tensor(sequence, *output_width)
+                }
             }
             TensorSignature::Decoder => {
                 params.push(FuncParam {

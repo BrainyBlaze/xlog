@@ -4,7 +4,9 @@ use super::*;
 
 /// A supervised loss on a native numerical output row.
 #[derive(Clone, Copy)]
-pub enum TensorLoss {
+pub enum TensorLoss<'a> {
+    /// Balanced whole-frame event and conditional-colour NLL at every refinement depth.
+    DenseGrid(DenseGridTarget<'a>),
     /// Cross entropy over every original vocabulary coordinate.
     Token {
         /// Original vocabulary ID of the supervised next token.
@@ -48,7 +50,7 @@ pub enum TensorLoss {
     },
 }
 
-impl TensorLoss {
+impl TensorLoss<'_> {
     fn normalization_weight(self) -> f32 {
         match self {
             Self::WeightedCategoricalRegression { class_weight, .. } => class_weight,
@@ -133,6 +135,10 @@ pub struct TensorTrainingResult {
     pub mean_loss: f32,
     /// L2 norm of the mean FP32 gradient, before clipping to one.
     pub gradient_norm: f32,
+    /// Unweighted final-depth NLL sums over the changed and kept cells.
+    pub grid_nll_sums: [f64; 2],
+    /// Mean data gradient norms by physical parameter, before clipping and weight decay.
+    pub parameter_gradient_norms: Vec<(usize, f32)>,
     /// Completed update count supplied by the publishing model owner.
     pub step: u64,
 }
@@ -330,17 +336,19 @@ impl TensorExecutor {
         scores: &NativeTensor,
         sequence: usize,
         head_dim: usize,
+        bidirectional: bool,
     ) -> Result<NativeTensor> {
         let output = self.allocate_tensor(scores.shape)?;
         self.launch(
             self.recorder(&[scores], &output),
-            "tensor_causal_softmax_bf16",
+            "tensor_attention_softmax_bf16",
             grid(scores.shape.rows)?,
             (
                 scores.pointer(),
                 output.pointer(),
                 sequence as u32,
                 1.0f32 / (head_dim as f32).sqrt(),
+                u32::from(bidirectional),
             ),
         )?;
         Ok(output)
@@ -355,6 +363,7 @@ impl TensorExecutor {
         heads: usize,
         kv_heads: usize,
         head_dim: usize,
+        bidirectional: bool,
     ) -> Result<(NativeTensor, NativeTensor, NativeTensor)> {
         let sequence = query.shape.rows;
         let q = self.attention_pack(query, heads, heads, head_dim)?;
@@ -368,8 +377,12 @@ impl TensorExecutor {
         self.gemm(
             &k, &q, &scores, true, false, sequence, sequence, head_dim, heads,
         )?;
-        let probabilities =
-            self.as_float(&self.attention_probabilities(&scores, sequence, head_dim)?)?;
+        let probabilities = self.as_float(&self.attention_probabilities(
+            &scores,
+            sequence,
+            head_dim,
+            bidirectional,
+        )?)?;
         let (q, k, v) = (self.as_float(&q)?, self.as_float(&k)?, self.as_float(&v)?);
         let dy = self.attention_pack(cotangent, heads, heads, head_dim)?;
         let dv = self.float_shape(v.shape)?;
@@ -394,7 +407,7 @@ impl TensorExecutor {
         let ds = self.float_shape(scores.shape)?;
         self.launch(
             self.recorder(&[&scores, &dp], &ds),
-            "tensor_causal_softmax_vjp_f32",
+            "tensor_attention_softmax_vjp_f32",
             grid(heads * sequence)?,
             (
                 scores.pointer(),
@@ -402,6 +415,7 @@ impl TensorExecutor {
                 ds.pointer(),
                 sequence as u32,
                 1.0f32 / (head_dim as f32).sqrt(),
+                u32::from(bidirectional),
             ),
         )?;
         drop(dp);
@@ -429,8 +443,8 @@ impl TensorExecutor {
         inputs: TensorInputs<'_>,
         prediction_position: usize,
         history_span: Option<(usize, usize)>,
-        loss: TensorLoss,
-    ) -> Result<(Vec<NativeTensor>, f32)> {
+        loss: TensorLoss<'_>,
+    ) -> Result<(Vec<NativeTensor>, [f32; 3])> {
         let mut active = vec![false; program.operations.len()];
         for (id, operation) in program.operations.iter().enumerate() {
             active[id] = operation
@@ -461,37 +475,43 @@ impl TensorExecutor {
         let logits = values[program.output]
             .as_ref()
             .ok_or_else(|| failure("missing training logits"))?;
-        let seed = self.float_shape(logits.shape)?;
-        let scalar = self.float_shape(TensorValueShape {
-            rows: 1,
-            columns: 1,
-            float32: true,
-        })?;
-        let width = logits.elements();
-        let (kind, target, negative, positive, regression) = loss.arguments(width)?;
-        let mut recorder = self.recorder(&[logits], &seed);
-        recorder.write(scalar.storage.as_ref());
-        self.launch(
-            recorder,
-            "tensor_loss_f32",
-            grid(1)?,
-            (
-                logits.pointer(),
-                seed.pointer(),
-                scalar.pointer(),
-                u32::try_from(width).map_err(|_| failure("supervised output width exceeds u32"))?,
-                kind,
-                target,
-                negative,
-                positive,
-                regression,
-                loss.normalization_weight(),
-            ),
-        )?;
-        let loss = self.read_logits(&scalar, &[0])?[0];
-        if !loss.is_finite() {
-            return Err(failure("nonfinite supervised loss"));
-        }
+        let (seed, losses) = if let TensorLoss::DenseGrid(target) = loss {
+            self.dense_grid_loss(logits, target)?
+        } else {
+            let seed = self.float_shape(logits.shape)?;
+            let scalar = self.float_shape(TensorValueShape {
+                rows: 1,
+                columns: 1,
+                float32: true,
+            })?;
+            let width = logits.elements();
+            let (kind, target, negative, positive, regression) = loss.arguments(width)?;
+            let mut recorder = self.recorder(&[logits], &seed);
+            recorder.write(scalar.storage.as_ref());
+            self.launch(
+                recorder,
+                "tensor_loss_f32",
+                grid(1)?,
+                (
+                    logits.pointer(),
+                    seed.pointer(),
+                    scalar.pointer(),
+                    u32::try_from(width)
+                        .map_err(|_| failure("supervised output width exceeds u32"))?,
+                    kind,
+                    target,
+                    negative,
+                    positive,
+                    regression,
+                    loss.normalization_weight(),
+                ),
+            )?;
+            let loss = self.read_logits(&scalar, &[0])?[0];
+            if !loss.is_finite() {
+                return Err(failure("nonfinite supervised loss"));
+            }
+            (seed, [loss, 0.0, 0.0])
+        };
         let mut cotangents: Vec<Option<NativeTensor>> = vec![None; program.operations.len()];
         cotangents[program.output] = Some(seed);
         let mut parameter_gradients: Vec<Option<NativeTensor>> = vec![None; trainable.len()];
@@ -592,6 +612,7 @@ impl TensorExecutor {
                     contributions.push((source, dx));
                 }
                 Op::Attention {
+                    bidirectional,
                     query,
                     key,
                     value,
@@ -607,6 +628,7 @@ impl TensorExecutor {
                         heads,
                         kv_heads,
                         head_dim,
+                        bidirectional,
                     )?;
                     contributions.extend([(query, dq), (key, dk), (value, dv)]);
                 }
@@ -682,7 +704,7 @@ impl TensorExecutor {
                 Ok(gradient)
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok((gradients, loss))
+        Ok((gradients, losses))
     }
 
     /// Initialize an FP32 master and zero moments from the actual physical parameter.
@@ -712,7 +734,7 @@ impl TensorExecutor {
             &[u32],
             usize,
             Option<(usize, usize)>,
-            TensorLoss,
+            TensorLoss<'_>,
         )],
     ) -> Result<(
         Vec<(usize, NativeTensor, TensorAdamState)>,
@@ -738,12 +760,35 @@ impl TensorExecutor {
             TensorInputs<'_>,
             usize,
             Option<(usize, usize)>,
-            TensorLoss,
+            TensorLoss<'_>,
         )],
     ) -> Result<(
         Vec<(usize, NativeTensor, TensorAdamState)>,
         TensorTrainingResult,
     )> {
+        self.train_inputs_with_weight_decay(parameters, states, batch, 0.0)
+    }
+
+    /// Apply one AdamW update after accumulating and clipping the whole batch gradient.
+    pub fn train_inputs_with_weight_decay(
+        &self,
+        parameters: &[NativeTensor],
+        states: &[(&TensorAdamState, f32)],
+        batch: &[(
+            &TensorProgram,
+            TensorInputs<'_>,
+            usize,
+            Option<(usize, usize)>,
+            TensorLoss<'_>,
+        )],
+        weight_decay: f32,
+    ) -> Result<(
+        Vec<(usize, NativeTensor, TensorAdamState)>,
+        TensorTrainingResult,
+    )> {
+        if !weight_decay.is_finite() || weight_decay < 0.0 {
+            return Err(failure("weight decay must be finite and nonnegative"));
+        }
         if batch.is_empty() || states.is_empty() {
             return Err(failure("training requires data and selected parameters"));
         }
@@ -786,8 +831,9 @@ impl TensorExecutor {
         }
         let mut sums: Vec<Option<NativeTensor>> = vec![None; ids.len()];
         let mut mean_loss = 0.0f32;
+        let mut grid_nll_sums = [0.0f64; 2];
         for &(program, tokens, position, history_span, loss) in batch {
-            let (gradients, loss) = self.gradients(
+            let (gradients, losses) = self.gradients(
                 program,
                 parameters,
                 &ids,
@@ -799,14 +845,17 @@ impl TensorExecutor {
             for (sum, gradient) in sums.iter_mut().zip(gradients) {
                 self.accumulate(sum, gradient)?;
             }
-            mean_loss += loss * inverse_mass;
+            mean_loss += losses[0] * inverse_mass;
+            grid_nll_sums[0] += f64::from(losses[1]);
+            grid_nll_sums[1] += f64::from(losses[2]);
         }
         if !mean_loss.is_finite() {
             return Err(failure("nonfinite minibatch loss"));
         }
         let mut gradients = Vec::with_capacity(ids.len());
         let mut squared_norm = 0.0f32;
-        for sum in sums {
+        let mut parameter_gradient_norms = Vec::with_capacity(ids.len());
+        for (&id, sum) in ids.iter().zip(sums) {
             let sum = sum.ok_or_else(|| failure("empty gradient accumulation"))?;
             let gradient = self.float_shape(sum.shape)?;
             self.launch(
@@ -850,7 +899,9 @@ impl TensorExecutor {
                     partials.elements() as u64,
                 ),
             )?;
-            squared_norm += self.read_logits(&sum, &[0])?[0];
+            let square = self.read_logits(&sum, &[0])?[0];
+            squared_norm += square;
+            parameter_gradient_norms.push((id, square.sqrt()));
             gradients.push(gradient);
         }
         let gradient_norm = squared_norm.sqrt();
@@ -898,6 +949,7 @@ impl TensorExecutor {
                     1.0f32 / gradient_norm.max(1.0),
                     1.0f32 - 0.9f32.powf(step as f32),
                     1.0f32 - 0.999f32.powf(step as f32),
+                    weight_decay,
                 ),
             )?;
             if !forward.shape.float32 {
@@ -923,6 +975,8 @@ impl TensorExecutor {
             updates,
             TensorTrainingResult {
                 mean_loss,
+                grid_nll_sums,
+                parameter_gradient_norms,
                 gradient_norm,
                 step: states
                     .iter()

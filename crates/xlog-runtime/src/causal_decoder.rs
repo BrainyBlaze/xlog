@@ -21,6 +21,7 @@ pub mod acquired;
 mod comparison;
 pub mod edits;
 pub mod grid;
+pub mod grid_world;
 
 fn native_executor(
     device: usize,
@@ -59,6 +60,27 @@ impl NumericalSeed {
         let uniform = (self.next() >> 40) as f32 / 16_777_216.0;
         (2.0 * uniform - 1.0) * (3.0 / fan_in as f32).sqrt()
     }
+}
+
+fn initialize_matrix(
+    executor: &TensorExecutor,
+    parameter: &xlog_ir::tensor::TensorParameter,
+    random: Option<&mut NumericalSeed>,
+) -> Result<NativeTensor> {
+    let [rows, columns] = parameter.linear_dimensions()?;
+    let mut bytes = vec![0u8; parameter.bytes()?];
+    if let Some(seed) = random {
+        for word in bytes.chunks_exact_mut(4) {
+            word.copy_from_slice(&seed.weight(columns).to_le_bytes());
+        }
+    }
+    let mut tensor = executor.allocate_tensor(TensorValueShape {
+        rows,
+        columns,
+        float32: true,
+    })?;
+    executor.write_tensor(&mut tensor, 0, &bytes)?;
+    Ok(tensor)
 }
 
 /// Versioned weights and executable numerical definition on one native provider.
@@ -143,17 +165,7 @@ impl NativeCausalModel {
             shape: vec![rows, columns],
             float32: true,
         };
-        let mut bytes = Vec::with_capacity(parameter.bytes()?);
-        for _ in 0..rows * columns {
-            bytes.extend_from_slice(&seed.weight(columns).to_le_bytes());
-        }
-        let shape = TensorValueShape {
-            rows,
-            columns,
-            float32: true,
-        };
-        let mut tensor = self.executor.allocate_tensor(shape)?;
-        self.executor.write_tensor(&mut tensor, 0, &bytes)?;
+        let tensor = initialize_matrix(&self.executor, &parameter, Some(seed))?;
         let id = program.parameters.len();
         self.parameters.push(tensor);
         program.parameters.push(parameter);
@@ -178,14 +190,7 @@ impl NativeCausalModel {
         id: usize,
         parameter: &xlog_ir::tensor::TensorParameter,
     ) -> Result<(NativeTensor, TensorAdamState)> {
-        let [rows, columns] = parameter.linear_dimensions()?;
-        let mut tensor = self.executor.allocate_tensor(TensorValueShape {
-            rows,
-            columns,
-            float32: true,
-        })?;
-        self.executor
-            .write_tensor(&mut tensor, 0, &vec![0; parameter.bytes()?])?;
+        let tensor = initialize_matrix(&self.executor, parameter, None)?;
         let optimizer = self.executor.optimizer(id, &tensor)?;
         Ok((tensor, optimizer))
     }
@@ -560,9 +565,18 @@ impl NativeCausalModel {
             .completed_updates
             .checked_add(1)
             .ok_or_else(|| XlogError::Compilation("completed update counter overflow".into()))?;
-        let (updates, mut result) = self
+        let (updates, result) = self
             .executor
             .train_inputs(&self.parameters, &states, batch)?;
+        Ok(self.publish_update(updates, result, next_step))
+    }
+
+    fn publish_update(
+        &mut self,
+        updates: Vec<(usize, NativeTensor, TensorAdamState)>,
+        mut result: TensorTrainingResult,
+        next_step: u64,
+    ) -> TensorTrainingResult {
         // Publish only after every new parameter and optimizer version is finite.
         for (id, forward, state) in updates {
             self.parameters[id] = forward;
@@ -571,7 +585,7 @@ impl NativeCausalModel {
         self.version = Arc::new(());
         self.adaptation.completed_updates = next_step;
         result.step = next_step;
-        Ok(result)
+        result
     }
 
     fn validate_history_span(&self, tokens: usize, span: Option<(usize, usize)>) -> Result<()> {

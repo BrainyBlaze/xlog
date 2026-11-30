@@ -11,7 +11,7 @@ const PATCH: usize = 4;
 const TARGET_IN_WINDOW: usize = (PATCH - 1) / 2;
 const TARGET_COLOR: usize = (TARGET_IN_WINDOW * PATCH + TARGET_IN_WINDOW) * (COLORS + 1);
 const BOARD: usize = 64;
-const ACTIONS: usize = 8;
+pub(super) const ACTIONS: usize = 8;
 // One channel per colour or padding at each position in the patch.
 const PATCH_FEATURES: usize = PATCH * PATCH * (COLORS + 1);
 const POSITION: usize = PATCH_FEATURES; // patch y/x, board height/width
@@ -39,15 +39,20 @@ pub struct GridAction {
 }
 
 impl GridAction {
-    fn write(&self, row: &mut [f32], height: usize, width: usize) -> Result<()> {
+    pub(super) fn validate(&self, height: usize, width: usize) -> Result<()> {
         if self.id == 0 || self.id >= ACTIONS || (self.id == 6) != self.click.is_some() {
             return Err(invalid("invalid grid move or click coordinates"));
         }
+        if self.click.is_some_and(|(x, y)| x >= width || y >= height) {
+            return Err(invalid("click outside public board"));
+        }
+        Ok(())
+    }
+
+    fn write(&self, row: &mut [f32], height: usize, width: usize) -> Result<()> {
+        self.validate(height, width)?;
         row[ACTION + self.id] = 1.0;
         if let Some((x, y)) = self.click {
-            if x >= width || y >= height {
-                return Err(invalid("click outside public board"));
-            }
             row[CLICK] = x as f32 / (BOARD - 1) as f32;
             row[CLICK + 1] = y as f32 / (BOARD - 1) as f32;
         }
