@@ -44475,10 +44475,8 @@ impl SemanticTransitionSession {
             } else {
                 None
             };
-            let prepared = self.steps[&step.token]
-                .prepared
-                .as_ref()
-                .expect("retained original step");
+            let owner = &self.steps[&step.token];
+            let prepared = owner.prepared.as_ref().expect("retained original step");
             let branch = &prepared.branches[bank];
             let update_bounds = if branch
                 .model_update
