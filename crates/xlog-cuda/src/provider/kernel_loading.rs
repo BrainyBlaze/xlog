@@ -7,13 +7,24 @@ use cudarc::nvrtc::Ptx;
 use xlog_core::{Result, XlogError};
 
 use super::{CudaKernelProvider, KernelModuleSource, PtxLoadProfile};
-use crate::kernel_manifest_data::KERNEL_MODULES;
+use crate::device::CudaFunction;
+use crate::kernel_manifest_data::{is_semantic_transition_module, KERNEL_MODULES};
 use crate::CudaDevice;
 
 #[derive(Clone, Copy)]
 pub(super) enum KernelModuleSet {
     All,
     Tensor,
+}
+
+impl CudaDevice {
+    /// Resolve a transition entry in the same module roster used for loading.
+    pub(crate) fn semantic_transition_kernel(&self, name: &str) -> Option<CudaFunction> {
+        let module = KERNEL_MODULES.iter().find(|module| {
+            is_semantic_transition_module(module.cu_name) && module.kernels.contains(&name)
+        })?;
+        self.inner().get_func(module.module_name, name)
+    }
 }
 
 impl CudaKernelProvider {

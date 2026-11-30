@@ -4,8 +4,7 @@
 #else
 #include <atomic>
 #endif
-#define XLOG_SEMANTIC_GRAPH_DEVICE_ONLY
-#include "semantic_hypergraph.cu"
+#include "semantic_hypergraph.cuh"
 
 static constexpr uint64_t COMMITTED_APPEND_ORIGIN=UINT64_MAX-1;
 

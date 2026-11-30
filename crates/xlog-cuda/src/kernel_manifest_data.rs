@@ -43,7 +43,17 @@ pub const KERNEL_CU_NAMES: &[&str] = &[
     "semantic_hypergraph",
     "semantic_training_view",
     "semantic_transition",
+    "semantic_transition_feedback",
+    "semantic_transition_publication",
+    "semantic_transition_training",
+    "semantic_transition_model",
+    "semantic_transition_policy",
 ];
+
+// The split transition modules share one descriptor and numerical build law.
+pub(crate) fn is_semantic_transition_module(name: &str) -> bool {
+    name == "semantic_transition" || name.starts_with("semantic_transition_")
+}
 
 /// Describes a single CUDA module: the .cu file name, the runtime module name
 /// used by cudarc, and the list of kernel function entry points within.
@@ -722,44 +732,69 @@ pub const KERNEL_MODULES: &[KernelModuleSpec] = &[
     KernelModuleSpec {
         cu_name: "semantic_transition",
         module_name: "xlog_semantic_transition",
+        kernels: &["semantic_transition_execute"],
+    },
+    KernelModuleSpec {
+        cu_name: "semantic_transition_feedback",
+        module_name: "xlog_semantic_transition_feedback",
+        kernels: &["semantic_feedback_project", "semantic_feedback_encode"],
+    },
+    KernelModuleSpec {
+        cu_name: "semantic_transition_publication",
+        module_name: "xlog_semantic_transition_publication",
         kernels: &[
-            "semantic_transition_execute",
-            "semantic_feedback_encode",
-            "semantic_feedback_project",
-            #[cfg(feature = "semantic-policy")]
-            "semantic_group_critic_reduce",
-            "semantic_model_work_reset",
-            "semantic_model_invocation",
-            "semantic_cold_model_work_result",
-            "semantic_model_evaluation_result",
-            "semantic_model_cancellation_work_result",
-            "semantic_learning_fold",
-            #[cfg(feature = "semantic-policy")]
-            "semantic_policy_uniform_domains",
-            "semantic_publication_step_inputs",
-            "semantic_prepared_replay_parent",
+            "semantic_transition_publication_command",
+            "semantic_publication_continue_model_context",
+            "semantic_publication_prepare_continuation",
+            "semantic_publication_prepare_model_update_admissibility",
+            "semantic_publication_prepare_drain",
             "semantic_publication_replace_model_storage",
             "semantic_publication_step_admit",
             "semantic_publication_step_kind_gate",
             "semantic_publication_step_kind_bank_gate",
             "semantic_publication_step_active_gate",
-            "semantic_publication_step_release",
-            "semantic_numerical_block_snapshot",
             "semantic_publication_step_result",
-            "semantic_publication_prepare_continuation",
-            "semantic_publication_continue_model_context",
+            "semantic_publication_step_release",
+            "semantic_publication_step_inputs",
+        ],
+    },
+    KernelModuleSpec {
+        cu_name: "semantic_transition_training",
+        module_name: "xlog_semantic_transition_training",
+        kernels: &["semantic_prepared_replay_parent", "semantic_learning_fold"],
+    },
+    KernelModuleSpec {
+        cu_name: "semantic_transition_model",
+        module_name: "xlog_semantic_transition_model",
+        kernels: &[
+            "semantic_model_invocation",
+            "semantic_model_work_reset",
+            "semantic_cold_model_work_result",
+            "semantic_model_evaluation_result",
+            "semantic_model_cancellation_work_result",
             "semantic_model_forward_stream_begin",
             "semantic_model_forward_stream_block_leaves",
             "semantic_model_forward_stream_block",
             "semantic_model_forward_stream_finish",
+            "semantic_model_evaluation_stream_binding",
             "semantic_model_canary_stream_begin",
             "semantic_model_canary_stream_block_leaves",
             "semantic_model_canary_stream_block_positions",
             "semantic_model_canary_stream_block",
             "semantic_model_canary_stream_finish",
-            "semantic_model_evaluation_stream_binding",
-            "semantic_publication_prepare_model_update_admissibility",
-            "semantic_publication_prepare_drain",
+        ],
+    },
+    KernelModuleSpec {
+        cu_name: "semantic_transition_policy",
+        module_name: "xlog_semantic_transition_policy",
+        kernels: &[
+            "semantic_numerical_block_snapshot",
+            #[cfg(feature = "semantic-policy")]
+            "semantic_transition_policy_backward",
+            #[cfg(feature = "semantic-policy")]
+            "semantic_group_critic_reduce",
+            #[cfg(feature = "semantic-policy")]
+            "semantic_policy_uniform_domains",
         ],
     },
 ];

@@ -1525,8 +1525,7 @@ impl SemanticTransitionSession {
         let execute = self
             .provider
             .device()
-            .inner()
-            .get_func("xlog_semantic_transition", "semantic_learning_fold")
+            .semantic_transition_kernel("semantic_learning_fold")
             .ok_or_else(|| runtime_error("kernel lookup", "learning absorption unavailable"))?;
         let mut kernels = Vec::with_capacity(kernel_count);
         // Freeze the same complete compute/scatter/all-view-check sequence.

@@ -358,11 +358,7 @@ impl SemanticTransitionSession {
         let execute = self
             .provider
             .device()
-            .inner()
-            .get_func(
-                "xlog_semantic_transition",
-                "semantic_model_evaluation_stream_binding",
-            )
+            .semantic_transition_kernel("semantic_model_evaluation_stream_binding")
             .ok_or_else(|| {
                 runtime_error("kernel lookup", "evaluation stream binding unavailable")
             })?;
@@ -2232,11 +2228,7 @@ impl SemanticTransitionSession {
         let kernel = self
             .provider
             .device()
-            .inner()
-            .get_func(
-                "xlog_semantic_transition",
-                "semantic_model_evaluation_result",
-            )
+            .semantic_transition_kernel("semantic_model_evaluation_result")
             .ok_or_else(|| runtime_error("kernel lookup", "model evaluation result unavailable"))?;
         let mut recorder = self.domain.new_strict_recorder();
         let gate = self
