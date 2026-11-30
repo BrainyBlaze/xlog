@@ -8230,15 +8230,15 @@ fn parse_parent(
     Ok(parent)
 }
 
-fn text_slot_fields(slot: &SemanticTextSlot) -> (u64, u64, u64, u64, u64, u64, u64, u64) {
+fn text_slot_fields(slot: &SemanticTextSlot) -> (u64, u64, u64, u64, bool, bool, bool, u64) {
     (
         slot.token,
         slot.logical_position,
         slot.kind,
         slot.provenance,
-        slot.valid,
-        slot.committed,
-        slot.recomputed,
+        slot.valid != 0,
+        slot.committed != 0,
+        slot.recomputed != 0,
         slot.provenance_record,
     )
 }
@@ -22045,7 +22045,8 @@ impl PySemanticTransitionTaskUse {
     /// Return ``(source, prefix, prefill_tokens, ring_head)`` for this task's
     /// admitted observed mapping. ``source`` is the original 32-row active
     /// ring and ``prefix`` is its ordered committed predecessor; each row has
-    /// the eight fields accepted by ``bind_parent``. ``prefill_tokens`` are
+    /// the eight fields accepted by ``bind_parent``, including Python booleans
+    /// for ``valid``, ``committed``, and ``recomputed``. ``prefill_tokens`` are
     /// exactly the tokens whose model cache must be computed before that bind.
     /// This imported-phase layout is not a model-cache or publication witness.
     #[pyo3(signature = (*, prefix_capacity, feedback_capacity, max_position, pad_token, provenance_capacity_records))]
