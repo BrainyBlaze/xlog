@@ -1383,11 +1383,7 @@ impl SemanticTransitionSession {
         let execute = self
             .provider
             .device()
-            .inner()
-            .get_func(
-                "xlog_semantic_transition",
-                "semantic_publication_continue_model_context",
-            )
+            .semantic_transition_kernel("semantic_publication_continue_model_context")
             .ok_or_else(|| {
                 runtime_error("kernel lookup", "original model continuation unavailable")
             })?;

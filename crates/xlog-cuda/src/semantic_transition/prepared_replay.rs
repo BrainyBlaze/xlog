@@ -208,11 +208,7 @@ impl PreparedReplayCustody {
     ) -> Result<Self, SemanticTransitionError> {
         let copy = provider
             .device()
-            .inner()
-            .get_func(
-                "xlog_semantic_transition",
-                "semantic_prepared_replay_parent",
-            )
+            .semantic_transition_kernel("semantic_prepared_replay_parent")
             .ok_or_else(|| runtime_error("kernel lookup", "prepared replay custody unavailable"))?;
         #[cfg(not(feature = "semantic-policy"))]
         let _ = learning_phases;

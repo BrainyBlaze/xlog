@@ -5253,11 +5253,7 @@ fn enqueue_numerical_block_snapshot(
     let bytes = u64::try_from(bytes).map_err(|_| SemanticTransitionError::GenerationExhausted)?;
     let execute = provider
         .device()
-        .inner()
-        .get_func(
-            "xlog_semantic_transition",
-            "semantic_numerical_block_snapshot",
-        )
+        .semantic_transition_kernel("semantic_numerical_block_snapshot")
         .ok_or_else(|| runtime_error("kernel lookup", "block bound snapshot unavailable"))?;
     let mut recorder = domain.new_strict_recorder();
     recorder.read(source);
@@ -12145,6 +12141,25 @@ fn relocate_publication_codebooks(
     Ok(publication_abi_bytes(actual))
 }
 
+fn hash_semantic_transition_kernel_sources(hash: &mut Sha256) {
+    hash.update(include_bytes!("../kernels/semantic_transition.cu"));
+    hash.update(include_bytes!("../kernels/semantic_transition_feedback.cu"));
+    hash.update(include_bytes!(
+        "../kernels/semantic_transition_publication.cu"
+    ));
+    hash.update(include_bytes!("../kernels/semantic_transition_training.cu"));
+    hash.update(include_bytes!("../kernels/semantic_transition_model.cu"));
+    hash.update(include_bytes!("../kernels/semantic_transition_policy.cu"));
+    hash.update(include_bytes!("../kernels/semantic_transition_device.cuh"));
+    hash.update(include_bytes!(
+        "../kernels/semantic_transition_task_program.cuh"
+    ));
+    hash.update(include_bytes!(
+        "../kernels/semantic_model_forward_stream.cuh"
+    ));
+    hash.update(include_bytes!("../kernels/semantic_hypergraph.cuh"));
+}
+
 fn publication_material_runtime() -> [u8; 32] {
     static IDENTITY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
     *IDENTITY.get_or_init(|| {
@@ -12176,7 +12191,7 @@ fn publication_material_runtime() -> [u8; 32] {
         hash.update(include_bytes!("semantic_transition/model_catalogue.rs"));
         hash.update(include_bytes!("semantic_transition/evaluation_fork.rs"));
         hash.update(include_bytes!("semantic_transition/rule_control.rs"));
-        hash.update(include_bytes!("../kernels/semantic_transition.cu"));
+        hash_semantic_transition_kernel_sources(&mut hash);
         hash.update(include_bytes!("../kernels/philox.cuh"));
         hash.update(include_bytes!("../kernels/semantic_conditional_policy.cuh"));
         hash.update(include_bytes!("../kernels/semantic_program.cuh"));
@@ -14117,11 +14132,7 @@ impl PreparedContinuation {
         }
         let execute = provider
             .device()
-            .inner()
-            .get_func(
-                "xlog_semantic_transition",
-                "semantic_publication_prepare_continuation",
-            )
+            .semantic_transition_kernel("semantic_publication_prepare_continuation")
             .ok_or_else(|| {
                 runtime_error("kernel lookup", "continuation preparation unavailable")
             })?;
@@ -14895,11 +14906,7 @@ impl PreparedStepInputs {
         }
         let execute = provider
             .device()
-            .inner()
-            .get_func(
-                "xlog_semantic_transition",
-                "semantic_publication_step_inputs",
-            )
+            .semantic_transition_kernel("semantic_publication_step_inputs")
             .ok_or_else(|| {
                 runtime_error(
                     "kernel lookup",
@@ -16786,13 +16793,11 @@ impl PreparedModelWork {
             .ok_or(SemanticTransitionError::GenerationExhausted)?;
         let reset = provider
             .device()
-            .inner()
-            .get_func("xlog_semantic_transition", "semantic_model_work_reset")
+            .semantic_transition_kernel("semantic_model_work_reset")
             .ok_or_else(|| runtime_error("kernel lookup", "model work reset unavailable"))?;
         let invocation = provider
             .device()
-            .inner()
-            .get_func("xlog_semantic_transition", "semantic_model_invocation")
+            .semantic_transition_kernel("semantic_model_invocation")
             .ok_or_else(|| runtime_error("kernel lookup", "model invocation marker unavailable"))?;
         Ok(Self {
             recording,
@@ -17873,15 +17878,13 @@ impl FeedbackBuffers {
         } = plan;
         let encode = provider
             .device()
-            .inner()
-            .get_func("xlog_semantic_transition", "semantic_feedback_encode")
+            .semantic_transition_kernel("semantic_feedback_encode")
             .ok_or_else(|| {
                 runtime_error("kernel lookup", "semantic feedback kernel unavailable")
             })?;
         let project = provider
             .device()
-            .inner()
-            .get_func("xlog_semantic_transition", "semantic_feedback_project")
+            .semantic_transition_kernel("semantic_feedback_project")
             .ok_or_else(|| {
                 runtime_error("kernel lookup", "semantic feedback projection unavailable")
             })?;
@@ -21477,6 +21480,9 @@ pub struct SemanticTransitionSession {
     state: TrackedCudaSlice<DeviceState>,
     pinned: PinnedObservation,
     execute: CudaFunction,
+    execute_publication_command: CudaFunction,
+    #[cfg(feature = "semantic-policy")]
+    execute_policy_backward: CudaFunction,
     #[cfg(feature = "semantic-policy")]
     policy: Option<PolicyStorage>,
     #[cfg(feature = "semantic-policy")]
@@ -24498,11 +24504,7 @@ impl SemanticTransitionSession {
         let execute = self
             .provider
             .device()
-            .inner()
-            .get_func(
-                "xlog_semantic_transition",
-                "semantic_publication_replace_model_storage",
-            )
+            .semantic_transition_kernel("semantic_publication_replace_model_storage")
             .ok_or_else(|| {
                 runtime_error(
                     "kernel lookup",
@@ -26093,8 +26095,7 @@ impl SemanticTransitionSession {
         let kernel = |name| {
             self.provider
                 .device()
-                .inner()
-                .get_func("xlog_semantic_transition", name)
+                .semantic_transition_kernel(name)
                 .ok_or_else(|| runtime_error("kernel lookup", format!("{name} unavailable")))
         };
         let admit = kernel("semantic_publication_step_admit")?;
@@ -34689,7 +34690,7 @@ impl SemanticTransitionSession {
         if let Some(work) = &native_work {
             recorder.read_write(work);
         }
-        let execute = self.execute.clone();
+        let execute = self.execute_publication_command.clone();
         let reader = if operation == 2 || operation == 3 {
             token.map(|token| {
                 self.readers
@@ -37159,7 +37160,7 @@ impl SemanticTransitionSession {
                 recorder.read(&state.receipt);
                 recorder.read(&state.input);
                 recorder.read(&self.readers[&parent.token].device);
-                let execute = self.execute.clone();
+                let execute = self.execute_publication_command.clone();
                 let OriginalDeliveryAcknowledgementState {
                     command, poisoned, ..
                 } = &mut *state;
@@ -40642,11 +40643,19 @@ impl SemanticTransitionSession {
             .map_err(|e| runtime_error("domain validation", e))?;
         let execute = provider
             .device()
-            .inner()
-            .get_func("xlog_semantic_transition", "semantic_transition_execute")
+            .semantic_transition_kernel("semantic_transition_execute")
             .ok_or_else(|| {
                 runtime_error("kernel lookup", "semantic transition kernel unavailable")
             })?;
+        let execute_publication_command = provider
+            .device()
+            .semantic_transition_kernel("semantic_transition_publication_command")
+            .ok_or_else(|| runtime_error("kernel lookup", "publication command unavailable"))?;
+        #[cfg(feature = "semantic-policy")]
+        let execute_policy_backward = provider
+            .device()
+            .semantic_transition_kernel("semantic_transition_policy_backward")
+            .ok_or_else(|| runtime_error("kernel lookup", "policy backward unavailable"))?;
         let admission = graph
             .admission()
             .expect("transition owner validated admission");
@@ -40825,6 +40834,9 @@ impl SemanticTransitionSession {
             state,
             pinned,
             execute,
+            execute_publication_command,
+            #[cfg(feature = "semantic-policy")]
+            execute_policy_backward,
             #[cfg(feature = "semantic-policy")]
             policy: None,
             #[cfg(feature = "semantic-policy")]
@@ -43016,7 +43028,7 @@ impl SemanticTransitionSession {
             for destination in &pending.destinations {
                 recorder.write(destination);
             }
-            let execute = self.execute.clone();
+            let execute = self.execute_publication_command.clone();
             let command = pending
                 .work
                 .command
@@ -43520,7 +43532,7 @@ impl SemanticTransitionSession {
         let mut hash = Sha256::new();
         hash.update(b"xlog.native.semantic-value-feedback-adapter.v2\0");
         hash.update(include_bytes!("semantic_transition.rs"));
-        hash.update(include_bytes!("../kernels/semantic_transition.cu"));
+        hash_semantic_transition_kernel_sources(&mut hash);
         hash.update(include_bytes!("../kernels/philox.cuh"));
         hash.update(include_bytes!("../kernels/semantic_feedback_encoding.cuh"));
         hash.update(include_bytes!("../kernels/semantic_world_measure.cuh"));
@@ -44136,11 +44148,7 @@ impl SemanticTransitionSession {
             execute: self
                 .provider
                 .device()
-                .inner()
-                .get_func(
-                    "xlog_semantic_transition",
-                    "semantic_policy_uniform_domains",
-                )
+                .semantic_transition_kernel("semantic_policy_uniform_domains")
                 .ok_or_else(|| {
                     runtime_error("kernel lookup", "uniform policy domains unavailable")
                 })?,
@@ -45342,8 +45350,7 @@ impl SemanticTransitionSession {
         let reduce = self
             .provider
             .device()
-            .inner()
-            .get_func("xlog_semantic_transition", "semantic_group_critic_reduce")
+            .semantic_transition_kernel("semantic_group_critic_reduce")
             .ok_or_else(|| publication_input_error("group critic reducer is unavailable"))?;
         let mut recorder = self.domain.new_strict_recorder();
         recorder.read(&terms);
@@ -45710,7 +45717,7 @@ impl SemanticTransitionSession {
             &self.domain,
             &mut self.poisoned,
             recorder,
-            self.execute.clone(),
+            self.execute_policy_backward.clone(),
             descriptor,
             &owner.coefficients,
             None,
@@ -46391,7 +46398,7 @@ impl SemanticTransitionSession {
         )?;
         let _ordinary = crate::cuda_graph::reserve_uncaptured_stream(&self.stream)
             .map_err(|e| runtime_error("policy backward stream admission", e))?;
-        let execute = self.execute.clone();
+        let execute = self.execute_policy_backward.clone();
         let layout = policy.layout.clone();
         let binding = tape.binding;
         let support_cells = tape.support.len();

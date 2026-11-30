@@ -8,8 +8,7 @@
 #include <vector>
 
 #define __device__
-#define XLOG_SEMANTIC_GRAPH_DEVICE_ONLY
-#include "../kernels/semantic_hypergraph.cu"
+#include "../kernels/semantic_hypergraph.cuh"
 
 using namespace semantic_graph;
 
