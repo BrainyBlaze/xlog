@@ -13626,18 +13626,30 @@ impl PublicationStorage {
         input: &SemanticContinuationInput<D>,
         prepared: bool,
     ) -> Result<(Option<usize>, Identity256, Identity256), SemanticTransitionError> {
-        let expected = if kind == SemanticTransitionKind::Proposal {
-            self.physical_parameter_roster.as_ref().map(Vec::len)
-        } else {
-            None
+        let expected = match (kind, input.numerical_blocks.is_some()) {
+            (_, false) => None,
+            (SemanticTransitionKind::Proposal, true) => Some(
+                self.physical_parameter_roster
+                    .as_ref()
+                    .ok_or_else(|| {
+                        publication_input_error(
+                            "proposal block bounds require their original physical parameter roster",
+                        )
+                    })?
+                    .len(),
+            ),
+            (_, true) => {
+                return Err(publication_input_error(
+                    "only Proposal continuation accepts block bounds",
+                ))
+            }
         };
         let host_identities = expected.is_some() && !prepared;
-        if input.numerical_blocks.is_some() != expected.is_some()
-            || input.model_schema_digest.is_some() != host_identities
+        if input.model_schema_digest.is_some() != host_identities
             || input.model_identity.is_some() != host_identities
         {
             return Err(publication_input_error(
-                "proposal block bounds require their original roster; only acquired replay accepts host model identities",
+                "acquired proposal block bounds require their original host model identities",
             ));
         }
         let schema = input.model_schema_digest.unwrap_or_default();
@@ -14155,10 +14167,21 @@ impl PreparedContinuation {
         domain: &ResidentExecutionDomain,
         poisoned: &mut bool,
         native_work: Option<DeviceMemoryView<u64>>,
+        update_bounds: Option<(&TrackedCudaSlice<f64>, &DeviceMemoryView<u8>)>,
     ) -> Result<(), SemanticTransitionError> {
+        let mut inputs = self.inputs;
         let mut recorder = domain.new_strict_recorder();
         self.storage.record(&mut recorder);
         recorder.read(&self.reader);
+        if let Some((snapshot, contract)) = update_bounds {
+            // The snapshot was copied from this bank's bound model output.
+            inputs.numerical_blocks = snapshot.device_ptr_value();
+            inputs.physical_blocks = (snapshot.len() / 6) as u64;
+            inputs.model_contract = *contract.device_ptr();
+            inputs.model_contract_bytes = contract.len() as u64;
+            recorder.read(snapshot);
+            recorder.read(contract);
+        }
         if let Some(work) = &native_work {
             recorder.read_write(work);
         }
@@ -14184,7 +14207,7 @@ impl PreparedContinuation {
         let arguments = (
             self.storage.control.device_ptr_value(),
             *self.reader.device_ptr(),
-            self.inputs,
+            inputs,
             native_work.as_ref().map_or(0, |work| *work.device_ptr()),
             copied_bytes,
             copy_commands,
@@ -31185,21 +31208,20 @@ impl SemanticTransitionSession {
         let kind = self.prepared_transition_kind(step)?;
         let (physical_blocks, model_schema_digest, model_identity) =
             storage.continuation_block_contract(kind, &continuation, true)?;
-        let model_contract = if physical_blocks.is_some() || kind == SemanticTransitionKind::Update
-        {
-            if let Some(model_witness) = model_owner {
-                self.checked_prepared_tensor_owner(step, model_witness)?;
-                let owner = &self.steps[&step.token];
-                if owner.content[model_witness.index].model_bank != Some(bank) {
-                    return Err(publication_input_error(
-                        "prepared block bounds require the same bank's retained model owners",
-                    ));
-                }
-            } else if kind != SemanticTransitionKind::Update {
+        if let Some(model_witness) = model_owner {
+            self.checked_prepared_tensor_owner(step, model_witness)?;
+            let owner = &self.steps[&step.token];
+            if owner.content[model_witness.index].model_bank != Some(bank) {
                 return Err(publication_input_error(
-                    "prepared proposal blocks and their model-content witness must be supplied together",
+                    "prepared continuation model owner must retain the original bank",
                 ));
             }
+        } else if physical_blocks.is_some() {
+            return Err(publication_input_error(
+                "prepared proposal blocks require their model-content witness",
+            ));
+        }
+        let model_contract = if physical_blocks.is_some() {
             Some(
                 self.steps[&step.token]
                     .inputs
@@ -31211,11 +31233,6 @@ impl SemanticTransitionSession {
                     .ok_or(SemanticTransitionError::ObservationMismatch)?,
             )
         } else {
-            if model_owner.is_some() {
-                return Err(publication_input_error(
-                    "prepared model-content witness has no original block-bound consumer",
-                ));
-            }
             None
         };
         let mut service_layouts =
@@ -31447,33 +31464,6 @@ impl SemanticTransitionSession {
                 "continuation witness has the wrong original service roster",
             ));
         }
-        let (physical_blocks, numerical_block_snapshot) = if kind == SemanticTransitionKind::Update
-        {
-            let blocks = storage
-                .physical_parameter_roster
-                .as_ref()
-                .ok_or_else(|| {
-                    publication_input_error(
-                        "Update gradient bounds require the original physical parameter roster",
-                    )
-                })?
-                .len();
-            let snapshot = owner
-                .prepared
-                .as_ref()
-                .expect("prepared Update owner")
-                .branches[bank]
-                .numerical_block_snapshot
-                .as_ref()
-                .ok_or_else(|| {
-                    publication_input_error(
-                        "Update gradient bounds lack their reserved native slot",
-                    )
-                })?;
-            (Some(blocks), Some(Arc::clone(snapshot)))
-        } else {
-            (physical_blocks, numerical_block_snapshot)
-        };
         let binding = Arc::new(TextBindingStorage {
             inputs: services,
             capacity_refusal,
@@ -31607,7 +31597,7 @@ impl SemanticTransitionSession {
         model_memory: SemanticModelMemory,
         tensors: Vec<SemanticTensorInput>,
         admissibility: SemanticTensorInput,
-        numerical_blocks: DlpackManagedTensor,
+        numerical_blocks: Option<DlpackManagedTensor>,
         slab_backing: SemanticTensorInput,
         baseline_forward: &SemanticModelForwardWitness,
         candidate_forward: &SemanticModelForwardWitness,
@@ -31622,7 +31612,7 @@ impl SemanticTransitionSession {
             model_memory,
             tensors,
             admissibility,
-            Some(numerical_blocks),
+            numerical_blocks,
             slab_backing,
             baseline_forward,
             candidate_forward,
@@ -31733,11 +31723,18 @@ impl SemanticTransitionSession {
         let tensor_count = tensors.len();
         let numerical_blocks = match (expected, numerical_blocks) {
             (SemanticTransitionKind::Update, Some(tensor)) => {
-                let blocks = self.prepared_publication()?.physical_parameter_roster.as_ref()
-                    .ok_or_else(|| publication_input_error(
-                        "Update gradient bounds require the original physical parameter roster",
-                    ))?.len();
-                let index = u64::try_from(allocation_count).ok()
+                let blocks = self
+                    .prepared_publication()?
+                    .physical_parameter_roster
+                    .as_ref()
+                    .ok_or_else(|| {
+                        publication_input_error(
+                            "Update gradient bounds require the original physical parameter roster",
+                        )
+                    })?
+                    .len();
+                let index = u64::try_from(allocation_count)
+                    .ok()
                     .and_then(|index| index.checked_add(1))
                     .ok_or(SemanticTransitionError::GenerationExhausted)?;
                 Some(SemanticTensorInput {
@@ -31748,10 +31745,12 @@ impl SemanticTransitionSession {
                     native_allocation: None,
                 })
             }
-            (SemanticTransitionKind::Control, None) => None,
-            _ => return Err(publication_input_error(
-                "Update requires its complete common gradient bounds; Control owns no gradient table",
-            )),
+            (_, None) => None,
+            _ => {
+                return Err(publication_input_error(
+                    "only Update model output accepts a gradient bounds table",
+                ))
+            }
         };
         model_memory.allocations.append(&mut tensors);
         model_memory.allocations.push(admissibility);
@@ -31773,7 +31772,7 @@ impl SemanticTransitionSession {
             (SemanticTransitionKind::Update, [admissibility, blocks]) => {
                 (admissibility, Some(blocks))
             }
-            (SemanticTransitionKind::Control, [admissibility]) => (admissibility, None),
+            (_, [admissibility]) => (admissibility, None),
             _ => {
                 return Err(publication_input_error(
                     "model output differs from its original numerical producer roster",
@@ -40521,7 +40520,7 @@ impl SemanticTransitionSession {
                     }
                 }
             }
-            prepared.enqueue(&self.domain, &mut self.poisoned, native_work)
+            prepared.enqueue(&self.domain, &mut self.poisoned, native_work, None)
         })();
         if let Err(error) = result {
             self.poisoned = true;
@@ -44481,11 +44480,37 @@ impl SemanticTransitionSession {
                 .as_ref()
                 .expect("retained original step");
             let branch = &prepared.branches[bank];
+            let update_bounds = if branch
+                .model_update
+                .as_ref()
+                .and_then(|update| update.output.as_ref())
+                .is_some_and(|output| output.numerical_blocks.is_some())
+            {
+                let snapshot = branch
+                    .numerical_block_snapshot
+                    .as_deref()
+                    .ok_or(SemanticTransitionError::ObservationMismatch)?;
+                let contract = owner
+                    .inputs
+                    .as_ref()
+                    .and_then(|inputs| {
+                        inputs.views[bank].get(&(SemanticStateRole::ModelContract as u64, 0))
+                    })
+                    .ok_or(SemanticTransitionError::ObservationMismatch)?;
+                Some((snapshot, contract))
+            } else {
+                None
+            };
             branch
                 .continuation
                 .as_ref()
                 .expect("checked original continuation")
-                .enqueue(&self.domain, &mut self.poisoned, Some(continuation_work))?;
+                .enqueue(
+                    &self.domain,
+                    &mut self.poisoned,
+                    Some(continuation_work),
+                    update_bounds,
+                )?;
             if let Some(update) = &branch.model_update {
                 let training_view = prepared.training_view.as_ref().ok_or_else(|| {
                     publication_input_error("prepared update has no native training view")

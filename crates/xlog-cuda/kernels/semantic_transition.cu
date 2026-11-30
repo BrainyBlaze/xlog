@@ -136,7 +136,7 @@ extern "C" __global__ void semantic_transition_execute(Descriptor descriptor) {
             uint64_t training_status=0;
             uint8_t original_numerical=numerical;
             if(transition_kind==1)numerical &= critic_admissible && uniform_admissible;
-            if((transition_kind==1 && pending.numerical_blocks) || transition_kind==4) {
+            if(pending.numerical_blocks && (transition_kind==1 || transition_kind==4)) {
                 uint64_t bound_bytes=0;
                 if(!descriptor.publication.lease || !control.contract ||
                    !pending.physical_blocks ||
