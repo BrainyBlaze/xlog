@@ -435,13 +435,25 @@ impl CudaKernelProvider {
         let arities: Vec<usize> = inputs.iter().map(|b| b.arity()).collect();
         let variable_types = validate_plan(plan, inputs, mode, ctx)?;
 
-        // Layout-normalize every input per dispatch. Arity-2 inputs
-        // go through the triangle-grade
-        // entry (it has the sorted+unique recorded fast-path);
-        // wider inputs use the generic full-row WCOJ sort+dedup entry.
+        // Normalize every input on the caller's stream. Two-column inputs
+        // use the WCOJ fast path, and wider inputs use its full-row sort.
+        // A unary atom uses the same recorded sort and dedup directly.
         let mut norm: Vec<CudaBuffer> = Vec::with_capacity(inputs.len());
         for input in inputs {
             let normalized = match (width, input.arity()) {
+                (_, 1) => {
+                    let column_type = input.schema().column_type(0);
+                    if !matches!(
+                        (width, column_type),
+                        (FjWidth::U32, Some(ScalarType::U32 | ScalarType::Symbol))
+                            | (FjWidth::U64, Some(ScalarType::U64))
+                    ) {
+                        return Err(XlogError::Kernel(format!(
+                            "{ctx}: unary input type {column_type:?} does not fit {width:?} keys"
+                        )));
+                    }
+                    self.dedup_full_row_recorded(input, launch_stream)?
+                }
                 (FjWidth::U32, 2) => self.wcoj_layout_u32_recorded(input, launch_stream)?,
                 (FjWidth::U32, _) => self.wcoj_layout_sort_u32_recorded(input, launch_stream)?,
                 (FjWidth::U64, 2) => self.wcoj_layout_u64_recorded(input, launch_stream)?,
