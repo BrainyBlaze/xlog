@@ -17339,13 +17339,14 @@ pub(crate) struct PySemanticCompletedExecutionObservation {
 #[pymethods]
 impl PySemanticCompletedExecutionObservation {
     #[getter]
+    /// Work accounted by the original native and model recorders.
     fn device_work(&self) -> u64 {
         self.inner.quantities()[0]
     }
 
     #[getter]
-    fn model_work(&self) -> u64 {
-        self.inner.quantities()[1]
+    fn model_work(&self) -> Option<u64> {
+        self.inner.model_operator_work()
     }
 
     #[getter]
@@ -22728,6 +22729,7 @@ impl PySemanticTransitionController {
     }
 
     /// Freeze actual model-work capacities for the complete original step roster.
+    /// A zero capacity records native invocations within the original call budget.
     #[cfg(feature = "semantic-policy")]
     #[pyo3(signature = (task_use, *, layouts))]
     fn finalize_segment_layout(

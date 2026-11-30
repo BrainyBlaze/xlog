@@ -1751,7 +1751,9 @@ impl SemanticTransitionSession {
             .finish_capture(0)
             .map_err(publication_input_error)?;
         let work = evaluation.work()?;
-        let mut destination = work.device.view().slice(..work.recording.events().len());
+        let mut destination = work
+            .event_view_for_bank(0)
+            .ok_or(SemanticTransitionError::ObservationMismatch)?;
         self.provider
             .htod_launch_metadata_sync_copy_into(work.recording.events(), &mut destination)
             .map_err(|error| runtime_error("evaluation work metadata upload", error))?;

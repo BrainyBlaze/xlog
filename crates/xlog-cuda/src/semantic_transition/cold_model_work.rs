@@ -7069,6 +7069,8 @@ impl SemanticTransitionSession {
                     storage
                         .work()?
                         .device
+                        .as_ref()
+                        .ok_or(SemanticTransitionError::ObservationMismatch)?
                         .view()
                         .slice(..storage.recorded_events().len()),
                 )

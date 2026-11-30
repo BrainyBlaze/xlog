@@ -527,7 +527,7 @@ struct ActorRefreshWorkEntry {
 unsafe impl DeviceRepr for ActorRefreshWorkInput {}
 unsafe impl DeviceRepr for ActorRefreshWorkEntry {}
 const _: () = assert!(size_of::<ActorRefreshWorkInput>() == 24);
-const _: () = assert!(size_of::<ActorRefreshWorkEntry>() == 352);
+const _: () = assert!(size_of::<ActorRefreshWorkEntry>() == 368);
 
 /// One original Update's complete actor roster, not a caller-supplied count.
 /// Both conditional banks retain the same member order and distinct actual
@@ -606,7 +606,7 @@ pub(super) struct ActorRefreshObservedComponent {
     pub(super) native_ceiling: [u64; 9],
     pub(super) transition_ceilings: [[u64; 9]; 2],
     initializer_observation: Arc<ActorRefreshInitializerObservationCustody>,
-    model_events: [DeviceMemoryView<ModelWorkEvent>; 2],
+    model_events: [Option<DeviceMemoryView<ModelWorkEvent>>; 2],
     model_inputs: [ModelWorkInput; 2],
     pub(super) material_reservation: Arc<SemanticReplayMaterialReservation>,
     pub(super) completion_reservation: Arc<SemanticReplayMaterialReservation>,
@@ -786,7 +786,9 @@ impl ActorRefreshWork {
                 recorder.read(&component.results[index]);
                 recorder.read(&component.parents[index]);
                 recorder.read(&component.model_actual[index]);
-                recorder.read(&component.model_events[index]);
+                if let Some(events) = &component.model_events[index] {
+                    recorder.read(events);
+                }
             }
         }
         Ok(())
