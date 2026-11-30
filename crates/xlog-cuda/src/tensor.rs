@@ -16,6 +16,10 @@ use crate::{CudaFunction, CudaKernelProvider, LaunchAsync, LaunchConfig};
 
 const BLAS_WORKSPACE_BYTES: usize = 4 * 1024 * 1024;
 
+mod dense_grid;
+pub use dense_grid::{
+    DenseGridTarget, GRID_CELLS, GRID_COLORS, GRID_READOUT, GRID_SIDE, GRID_TOKENS,
+};
 mod functions;
 mod training;
 pub use training::{TensorAdamState, TensorLoss, TensorTrainingResult};
@@ -404,6 +408,7 @@ impl TensorExecutor {
         heads: usize,
         kv_heads: usize,
         head_dim: usize,
+        bidirectional: bool,
         read_mass: Option<(usize, usize)>,
     ) -> Result<Option<NativeTensor>> {
         let sequence = query.shape.rows;
@@ -425,7 +430,8 @@ impl TensorExecutor {
         )?;
         drop(q);
         drop(k);
-        let probabilities = self.attention_probabilities(&scores, sequence, head_dim)?;
+        let probabilities =
+            self.attention_probabilities(&scores, sequence, head_dim, bidirectional)?;
         drop(scores);
         let mass = if let Some((query_row, key_row)) = read_mass {
             if query_row >= sequence || key_row >= sequence {
@@ -568,7 +574,10 @@ impl TensorExecutor {
                     .htod_sync_copy_into_tracked(ids, &mut tokens)?;
                 Some(tokens)
             }
-            (TensorSignature::Observations { .. }, TensorInputs::Observations(values)) => {
+            (
+                TensorSignature::Observations { .. } | TensorSignature::Spatial { .. },
+                TensorInputs::Observations(values),
+            ) => {
                 let expected = program.signature.arguments(rows)?;
                 if values.len() != expected.len()
                     || values.iter().zip(expected).any(|(v, shape)| {
@@ -699,6 +708,7 @@ impl TensorExecutor {
                     )?;
                 }
                 Op::Attention {
+                    bidirectional,
                     query,
                     key,
                     value,
@@ -717,6 +727,7 @@ impl TensorExecutor {
                         heads,
                         kv_heads,
                         head_dim,
+                        bidirectional,
                         read_mass,
                     )?;
                     if mass.is_some() {

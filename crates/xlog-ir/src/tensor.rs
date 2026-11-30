@@ -103,6 +103,19 @@ pub enum TensorOperation {
         /// Preceding numeric value.
         input: usize,
     },
+    /// Normalize each FP32 row to zero mean and unit variance before conditioning.
+    LayerNorm {
+        /// Preceding FP32 activation.
+        input: usize,
+        /// Positive constant added to the variance.
+        #[serde(deserialize_with = "deserialize_f32")]
+        epsilon: f32,
+    },
+    /// Join FP32 features of equal-length sequences in the given column order.
+    ConcatColumns {
+        /// Preceding matrices with identical row counts.
+        inputs: Vec<usize>,
+    },
     /// FP32 hyperbolic tangent.
     Tanh {
         /// Preceding numeric value.
@@ -235,7 +248,7 @@ pub enum TensorOperation {
         #[serde(deserialize_with = "deserialize_f32")]
         theta: f32,
     },
-    /// Causal grouped-query attention with FP32 softmax accumulation.
+    /// Grouped-query attention with causal visibility by default.
     Attention {
         /// Preceding query value.
         query: usize,
@@ -243,6 +256,9 @@ pub enum TensorOperation {
         key: usize,
         /// Preceding value projection.
         value: usize,
+        /// Allow every spatial token to attend to every other position.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        bidirectional: bool,
         /// Number of query heads.
         heads: usize,
         /// Number of shared key/value heads, dividing the query head count.
@@ -501,7 +517,13 @@ impl TensorProgram {
                 heads,
                 kv_heads,
                 head_dim,
+                bidirectional,
             } => {
+                if bidirectional && !matches!(self.signature, TensorSignature::Spatial { .. }) {
+                    return Err(invalid(
+                        "bidirectional attention requires spatial observations",
+                    ));
+                }
                 let q = input(query)?;
                 let k = input(key)?;
                 let v = input(value)?;

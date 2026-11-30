@@ -67,6 +67,65 @@ extern "C" __global__ void tensor_embedding_bf16(
     if (i < elements) output[i] = weight[static_cast<uint64_t>(tokens[i / width]) * width + i % width];
 }
 
+// Each block owns a complete row. The same centered variance defines the
+// forward normalization and its adjoint, including when a row is constant.
+template <bool backward>
+static __device__ void layer_norm_row(const float* x, const float* dy, float* out,
+                                      uint32_t width, float epsilon) {
+    const uint64_t base = static_cast<uint64_t>(blockIdx.x) * width;
+    float sum = 0.0f;
+    for (uint32_t j = threadIdx.x; j < width; j += blockDim.x) sum += x[base + j];
+    const float mean = block_sum(sum) / width;
+    __syncthreads();
+    float variance = 0.0f;
+    for (uint32_t j = threadIdx.x; j < width; j += blockDim.x) {
+        const float centered = x[base + j] - mean;
+        variance += centered * centered;
+    }
+    const float inverse = rsqrtf(block_sum(variance) / width + epsilon);
+    float dy_mean = 0.0f, product_mean = 0.0f;
+    if (backward) {
+        __syncthreads();
+        float total = 0.0f, product = 0.0f;
+        for (uint32_t j = threadIdx.x; j < width; j += blockDim.x) {
+            total += dy[base + j];
+            product += dy[base + j] * (x[base + j] - mean) * inverse;
+        }
+        dy_mean = block_sum(total) / width;
+        __syncthreads();
+        product_mean = block_sum(product) / width;
+    }
+    for (uint32_t j = threadIdx.x; j < width; j += blockDim.x) {
+        const float normalized = (x[base + j] - mean) * inverse;
+        out[base + j] = backward ? inverse * (dy[base + j] - dy_mean - normalized * product_mean) : normalized;
+    }
+}
+
+extern "C" __global__ void tensor_layer_norm_f32(
+    const float* x, float* output, uint32_t width, float epsilon
+) {
+    layer_norm_row<false>(x, nullptr, output, width, epsilon);
+}
+
+extern "C" __global__ void tensor_layer_norm_vjp_f32(
+    const float* x, const float* dy, float* output, uint32_t width, float epsilon
+) {
+    layer_norm_row<true>(x, dy, output, width, epsilon);
+}
+
+// Copy a contiguous set of columns between aligned row-major matrices.
+extern "C" __global__ void tensor_copy_columns_f32(
+    const float* input, float* output, uint64_t elements, uint32_t width,
+    uint32_t input_stride, uint32_t output_stride, uint32_t input_offset, uint32_t output_offset
+) {
+    const uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < elements) {
+        const uint64_t row = i / width;
+        output[row * output_stride + output_offset + i % width] =
+            input[row * input_stride + input_offset + i % width];
+    }
+}
+
 extern "C" __global__ void tensor_rms_norm_bf16(
     const uint16_t* input, const uint16_t* weight, uint16_t* output,
     uint32_t width, float epsilon
@@ -150,26 +209,26 @@ extern "C" __global__ void tensor_attention_unpack_bf16(
     output[i] = input[(static_cast<uint64_t>(head) * sequence + position) * head_dim + column];
 }
 
-extern "C" __global__ void tensor_causal_softmax_bf16(
-    const uint16_t* scores, uint16_t* probabilities, uint32_t sequence, float scale
+extern "C" __global__ void tensor_attention_softmax_bf16(
+    const uint16_t* scores, uint16_t* probabilities, uint32_t sequence, float scale, uint32_t bidirectional
 ) {
-    const uint32_t query = blockIdx.x % sequence;
+    const uint32_t visible = bidirectional ? sequence : blockIdx.x % sequence + 1;
     const uint64_t start = static_cast<uint64_t>(blockIdx.x) * sequence;
     float maximum = -INFINITY;
-    for (uint32_t key = threadIdx.x; key <= query; key += blockDim.x) {
+    for (uint32_t key = threadIdx.x; key < visible; key += blockDim.x) {
         const float score = from_bf16(to_bf16(from_bf16(scores[start + key]) * scale));
         maximum = fmaxf(maximum, score);
     }
     maximum = block_max(maximum);
     float denominator = 0.0f;
-    for (uint32_t key = threadIdx.x; key <= query; key += blockDim.x) {
+    for (uint32_t key = threadIdx.x; key < visible; key += blockDim.x) {
         const float score = from_bf16(to_bf16(from_bf16(scores[start + key]) * scale));
         denominator += expf(score - maximum);
     }
     denominator = block_sum(denominator);
     for (uint32_t key = threadIdx.x; key < sequence; key += blockDim.x) {
         float probability = 0.0f;
-        if (key <= query) {
+        if (key < visible) {
             const float score = from_bf16(to_bf16(from_bf16(scores[start + key]) * scale));
             probability = expf(score - maximum) / denominator;
         }
@@ -481,24 +540,24 @@ extern "C" __global__ void tensor_attention_reduce_f32(
     output[i] = sum;
 }
 
-extern "C" __global__ void tensor_causal_softmax_vjp_f32(
-    const uint16_t* scores, const float* cotangent, float* output, uint32_t sequence, float scale
+extern "C" __global__ void tensor_attention_softmax_vjp_f32(
+    const uint16_t* scores, const float* cotangent, float* output, uint32_t sequence, float scale, uint32_t bidirectional
 ) {
-    const uint32_t query = blockIdx.x % sequence;
+    const uint32_t visible = bidirectional ? sequence : blockIdx.x % sequence + 1;
     const uint64_t start = static_cast<uint64_t>(blockIdx.x) * sequence;
     float maximum = -INFINITY;
-    for (uint32_t key = threadIdx.x; key <= query; key += blockDim.x) {
+    for (uint32_t key = threadIdx.x; key < visible; key += blockDim.x) {
         maximum = fmaxf(maximum, from_bf16(to_bf16(from_bf16(scores[start + key]) * scale)));
     }
     maximum = block_max(maximum);
     float denominator = 0.0f;
-    for (uint32_t key = threadIdx.x; key <= query; key += blockDim.x) {
+    for (uint32_t key = threadIdx.x; key < visible; key += blockDim.x) {
         denominator += expf(from_bf16(to_bf16(from_bf16(scores[start + key]) * scale)) - maximum);
     }
     denominator = block_sum(denominator);
     __syncthreads();
     float product = 0.0f;
-    for (uint32_t key = threadIdx.x; key <= query; key += blockDim.x) {
+    for (uint32_t key = threadIdx.x; key < visible; key += blockDim.x) {
         const float p = expf(from_bf16(to_bf16(from_bf16(scores[start + key]) * scale)) - maximum) / denominator;
         product += p * cotangent[start + key];
     }
@@ -506,11 +565,125 @@ extern "C" __global__ void tensor_causal_softmax_vjp_f32(
     for (uint32_t key = threadIdx.x; key < sequence; key += blockDim.x) {
         // Recompute the probability before its BF16 cast, rather than treating
         // the rounded probabilities as an exactly normalized distribution.
-        const float p = key <= query
+        const float p = key < visible
             ? expf(from_bf16(to_bf16(from_bf16(scores[start + key]) * scale)) - maximum) / denominator
             : 0.0f;
-        output[start + key] = key <= query ? scale * p * (cotangent[start + key] - product) : 0.0f;
+        output[start + key] = key < visible ? scale * p * (cotangent[start + key] - product) : 0.0f;
     }
+}
+
+// A token predicts four adjacent cells. Each cell has one change logit and
+// sixteen alternative-colour scores; the last token coordinate is progress.
+static constexpr uint32_t grid_colours = 16;
+static constexpr uint32_t cell_width = grid_colours + 1;
+static constexpr uint32_t patch_width = 4 * cell_width + 1;
+
+static __device__ uint64_t grid_cell_offset(uint32_t cell, uint32_t side, uint32_t stages) {
+    const uint32_t y = cell / side, x = cell % side;
+    const uint32_t token = 1 + (y / 2) * (side / 2) + x / 2;
+    return static_cast<uint64_t>(token) * stages * patch_width + ((y % 2) * 2 + x % 2) * cell_width;
+}
+
+struct GridDistribution {
+    float log_change;
+    float log_keep;
+    float alternative_max;
+    float log_alternative_sum;
+};
+
+static __device__ GridDistribution grid_distribution(const float* logits, uint32_t before) {
+    const float a = logits[0], tail = log1pf(expf(-fabsf(a)));
+    float maximum = -INFINITY;
+    for (uint32_t c = 0; c < grid_colours; ++c) {
+        if (c != before) maximum = fmaxf(maximum, logits[1 + c]);
+    }
+    float sum = 0.0f;
+    for (uint32_t c = 0; c < grid_colours; ++c) {
+        if (c != before) sum += expf(logits[1 + c] - maximum);
+    }
+    return {-fmaxf(-a, 0.0f) - tail, -fmaxf(a, 0.0f) - tail, maximum, logf(sum)};
+}
+
+extern "C" __global__ void tensor_grid_distribution_f32(
+    const float* logits, const uint8_t* current, float* output, uint32_t side, uint32_t stages
+) {
+    const uint32_t cell = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t cells = side * side;
+    if (cell == cells) output[cells * cell_width] = logits[stages * patch_width - 1];
+    if (cell >= cells) return;
+    const uint32_t before = current[cell];
+    float* dest = output + cell * cell_width;
+    if (before == grid_colours) {
+        dest[0] = 0.0f;
+        for (uint32_t c = 0; c < grid_colours; ++c) dest[1 + c] = -logf(float(grid_colours));
+        return;
+    }
+    const float* row = logits + grid_cell_offset(cell, side, stages) + (stages - 1) * patch_width;
+    const auto p = grid_distribution(row, before);
+    dest[0] = expf(p.log_change);
+    for (uint32_t c = 0; c < grid_colours; ++c) {
+        dest[1 + c] = c == before ? p.log_keep :
+            p.log_change + ((row[1 + c] - p.alternative_max) - p.log_alternative_sum);
+    }
+}
+
+// One owner per cell writes disjoint adjoints for every depth. Entries unused
+// by the readout (including padded cells) were initialized to zero by the caller.
+extern "C" __global__ void tensor_dense_grid_loss_f32(
+    const float* logits, const uint8_t* current, const uint8_t* next, float* gradient,
+    float* partials, uint32_t side, uint32_t stages, float changed_weight, float kept_weight,
+    float progress, float progress_weight
+) {
+    const uint32_t cell = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t cells = side * side;
+    if (cell > cells) return;
+    float loss = 0.0f, changed_nll = 0.0f, kept_nll = 0.0f;
+    if (cell == cells) {
+        for (uint32_t stage = 0; stage < stages; ++stage) {
+            const uint32_t i = (stage + 1) * patch_width - 1;
+            if (progress_weight > 0.0f) {
+                const float error = logits[i] - progress;
+                gradient[i] = progress_weight * error / stages;
+                loss += progress_weight * 0.5f * error * error / stages;
+            }
+        }
+    } else if (current[cell] != grid_colours && next[cell] != grid_colours) {
+        const uint32_t before = current[cell], after = next[cell];
+        const bool changed = before != after;
+        const float weight = (changed ? changed_weight : kept_weight) / stages;
+        for (uint32_t stage = 0; stage < stages; ++stage) {
+            const uint64_t offset = grid_cell_offset(cell, side, stages) + stage * patch_width;
+            const float* row = logits + offset;
+            const auto p = grid_distribution(row, before);
+            float nll = -p.log_keep;
+            gradient[offset] = weight * (changed ? -expf(p.log_keep) : expf(p.log_change));
+            if (changed) {
+                nll = -p.log_change + (p.alternative_max - row[1 + after]) + p.log_alternative_sum;
+                for (uint32_t c = 0; c < grid_colours; ++c) {
+                    if (c != before) {
+                        const float logp = (row[1 + c] - p.alternative_max) - p.log_alternative_sum;
+                        gradient[offset + 1 + c] = weight * (c == after ? expm1f(logp) : expf(logp));
+                    }
+                }
+            }
+            loss += weight * nll;
+            if (stage + 1 == stages) {
+                if (changed) changed_nll = nll;
+                else kept_nll = nll;
+            }
+        }
+    }
+    partials[cell] = loss;
+    partials[cells + 1 + cell] = changed_nll;
+    partials[2 * (cells + 1) + cell] = kept_nll;
+}
+
+extern "C" __global__ void tensor_grid_loss_totals_f32(const float* partials, float* totals, uint32_t count) {
+    const uint32_t group = blockIdx.x;
+    float sum = 0.0f;
+    for (uint32_t i = threadIdx.x; i < count; i += blockDim.x) sum += partials[group * count + i];
+    const float total = block_sum(sum);
+    if (threadIdx.x == 0) totals[group] = total;
 }
 
 // Full categorical row, binary margin, or a categorical row followed by a regression coordinate.
@@ -576,14 +749,14 @@ extern "C" __global__ void tensor_sum_f32(const float* partials, float* output, 
 extern "C" __global__ void tensor_adam_f32(
     const float* master, const float* first, const float* second, const float* gradient,
     float* next_master, float* next_first, float* next_second,
-    uint64_t elements, float rate, float clip, float first_correction, float second_correction
+    uint64_t elements, float rate, float clip, float first_correction, float second_correction, float weight_decay
 ) {
     const uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= elements) return;
     const float g = gradient[i] * clip;
     const float m = 0.9f * first[i] + (1.0f - 0.9f) * g;
     const float v = 0.999f * second[i] + (1.0f - 0.999f) * g * g;
-    const float value = master[i] - rate * (m / first_correction) / (sqrtf(v / second_correction) + 1.0e-8f);
+    const float value = (1.0f - rate * weight_decay) * master[i] - rate * (m / first_correction) / (sqrtf(v / second_correction) + 1.0e-8f);
     next_master[i] = value;
     next_first[i] = m;
     next_second[i] = v;

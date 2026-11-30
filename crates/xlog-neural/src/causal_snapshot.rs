@@ -179,6 +179,21 @@ impl NativeAdaptation {
         use xlog_ir::tensor::{TensorOperation as Op, TensorSignature};
         let mut owned = std::collections::BTreeSet::new();
         let mut outputs = std::collections::BTreeSet::new();
+        let spatial = matches!(program.signature, TensorSignature::Spatial { .. });
+        if spatial {
+            if self.grid.is_some()
+                || self.editor.is_some()
+                || self.comparison.is_some()
+                || !self.insertions.is_empty()
+                || self.down_projection.is_some()
+                || program.parameters.iter().any(|p| !p.float32)
+            {
+                return Err(invalid(
+                    "spatial observation snapshot has incompatible continuation roles",
+                ));
+            }
+            owned.extend(0..program.parameters.len());
+        }
         if let Some(grid) = &self.grid {
             let Some(sensor) = program.parameters.get(grid.sensor) else {
                 return Err(invalid("grid sensor is absent"));
@@ -372,6 +387,9 @@ impl NativeAdaptation {
             return Err(invalid("acquired optimizer state is incomplete"));
         }
         let mut expected = std::collections::BTreeSet::new();
+        if spatial {
+            expected.extend(0..program.parameters.len());
+        }
         if let Some(grid) = &self.grid {
             expected.extend([grid.sensor, grid.readout]);
         }

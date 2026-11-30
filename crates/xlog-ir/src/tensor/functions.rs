@@ -18,6 +18,13 @@ pub enum TensorSignature {
         /// Coordinates in the result at the queried position.
         output_width: usize,
     },
+    /// A complete spatial observation map; its output has one row per input position.
+    Spatial {
+        /// Width of each aligned observation map.
+        input_widths: Vec<usize>,
+        /// Number of output coordinates per spatial position.
+        output_width: usize,
+    },
     /// One hidden row per available position produces one feature row per position.
     Causal {
         /// Coordinates in each hidden argument row.
@@ -82,7 +89,10 @@ fn related_shape<const N: usize>(
 impl TensorSignature {
     /// Whether the caller supplies the complete external observation boundary.
     pub fn is_entrypoint(&self) -> bool {
-        matches!(self, Self::Decoder | Self::Observations { .. })
+        matches!(
+            self,
+            Self::Decoder | Self::Observations { .. } | Self::Spatial { .. }
+        )
     }
 
     /// State and item widths of an available pure, state-preserving scan cell.
@@ -104,7 +114,7 @@ impl TensorSignature {
     pub fn arguments(&self, tokens: usize) -> Result<Vec<TensorValueShape>> {
         match self {
             Self::Decoder => Ok(vec![]),
-            Self::Observations { input_widths, .. } => {
+            Self::Observations { input_widths, .. } | Self::Spatial { input_widths, .. } => {
                 if input_widths.is_empty() {
                     return Err(invalid("an observation program requires numerical inputs"));
                 }
@@ -131,9 +141,9 @@ impl TensorSignature {
                 output_width,
                 ..
             } => fp32(*output_rows, *output_width),
-            Self::Causal { output_width, .. } | Self::Recurrent { output_width, .. } => {
-                fp32(tokens, *output_width)
-            }
+            Self::Spatial { output_width, .. }
+            | Self::Causal { output_width, .. }
+            | Self::Recurrent { output_width, .. } => fp32(tokens, *output_width),
             Self::Pure { output_width, .. } => fp32(1, *output_width),
         }
     }
@@ -148,7 +158,8 @@ impl TensorSignature {
         vocabulary: usize,
         arguments: impl IntoIterator<Item = Result<Option<TensorValueShape>>>,
     ) -> Result<TensorValueShape> {
-        if self.is_entrypoint()
+        if (self.is_entrypoint()
+            && !matches!((self, caller), (Self::Spatial { .. }, Self::Spatial { .. })))
             || (matches!(self, Self::Recurrent { .. })
                 && !matches!(caller, Self::Observations { .. }))
             || (matches!(caller, Self::Pure { .. } | Self::Recurrent { .. })
@@ -180,6 +191,7 @@ impl TensorOperation {
         Some(match self {
             Zeros { .. } | Argument { .. } | Parameter { .. } | TokenIndicators { .. } => vec![],
             Broadcast { input }
+            | LayerNorm { input, .. }
             | Tanh { input }
             | SoftplusColumn { input, .. }
             | GatherColumns { input, .. }
@@ -199,7 +211,7 @@ impl TensorOperation {
             } => vec![*condition, *positive, *negative],
             Call { arguments, .. } => arguments.clone(),
             Scan { input, initial, .. } => vec![*input, *initial],
-            Stack { inputs } => inputs.clone(),
+            Stack { inputs } | ConcatColumns { inputs } => inputs.clone(),
             _ => return None,
         })
     }
@@ -235,6 +247,7 @@ impl TensorOperation {
                 *weight = parameters[*weight];
             }
             Rotary { input, .. }
+            | LayerNorm { input, .. }
             | PredictionRow { input }
             | Float32 { input }
             | Broadcast { input }
@@ -272,7 +285,9 @@ impl TensorOperation {
                 *positive = values[*positive];
                 *negative = values[*negative];
             }
-            Call { arguments, .. } | Stack { inputs: arguments } => {
+            Call { arguments, .. }
+            | Stack { inputs: arguments }
+            | ConcatColumns { inputs: arguments } => {
                 for id in arguments {
                     *id = values[*id];
                 }
@@ -415,6 +430,34 @@ impl TensorProgram {
                 let shape = related_shape("broadcast", [source], tokens, None)
                     .map_err(|_| invalid("broadcast requires one row"))?;
                 fp32(shape.rows, shape.columns)?
+            }
+            LayerNorm { input, epsilon } => {
+                if !epsilon.is_finite() || *epsilon <= 0.0 {
+                    return Err(invalid(
+                        "layer normalization requires positive finite epsilon",
+                    ));
+                }
+                float(*input)?
+            }
+            ConcatColumns { inputs } => {
+                let rows = float(
+                    *inputs
+                        .first()
+                        .ok_or_else(|| invalid("empty column concatenation"))?,
+                )?
+                .rows;
+                let columns = inputs.iter().try_fold(0usize, |width, &id| {
+                    let source = float(id)?;
+                    if source.rows != rows {
+                        return Err(invalid(
+                            "concatenated observations have different row counts",
+                        ));
+                    }
+                    width
+                        .checked_add(source.columns)
+                        .ok_or_else(|| invalid("concatenated width overflow"))
+                })?;
+                fp32(rows, columns)?
             }
             Tanh { input: id } | Finite { input: id } => {
                 related_shape("tanh", [float(*id)?], tokens, None)?

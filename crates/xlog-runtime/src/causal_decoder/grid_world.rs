@@ -1,0 +1,575 @@
+//! Native transition model over three public frames and a menu of legal actions.
+
+use super::grid::{GridAction, ACTIONS};
+use super::*;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use xlog_cuda::tensor::{
+    DenseGridTarget, GRID_CELLS, GRID_COLORS, GRID_READOUT, GRID_SIDE, GRID_TOKENS,
+};
+
+mod graph;
+use graph::{DEPTHS, ENCODE, HEAD, PATCH_FEATURES, REFINE, WIDTH, WORLD};
+
+const ACTION_TYPES: usize = ACTIONS - 1;
+// Action, legal menu, global click coordinates and its four in-patch offsets.
+const ACTION_WIDTH: usize = 2 * ACTION_TYPES + 2 + 4;
+
+/// Last public frame of one observation, in raster order; 16 is padding.
+pub type GridWorldFrame = [u8; GRID_CELLS];
+/// Counts indexed by current colour and observed next colour.
+pub type GridPriorCounts = [[u64; GRID_COLORS]; GRID_COLORS];
+
+fn invalid(message: impl std::fmt::Display) -> XlogError {
+    XlogError::Compilation(format!("grid world model: {message}"))
+}
+
+/// One actually played transition, with history ordered from oldest to newest.
+pub struct GridWorldExample {
+    /// Three public frames at the decision boundary.
+    pub frames: [Box<GridWorldFrame>; 3],
+    /// Legal action IDs at that decision.
+    pub available_actions: Vec<usize>,
+    /// Executed public move.
+    pub action: GridAction,
+    /// Last frame of its observed response.
+    pub next_frame: Box<GridWorldFrame>,
+    /// Observed nonnegative progress, absent when the outcome horizon is censored.
+    pub progress: Option<f32>,
+    /// Optional aligned additive features, one row per patch in raster order.
+    pub role_features: Option<Vec<Vec<f32>>>,
+}
+
+/// Normalized action-conditioned predictions for the whole board.
+pub struct GridWorldPrediction {
+    /// Probability of any change at each public cell.
+    pub p_changed: Vec<f32>,
+    /// Log probabilities of all sixteen colours, including the probability of copying.
+    pub color_log_probs: Vec<[f32; GRID_COLORS]>,
+    /// Nonnegative prediction read from the global action token.
+    pub expected_progress: f32,
+}
+
+/// One published minibatch update. Missing cell groups have no empirical mean.
+pub struct GridWorldFit {
+    /// Mean of the four supervised objectives including the progress fit.
+    pub total_loss: f32,
+    /// Final-depth NLL on changed cells.
+    pub changed_nll: Option<f64>,
+    /// Final-depth NLL on stable cells.
+    pub kept_nll: Option<f64>,
+    /// Joint data gradient norm before clipping and decay.
+    pub grad_norm: f32,
+    /// Number of successfully published updates.
+    pub step: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Configuration {
+    seed: u64,
+    loops: usize,
+    prior_counts: Option<GridPriorCounts>,
+}
+
+impl Configuration {
+    fn prior(&self) -> [[f32; GRID_COLORS + 1]; GRID_COLORS] {
+        std::array::from_fn(|before| {
+            let counts = std::array::from_fn::<_, GRID_COLORS, _>(|after| {
+                self.prior_counts.as_ref().map_or_else(
+                    || if before == after { 1485.0 } else { 1.0 },
+                    |table| table[before][after] as f64 + 1.0,
+                )
+            });
+            // Sum alternatives directly, including when a very frequent diagonal
+            // would make subtraction of the diagonal from the total lose precision.
+            let alternatives: f64 = counts
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != before)
+                .map(|(_, n)| *n)
+                .sum();
+            std::array::from_fn(|i| {
+                if i == 0 {
+                    (alternatives.ln() - counts[before].ln()) as f32
+                } else {
+                    (counts[i - 1].ln() - alternatives.ln()) as f32
+                }
+            })
+        })
+    }
+}
+
+/// Three-frame encoding is shared across a menu. Training composes the same
+/// registered encoder and refinement definitions on one uninterrupted reverse tape.
+pub struct NativeGridWorldModel {
+    model: NativeCausalModel,
+    config: Configuration,
+    prior: [[f32; GRID_COLORS + 1]; GRID_COLORS],
+    positions: NativeTensor,
+    encoder: TensorProgram,
+    decoder: TensorProgram,
+    training: TensorProgram,
+    last_gradient_norms: BTreeMap<String, f32>,
+}
+
+fn position_rows() -> Vec<f32> {
+    let mut result = vec![0.0; GRID_TOKENS * WIDTH];
+    for (patch, row) in result[WIDTH..].chunks_exact_mut(WIDTH).enumerate() {
+        let coords = [patch / (GRID_SIDE / 2), patch % (GRID_SIDE / 2)];
+        for (axis, features) in row.chunks_exact_mut(WIDTH / 2).enumerate() {
+            for (i, pair) in features.chunks_exact_mut(2).enumerate() {
+                let phase = coords[axis] as f32 / 10_000.0f32.powf(i as f32 / (WIDTH / 4) as f32);
+                (pair[0], pair[1]) = phase.sin_cos();
+            }
+        }
+    }
+    result
+}
+
+fn upload(executor: &TensorExecutor, values: &[f32], width: usize) -> Result<NativeTensor> {
+    let mut tensor = executor.allocate_tensor(TensorValueShape {
+        rows: GRID_TOKENS,
+        columns: width,
+        float32: true,
+    })?;
+    let bytes = values
+        .iter()
+        .flat_map(|x| x.to_le_bytes())
+        .collect::<Vec<_>>();
+    executor.write_tensor(&mut tensor, 0, &bytes)?;
+    Ok(tensor)
+}
+
+fn patch_coordinate(cell: usize) -> (usize, usize) {
+    let (y, x) = (cell / GRID_SIDE, cell % GRID_SIDE);
+    (1 + y / 2 * (GRID_SIDE / 2) + x / 2, 2 * (y % 2) + x % 2)
+}
+
+struct ActionFeatures {
+    global: [f32; ACTION_WIDTH],
+    marker: Option<(usize, usize)>,
+}
+
+impl ActionFeatures {
+    fn new(frame: &GridWorldFrame, available: &[usize], action: GridAction) -> Result<Self> {
+        action.validate(GRID_SIDE, GRID_SIDE)?;
+        let mut global = [0.0; ACTION_WIDTH];
+        for &id in available {
+            if !(1..=ACTION_TYPES).contains(&id) || global[ACTION_TYPES + id - 1] != 0.0 {
+                return Err(invalid("invalid or duplicate legal action"));
+            }
+            global[ACTION_TYPES + id - 1] = 1.0;
+        }
+        if global[ACTION_TYPES + action.id - 1] == 0.0 {
+            return Err(invalid("action is absent from the legal menu"));
+        }
+        global[action.id - 1] = 1.0;
+        let marker = if let Some((x, y)) = action.click {
+            let cell = y * GRID_SIDE + x;
+            if frame[cell] as usize == GRID_COLORS {
+                return Err(invalid("click selects a padded cell"));
+            }
+            global[2 * ACTION_TYPES] = x as f32 / (GRID_SIDE - 1) as f32;
+            global[2 * ACTION_TYPES + 1] = y as f32 / (GRID_SIDE - 1) as f32;
+            Some(patch_coordinate(cell))
+        } else {
+            None
+        };
+        Ok(Self { global, marker })
+    }
+
+    fn upload(&self, executor: &TensorExecutor) -> Result<NativeTensor> {
+        let mut rows = vec![0.0; GRID_TOKENS * ACTION_WIDTH];
+        rows[..ACTION_WIDTH].copy_from_slice(&self.global);
+        if let Some((patch, offset)) = self.marker {
+            rows[patch * ACTION_WIDTH + 2 * ACTION_TYPES + 2 + offset] = 1.0;
+        }
+        upload(executor, &rows, ACTION_WIDTH)
+    }
+}
+
+impl NativeGridWorldModel {
+    /// Initialize standalone registered weights on one budgeted native provider.
+    pub fn create(
+        device: usize,
+        memory_budget_bytes: u64,
+        seed: u64,
+        loops: usize,
+        prior_counts: Option<GridPriorCounts>,
+    ) -> Result<Self> {
+        let config = Configuration {
+            seed,
+            loops,
+            prior_counts,
+        };
+        let functions = Arc::new(graph::definitions(loops)?);
+        let program = functions.numerical(WORLD)?;
+        let weight_bytes = program
+            .parameters
+            .iter()
+            .try_fold(0u64, |sum, p| Ok::<_, XlogError>(sum + p.bytes()? as u64))?;
+        let executor = native_executor(device, memory_budget_bytes, weight_bytes * 3)?;
+        let mut random = NumericalSeed(seed);
+        let mut parameters = Vec::with_capacity(program.parameters.len());
+        let mut optimizers = BTreeMap::new();
+        for (id, p) in program.parameters.iter().enumerate() {
+            let tensor = initialize_matrix(&executor, p, (p.name != HEAD).then_some(&mut random))?;
+            optimizers.insert(id, executor.optimizer(id, &tensor)?);
+            parameters.push(tensor);
+        }
+        let checkpoint_identity =
+            Sha256::digest(serde_json::to_vec(&config).map_err(invalid)?).into();
+        let trainable = (0..parameters.len()).collect();
+        let model = NativeCausalModel {
+            executor,
+            parameters,
+            functions,
+            version: Arc::new(()),
+            entrypoint: WORLD.into(),
+            checkpoint_identity,
+            device,
+            optimizers,
+            adaptation: NativeAdaptation {
+                trainable,
+                ..Default::default()
+            },
+        };
+        Self::from_model(model, config)
+    }
+
+    fn from_model(model: NativeCausalModel, config: Configuration) -> Result<Self> {
+        if model.entrypoint != WORLD || !matches!(config.loops, 1 | DEPTHS) {
+            return Err(invalid("snapshot is not a supported spatial grid model"));
+        }
+        let compile = |name| {
+            model
+                .functions
+                .compile_numerical(name, GRID_TOKENS, 0, None)
+        };
+        let encoder = compile(ENCODE)?;
+        let decoder = compile(REFINE)?;
+        let training = compile(WORLD)?;
+        let positions = upload(&model.executor, &position_rows(), WIDTH)?;
+        let prior = config.prior();
+        Ok(Self {
+            model,
+            config,
+            prior,
+            positions,
+            encoder,
+            decoder,
+            training,
+            last_gradient_norms: BTreeMap::new(),
+        })
+    }
+
+    /// Save graph, weights, exact optimizer moments, training step and calibrated prior.
+    pub fn save(&self, path: &Path) -> Result<[u8; 32]> {
+        self.model
+            .save_snapshot(path, serde_json::to_vec(&self.config).map_err(invalid)?)
+    }
+
+    /// Verify the supplied SHA-256 and restore a self-contained spatial model.
+    pub fn restore(
+        path: &Path,
+        snapshot_identity: [u8; 32],
+        device: usize,
+        memory_budget_bytes: u64,
+    ) -> Result<Self> {
+        let (model, bytes) =
+            NativeCausalModel::from_snapshot(path, snapshot_identity, device, memory_budget_bytes)?;
+        let config: Configuration = serde_json::from_slice(&bytes).map_err(invalid)?;
+        let expected = graph::definitions(config.loops)?;
+        for name in [WORLD, ENCODE, REFINE] {
+            if model.functions.numerical(name)? != expected.numerical(name)? {
+                return Err(invalid(
+                    "stored grid topology disagrees with its configuration",
+                ));
+            }
+        }
+        Self::from_model(model, config)
+    }
+
+    /// Gradient of the last successful minibatch for each named physical tensor.
+    pub fn last_gradient_norms(&self) -> &BTreeMap<String, f32> {
+        &self.last_gradient_norms
+    }
+
+    fn history_inputs(
+        &self,
+        frames: [&GridWorldFrame; 3],
+        roles: Option<&[Vec<f32>]>,
+    ) -> Result<Vec<NativeTensor>> {
+        let mut inputs = Vec::with_capacity(4);
+        for frame in frames {
+            let mut rows = vec![0.0; GRID_TOKENS * PATCH_FEATURES];
+            for (cell, &colour) in frame.iter().enumerate() {
+                if colour as usize > GRID_COLORS {
+                    return Err(invalid(
+                        "public frame requires a colour from 0 to 15 or pad 16",
+                    ));
+                }
+                let (patch, sub) = patch_coordinate(cell);
+                rows[patch * PATCH_FEATURES + sub * (GRID_COLORS + 1) + colour as usize] = 1.0;
+            }
+            inputs.push(upload(&self.model.executor, &rows, PATCH_FEATURES)?);
+        }
+        let positions = if let Some(roles) = roles {
+            let width = roles.first().map_or(0, Vec::len);
+            if roles.len() != GRID_TOKENS - 1
+                || !(1..=WIDTH).contains(&width)
+                || roles
+                    .iter()
+                    .any(|row| row.len() != width || row.iter().any(|x| !x.is_finite()))
+            {
+                return Err(invalid(
+                    "role features require 1024 equal-width finite rows of at most 512 values",
+                ));
+            }
+            let mut positions = position_rows();
+            for (row, role) in positions[WIDTH..].chunks_exact_mut(WIDTH).zip(roles) {
+                for (value, feature) in row.iter_mut().zip(role) {
+                    *value += feature;
+                }
+            }
+            upload(&self.model.executor, &positions, WIDTH)?
+        } else {
+            self.positions.clone()
+        };
+        inputs.push(positions);
+        Ok(inputs)
+    }
+
+    fn prior_input(&self, frame: &GridWorldFrame) -> Result<NativeTensor> {
+        let mut rows = vec![0.0; GRID_TOKENS * GRID_READOUT];
+        for (cell, &colour) in frame.iter().enumerate() {
+            if let Some(prior) = self.prior.get(colour as usize) {
+                let (patch, sub) = patch_coordinate(cell);
+                let start = patch * GRID_READOUT + sub * (GRID_COLORS + 1);
+                rows[start..start + prior.len()].copy_from_slice(prior);
+            }
+        }
+        upload(&self.model.executor, &rows, GRID_READOUT)
+    }
+
+    /// Encode history and the six base blocks once, then refine each legal action.
+    pub fn predict_batch(
+        &self,
+        frames: [&GridWorldFrame; 3],
+        available: &[usize],
+        actions: &[GridAction],
+        roles: Option<&[Vec<f32>]>,
+    ) -> Result<Vec<GridWorldPrediction>> {
+        if actions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let current = frames[2];
+        let actions = actions
+            .iter()
+            .map(|&action| ActionFeatures::new(current, available, action))
+            .collect::<Result<Vec<_>>>()?;
+        let inputs = self.history_inputs(frames, roles)?;
+        let prior = self.prior_input(current)?;
+        let (enc_weights, dec_weights) = self
+            .model
+            .parameters
+            .split_at(self.encoder.parameters.len());
+        let (encoded, _) = self.model.executor.execute_inputs(
+            &self.encoder,
+            enc_weights,
+            TensorInputs::Observations(&inputs),
+            0,
+            None,
+            None,
+        )?;
+        actions
+            .iter()
+            .map(|action| {
+                let action = action.upload(&self.model.executor)?;
+                let inputs = [encoded.clone(), action, prior.clone()];
+                let (logits, _) = self.model.executor.execute_inputs(
+                    &self.decoder,
+                    dec_weights,
+                    TensorInputs::Observations(&inputs),
+                    0,
+                    None,
+                    None,
+                )?;
+                let values = self.model.executor.grid_distribution(&logits, current)?;
+                let mut p_changed = Vec::with_capacity(GRID_CELLS);
+                let mut color_log_probs = Vec::with_capacity(GRID_CELLS);
+                let mut cells = values.chunks_exact(GRID_COLORS + 1);
+                for row in &mut cells {
+                    p_changed.push(row[0]);
+                    color_log_probs.push(row[1..].try_into().expect("fixed colour readout"));
+                }
+                Ok(GridWorldPrediction {
+                    p_changed,
+                    color_log_probs,
+                    expected_progress: cells.remainder()[0],
+                })
+            })
+            .collect()
+    }
+
+    /// Compute one legal action's whole-frame distribution.
+    pub fn predict(
+        &self,
+        frames: [&GridWorldFrame; 3],
+        available: &[usize],
+        action: GridAction,
+        roles: Option<&[Vec<f32>]>,
+    ) -> Result<GridWorldPrediction> {
+        Ok(self
+            .predict_batch(frames, available, &[action], roles)?
+            .pop()
+            .expect("single legal action produces one prediction"))
+    }
+
+    /// Apply one observed transition using the same optimizer and objective as a larger minibatch.
+    pub fn fit(
+        &mut self,
+        example: &GridWorldExample,
+        learning_rate: f32,
+        changed_weight: f32,
+        weight_decay: f32,
+    ) -> Result<GridWorldFit> {
+        self.fit_batch(
+            std::slice::from_ref(example),
+            learning_rate,
+            changed_weight,
+            weight_decay,
+        )
+    }
+
+    /// Backpropagate the dense objective through all three frames and all four depths.
+    /// Average within each nonempty cell group across the complete minibatch before AdamW.
+    pub fn fit_batch(
+        &mut self,
+        examples: &[GridWorldExample],
+        learning_rate: f32,
+        changed_weight: f32,
+        weight_decay: f32,
+    ) -> Result<GridWorldFit> {
+        if examples.is_empty() || !(0.0..=1.0).contains(&changed_weight) {
+            return Err(invalid(
+                "a nonempty batch and changed weight in [0,1] are required",
+            ));
+        }
+        if !learning_rate.is_finite()
+            || learning_rate <= 0.0
+            || !weight_decay.is_finite()
+            || weight_decay < 0.0
+        {
+            return Err(invalid(
+                "learning rate must be finite and positive and weight decay finite and nonnegative",
+            ));
+        }
+        let mut counts = [0usize; 2];
+        let mut progress_count = 0usize;
+        let mut observations = Vec::with_capacity(examples.len());
+        for example in examples {
+            let current = example.frames[2].as_ref();
+            if let Some(progress) = example.progress {
+                if !progress.is_finite() || progress < 0.0 {
+                    return Err(invalid("observed progress must be finite and nonnegative"));
+                }
+                progress_count += 1;
+            }
+            for (&before, &after) in current.iter().zip(example.next_frame.iter()) {
+                if after as usize > GRID_COLORS {
+                    return Err(invalid("next frame contains an unknown colour or pad code"));
+                }
+                if (before as usize) < GRID_COLORS && (after as usize) < GRID_COLORS {
+                    counts[usize::from(before == after)] += 1;
+                }
+            }
+            let mut inputs = self.history_inputs(
+                example.frames.each_ref().map(Box::as_ref),
+                example.role_features.as_deref(),
+            )?;
+            inputs.push(
+                ActionFeatures::new(current, &example.available_actions, example.action)?
+                    .upload(&self.model.executor)?,
+            );
+            inputs.push(self.prior_input(current)?);
+            observations.push(inputs);
+        }
+        let group_mass = [changed_weight, 1.0 - changed_weight];
+        let mass: f64 = counts
+            .iter()
+            .zip(group_mass)
+            .filter(|(count, _)| **count != 0)
+            .map(|(_, w)| f64::from(w))
+            .sum();
+        if mass == 0.0 && progress_count == 0 {
+            return Err(invalid(
+                "minibatch contains no positively weighted observed target",
+            ));
+        }
+        let weights = std::array::from_fn::<_, 2, _>(|i| {
+            if counts[i] == 0 || mass == 0.0 {
+                0.0
+            } else {
+                (examples.len() as f64 * f64::from(group_mass[i]) / (mass * counts[i] as f64))
+                    as f32
+            }
+        });
+        let batch = examples
+            .iter()
+            .zip(&observations)
+            .map(|(example, inputs)| {
+                let loss = TensorLoss::DenseGrid(DenseGridTarget {
+                    current: &example.frames[2],
+                    next: &example.next_frame,
+                    progress: example.progress.unwrap_or_default(),
+                    progress_weight: example
+                        .progress
+                        .map_or(0.0, |_| examples.len() as f32 / progress_count as f32),
+                    changed_weight: weights[0],
+                    kept_weight: weights[1],
+                });
+                (
+                    &self.training,
+                    TensorInputs::Observations(inputs),
+                    0,
+                    None,
+                    loss,
+                )
+            })
+            .collect::<Vec<_>>();
+        let states = self
+            .model
+            .optimizers
+            .values()
+            .map(|state| (state, learning_rate))
+            .collect::<Vec<_>>();
+        let next = self
+            .model
+            .adaptation
+            .completed_updates
+            .checked_add(1)
+            .ok_or_else(|| invalid("training step overflow"))?;
+        let (updates, result) = self.model.executor.train_inputs_with_weight_decay(
+            &self.model.parameters,
+            &states,
+            &batch,
+            weight_decay,
+        )?;
+        let result = self.model.publish_update(updates, result, next);
+        self.last_gradient_norms = result
+            .parameter_gradient_norms
+            .iter()
+            .map(|&(i, norm)| (self.training.parameters[i].name.clone(), norm))
+            .collect();
+        let mean = |i: usize| (counts[i] != 0).then(|| result.grid_nll_sums[i] / counts[i] as f64);
+        Ok(GridWorldFit {
+            total_loss: result.mean_loss,
+            changed_nll: mean(0),
+            kept_nll: mean(1),
+            grad_norm: result.gradient_norm,
+            step: result.step,
+        })
+    }
+}
