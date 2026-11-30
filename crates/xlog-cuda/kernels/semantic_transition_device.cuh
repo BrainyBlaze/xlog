@@ -2232,9 +2232,8 @@ __device__ uint64_t publication_prepare_continuation(PublicationControl& control
            !(inputs.model_identity[0] || inputs.model_identity[1] ||
              inputs.model_identity[2] || inputs.model_identity[3]))return 1;
     }
-    // Update requires one common gradient table. Both paths authenticate the
-    // physical bounds against the acquired original model and versioned roster.
-    if((inputs.transition_kind==1 && inputs.numerical_blocks) || inputs.transition_kind==4) {
+    // Authenticate supplied bounds against the acquired model and versioned roster.
+    if(inputs.numerical_blocks && (inputs.transition_kind==1 || inputs.transition_kind==4)) {
         uint64_t block_bytes=0;
         if(!inputs.physical_blocks ||
            !semantic_graph::checked_mul(inputs.physical_blocks,6*sizeof(double),&block_bytes) ||
