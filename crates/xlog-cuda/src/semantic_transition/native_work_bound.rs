@@ -3651,7 +3651,10 @@ pub(super) fn step_input_producer_geometry_native_work_ceiling(
         ceiling_product(6, output_span)?,
         ceiling_product(k, 1 + 2 * range_lookup + layout_lookup + words)?,
         // Model bindings only compare backing against earlier nonmodel inputs.
-        ceiling_product(ceiling_product(model_inputs, earlier_inputs)?, 1 + range_lookup)?,
+        ceiling_product(
+            ceiling_product(model_inputs, earlier_inputs)?,
+            1 + range_lookup,
+        )?,
         // Copied outputs also check their spans against all prior bindings.
         ceiling_product(
             copied_count,
@@ -3665,10 +3668,7 @@ pub(super) fn step_input_producer_geometry_native_work_ceiling(
         (32 * size_of::<SourceSlot>()) as u64,
         ceiling_product(k, size_of::<PublicationRange>() as u64)?,
     ])?;
-    add_native_work_ceiling(
-        &mut ceiling,
-        [0, 0, 0, 0, 0, 0, 0, 0, bytes],
-    )?;
+    add_native_work_ceiling(&mut ceiling, [0, 0, 0, 0, 0, 0, 0, 0, bytes])?;
     for plan in copied_inputs {
         add_native_work_ceiling(
             &mut ceiling,
