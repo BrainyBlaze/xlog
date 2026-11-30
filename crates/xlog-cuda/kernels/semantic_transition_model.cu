@@ -2,13 +2,20 @@
 
 // Recorded at the original model-call site. CUDA graph recording alone never
 // writes a call: only execution of the selected branch reaches this node.
-extern "C" __global__ void semantic_model_invocation(uint64_t actual,uint64_t native_work) {
+extern "C" __global__ void semantic_model_invocation(uint64_t actual,uint64_t native_work,uint64_t count_only) {
     if(blockIdx.x || threadIdx.x)return;
     auto* work=reinterpret_cast<semantic_graph::NativeWorkTally*>(native_work);
     semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::Command,1);
     auto* values=reinterpret_cast<uint64_t*>(actual);
-    values[0]=semantic_graph::written_word(1,work);
-    values[1]=semantic_graph::written_word(0,work);
+    uint64_t count=1,overflow=0;
+    if(count_only) {
+        const uint64_t previous=values[0];
+        overflow=values[1] || previous==UINT64_MAX;
+        count=previous+uint64_t(!overflow);
+        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,2);
+    }
+    values[0]=semantic_graph::written_word(count,work);
+    values[1]=semantic_graph::written_word(overflow,work);
     values[2]=semantic_graph::written_word(1,work);
 }
 

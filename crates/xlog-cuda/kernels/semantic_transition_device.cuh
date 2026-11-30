@@ -146,7 +146,7 @@ struct Work {
     uint64_t edit_commands,added_supports,defined_truth_changes;
 };
 struct ModelWorkEvent { uint64_t kind,witness,tensor,rank,dimensions[8],actual; };
-struct ModelWorkInput { uint64_t events,count,bound; };
+struct ModelWorkInput { uint64_t events,count,bound,invocation_counter; };
 struct PublicationPolicyWorkEntry { uint64_t tally,ceiling[9]; };
 struct PublicationPolicyWorkInput { uint64_t entries,count; };
 static_assert(sizeof(PublicationPolicyWorkEntry)==80 && alignof(PublicationPolicyWorkEntry)==8 &&
@@ -160,7 +160,7 @@ struct ActorRefreshWorkEntry {
     uint64_t native_ceiling[9];
     uint64_t transition_ceilings[2][9];
 };
-static_assert(sizeof(ActorRefreshWorkInput)==24 && sizeof(ActorRefreshWorkEntry)==352,
+static_assert(sizeof(ActorRefreshWorkInput)==24 && sizeof(ActorRefreshWorkEntry)==368,
     "original actor work roster ABI");
 struct ExecutionWork {
     uint64_t raw,model_once,native_attempt,model_events,model_bound,overflow;
@@ -168,7 +168,7 @@ struct ExecutionWork {
 };
 __device__ void semantic_content_integrity_trap();
 __device__ bool publication_pointer_span(uint64_t pointer,uint64_t bytes,uint64_t alignment=1);
-static_assert(sizeof(ModelWorkEvent)==104 && sizeof(ModelWorkInput)==24 && sizeof(ExecutionWork)==152,
+static_assert(sizeof(ModelWorkEvent)==104 && sizeof(ModelWorkInput)==32 && sizeof(ExecutionWork)==152,
     "original execution work ABI");
 
 // One owning thread appends actual logical work. Failure never wraps either
@@ -246,7 +246,7 @@ __device__ void execution_work_merge_parallel(ExecutionWork& work,semantic_graph
 
 __device__ void consume_model_work(const ModelWorkInput& input,ExecutionWork& work,
         uint64_t* model_calls=nullptr) {
-    if(!input.events && !input.count && !input.bound)return;
+    if(!input.events && !input.count && !input.bound && !input.invocation_counter)return;
     // A prepared state is cold-initialized and submitted once. Preserve native
     // charges from preceding input/guard work; never reset the attempt here.
     if(work.model_once || work.model_events || work.model_bound || work.raw!=work.native_attempt) {
@@ -254,6 +254,20 @@ __device__ void consume_model_work(const ModelWorkInput& input,ExecutionWork& wo
     }
     work.model_bound=input.bound;
     if(work.overflow)return;
+    if(input.invocation_counter) {
+        if(input.events || input.bound || !input.count ||
+           !publication_pointer_span(input.invocation_counter,3*sizeof(uint64_t),alignof(uint64_t))) {
+            semantic_content_integrity_trap();return;
+        }
+        const auto* actual=reinterpret_cast<const uint64_t*>(input.invocation_counter);
+        if(actual[1]==1) { work.overflow=1;return; }
+        if(actual[0]!=input.count || actual[1] || actual[2]!=1) {
+            semantic_content_integrity_trap();return;
+        }
+        work.model_events=input.count;
+        if(model_calls)*model_calls+=input.count;
+        return;
+    }
     // The count is frozen in the same native launch descriptor as the original
     // step. The private input allocation is never exported to the model.
     if(!input.events || !input.count || input.events%alignof(ModelWorkEvent) ||
@@ -897,8 +911,8 @@ struct Descriptor {
     } replay;
     uint64_t policy_work,policy_score;
 };
-static_assert(sizeof(Descriptor)==1488 && offsetof(Descriptor,backward)==888 &&
-    offsetof(Descriptor,policy_work)==1472 && offsetof(Descriptor,policy_score)==1480,
+static_assert(sizeof(Descriptor)==1496 && offsetof(Descriptor,backward)==888 &&
+    offsetof(Descriptor,policy_work)==1480 && offsetof(Descriptor,policy_score)==1488,
     "original descriptor policy work ABI");
 
 using ReplayCopyDescriptor=Descriptor::PreparedReplayDescriptor::Copy;
@@ -1111,7 +1125,7 @@ static_assert(sizeof(SemanticTrainingCanaryRefusalRecord)==152,"training canary 
 static_assert(sizeof(ModelUpdateEvidenceSource)==48,"model update evidence ABI");
 static_assert(sizeof(ModelForwardReceipt)==200,"model forward receipt ABI");
 static_assert(offsetof(ModelForwardReceipt,identity)==168,"model forward receipt seal ABI");
-static_assert(sizeof(ModelUpdateCanaryInputs)==296,"training canary input ABI");
+static_assert(sizeof(ModelUpdateCanaryInputs)==304,"training canary input ABI");
 static_assert(sizeof(PolicyAdjointNumericalDescriptor)==96,"policy adjoint numerical ABI");
 static_assert(sizeof(PolicyBackward)==296,"policy backward ABI");
 
@@ -1203,7 +1217,7 @@ static_assert(sizeof(IntentQueueHeader)==88,"intent queue ABI");
 static_assert(sizeof(IntentEntry)==344,"intent entry ABI");
 static_assert(sizeof(AcknowledgementQueueHeader)==72,"acknowledgement queue ABI");
 static_assert(sizeof(AcknowledgementEntry)==176,"acknowledgement entry ABI");
-static_assert(sizeof(Descriptor)==1488,"launch ABI");
+static_assert(sizeof(Descriptor)==1496,"launch ABI");
 static_assert((2*262144+4*SEMANTIC_CATEGORY_CAPACITY)*sizeof(uint32_t)<=SCRATCH_BYTES,"serial scratch and completion witnesses");
 #ifdef XLOG_SEMANTIC_POLICY
 #include "semantic_policy_domains.cuh"
@@ -4887,11 +4901,14 @@ __device__ bool publication_merge_actor_refresh_work(const Descriptor& descripto
                     target.overflow=1;return false;
                 }
             }
+            const auto& model=entry.model_work[operation];
+            const bool invocation_only=model.invocation_counter && !model.events && !model.bound;
             if(child.active_candidate || child_native!=child.native_attempt ||
                !semantic_graph::checked_add(child.model_once,child.native_attempt,&child_raw) || child_raw!=child.raw ||
-               (child.model_bound && (child.model_bound!=entry.model_work[operation].bound ||
-                child.model_events>entry.model_work[operation].count || child.model_once>child.model_bound)) ||
-               (!child.model_bound && (child.model_once || child.model_events))) {
+               (child.model_bound && (child.model_bound!=model.bound ||
+                child.model_events>model.count || child.model_once>child.model_bound)) ||
+               (!child.model_bound && (child.model_once ||
+                (child.model_events && (!invocation_only || child.model_events!=model.count))))) {
                 semantic_content_integrity_trap();return false;
             }
             semantic_graph::NativeWorkTally native{};

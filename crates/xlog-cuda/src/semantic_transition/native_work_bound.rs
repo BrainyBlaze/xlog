@@ -144,6 +144,16 @@ pub(super) fn model_scratch_native_work_ceiling(
     ])
 }
 
+/// Each captured invocation records two counter reads and three counter writes.
+pub(super) fn model_invocation_counter_native_work_ceiling(
+    capacity: usize,
+) -> Result<[u64; 9], SemanticTransitionError> {
+    let calls = u64::try_from(capacity).map_err(|_| native_work_ceiling_overflow())?;
+    let reads = ceiling_product(calls, 2)?;
+    let bytes = ceiling_product(calls, 3 * size_of::<u64>() as u64)?;
+    Ok([calls, reads, 0, 0, 0, 0, 0, 0, bytes])
+}
+
 /// The original continuation retains six FP64 bounds per physical block.
 pub(super) fn numerical_block_snapshot_native_work_ceiling(
     physical_blocks: usize,

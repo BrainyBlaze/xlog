@@ -15783,6 +15783,7 @@ pub struct SemanticCompletedExecutionObservation {
     successor: Option<SemanticPublishedIdentity>,
     model_binding: Option<(u64, Identity256)>,
     quantities: [u64; 4],
+    model_operator_work_recorded: bool,
     transfers: Arc<SemanticPreparedSegmentTransfers>,
 }
 
@@ -15790,6 +15791,13 @@ pub struct SemanticCompletedExecutionObservation {
 impl SemanticCompletedExecutionObservation {
     pub fn quantities(&self) -> [u64; 4] {
         self.quantities
+    }
+
+    /// Arithmetic work recorded by the model producer. Invocation-only
+    /// execution leaves this measurement to the external resource observer.
+    pub fn model_operator_work(&self) -> Option<u64> {
+        self.model_operator_work_recorded
+            .then_some(self.quantities[1])
     }
 
     /// Original whole-segment snapshots, shared by every step in its roster.
@@ -16704,7 +16712,7 @@ struct PreparedModelWork {
     recording: ModelWorkRecording,
     second_recording: Option<ModelWorkRecording>,
     content_banks: BTreeMap<usize, usize>,
-    device: TrackedCudaSlice<ModelWorkEvent>,
+    device: Option<TrackedCudaSlice<ModelWorkEvent>>,
     actual: TrackedCudaSlice<u64>,
     reset: CudaFunction,
     invocation: CudaFunction,
@@ -16721,6 +16729,7 @@ struct ModelWorkInput {
     events: u64,
     count: u64,
     bound: u64,
+    invocation_counter: u64,
 }
 
 #[repr(C)]
@@ -16763,7 +16772,7 @@ struct ModelUpdateCanaryInputs {
     native_work: u64,
 }
 
-const _: () = assert!(size_of::<ModelUpdateCanaryInputs>() == 296);
+const _: () = assert!(size_of::<ModelUpdateCanaryInputs>() == 304);
 
 struct ModelUpdateCanaryInputsParam(ModelUpdateCanaryInputs);
 
@@ -16789,15 +16798,23 @@ impl PreparedModelWork {
         reservation: &mut crate::memory::GpuMemoryReservation,
         capacity: usize,
     ) -> Result<Self, SemanticTransitionError> {
-        Self::allocate_rosters(provider, reservation, capacity, false)
+        Self::allocate_rosters(provider, reservation, capacity, false, false)
     }
 
     fn allocate_banked(
         provider: &Arc<CudaKernelProvider>,
         reservation: &mut crate::memory::GpuMemoryReservation,
-        capacity: usize,
+        layout: PreparedStepLayout,
     ) -> Result<Self, SemanticTransitionError> {
-        Self::allocate_rosters(provider, reservation, capacity, true)
+        Self::allocate_rosters(
+            provider,
+            reservation,
+            layout
+                .invocation_limit
+                .unwrap_or(layout.model_work_capacity),
+            true,
+            layout.invocation_limit.is_some(),
+        )
     }
 
     fn allocate_rosters(
@@ -16805,15 +16822,30 @@ impl PreparedModelWork {
         reservation: &mut crate::memory::GpuMemoryReservation,
         capacity: usize,
         banked: bool,
+        invocations_only: bool,
     ) -> Result<Self, SemanticTransitionError> {
-        let recording = ModelWorkRecording::new(capacity).map_err(publication_input_error)?;
-        let second_recording = banked
-            .then(|| ModelWorkRecording::new(capacity))
-            .transpose()
-            .map_err(publication_input_error)?;
-        let event_capacity = capacity
-            .checked_mul(if banked { 2 } else { 1 })
-            .ok_or(SemanticTransitionError::GenerationExhausted)?;
+        let recording = || {
+            if invocations_only {
+                Ok(ModelWorkRecording::for_native_invocations(capacity))
+            } else {
+                ModelWorkRecording::new(capacity).map_err(publication_input_error)
+            }
+        };
+        let first = recording()?;
+        let second_recording = banked.then(recording).transpose()?;
+        let device = if invocations_only {
+            None
+        } else {
+            let event_capacity = capacity
+                .checked_mul(if banked { 2 } else { 1 })
+                .ok_or(SemanticTransitionError::GenerationExhausted)?;
+            Some(
+                reservation
+                    .alloc(event_capacity)
+                    .map_err(|error| runtime_error("original model work allocation", error))?,
+            )
+        };
+        let counters = if invocations_only { 1 } else { capacity };
         let reset = provider
             .device()
             .semantic_transition_kernel("semantic_model_work_reset")
@@ -16823,15 +16855,13 @@ impl PreparedModelWork {
             .semantic_transition_kernel("semantic_model_invocation")
             .ok_or_else(|| runtime_error("kernel lookup", "model invocation marker unavailable"))?;
         Ok(Self {
-            recording,
+            recording: first,
             second_recording,
             content_banks: BTreeMap::new(),
-            device: reservation
-                .alloc(event_capacity)
-                .map_err(|error| runtime_error("original model work allocation", error))?,
+            device,
             actual: reservation
                 .alloc(
-                    capacity
+                    counters
                         .checked_mul(3)
                         .ok_or(SemanticTransitionError::GenerationExhausted)?,
                 )
@@ -16844,9 +16874,10 @@ impl PreparedModelWork {
         })
     }
 
-    #[cfg(feature = "semantic-policy")]
     fn record_reads(&self, recorder: &mut LaunchRecorder) {
-        recorder.read(&self.device);
+        if let Some(device) = &self.device {
+            recorder.read(device);
+        }
         recorder.read(&self.actual);
     }
 
@@ -16871,7 +16902,7 @@ impl PreparedModelWork {
 
     fn next_slot(&self) -> Result<usize, &'static str> {
         match self.capture_bank {
-            Some(0) => Ok(self.recording.events().len()),
+            Some(0) => Ok(self.recording.occurrences()),
             Some(1) => Ok(self.replay_cursor),
             None if self.uncaptured_recording => Ok(self.recording.events().len()),
             _ => Err("model work event requires an active prepared bank capture"),
@@ -16961,7 +16992,7 @@ impl PreparedModelWork {
             self.recording.require_model_invocations()?;
             self.recording.freeze()?;
         } else {
-            if self.replay_cursor != self.recording.events().len() {
+            if self.replay_cursor != self.recording.occurrences() {
                 return Err("second model branch omitted original work occurrences");
             }
             let second = self
@@ -17090,21 +17121,50 @@ impl PreparedModelWork {
         native_work: Option<&DeviceMemoryView<u64>>,
     ) -> Result<(), SemanticTransitionError> {
         let slot = self.next_slot().map_err(publication_input_error)?;
-        if slot >= self.actual.len() / 3 {
+        let count_only = self.recording.native_invocations().is_some();
+        if slot >= self.recording.capacity() {
             return Err(publication_input_error(
                 "model invocation exceeds its original cold event capacity",
             ));
         }
-        let actual = self
-            .actual
-            .device_ptr_value()
-            .checked_add((slot * 3 * size_of::<u64>()) as u64)
-            .ok_or(SemanticTransitionError::GenerationExhausted)?;
-        let event = ModelWorkEvent::invocation(actual).map_err(publication_input_error)?;
-        self.record_event(event).map_err(publication_input_error)?;
-        self.reset_slots(domain, poisoned, slot, 1, native_work)?;
+        let actual = if count_only {
+            match self.capture_bank {
+                Some(0) => self
+                    .recording
+                    .push_native_invocation()
+                    .map_err(publication_input_error)?,
+                Some(1) if slot < self.recording.occurrences() => {
+                    self.second_recording
+                        .as_mut()
+                        .ok_or(SemanticTransitionError::ObservationMismatch)?
+                        .push_native_invocation()
+                        .map_err(publication_input_error)?;
+                    self.replay_cursor += 1;
+                }
+                _ => {
+                    return Err(publication_input_error(
+                        "model invocation changed its original bank recording",
+                    ))
+                }
+            }
+            self.actual.device_ptr_value()
+        } else {
+            let actual = self
+                .actual
+                .device_ptr_value()
+                .checked_add((slot * 3 * size_of::<u64>()) as u64)
+                .ok_or(SemanticTransitionError::GenerationExhausted)?;
+            let event = ModelWorkEvent::invocation(actual).map_err(publication_input_error)?;
+            self.record_event(event).map_err(publication_input_error)?;
+            self.reset_slots(domain, poisoned, slot, 1, native_work)?;
+            actual
+        };
         let mut recorder = domain.new_strict_recorder();
-        recorder.write(&self.actual);
+        if count_only {
+            recorder.read_write(&self.actual);
+        } else {
+            recorder.write(&self.actual);
+        }
         if let Some(work) = native_work {
             recorder.read_write(work);
         }
@@ -17119,7 +17179,11 @@ impl PreparedModelWork {
                         block_dim: (1, 1, 1),
                         shared_mem_bytes: 0,
                     },
-                    (actual, native_work.map_or(0, |work| *work.device_ptr())),
+                    (
+                        actual,
+                        native_work.map_or(0, |work| *work.device_ptr()),
+                        u64::from(count_only),
+                    ),
                 )
             }
             .map_err(|error| XlogError::Kernel(error.to_string()))
@@ -17134,6 +17198,13 @@ impl PreparedModelWork {
     ) -> Result<u64, SemanticTransitionError> {
         if actual.len() != self.actual.len() || self.recording.frozen_bound().is_none() {
             return Err(SemanticTransitionError::ObservationMismatch);
+        }
+        if let Some(expected) = self.recording.native_invocations() {
+            return match actual {
+                [calls, 0, 1] if executed && *calls == expected as u64 => Ok(*calls),
+                [0, 0, 0] if !executed => Ok(0),
+                _ => Err(SemanticTransitionError::ObservationMismatch),
+            };
         }
         let mut calls = 0u64;
         let mut original_markers = 0u64;
@@ -17185,21 +17256,28 @@ impl PreparedModelWork {
         self.recording_for_bank(bank).events()
     }
 
-    fn event_view_for_bank(&self, bank: usize) -> DeviceMemoryView<ModelWorkEvent> {
+    fn event_view_for_bank(&self, bank: usize) -> Option<DeviceMemoryView<ModelWorkEvent>> {
         let begin = bank * (self.actual.len() / 3);
-        self.device
-            .view()
-            .slice(begin..begin + self.events_for_bank(bank).len())
+        self.device.as_ref().map(|device| {
+            device
+                .view()
+                .slice(begin..begin + self.events_for_bank(bank).len())
+        })
     }
 
     fn descriptor_for_bank(&self, bank: usize) -> ModelWorkInput {
         let recording = self.recording_for_bank(bank);
         ModelWorkInput {
-            events: *self.event_view_for_bank(bank).device_ptr(),
-            count: recording.events().len() as u64,
+            events: self
+                .event_view_for_bank(bank)
+                .map_or(0, |view| *view.device_ptr()),
+            count: recording.occurrences() as u64,
             bound: recording
                 .frozen_bound()
                 .expect("original work frozen before enqueue"),
+            invocation_counter: recording
+                .native_invocations()
+                .map_or(0, |_| self.actual.device_ptr_value()),
         }
     }
 }
@@ -20548,13 +20626,13 @@ const _: () = assert!(std::mem::offset_of!(PolicyUniformDescriptor, group) == 17
 const _: () = assert!(size_of::<PolicyAdjointNumericalDescriptor>() == 96);
 const _: () = assert!(size_of::<PolicyDescriptor>() == 776);
 const _: () = assert!(size_of::<PolicyBackward>() == 296);
-const _: () = assert!(size_of::<Descriptor>() == 1488);
+const _: () = assert!(size_of::<Descriptor>() == 1496);
 const _: () = assert!(std::mem::offset_of!(PolicyBackward, work) == 176);
 const _: () = assert!(std::mem::offset_of!(PolicyBackward, baseline_snapshot) == 184);
 const _: () = assert!(std::mem::offset_of!(PolicyBackward, score_cotangent_snapshot) == 192);
 const _: () = assert!(std::mem::offset_of!(PolicyBackward, numerical) == 200);
-const _: () = assert!(std::mem::offset_of!(Descriptor, policy_work) == 1472);
-const _: () = assert!(std::mem::offset_of!(Descriptor, policy_score) == 1480);
+const _: () = assert!(std::mem::offset_of!(Descriptor, policy_work) == 1480);
+const _: () = assert!(std::mem::offset_of!(Descriptor, policy_score) == 1488);
 const OBSERVATION_BYTES: usize =
     size_of::<DeviceState>() + COMPONENT_COUNT * size_of::<SemanticTransitionReceipt>();
 
@@ -20597,7 +20675,7 @@ mod task_state_contract {
     #[test]
     fn task_state_bank_includes_actual_query_receipts() {
         assert_eq!(size_of::<DeviceState>(), 7568);
-        assert_eq!(size_of::<Descriptor>(), 1488);
+        assert_eq!(size_of::<Descriptor>(), 1496);
     }
 
     #[test]
@@ -21630,10 +21708,14 @@ impl SemanticSegmentColdCapacity {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PreparedStepLayout {
     model_work_capacity: usize,
+    invocation_limit: Option<usize>,
 }
 
 impl PreparedStepLayout {
     fn model_work_bytes(self) -> Result<u64, SemanticTransitionError> {
+        if self.invocation_limit.is_some() {
+            return Ok((3 * size_of::<u64>()) as u64);
+        }
         self.model_work_capacity
             .checked_mul(2 * size_of::<ModelWorkEvent>() + 3 * size_of::<u64>())
             .and_then(|bytes| u64::try_from(bytes).ok())
@@ -22501,6 +22583,23 @@ impl SemanticTransitionSession {
             &mut PreparedSegmentCompletionObservations,
         ) -> &mut PreparedStepCompletionObservations,
     ) -> Result<(), SemanticTransitionError> {
+        if certificate.bound() == 0 {
+            let expected = certificate.model_call_count();
+            if !events.is_empty()
+                || expected == 0
+                || consumed != expected
+                || consumed != certificate.event_count()
+            {
+                return Err(SemanticTransitionError::ObservationMismatch);
+            }
+            let receipt = self.prepared_completion_read(actual, |bundle| {
+                observations(bundle).model_calls.entry(0).or_default()
+            })?;
+            if receipt.as_slice() != [expected, 0, 1] {
+                return Err(SemanticTransitionError::ObservationMismatch);
+            }
+            return Ok(());
+        }
         if u64::try_from(events.len()).ok() != Some(certificate.event_count())
             || consumed > certificate.event_count()
         {
@@ -22767,7 +22866,7 @@ impl SemanticTransitionSession {
                 {
                     return Err(SemanticTransitionError::ObservationMismatch);
                 }
-                if work.model_bound == 0 {
+                if work.model_bound == 0 && work.model_events == 0 {
                     if !work.validate_model_certificates([], state.status == 11) {
                         return Err(SemanticTransitionError::ObservationMismatch);
                     }
@@ -25337,15 +25436,17 @@ impl SemanticTransitionSession {
             let Some(work) = prepared.policy_work.as_mut() else {
                 continue;
             };
-            let capacity = prepared
+            let recording = &prepared
                 .model_work
                 .as_ref()
                 .ok_or(SemanticTransitionError::NotBound)?
-                .actual
-                .len()
-                / 3;
-            let mut ceiling =
-                native_work_bound::model_scratch_native_work_ceiling(capacity, false)?;
+                .recording;
+            let capacity = recording.capacity();
+            let mut ceiling = if recording.native_invocations().is_some() {
+                native_work_bound::model_invocation_counter_native_work_ceiling(capacity)?
+            } else {
+                native_work_bound::model_scratch_native_work_ceiling(capacity, false)?
+            };
             native_work_bound::add_native_work_ceiling(&mut ceiling, binding_ceiling)?;
             native_work_bound::add_native_work_ceiling(
                 &mut ceiling,
@@ -26749,13 +26850,41 @@ impl SemanticTransitionSession {
         for ((step, events), token) in rows.iter().zip(&build.tokens) {
             build.check_retained(step, &self.publication_issuer)?;
             self.check_prepared_cold(step)?;
-            if step.token != *token || *events == 0 {
+            if step.token != *token {
                 return Err(publication_input_error(
-                    "segment finalization requires every original ordered numerical step and its positive model-work capacity",
+                    "segment finalization requires every original ordered numerical step",
                 ));
             }
+            let invocation_limit = if *events == 0 {
+                #[cfg(feature = "semantic-policy")]
+                {
+                    let calls = build
+                        .program_steps
+                        .get(token)
+                        .map(|step| step.budget[2])
+                        .filter(|calls| *calls != 0)
+                        .ok_or_else(|| {
+                            publication_input_error(
+                                "invocation-only recording requires the original program's call budget",
+                            )
+                        })?;
+                    Some(
+                        usize::try_from(calls)
+                            .map_err(|_| SemanticTransitionError::GenerationExhausted)?,
+                    )
+                }
+                #[cfg(not(feature = "semantic-policy"))]
+                {
+                    return Err(publication_input_error(
+                        "invocation-only recording requires an admitted model program",
+                    ));
+                }
+            } else {
+                None
+            };
             let layout = PreparedStepLayout {
                 model_work_capacity: *events,
+                invocation_limit,
             };
             bytes = bytes
                 .checked_add(layout.late_native_bytes()?)
@@ -26888,7 +27017,7 @@ impl SemanticTransitionSession {
             if reservation.remaining_bytes().checked_sub(bytes).is_none() {
                 return Err(SemanticTransitionError::ObservationMismatch);
             }
-            PreparedModelWork::allocate_banked(&self.provider, reservation, event_capacity)?
+            PreparedModelWork::allocate_banked(&self.provider, reservation, layout)?
         };
         let original = OriginalNativeCommand::new(&self.domain)?;
         #[cfg(feature = "semantic-policy")]
@@ -26896,7 +27025,7 @@ impl SemanticTransitionSession {
             allowance
                 .lock()
                 .map_err(|_| publication_input_error("original scratch allowance is poisoned"))?
-                .register_prepared_scratch_initialization(event_capacity)?;
+                .register_prepared_scratch_initialization(work.actual.len() / 3)?;
         }
         let owner = Arc::clone(
             self.prepared_segment
@@ -27024,6 +27153,11 @@ impl SemanticTransitionSession {
             .model_work
             .as_ref()
             .ok_or_else(|| publication_input_error("model work requires its cold reservation"))?;
+        if work.recording.native_invocations().is_some() {
+            return Err(publication_input_error(
+                "invocation-only recording has no model operation buffer",
+            ));
+        }
         let capacity = i64::try_from(work.actual.len() / 3)
             .map_err(|_| SemanticTransitionError::GenerationExhausted)?;
         // SAFETY: this is the entire padding-free U64 allocation, retained by
@@ -27899,6 +28033,7 @@ impl SemanticTransitionSession {
                 .as_ref()
                 .ok_or(SemanticTransitionError::ObservationMismatch)?;
             let actual = work.actual.view();
+            let model_operator_work_recorded = work.recording.native_invocations().is_none();
             let actual = self.publication_read(actual)?;
             if result.abi == 0 {
                 if lease.active != 0
@@ -27929,6 +28064,7 @@ impl SemanticTransitionSession {
                     successor: None,
                     model_binding: None,
                     quantities: [0; 4],
+                    model_operator_work_recorded,
                     transfers,
                 });
             }
@@ -28036,6 +28172,7 @@ impl SemanticTransitionSession {
                 successor: (result.advanced == 1).then(|| identity(result.header)),
                 model_binding: Some((parent.model_generation, parent.model_geometry_digest)),
                 quantities: [work.raw, work.model_once, work.native_attempt, calls],
+                model_operator_work_recorded,
                 transfers,
             })
         })();
@@ -28158,7 +28295,7 @@ impl SemanticTransitionSession {
                     }),
                     branch.state.view(),
                     forwards,
-                    work.recording.events().len() as u64,
+                    work.recording.occurrences() as u64,
                 )
             };
             let selection = self.publication_read(selection)?[0];
@@ -32687,13 +32824,14 @@ impl SemanticTransitionSession {
                             "prepared model banks require their matched frozen original rosters",
                         ));
                     }
-                    let events = recording.events();
-                    writes.push(state_restoration::OriginalDeviceWrite::new(
-                        &self.stream,
-                        events,
-                        work.event_view_for_bank(bank),
-                        false,
-                    )?);
+                    if let Some(destination) = work.event_view_for_bank(bank) {
+                        writes.push(state_restoration::OriginalDeviceWrite::new(
+                            &self.stream,
+                            recording.events(),
+                            destination,
+                            false,
+                        )?);
+                    }
                 }
                 for branch in &prepared.branches {
                     if let Some(update) = &branch.model_update {
@@ -33019,7 +33157,9 @@ impl SemanticTransitionSession {
                 custody.record(&mut recorder);
             }
             if let Some(work) = &prepared.model_work {
-                recorder.read(&work.device);
+                if let Some(device) = &work.device {
+                    recorder.read(device);
+                }
                 recorder.read_write(&work.actual);
             }
             let inputs = owner
@@ -48056,8 +48196,7 @@ impl SemanticTransitionSession {
         }
         recorder.read(io.support);
         if let Some(work) = io.model_work {
-            recorder.read(&work.device);
-            recorder.read(&work.actual);
+            work.record_reads(&mut recorder);
         }
         if let Some(custody) = io.replay_custody {
             custody.record(&mut recorder);
@@ -48341,6 +48480,7 @@ mod tests {
                 events: base + 80,
                 count: base + 88,
                 bound: base + 96,
+                invocation_counter: 0,
             },
         };
         let first = shared.with_transition(original(1024));

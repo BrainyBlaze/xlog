@@ -202,7 +202,8 @@ extern "C" __global__ void semantic_publication_prepare_model_update_admissibili
     consume_model_work(inputs.model_work,work);
     semantic_canary_charge(work,native_work,inputs.copy_bytes,1,semantic_graph::NativeWorkEvent::CanonicalByte);
     uint64_t global_reason=0;
-    if(!base || selection.status || inputs.model_work.count==0 || inputs.model_work.bound==0 ||
+    if(!base || selection.status || inputs.model_work.count==0 ||
+       (!inputs.model_work.bound && !inputs.model_work.invocation_counter) ||
        work.model_events!=inputs.model_work.count || work.model_bound!=inputs.model_work.bound)
         global_reason=5;
     semantic_graph::NativeWorkTally receipt_work{};
