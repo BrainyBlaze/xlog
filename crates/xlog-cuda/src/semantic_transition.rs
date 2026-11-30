@@ -14167,23 +14167,21 @@ impl PreparedContinuation {
         domain: &ResidentExecutionDomain,
         poisoned: &mut bool,
         native_work: Option<DeviceMemoryView<u64>>,
-        model_update: Option<&PreparedModelUpdate>,
+        update_bounds: Option<(&TrackedCudaSlice<f64>, &DeviceMemoryView<u8>)>,
     ) -> Result<(), SemanticTransitionError> {
         let mut inputs = self.inputs;
-        if inputs.transition_kind == SemanticTransitionKind::Update as u64
-            && model_update
-                .and_then(|update| update.output.as_ref())
-                .is_none_or(|output| output.numerical_blocks.is_none())
-        {
-            // Only the original bound output can activate the reserved table.
-            inputs.numerical_blocks = 0;
-            inputs.physical_blocks = 0;
-            inputs.model_contract = 0;
-            inputs.model_contract_bytes = 0;
-        }
         let mut recorder = domain.new_strict_recorder();
         self.storage.record(&mut recorder);
         recorder.read(&self.reader);
+        if let Some((snapshot, contract)) = update_bounds {
+            // The snapshot was copied from this bank's bound model output.
+            inputs.numerical_blocks = snapshot.device_ptr_value();
+            inputs.physical_blocks = (snapshot.len() / 6) as u64;
+            inputs.model_contract = *contract.device_ptr();
+            inputs.model_contract_bytes = contract.len() as u64;
+            recorder.read(snapshot);
+            recorder.read(contract);
+        }
         if let Some(work) = &native_work {
             recorder.read_write(work);
         }
@@ -31223,8 +31221,7 @@ impl SemanticTransitionSession {
                 "prepared proposal blocks require their model-content witness",
             ));
         }
-        let model_contract = if physical_blocks.is_some() || kind == SemanticTransitionKind::Update
-        {
+        let model_contract = if physical_blocks.is_some() {
             Some(
                 self.steps[&step.token]
                     .inputs
@@ -31467,33 +31464,6 @@ impl SemanticTransitionSession {
                 "continuation witness has the wrong original service roster",
             ));
         }
-        let (physical_blocks, numerical_block_snapshot) = if kind == SemanticTransitionKind::Update
-        {
-            let blocks = storage
-                .physical_parameter_roster
-                .as_ref()
-                .ok_or_else(|| {
-                    publication_input_error(
-                        "Update gradient bounds require the original physical parameter roster",
-                    )
-                })?
-                .len();
-            let snapshot = owner
-                .prepared
-                .as_ref()
-                .expect("prepared Update owner")
-                .branches[bank]
-                .numerical_block_snapshot
-                .as_ref()
-                .ok_or_else(|| {
-                    publication_input_error(
-                        "Update gradient bounds lack their reserved native slot",
-                    )
-                })?;
-            (Some(blocks), Some(Arc::clone(snapshot)))
-        } else {
-            (physical_blocks, numerical_block_snapshot)
-        };
         let binding = Arc::new(TextBindingStorage {
             inputs: services,
             capacity_refusal,
@@ -44510,6 +44480,27 @@ impl SemanticTransitionSession {
                 .as_ref()
                 .expect("retained original step");
             let branch = &prepared.branches[bank];
+            let update_bounds = if branch
+                .model_update
+                .as_ref()
+                .and_then(|update| update.output.as_ref())
+                .is_some_and(|output| output.numerical_blocks.is_some())
+            {
+                let snapshot = branch
+                    .numerical_block_snapshot
+                    .as_deref()
+                    .ok_or(SemanticTransitionError::ObservationMismatch)?;
+                let contract = owner
+                    .inputs
+                    .as_ref()
+                    .and_then(|inputs| {
+                        inputs.views[bank].get(&(SemanticStateRole::ModelContract as u64, 0))
+                    })
+                    .ok_or(SemanticTransitionError::ObservationMismatch)?;
+                Some((snapshot, contract))
+            } else {
+                None
+            };
             branch
                 .continuation
                 .as_ref()
@@ -44518,7 +44509,7 @@ impl SemanticTransitionSession {
                     &self.domain,
                     &mut self.poisoned,
                     Some(continuation_work),
-                    branch.model_update.as_ref(),
+                    update_bounds,
                 )?;
             if let Some(update) = &branch.model_update {
                 let training_view = prepared.training_view.as_ref().ok_or_else(|| {
