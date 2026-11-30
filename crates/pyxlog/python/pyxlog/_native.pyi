@@ -112,12 +112,12 @@ class NativeGridWorldModel:
     ) -> _GridWorldPrediction: ...
     def fit_batch(
         self, examples: Sequence[_GridWorldExample], *, learning_rate: float,
-        changed_weight: float = 0.5, weight_decay: float = 0.01,
+        changed_weight: Optional[float] = None, weight_decay: float = 0.01,
     ) -> _GridWorldFit: ...
     def fit(
         self, frames: Sequence[bytes], available_actions: Sequence[int], action: dict[str, int],
         next_frame: bytes, progress: Optional[float], *, learning_rate: float, role_features: Optional[Sequence[Sequence[float]]] = None,
-        changed_weight: float = 0.5, weight_decay: float = 0.01,
+        changed_weight: Optional[float] = None, weight_decay: float = 0.01,
     ) -> _GridWorldFit: ...
     @property
     def last_gradient_norms(self) -> dict[str, float]: ...
