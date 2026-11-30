@@ -4508,6 +4508,7 @@ pub fn initial_source_layout(
             provenance: 1,
             valid: 1,
             committed: 1,
+            recomputed: 1,
             ..SemanticTextSlot::default()
         });
         prefill_tokens.push(token);
@@ -18723,7 +18724,7 @@ fn validate_parent_records(
             || slot.token >= TEXT_CARDINALITY as u64
             || !matches!(slot.provenance, 1 | 2)
             || slot.provenance_record >= parent.provenance_records
-            || slot.recomputed > 1
+            || slot.recomputed != 1
         {
             return Err(publication_input_error(
                 "committed prefix source is not the exact ordered valid prefix",
