@@ -1619,8 +1619,8 @@ impl SemanticTransitionSession {
                         .ok_or(SemanticTransitionError::ObservationMismatch)?,
                 );
                 submitted =
-                    enqueue_recorded(&self.domain, &mut original.poisoned, recorder, |_| {
-                        copy.enqueue()
+                    enqueue_recorded(&self.domain, &mut original.poisoned, recorder, |enqueue| {
+                        copy.enqueue_admitted(enqueue)
                     });
             }
             if copy.submitted() && !original.copy_dma_recorded {

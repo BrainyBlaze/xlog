@@ -3011,8 +3011,9 @@ impl SemanticTransitionSession {
                     recorder.read(source);
                 }
                 let mut poisoned = false;
-                submission =
-                    enqueue_recorded(&self.domain, &mut poisoned, recorder, |_| command.enqueue());
+                submission = enqueue_recorded(&self.domain, &mut poisoned, recorder, |enqueue| {
+                    command.enqueue_admitted(enqueue)
+                });
             }
             #[cfg(feature = "semantic-policy")]
             if command.submitted() && !*memory_dma_recorded {
