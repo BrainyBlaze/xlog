@@ -6,11 +6,6 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
-- The native whole-frame grid model shares a learned 3-by-3 cell projection
-  across frames and adds click-relative features to every patch. New models use
-  four width-256 history blocks and support a palette-symmetric transition prior
-  and independent episode forks with fresh AdamW state. Archived width-512
-  snapshots retain their original encoding and optimizer history.
 - Epistemic execution classifies modal dependencies before single-pass planning.
   Acyclic programs use Generate-Propagate-Test; positive FAEEL cycles run to an
   ordinary founded least fixpoint; supported positive exact-tuple
