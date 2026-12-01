@@ -311,17 +311,13 @@ pub(super) fn definitions(loops: usize, encoding: GridEncoding) -> Result<Functi
     let (outputs, inputs) = encoding.projection_shape();
     let name = match encoding {
         GridEncoding::PackedCells => "grid.patch.weight",
-        GridEncoding::CellNeighborhoods
-        | GridEncoding::LocalCellReadout
-        | GridEncoding::LocalNeighborReadout => "grid.cell.weight",
+        _ => "grid.cell.weight",
     };
     let projection = weight(&mut encoder, name.into(), outputs, inputs);
     let recurrent = weight(&mut encoder, "grid.history.weight".into(), width, width);
     let project_frame = |body: &mut TensorProgram, frame| match encoding {
         GridEncoding::PackedCells => linear(body, frame, projection),
-        GridEncoding::CellNeighborhoods
-        | GridEncoding::LocalCellReadout
-        | GridEncoding::LocalNeighborReadout => {
+        _ => {
             let cells = (0..PATCH_CELLS)
                 .map(|sub| {
                     let input = gather(body, frame, cell_features(sub));
@@ -347,9 +343,11 @@ pub(super) fn definitions(loops: usize, encoding: GridEncoding) -> Result<Functi
     encoder.output = state;
 
     let decoder_inputs = [width, action_width, GRID_READOUT, encoding.frame_width()];
+    let supervised_local = encoding == GridEncoding::LocalSupervisedNeighborReadout;
+    let stages = DEPTHS + usize::from(supervised_local);
     let mut decoder = spatial(
         encoding.refinement_inputs(&decoder_inputs),
-        DEPTHS * GRID_READOUT,
+        stages * GRID_READOUT,
     );
     let action = weight(
         &mut decoder,
@@ -382,19 +380,21 @@ pub(super) fn definitions(loops: usize, encoding: GridEncoding) -> Result<Functi
         .map(|layer| Block::new(&mut decoder, &format!("grid.refinement.{layer}"), width))
         .collect();
     // Register the local weights after the global weights to preserve their seeded initialization.
-    let prior = match encoding {
-        GridEncoding::LocalCellReadout | GridEncoding::LocalNeighborReadout => {
-            let local = local_cell_readout(
-                &mut decoder,
-                3,
-                1,
-                encoding == GridEncoding::LocalNeighborReadout,
-            );
-            add(&mut decoder, 2, local)
-        }
-        GridEncoding::PackedCells | GridEncoding::CellNeighborhoods => 2,
+    let prior = if encoding.has_local_readout() {
+        let local = local_cell_readout(
+            &mut decoder,
+            3,
+            1,
+            encoding != GridEncoding::LocalCellReadout,
+        );
+        add(&mut decoder, 2, local)
+    } else {
+        2
     };
-    let mut outputs = Vec::with_capacity(DEPTHS);
+    let mut outputs = Vec::with_capacity(stages);
+    if supervised_local {
+        outputs.push(prior);
+    }
     for block in blocks {
         for _ in 0..loops {
             state = block.apply(&mut decoder, state, condition);
@@ -413,7 +413,7 @@ pub(super) fn definitions(loops: usize, encoding: GridEncoding) -> Result<Functi
 
     let mut widths = frames.to_vec();
     widths.extend([action_width, GRID_READOUT]);
-    let mut full = spatial(&widths, DEPTHS * GRID_READOUT);
+    let mut full = spatial(&widths, stages * GRID_READOUT);
     full.parameters.extend_from_slice(&encoder.parameters);
     full.parameters.extend_from_slice(&decoder.parameters);
     let encoded = append(
