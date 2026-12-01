@@ -122,20 +122,16 @@ for WCOJ, Free Join, fused aggregate, and factorized-delta. These let you tell "
 answer matched" apart from "the optimized route actually fired," since the two are
 not the same thing.
 
-## Ingestion And Diagnostics
+## Diagnostics
 
-Two runtime surfaces sit next to the core evaluation loop rather than inside it:
-bulk graph loading and delta diagnostics.
+Delta diagnostics sit next to the core evaluation loop rather than inside it:
 
-- `xlog_gpu::biokg::StreamingGraphRelationLoader` streams JSONL, CSV, and
-  N-Triples graph rows into typed edge records, with bounded-memory telemetry.
 - `DeltaPlannerTelemetry` reports cache reuse, route-decline decisions, affected SCCs,
   recomputed SCCs, and estimated versus measured delta behavior.
 - `pyxlog` exposes planner telemetry through diagnostic result payloads.
 
-Use these surfaces when investigating data loading and incremental behavior. Use
-the dispatch counters and transfer telemetry (below) when investigating GPU
-execution.
+Use these surfaces when investigating incremental behavior. Use the dispatch counters
+and transfer telemetry (below) when investigating GPU execution.
 
 ## What To Verify
 
