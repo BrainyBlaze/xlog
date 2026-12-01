@@ -746,7 +746,22 @@ enum ArithmeticExpressionTask<'a> {
     FinishConditional(CompOp),
 }
 
-fn resolve_pred_column_type(
+pub(crate) fn resolve_pred_column_type(
+    predicate: &str,
+    index: usize,
+    typ: &TypeRef,
+    domains: &HashMap<String, ScalarType>,
+) -> Result<ScalarType> {
+    resolve_pred_column_type_with_owner(
+        predicate,
+        index,
+        typ,
+        domains,
+        &mut LoweringAllocations { scope: None },
+    )
+}
+
+fn resolve_pred_column_type_with_owner(
     predicate: &str,
     index: usize,
     typ: &TypeRef,
@@ -1804,8 +1819,14 @@ impl Lowerer {
                 .enumerate()
                 .map(|(i, col)| {
                     let name = col.name.clone().unwrap_or_else(|| format!("c{}", i));
-                    resolve_pred_column_type(&pred_decl.name, i, &col.typ, &domains, allocations)
-                        .map(|ty| (name, ty))
+                    resolve_pred_column_type_with_owner(
+                        &pred_decl.name,
+                        i,
+                        &col.typ,
+                        &domains,
+                        allocations,
+                    )
+                    .map(|ty| (name, ty))
                 })
                 .collect::<Result<Vec<_>>>()?;
             self.insert_schema_with_owner(&pred_decl.name, Schema::new(columns), allocations)?;
@@ -2257,6 +2278,14 @@ impl Lowerer {
         validate_is_expression_bindings(program, allocations)?;
         self.infer_schemas_with_owner(program, allocations)?;
         self.validate_rule_types_with_owner(program, allocations)?;
+        self.prepare_relation_metadata_with_owner(program, allocations)
+    }
+
+    fn prepare_relation_metadata_with_owner(
+        &mut self,
+        program: &Program,
+        allocations: &mut LoweringAllocations<'_, '_>,
+    ) -> Result<()> {
         self.infer_cardinalities_with_owner(program, allocations)?;
 
         // Pre-allocate RelIds for declared predicates so schema-only programs
@@ -2272,7 +2301,6 @@ impl Lowerer {
         for fact in program.facts() {
             self.get_or_create_rel_id_with_owner(&fact.head.predicate, allocations)?;
         }
-
         Ok(())
     }
 
@@ -2374,7 +2402,27 @@ impl Lowerer {
         allocations: &mut LoweringAllocations<'_, '_>,
     ) -> Result<ExecutionPlan> {
         self.prepare_program_for_lowering_with_owner(program, allocations)?;
+        self.lower_prepared_program_with_owner(program, allocations)
+    }
 
+    /// Continue real plan construction after this instance successfully inferred
+    /// and validated the same program's schemas. No schema pass is repeated.
+    pub(crate) fn lower_program_with_inferred_schemas(
+        &mut self,
+        program: &Program,
+    ) -> Result<ExecutionPlan> {
+        let mut allocations = LoweringAllocations { scope: None };
+        validate_lowerable_terms(program, &mut allocations)?;
+        validate_is_expression_bindings(program, &mut allocations)?;
+        self.prepare_relation_metadata_with_owner(program, &mut allocations)?;
+        self.lower_prepared_program_with_owner(program, &mut allocations)
+    }
+
+    fn lower_prepared_program_with_owner(
+        &mut self,
+        program: &Program,
+        allocations: &mut LoweringAllocations<'_, '_>,
+    ) -> Result<ExecutionPlan> {
         // Build SCCs
         self.build_sccs_with_owner(program, allocations)?;
 
@@ -3498,14 +3546,31 @@ impl Lowerer {
     ) -> Result<RirNode> {
         let mut result = positive_root;
 
-        // Apply comparisons as filters.
-        for cmp in comparisons {
-            result = self.apply_comparison_with_owner(result, cmp, var_env, allocations)?;
-        }
-
-        // Apply is-expressions (must be after atoms that bind the input variables).
+        // A comparison can depend on a calculated column. Apply every available
+        // guard before the next arithmetic binding, so input and intermediate
+        // guards still protect later operations such as division. Is-expression
+        // order and fresh targets were already checked for the whole program.
+        let mut pending_comparisons = comparisons.to_vec();
         for is_expr in is_exprs {
+            let mut deferred = Vec::new();
+            for cmp in pending_comparisons {
+                if cmp
+                    .left
+                    .variables()
+                    .into_iter()
+                    .chain(cmp.right.variables())
+                    .all(|name| var_env.get_column(name).is_some())
+                {
+                    result = self.apply_comparison_with_owner(result, cmp, var_env, allocations)?;
+                } else {
+                    deferred.push(cmp);
+                }
+            }
+            pending_comparisons = deferred;
             result = self.lower_is_expr_with_owner(is_expr, result, var_env, allocations)?;
+        }
+        for cmp in pending_comparisons {
+            result = self.apply_comparison_with_owner(result, cmp, var_env, allocations)?;
         }
 
         // Handle negated atoms via Diff / semi-join.
@@ -3776,7 +3841,7 @@ impl Lowerer {
                         .compilation_error(format_args!("Missing type for variable {}", name))
                 })?;
                 if let Some(const_val) =
-                    term_to_typed_const_value_with_owner(term, typ, allocations)?
+                    comparison_constant_value_with_owner(term, Some(typ), allocations)?
                 {
                     (Expr::Column(col), Expr::Const(const_val))
                 } else {
@@ -3798,7 +3863,7 @@ impl Lowerer {
                         .compilation_error(format_args!("Missing type for variable {}", name))
                 })?;
                 if let Some(const_val) =
-                    term_to_typed_const_value_with_owner(term, typ, allocations)?
+                    comparison_constant_value_with_owner(term, Some(typ), allocations)?
                 {
                     (Expr::Const(const_val), Expr::Column(col))
                 } else {
@@ -3858,13 +3923,12 @@ impl Lowerer {
             Term::Anonymous => Err(allocations.compilation_error(format_args!(
                 "Anonymous wildcard '_' not allowed in comparisons"
             ))),
-            Term::Integer(i) => Ok(Expr::Const(ConstValue::I64(*i))),
-            Term::Float(f) => Ok(Expr::Const(ConstValue::F64(*f))),
-            Term::String(s) => {
-                allocations.acquire(s.len() as u64)?;
-                Ok(Expr::Const(ConstValue::Symbol(s.clone())))
+            Term::Integer(_) | Term::Float(_) | Term::String(_) | Term::Symbol(_) => {
+                Ok(Expr::Const(
+                    comparison_constant_value_with_owner(term, None, allocations)?
+                        .expect("scalar term"),
+                ))
             }
-            Term::Symbol(id) => Ok(Expr::Const(ConstValue::Symbol(allocations.symbol(*id)?))),
             Term::Aggregate(_) => Err(allocations
                 .compilation_error(format_args!("Aggregates not allowed in comparisons"))),
             Term::List(_) | Term::Cons { .. } | Term::Compound { .. } | Term::PredRef(_) => {
@@ -4995,6 +5059,48 @@ fn sort_labels_from_terms(terms: &[Term]) -> Vec<String> {
         .collect()
 }
 
+/// Convert a term to a constant value (if it is a constant).
+fn term_to_const_value_with_owner(
+    term: &Term,
+    allocations: &mut LoweringAllocations<'_, '_>,
+) -> Result<Option<ConstValue>> {
+    match term {
+        Term::Integer(i) => Ok(Some(ConstValue::I64(*i))),
+        Term::Float(f) => Ok(Some(ConstValue::F64(*f))),
+        Term::String(s) => {
+            allocations.acquire(s.len() as u64)?;
+            Ok(Some(ConstValue::Symbol(s.clone())))
+        }
+        Term::Symbol(id) => Ok(Some(ConstValue::Symbol(allocations.symbol(*id)?))),
+        Term::Variable(_)
+        | Term::Anonymous
+        | Term::Aggregate(_)
+        | Term::List(_)
+        | Term::Cons { .. }
+        | Term::Compound { .. }
+        | Term::PredRef(_) => Ok(None),
+    }
+}
+
+/// A comparison coerces a constant only when its peer is a typed bound variable.
+/// Otherwise its expression retains the native literal type.
+pub(crate) fn comparison_constant_value(
+    term: &Term,
+    peer_type: Option<ScalarType>,
+) -> Result<Option<ConstValue>> {
+    comparison_constant_value_with_owner(term, peer_type, &mut LoweringAllocations { scope: None })
+}
+
+fn comparison_constant_value_with_owner(
+    term: &Term,
+    peer_type: Option<ScalarType>,
+    allocations: &mut LoweringAllocations<'_, '_>,
+) -> Result<Option<ConstValue>> {
+    match peer_type {
+        Some(typ) => term_to_typed_const_value_with_owner(term, typ, allocations),
+        None => term_to_const_value_with_owner(term, allocations),
+    }
+}
 pub(crate) fn term_to_typed_const_value(
     term: &Term,
     expected: ScalarType,
