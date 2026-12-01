@@ -85,14 +85,162 @@ impl HostTransferCompletion {
     }
 }
 
+/// Kill switch disabling the per-device reusable pinned host staging slab pool
+/// for small (`<= 64 KiB`) synchronous HtoD/DtoH transfers.
+pub const ENV_DISABLE_PINNED_STAGING_POOL: &str = "XLOG_DISABLE_PINNED_STAGING_POOL";
+
+/// Fixed slab size (64 KiB) cached in each device's pinned host staging pool.
+pub const PINNED_STAGING_SLAB_BYTES: usize = 64 * 1024;
+
+/// Maximum number of 64 KiB pinned staging slabs retained per CUDA context
+/// (512 KiB total host-pinned ceiling per device).
+pub const PINNED_STAGING_MAX_SLABS: usize = 8;
+
+fn pinned_staging_pool_disabled() -> bool {
+    xlog_core::resolve_bool(None, ENV_DISABLE_PINNED_STAGING_POOL, false).unwrap_or(false)
+}
+
+struct PooledPinnedSlab {
+    ptr: usize,
+    capacity: usize,
+    context: Option<Arc<CudarcContext>>,
+    event: Option<CudaEvent>,
+}
+
+impl PooledPinnedSlab {
+    fn into_parts(mut self) -> (usize, usize, Arc<CudarcContext>, CudaEvent) {
+        let ptr = std::mem::replace(&mut self.ptr, 0);
+        let capacity = self.capacity;
+        let context = self.context.take().expect("pooled slab context present");
+        let event = self.event.take().expect("pooled slab event present");
+        (ptr, capacity, context, event)
+    }
+}
+
+impl Drop for PooledPinnedSlab {
+    fn drop(&mut self) {
+        if self.ptr == 0 {
+            return;
+        }
+        if let Some(context) = &self.context {
+            let _ = context.bind_to_thread();
+        }
+        // SAFETY: only slabs with proven-complete DMA ever enter the pool, so
+        // no in-flight transfer can touch `self.ptr`.
+        unsafe {
+            let _ = sys::cuMemFreeHost(self.ptr as *mut c_void);
+        }
+    }
+}
+
+pub(crate) struct PinnedStagingPool {
+    slabs: Mutex<Vec<PooledPinnedSlab>>,
+    hits: std::sync::atomic::AtomicU64,
+    misses: std::sync::atomic::AtomicU64,
+}
+
+impl std::fmt::Debug for PinnedStagingPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let cached = self.slabs.lock().map(|s| s.len()).unwrap_or(0);
+        f.debug_struct("PinnedStagingPool")
+            .field("cached_slabs", &cached)
+            .field(
+                "hits",
+                &self.hits.load(std::sync::atomic::Ordering::Relaxed),
+            )
+            .field(
+                "misses",
+                &self.misses.load(std::sync::atomic::Ordering::Relaxed),
+            )
+            .finish()
+    }
+}
+
+impl PinnedStagingPool {
+    fn new() -> Self {
+        Self {
+            slabs: Mutex::new(Vec::with_capacity(PINNED_STAGING_MAX_SLABS)),
+            hits: std::sync::atomic::AtomicU64::new(0),
+            misses: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn take(&self) -> Option<PooledPinnedSlab> {
+        let slab = self.slabs.lock().ok()?.pop();
+        if slab.is_some() {
+            self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            self.misses
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        slab
+    }
+
+    fn try_recycle(&self, make_slab: impl FnOnce() -> PooledPinnedSlab) -> bool {
+        let Ok(mut slabs) = self.slabs.lock() else {
+            return false;
+        };
+        if slabs.len() >= PINNED_STAGING_MAX_SLABS {
+            return false;
+        }
+        slabs.push(make_slab());
+        true
+    }
+
+    pub(crate) fn stats(&self) -> (u64, u64, usize) {
+        let cached = self.slabs.lock().map(|s| s.len()).unwrap_or(0);
+        (
+            self.hits.load(std::sync::atomic::Ordering::Relaxed),
+            self.misses.load(std::sync::atomic::Ordering::Relaxed),
+            cached,
+        )
+    }
+}
+
+fn pinned_staging_pool_registry(
+) -> &'static Mutex<std::collections::HashMap<usize, std::sync::Weak<PinnedStagingPool>>> {
+    static REGISTRY: OnceLock<
+        Mutex<std::collections::HashMap<usize, std::sync::Weak<PinnedStagingPool>>>,
+    > = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn acquire_context_pinned_staging_pool(context_key: usize) -> Arc<PinnedStagingPool> {
+    let mut registry = pinned_staging_pool_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    registry.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(existing) = registry
+        .get(&context_key)
+        .and_then(std::sync::Weak::upgrade)
+    {
+        return existing;
+    }
+    let pool = Arc::new(PinnedStagingPool::new());
+    registry.insert(context_key, Arc::downgrade(&pool));
+    pool
+}
+
+fn lookup_context_pinned_staging_pool(context_key: usize) -> Option<Arc<PinnedStagingPool>> {
+    if pinned_staging_pool_disabled() {
+        return None;
+    }
+    let registry = pinned_staging_pool_registry().lock().ok()?;
+    registry
+        .get(&context_key)
+        .and_then(std::sync::Weak::upgrade)
+}
+
 /// One page-locked host allocation, shared by synchronous staging and terminal
 /// receipt owners. An uncertain copy retains these bytes through cold retirement.
 /// No caller-owned host address is ever placed in that retirement queue.
 pub(crate) struct PinnedHostBuffer {
     ptr: usize,
     bytes: usize,
+    capacity: usize,
     context: Arc<CudarcContext>,
     event: Option<CudaEvent>,
+    pool: Option<std::sync::Weak<PinnedStagingPool>>,
     completion: HostTransferCompletion,
     retirement_proven: bool,
     retained_owner: Option<Arc<dyn Send + Sync>>,
@@ -123,17 +271,46 @@ impl PinnedHostBuffer {
     ) -> std::result::Result<Self, DriverError> {
         let _ordinary = crate::cuda_graph::reserve_uncaptured_stream(stream)?;
         let context = Arc::clone(stream.context());
+        let pool = if bytes <= PINNED_STAGING_SLAB_BYTES {
+            lookup_context_pinned_staging_pool(context.cu_ctx() as usize)
+        } else {
+            None
+        };
+        if let Some(active_pool) = &pool {
+            if let Some(slab) = active_pool.take() {
+                let (ptr, capacity, context, event) = slab.into_parts();
+                return Ok(Self {
+                    ptr,
+                    bytes,
+                    capacity,
+                    context,
+                    event: Some(event),
+                    pool: Some(Arc::downgrade(active_pool)),
+                    completion: HostTransferCompletion::Complete,
+                    retirement_proven: false,
+                    retained_owner,
+                    execution_failure: RecordedExecutionFailure::default(),
+                });
+            }
+        }
+        let alloc_bytes = if pool.is_some() {
+            PINNED_STAGING_SLAB_BYTES
+        } else {
+            bytes.max(1)
+        };
         let event = context.new_event(None)?;
         context.bind_to_thread()?;
         let mut ptr = std::ptr::null_mut();
         // SAFETY: all fallible prerequisites precede allocation. The output is
         // immediately owned; zero-length logical buffers still own one byte.
-        unsafe { sys::cuMemHostAlloc(&mut ptr, bytes.max(1), 0).result()? };
+        unsafe { sys::cuMemHostAlloc(&mut ptr, alloc_bytes, 0).result()? };
         Ok(Self {
             ptr: ptr as usize,
             bytes,
+            capacity: alloc_bytes,
             context,
             event: Some(event),
+            pool: pool.as_ref().map(Arc::downgrade),
             completion: HostTransferCompletion::Complete,
             retirement_proven: false,
             retained_owner,
@@ -1051,13 +1228,38 @@ impl<T: DeviceRepr + Copy> RetainedDeviceRead<T> {
 
 impl Drop for PinnedHostBuffer {
     fn drop(&mut self) {
+        let retained_owner = self.retained_owner.take();
+        // Recycle clean, proven-complete slab buffers back to the per-device
+        // staging pool to avoid repeated `cuMemHostAlloc` / `cuMemFreeHost`
+        // page-pinning syscalls on small scalar/metadata transfers.
+        if self.capacity == PINNED_STAGING_SLAB_BYTES
+            && matches!(self.completion, HostTransferCompletion::Complete)
+            && !self.retirement_proven
+            && self.execution_failure.known().is_none()
+        {
+            if let Some(pool) = self.pool.take().and_then(|weak| weak.upgrade()) {
+                let ptr = self.ptr;
+                let capacity = self.capacity;
+                let context = Arc::clone(&self.context);
+                let event = &mut self.event;
+                if pool.try_recycle(|| PooledPinnedSlab {
+                    ptr,
+                    capacity,
+                    context: Some(context),
+                    event: Some(event.take().expect("pinned owner event present")),
+                }) {
+                    drop(retained_owner);
+                    return;
+                }
+            }
+        }
         let resources = (
             self.ptr,
             Arc::clone(&self.context),
             self.event.take().expect("pinned owner event present"),
             self.completion,
             self.retirement_proven,
-            self.retained_owner.take(),
+            retained_owner,
         );
         crate::cuda_graph::retire_resources_after_completion(
             resources,
@@ -2166,6 +2368,7 @@ pub struct CudaDeviceInner {
     lazy_load_lock: Mutex<()>,
     compute_capability: OnceLock<u32>,
     memory_pool: OnceLock<Option<Arc<OwnedCudaMemoryPool>>>,
+    pinned_staging_pool: Arc<PinnedStagingPool>,
 }
 
 impl CudaDeviceInner {
@@ -2726,6 +2929,7 @@ impl CudaDevice {
                 ordinal, error
             ))
         })?;
+        let pinned_staging_pool = acquire_context_pinned_staging_pool(context.cu_ctx() as usize);
         Ok(Self {
             device: Arc::new(CudaDeviceInner {
                 context,
@@ -2735,6 +2939,7 @@ impl CudaDevice {
                 lazy_load_lock: Mutex::new(()),
                 compute_capability: OnceLock::new(),
                 memory_pool: OnceLock::new(),
+                pinned_staging_pool,
             }),
         })
     }
@@ -2782,6 +2987,12 @@ impl CudaDevice {
     /// Whether this device's stream-ordered `CUmemoryPool` is initialized and active.
     pub fn uses_async_memory_pool(&self) -> bool {
         self.device.uses_async_memory_pool()
+    }
+
+    /// Return `(hits, misses, cached_slabs)` telemetry for this device's
+    /// reusable pinned host staging pool.
+    pub fn pinned_staging_pool_stats(&self) -> (u64, u64, usize) {
+        self.device.pinned_staging_pool.stats()
     }
 }
 
