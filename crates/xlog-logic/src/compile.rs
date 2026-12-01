@@ -1517,6 +1517,18 @@ impl FrontendPass {
     }
 }
 
+/// The exact prepared-source boundary shared by ordinary compilation and extraction.
+pub(crate) fn prepare_program_frontend(program: Program) -> Result<(Program, Vec<String>)> {
+    program.validate_prepared_authored_constraint_identity()?;
+    let generated_query_heads = generated_query_heads_for_program(&program)?;
+    let program =
+        match run_frontend_passes_with_owner(CompilationValue::Unowned(program), &mut None)? {
+            CompilationValue::Unowned(program) => program,
+            CompilationValue::Owned(_) => unreachable!("ordinary unowned frontend output"),
+        };
+    Ok((program, generated_query_heads))
+}
+
 fn clone_compilation_program(
     program: &Program,
     scope: &mut CompilationAllocationScope<'_>,

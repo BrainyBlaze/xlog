@@ -126,6 +126,10 @@ fn build_dependency_graph_with_owner(
 ) -> Result<DependencyGraph> {
     let mut graph = DependencyGraph::new();
 
+    for (predicate, _) in program.relation_signatures() {
+        graph.add_predicate(predicate.to_string());
+    }
+
     for rule in &program.rules {
         let head = &rule.head.predicate;
         allocations.acquire(head.len() as u64)?;
