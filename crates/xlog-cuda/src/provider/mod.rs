@@ -64,7 +64,7 @@ fn warmup_profiling_enabled() -> Result<bool> {
 }
 
 /// Detect device compute capability as a two-digit number (e.g. 75, 80, 120).
-pub(crate) fn detect_compute_capability(device: &Arc<CudaDevice>) -> Result<u32> {
+pub(crate) fn detect_compute_capability(device: &CudaDevice) -> Result<u32> {
     let major = device
         .inner()
         .attribute(
