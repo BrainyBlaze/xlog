@@ -525,7 +525,7 @@ struct DirectPreparedContinuation {
 }
 
 struct DirectStepBranchState {
-    policy: Option<PolicyBuffers>,
+    policy: Option<Arc<PolicyBuffers>>,
     continuation: Option<DirectPreparedContinuation>,
     update: Option<DirectUpdateBranch>,
     logits: TrackedCudaSlice<f32>,
@@ -567,7 +567,7 @@ struct DirectCaptureState {
 }
 
 struct RetainedDirectPolicy {
-    policy: PolicyBuffers,
+    policy: Arc<PolicyBuffers>,
     support: TrackedCudaSlice<u8>,
     receipts: TrackedCudaSlice<SemanticTransitionReceipt>,
     state: TrackedCudaSlice<DeviceState>,
@@ -1982,13 +1982,14 @@ impl DirectSemanticSession {
             } else {
                 None
             };
+            let shared_step_policy = if kind == SemanticTransitionKind::Proposal {
+                Some(Arc::new(self.inner.allocate_policy_buffers()?))
+            } else {
+                None
+            };
             let mut branches_vec = Vec::with_capacity(2);
             for bank in 0..2 {
-                let policy = if kind == SemanticTransitionKind::Proposal {
-                    Some(self.inner.allocate_policy_buffers()?)
-                } else {
-                    None
-                };
+                let policy = shared_step_policy.as_ref().map(Arc::clone);
                 let update = if kind.uses_pending_model() {
                     let cand = candidate_slot.ok_or(SemanticTransitionError::NotBound)?;
                     let inv_counter = allocate_publication::<u64>(&self.inner.provider, 3)?;
@@ -2621,7 +2622,7 @@ impl DirectSemanticSession {
             async_dtod(&stream, dst, src, bytes)?;
         }
 
-        let pol_desc = SemanticTransitionSession::retained_policy_descriptor(policy);
+        let pol_desc = SemanticTransitionSession::retained_policy_descriptor(policy.as_ref());
         let mut uniform = policy.numerical.uniform.initial_descriptor;
         uniform.transfer_target = self.native_work_sink.device_ptr_value();
         uniform.transferred = 0;
@@ -3340,7 +3341,7 @@ impl DirectSemanticSession {
         descriptor.support = retained.support.device_ptr_value();
         descriptor.receipts = retained.receipts.device_ptr_value();
         descriptor.state = retained.state.device_ptr_value();
-        descriptor.policy = SemanticTransitionSession::retained_policy_descriptor(policy);
+        descriptor.policy = SemanticTransitionSession::retained_policy_descriptor(policy.as_ref());
         descriptor.backward = PolicyBackward {
             mode: 0,
             cotangents: cot_ptr,
@@ -3677,7 +3678,7 @@ impl DirectSemanticSession {
 
         let policy_desc = if let Some(pol) = &branch.policy {
             if branch.policy_bound {
-                SemanticTransitionSession::retained_policy_descriptor(pol)
+                SemanticTransitionSession::retained_policy_descriptor(pol.as_ref())
             } else {
                 PolicyDescriptor::default()
             }
@@ -4117,6 +4118,8 @@ impl DirectSemanticSession {
             .synchronize()
             .map_err(|e| runtime_error("sync before release_segment", e))?;
         self.segments.remove(&segment_id);
+        self.retained_policies
+            .retain(|&(sid, _, _), _| sid != segment_id);
         Ok(())
     }
 
