@@ -100,7 +100,7 @@ class NativeGridWorldModel:
     @staticmethod
     def create(
         *, device: int, seed: int, loops: Literal[1, 4], prior_counts: Optional[Sequence[Sequence[int]]] = None,
-        symmetric_prior: bool = False, memory_budget_bytes: int = 8589934592,
+        symmetric_prior: bool = False, local_residual: bool = False, memory_budget_bytes: int = 8589934592,
     ) -> NativeGridWorldModel: ...
     def predict_batch(
         self, frames: Sequence[bytes], available_actions: Sequence[int], actions: Sequence[dict[str, int]],

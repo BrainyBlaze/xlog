@@ -11,7 +11,7 @@ use xlog_cuda::tensor::{
 mod encoding;
 mod graph;
 use encoding::{patch_coordinate, ActionFeatures, GridEncoding};
-use graph::{DEPTHS, ENCODE, HEAD, REFINE, WORLD};
+use graph::{DEPTHS, ENCODE, HEAD, LOCAL_HEAD, REFINE, WORLD};
 
 /// Last public frame of one observation, in raster order; 16 is padding.
 pub type GridWorldFrame = [u8; GRID_CELLS];
@@ -186,12 +186,28 @@ impl NativeGridWorldModel {
         loops: usize,
         prior: impl Into<GridWorldPrior>,
     ) -> Result<Self> {
+        Self::create_with_readout(device, memory_budget_bytes, seed, loops, prior, false)
+    }
+
+    /// Initialize a spatial model with an optional shared action-conditioned cell readout.
+    pub fn create_with_readout(
+        device: usize,
+        memory_budget_bytes: u64,
+        seed: u64,
+        loops: usize,
+        prior: impl Into<GridWorldPrior>,
+        local_residual: bool,
+    ) -> Result<Self> {
         let prior = prior.into();
         let config = Configuration {
             seed,
             loops,
             prior_counts: prior.counts,
-            encoding: GridEncoding::CellNeighborhoods,
+            encoding: if local_residual {
+                GridEncoding::LocalCellReadout
+            } else {
+                GridEncoding::CellNeighborhoods
+            },
             symmetric_prior: prior.symmetric,
         };
         let functions = Arc::new(graph::definitions(loops, config.encoding)?);
@@ -205,7 +221,8 @@ impl NativeGridWorldModel {
         let mut parameters = Vec::with_capacity(program.parameters.len());
         let mut optimizers = BTreeMap::new();
         for (id, p) in program.parameters.iter().enumerate() {
-            let tensor = initialize_matrix(&executor, p, (p.name != HEAD).then_some(&mut random))?;
+            let zero_readout = matches!(p.name.as_str(), HEAD | LOCAL_HEAD);
+            let tensor = initialize_matrix(&executor, p, (!zero_readout).then_some(&mut random))?;
             optimizers.insert(id, executor.optimizer(id, &tensor)?);
             parameters.push(tensor);
         }
@@ -382,7 +399,7 @@ impl NativeGridWorldModel {
             .iter()
             .map(|&action| ActionFeatures::new(self.config.encoding, current, available, action))
             .collect::<Result<Vec<_>>>()?;
-        let inputs = self.history_inputs(frames, roles)?;
+        let history = self.history_inputs(frames, roles)?;
         let prior = self.prior_input(current)?;
         let (enc_weights, dec_weights) = self
             .model
@@ -391,7 +408,7 @@ impl NativeGridWorldModel {
         let (encoded, _) = self.model.executor.execute_inputs(
             &self.encoder,
             enc_weights,
-            TensorInputs::Observations(&inputs),
+            TensorInputs::Observations(&history),
             0,
             None,
             None,
@@ -400,11 +417,11 @@ impl NativeGridWorldModel {
             .iter()
             .map(|action| {
                 let action = action.upload(&self.model.executor)?;
-                let inputs = [encoded.clone(), action, prior.clone()];
+                let inputs = [encoded.clone(), action, prior.clone(), history[2].clone()];
                 let (logits, _) = self.model.executor.execute_inputs(
                     &self.decoder,
                     dec_weights,
-                    TensorInputs::Observations(&inputs),
+                    TensorInputs::Observations(self.config.encoding.refinement_inputs(&inputs)),
                     0,
                     None,
                     None,

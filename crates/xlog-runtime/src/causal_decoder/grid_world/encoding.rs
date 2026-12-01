@@ -11,14 +11,19 @@ const HALO_SIDE: usize = PATCH_SIDE + WINDOW_SIDE - 1;
 const NEIGHBORS: usize = WINDOW_SIDE * WINDOW_SIDE - 1;
 const RELATIONS: usize = NEIGHBORS + 2;
 const HALO_COLORS: usize = HALO_SIDE * HALO_SIDE * CELL_COLORS;
+pub(super) const CELL_FEATURES: usize = WINDOW_SIDE * WINDOW_SIDE * CELL_COLORS + RELATIONS;
 
 const ACTION_TYPES: usize = ACTIONS - 1;
-const CLICK_XY: usize = 2 * ACTION_TYPES;
+pub(super) const ACTION_MENU_WIDTH: usize = 2 * ACTION_TYPES;
+const CLICK_XY: usize = ACTION_MENU_WIDTH;
 const CLICK_SUBCELL: usize = CLICK_XY + 2;
 const CLICK_COLOR: usize = CLICK_SUBCELL + PATCH_CELLS;
 const CLICK_DISTANCE: usize = CLICK_COLOR + GRID_COLORS;
-const MATCH_CLICK: usize = CLICK_DISTANCE + 5;
+const CLICK_RADII: usize = CLICK_DISTANCE + 2;
+const INVERSE_DISTANCE: usize = CLICK_RADII + 2;
+const MATCH_CLICK: usize = INVERSE_DISTANCE + 1;
 const ACTION_FEATURES: usize = MATCH_CLICK + PATCH_CELLS;
+pub(super) const LOCAL_CLICK_WIDTH: usize = 4;
 
 /// The encoding is part of the snapshot: it determines both the graph and its input bytes.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,6 +32,7 @@ pub(super) enum GridEncoding {
     #[default]
     PackedCells,
     CellNeighborhoods,
+    LocalCellReadout,
 }
 
 impl GridEncoding {
@@ -37,38 +43,48 @@ impl GridEncoding {
     pub(super) fn width(self) -> usize {
         match self {
             Self::PackedCells => 512,
-            Self::CellNeighborhoods => 256,
+            Self::CellNeighborhoods | Self::LocalCellReadout => 256,
         }
     }
 
     pub(super) fn history_blocks(self) -> usize {
         match self {
             Self::PackedCells => 6,
-            Self::CellNeighborhoods => 4,
+            Self::CellNeighborhoods | Self::LocalCellReadout => 4,
         }
     }
 
     pub(super) fn action_width(self) -> usize {
         match self {
             Self::PackedCells => CLICK_COLOR,
-            Self::CellNeighborhoods => ACTION_FEATURES,
+            Self::CellNeighborhoods | Self::LocalCellReadout => ACTION_FEATURES,
         }
     }
 
     pub(super) fn frame_width(self) -> usize {
         match self {
             Self::PackedCells => PATCH_CELLS * CELL_COLORS,
-            Self::CellNeighborhoods => HALO_COLORS + PATCH_CELLS * RELATIONS,
+            Self::CellNeighborhoods | Self::LocalCellReadout => {
+                HALO_COLORS + PATCH_CELLS * RELATIONS
+            }
         }
     }
 
     pub(super) fn projection_shape(self) -> (usize, usize) {
         match self {
             Self::PackedCells => (self.width(), self.frame_width()),
-            Self::CellNeighborhoods => (
-                self.width() / PATCH_CELLS,
-                WINDOW_SIDE * WINDOW_SIDE * CELL_COLORS + RELATIONS,
-            ),
+            Self::CellNeighborhoods | Self::LocalCellReadout => {
+                (self.width() / PATCH_CELLS, CELL_FEATURES)
+            }
+        }
+    }
+
+    /// Refinement takes the encoded state, action, prior and, for the local readout, current frame.
+    pub(super) fn refinement_inputs<T>(self, inputs: &[T; 4]) -> &[T] {
+        if self == Self::LocalCellReadout {
+            inputs
+        } else {
+            &inputs[..3]
         }
     }
 
@@ -100,7 +116,7 @@ impl GridEncoding {
                 }
                 row[position * CELL_COLORS + usize::from(*color)] = 1.0;
             }
-            if self == Self::CellNeighborhoods {
+            if !self.is_packed() {
                 for (sub, relations) in row[HALO_COLORS..].chunks_exact_mut(RELATIONS).enumerate() {
                     let cell = cell_in_patch(patch, sub);
                     let center = frame[cell];
@@ -142,6 +158,15 @@ pub(super) fn cell_features(sub: usize) -> Vec<usize> {
         .flat_map(|i| i * CELL_COLORS..(i + 1) * CELL_COLORS)
         .chain(relations..relations + RELATIONS)
         .collect()
+}
+
+pub(super) fn cell_click_features(sub: usize) -> [usize; LOCAL_CLICK_WIDTH] {
+    [
+        CLICK_SUBCELL + sub,
+        CLICK_RADII,
+        CLICK_RADII + 1,
+        MATCH_CLICK + sub,
+    ]
 }
 
 pub(super) fn patch_coordinate(cell: usize) -> (usize, usize) {
@@ -209,7 +234,7 @@ impl<'a> ActionFeatures<'a> {
             let cell = y * GRID_SIDE + x;
             let (target, sub) = patch_coordinate(cell);
             rows[target * width + CLICK_SUBCELL + sub] = 1.0;
-            if self.encoding == GridEncoding::CellNeighborhoods {
+            if !self.encoding.is_packed() {
                 let clicked = self.frame[cell];
                 for (patch, row) in rows[width..].chunks_exact_mut(width).enumerate() {
                     let (px, py) = (patch % PATCHES_PER_SIDE, patch / PATCHES_PER_SIDE);
@@ -217,13 +242,11 @@ impl<'a> ActionFeatures<'a> {
                     let dy = py as i32 - (y / PATCH_SIDE) as i32;
                     let radius = dx.abs().max(dy.abs());
                     let scale = (PATCHES_PER_SIDE - 1) as f32;
-                    row[CLICK_DISTANCE..MATCH_CLICK].copy_from_slice(&[
-                        dx as f32 / scale,
-                        dy as f32 / scale,
-                        f32::from(radius <= 1),
-                        f32::from(radius <= 2),
-                        1.0 / (1 + dx.abs() + dy.abs()) as f32,
-                    ]);
+                    row[CLICK_DISTANCE] = dx as f32 / scale;
+                    row[CLICK_DISTANCE + 1] = dy as f32 / scale;
+                    row[CLICK_RADII] = f32::from(radius <= 1);
+                    row[CLICK_RADII + 1] = f32::from(radius <= 2);
+                    row[INVERSE_DISTANCE] = 1.0 / (1 + dx.abs() + dy.abs()) as f32;
                     for (sub, value) in row[MATCH_CLICK..].iter_mut().enumerate() {
                         *value = f32::from(self.frame[cell_in_patch(patch, sub)] == clicked);
                     }

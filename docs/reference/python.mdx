@@ -119,6 +119,16 @@ comparison requires both cells to be visible. The window uses padding at the
 board edge. Four projected cells form each 2-by-2 patch. The three frames share
 the projection and feed a recurrent update followed by global attention.
 
+Pass `local_residual=True` at creation to give each cell a direct path from its
+current 3-by-3 window to the change and colour logits. All cells share a
+64-unit tanh layer. It combines the 163
+window features with the action type, legal menu and four click indicators.
+These indicate whether the cell was clicked, whether its patch is within one
+or two patches of the click, and whether its colour matches the clicked cell.
+The same local correction contributes to all four refinement steps. Its output
+weights start at zero, so a newly initialized model predicts the configured
+colour prior. The global readout supplies the progress prediction.
+
 The CUDA executor reuses activation, attention and gradient buffers across calls.
 The history frames share the device copy of each distinct column-index vector
 during prediction and backpropagation. Both kinds of storage count toward
@@ -159,8 +169,10 @@ parameter before clipping or weight decay.
 
 Both choices of `loops` use four history blocks and four action-conditioned
 refinement steps at width 256 with four attention heads and a feed-forward width
-of 1,024. A value of 1 gives four independent refinement blocks (54 trainable
-tensors). A value of 4 shares one block at all four steps (36 trainable tensors).
+of 1,024. A value of 1 gives four independent refinement blocks with 54
+trainable tensors. A value of 4 shares one block at all four steps and uses 36.
+The optional local readout adds four tensors (12,672 parameters) in either case,
+bringing the totals to 58 and 40, respectively.
 Use `episode = model.fork()` to continue from the same resident weights, AdamW
 moments and step on the same device. Use `model.fork(reset_optimizer=True)` to
 keep the weights and start with zero moments and update count. The first update
@@ -170,7 +182,8 @@ weights, optimizer state and prior in a new snapshot file. Pass that digest to
 `NativeGridWorldModel.restore(path, snapshot_identity=digest, device=0,
 memory_budget_bytes=budget)` to continue training or prediction. Snapshots from
 the original width-512 model restore their six history blocks, packed-cell input
-and original prior.
+and original prior. Earlier width-256 snapshots restore their original global
+readout and optimizer state.
 
 ### Native causal decoder
 
