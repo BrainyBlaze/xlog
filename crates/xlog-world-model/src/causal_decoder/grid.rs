@@ -1,9 +1,9 @@
 //! Recurrent public colour-grid observations in the native causal backbone.
 
 use super::*;
+use crate::causal_snapshot::GridAdaptation;
 use xlog_ir::tensor::TensorOperation as Op;
 use xlog_logic::ast::FuncDef;
-use xlog_neural::causal_snapshot::GridAdaptation;
 
 const COLORS: usize = 16;
 const PATCH: usize = 4;

@@ -3,7 +3,7 @@
 use super::grid::{action as parse_action, Action};
 use super::*;
 use std::collections::BTreeMap;
-use xlog_runtime::causal_decoder::grid_world::{
+use xlog_world_model::causal_decoder::grid_world::{
     GridPriorCounts, GridWorldActionInputs, GridWorldCellLoss, GridWorldExample, GridWorldFit,
     GridWorldFrame, GridWorldPrediction, GridWorldPrior, GridWorldReadout, LanguageConstraint,
     NativeGridWorldModel, SpatialEdit, SpatialEditScore, SpatialPreferenceFit,

@@ -1,12 +1,12 @@
 //! Candidate construction through the canonical function and physical tensor owners.
 
 use super::*;
+use crate::causal_snapshot::AcquiredInsertion;
 use std::collections::BTreeSet;
 use xlog_ir::tensor::{
     TensorOperation as Op, TensorOutputDependencies, TensorParameter, TensorSignature,
 };
 use xlog_logic::ast::{FuncBody, FuncDef};
-use xlog_neural::causal_snapshot::AcquiredInsertion;
 
 /// Maximum bytes of an authored acquisition document.
 pub const ACQUIRED_SOURCE_BYTES: usize = 1_048_576;

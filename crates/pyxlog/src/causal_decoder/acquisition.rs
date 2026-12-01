@@ -21,7 +21,7 @@ use xlog_logic::ast::FuncDef;
 mod expression_nodes;
 mod rows;
 mod typed;
-use xlog_runtime::causal_decoder::acquired::{
+use xlog_world_model::causal_decoder::acquired::{
     definition_usage, ACQUIRED_NODES, ACQUIRED_SCALARS, ACQUIRED_SOURCE_BYTES, ACQUIRED_WIDTH,
     FEATURE_OUTPUT_CONTRACT,
 };
