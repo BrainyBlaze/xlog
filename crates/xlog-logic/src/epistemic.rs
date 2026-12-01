@@ -1568,13 +1568,11 @@ fn recursive_epistemic_rejection_core(
 /// positive `know`/`possible` over it has a fixed gated extension that a recursive
 /// fixpoint can join against.
 struct InvariantRelations<'a> {
-    /// Ordinary (positive/negated) body-predicate edges per head predicate.
-    ordinary_deps: BTreeMap<&'a str, BTreeSet<&'a str>>,
-    /// Predicates whose definition (any defining non-fact rule) contains an epistemic
-    /// body literal.
-    epistemic_heads: BTreeSet<&'a str>,
     /// Predicates defined by at least one non-fact rule (i.e. not pure EDB).
     derived_heads: BTreeSet<&'a str>,
+    /// Precomputed memoized invariance result per derived head (`O(V + E)` even
+    /// on deep diamond DAGs, preventing exponential path re-traversal).
+    invariant_memo: BTreeMap<&'a str, bool>,
     _allocation_owner: Option<std::sync::Arc<dyn Send + Sync>>,
 }
 
@@ -1599,6 +1597,9 @@ impl<'a> InvariantRelations<'a> {
                 .checked_add(tree_allocation_bytes::<&str, ()>(count)?)
                 .ok_or_else(|| allocation_extent_overflow("invariant tree allocation overflow"))?;
         }
+        bytes = bytes
+            .checked_add(tree_allocation_bytes::<&str, bool>(count)?)
+            .ok_or_else(|| allocation_extent_overflow("invariant memo allocation overflow"))?;
         let dependencies = program.rules.iter().try_fold(0usize, |count, rule| {
             count
                 .checked_add(
@@ -1643,42 +1644,74 @@ impl<'a> InvariantRelations<'a> {
                 }
             }
         }
+        let mut invariant_memo: BTreeMap<&str, bool> = BTreeMap::new();
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for &head in &derived_heads {
+            Self::compute_invariant(
+                head,
+                &ordinary_deps,
+                &epistemic_heads,
+                &derived_heads,
+                &mut seen,
+                &mut invariant_memo,
+            );
+        }
         Ok(Self {
-            ordinary_deps,
-            epistemic_heads,
             derived_heads,
+            invariant_memo,
             _allocation_owner: allocation_owner,
         })
     }
 
-    /// Whether `predicate`'s extension is fixed independent of the recursion.
-    fn is_invariant(&self, predicate: &str) -> bool {
-        let mut seen = BTreeSet::new();
-        self.is_invariant_inner(predicate, &mut seen)
-    }
-
-    fn is_invariant_inner<'b>(&'b self, predicate: &'b str, seen: &mut BTreeSet<&'b str>) -> bool {
-        if !seen.insert(predicate) {
-            // A cycle reaching `predicate` means recursion: not invariant.
+    fn compute_invariant<'b>(
+        predicate: &'b str,
+        ordinary_deps: &BTreeMap<&'b str, BTreeSet<&'b str>>,
+        epistemic_heads: &BTreeSet<&'b str>,
+        derived_heads: &BTreeSet<&'b str>,
+        seen: &mut BTreeSet<&'b str>,
+        memo: &mut BTreeMap<&'b str, bool>,
+    ) -> bool {
+        if let Some(&cached) = memo.get(predicate) {
+            return cached;
+        }
+        if !derived_heads.contains(predicate) {
+            // Pure EDB relation: invariant by construction.
+            return true;
+        }
+        if epistemic_heads.contains(predicate) {
+            // Definition itself uses a modal literal: not a fixed lower stratum.
+            memo.insert(predicate, false);
             return false;
         }
-        let invariant = if !self.derived_heads.contains(predicate) {
-            // Pure EDB relation: invariant by construction.
-            true
-        } else if self.epistemic_heads.contains(predicate) {
-            // Definition itself uses a modal literal: not a fixed lower stratum.
-            false
-        } else {
-            match self.ordinary_deps.get(predicate) {
-                None => true,
-                Some(deps) => deps.iter().all(|dep| self.is_invariant_inner(dep, seen)),
-            }
+        if !seen.insert(predicate) {
+            // Back-edge into the active recursion stack: `predicate` lies on a
+            // directed cycle, so it is unconditionally non-invariant.
+            return false;
+        }
+        let invariant = match ordinary_deps.get(predicate) {
+            None => true,
+            Some(deps) => deps.iter().all(|&dep| {
+                Self::compute_invariant(
+                    dep,
+                    ordinary_deps,
+                    epistemic_heads,
+                    derived_heads,
+                    seen,
+                    memo,
+                )
+            }),
         };
-        // `seen` is the active recursion stack, not a global visited set. Leaving a
-        // completed dependency in it would mistake a shared acyclic dependency in a
-        // diamond for a back edge when a sibling branch reaches the same predicate.
         seen.remove(predicate);
+        memo.insert(predicate, invariant);
         invariant
+    }
+
+    /// Whether `predicate`'s extension is fixed independent of the recursion.
+    fn is_invariant(&self, predicate: &str) -> bool {
+        if !self.derived_heads.contains(predicate) {
+            return true;
+        }
+        self.invariant_memo.get(predicate).copied().unwrap_or(false)
     }
 }
 
@@ -3986,7 +4019,7 @@ fn reduce_epistemic_program_to_ordinary_core(
 pub fn reduce_epistemic_program_to_ordinary_for_stratified_schema(
     program: &Program,
 ) -> Result<Program> {
-    reduce_epistemic_program_to_ordinary_for_stratified_schema_core(program, &mut None)
+    reduce_epistemic_program_to_ordinary_for_stratified_schema_core(program, None, &mut None)
 }
 
 /// Preserve schema-only determined-modal resolution under the same allocation owner.
@@ -3994,19 +4027,47 @@ pub fn reduce_epistemic_program_to_ordinary_for_stratified_schema_with_allocatio
     program: &Program,
     scope: &mut CompilationAllocationScope<'_>,
 ) -> Result<Program> {
-    reduce_epistemic_program_to_ordinary_for_stratified_schema_core(program, &mut Some(scope))
+    reduce_epistemic_program_to_ordinary_for_stratified_schema_core(program, None, &mut Some(scope))
+}
+
+/// Reduce a stratified epistemic program for schema inference reusing an already
+/// computed [`EpistemicStratifiedPlan`] instead of re-planning and re-validating
+/// every stratum.
+pub fn reduce_epistemic_program_to_ordinary_for_stratified_schema_from_plan(
+    program: &Program,
+    plan: &EpistemicStratifiedPlan,
+) -> Result<Program> {
+    reduce_epistemic_program_to_ordinary_for_stratified_schema_core(program, Some(plan), &mut None)
+}
+
+/// Allocation-owner counterpart of
+/// [`reduce_epistemic_program_to_ordinary_for_stratified_schema_from_plan`].
+pub fn reduce_epistemic_program_to_ordinary_for_stratified_schema_from_plan_with_allocation_owner(
+    program: &Program,
+    plan: &EpistemicStratifiedPlan,
+    scope: &mut CompilationAllocationScope<'_>,
+) -> Result<Program> {
+    reduce_epistemic_program_to_ordinary_for_stratified_schema_core(
+        program,
+        Some(plan),
+        &mut Some(scope),
+    )
 }
 
 fn reduce_epistemic_program_to_ordinary_for_stratified_schema_core(
     program: &Program,
+    preplanned: Option<&EpistemicStratifiedPlan>,
     scope: &mut AllocationScope<'_, '_>,
 ) -> Result<Program> {
     let prepared = ephemeral_compilation(scope, |scope| {
         prepare_root_authored_constraint_identity_core(program, scope)
     })?;
     let determined = EpistemicallyDeterminedPredicates::analyze_with_scope(&prepared.value, scope)?;
-    let path_specific_rules = ephemeral_compilation(scope, |scope| {
-        stratified_schema_reduction_overrides_core(&prepared.value, scope)
+    let path_specific_rules = ephemeral_compilation(scope, |scope| match preplanned {
+        Some(plan) => {
+            stratified_schema_reduction_overrides_from_plan_core(&prepared.value, plan, scope)
+        }
+        None => stratified_schema_reduction_overrides_core(&prepared.value, scope),
     })?;
     reduce_epistemic_program_to_ordinary_inner(
         &prepared.value,
@@ -6481,6 +6542,10 @@ pub struct EpistemicStratum {
     /// plus the facts/EDB it needs). Lower-stratum heads are NOT redefined here;
     /// at execution they are present in the store as materialized base relations.
     pub program: Program,
+    /// Cached recursive-epistemic ordinary reduction for this stratum, computed
+    /// once during stratification validation so downstream schema inference and
+    /// stratum compilation avoid repeating full-stratum preparation/lowering.
+    pub recursive_reduced: Option<Program>,
 }
 
 /// A stratified epistemic execution plan: an ordered sequence of strata.
@@ -6526,15 +6591,33 @@ impl EpistemicallyDeterminedPredicates {
     fn analyze_with_scope(program: &Program, scope: &mut AllocationScope<'_, '_>) -> Result<Self> {
         let invariant = InvariantRelations::analyze_with_scope(program, scope)?;
 
-        // Heads defined by at least one rule.
+        // Heads defined by at least one rule, indexed by head predicate so
+        // dependency checks avoid O(P^2 * R) repeated full-program rule scans.
         let _derived_owner = reserve_scratch(
             scope,
-            tree_allocation_bytes::<&str, ()>(program.rules.len())?,
+            tree_allocation_bytes::<&str, ()>(program.rules.len())?
+                .checked_add(tree_allocation_bytes::<&str, Vec<&crate::ast::Rule>>(
+                    program.rules.len(),
+                )?)
+                .and_then(|b| {
+                    b.checked_add(
+                        crate::compile::push_vector_allocation_bytes::<&crate::ast::Rule>(
+                            program.rules.len(),
+                        )
+                        .ok()?,
+                    )
+                })
+                .ok_or_else(|| {
+                    allocation_extent_overflow("determined predicate index allocation overflow")
+                })?,
         )?;
         let mut derived_heads: BTreeSet<&str> = BTreeSet::new();
+        let mut rules_by_head: BTreeMap<&str, Vec<&crate::ast::Rule>> = BTreeMap::new();
         for rule in &program.rules {
             if !rule.body.is_empty() {
-                derived_heads.insert(rule.head.predicate.as_str());
+                let head = rule.head.predicate.as_str();
+                derived_heads.insert(head);
+                rules_by_head.entry(head).or_default().push(rule);
             }
         }
 
@@ -6568,8 +6651,14 @@ impl EpistemicallyDeterminedPredicates {
                 if determined.contains(*head) {
                     continue;
                 }
-                if Self::head_is_determined(program, head, &invariant, &derived_heads, &determined)
-                {
+                let head_rules = rules_by_head.get(head).map(Vec::as_slice).unwrap_or(&[]);
+                if Self::head_is_determined(
+                    head_rules,
+                    head,
+                    &invariant,
+                    &derived_heads,
+                    &determined,
+                ) {
                     determined.insert((*head).to_string());
                     changed = true;
                 }
@@ -6585,17 +6674,14 @@ impl EpistemicallyDeterminedPredicates {
     /// Whether `head`'s every defining rule ranges only over invariant or
     /// already-determined predicates (acyclic — no reference to `head` itself).
     fn head_is_determined(
-        program: &Program,
+        head_rules: &[&crate::ast::Rule],
         head: &str,
         invariant: &InvariantRelations,
         derived_heads: &BTreeSet<&str>,
         determined: &BTreeSet<String>,
     ) -> bool {
         let mut defined = false;
-        for rule in &program.rules {
-            if rule.head.predicate != head || rule.body.is_empty() {
-                continue;
-            }
+        for rule in head_rules {
             defined = true;
             for lit in &rule.body {
                 let referenced = match lit {
@@ -6780,21 +6866,30 @@ fn try_plan_stratified_epistemic_program_core(
             head_predicates,
             rule_indices,
             program: stratum_program,
+            recursive_reduced: None,
         });
     }
 
     // Validate each stratum according to the reducer that will execute it. An
     // admissible recursive stratum resolves modal literals into ordinary rule bodies
     // and never appends hidden head columns; non-recursive strata use the single-pass
-    // materializer and therefore require its union/shape checks.
-    for stratum in &strata {
+    // materializer and therefore require its union/shape checks. Retain the computed
+    // recursive reduction on the stratum so schema inference and stratum compilation
+    // reuse it directly without re-running full-stratum preparation and lowering.
+    for stratum in &mut strata {
         let prepared = ephemeral_compilation(scope, |scope| {
             prepare_epistemic_program_core(&stratum.program, scope)
         })?;
-        let reduced = ephemeral_compilation(scope, |scope| {
-            try_reduce_prepared_recursive_epistemic_program_core(&prepared.value, scope)
-        })?;
-        if reduced.value.is_none() {
+        let reduced = match scope.as_deref_mut() {
+            Some(scope) => try_reduce_prepared_recursive_epistemic_program_with_allocation_owner(
+                &prepared.value,
+                scope,
+            )?,
+            None => try_reduce_prepared_recursive_epistemic_program(&prepared.value)?,
+        };
+        if let Some(reduced_program) = reduced {
+            stratum.recursive_reduced = Some(reduced_program);
+        } else {
             drop(ephemeral_compilation(scope, |scope| {
                 validate_epistemic_relation_shapes_core(&stratum.program, &BTreeSet::new(), scope)
             })?);
@@ -6864,16 +6959,17 @@ fn stratified_schema_reduction_overrides_core(
     let Some(plan) = plan.value.as_ref() else {
         return Ok(BTreeMap::new());
     };
+    stratified_schema_reduction_overrides_from_plan_core(program, plan, scope)
+}
 
+fn stratified_schema_reduction_overrides_from_plan_core(
+    program: &Program,
+    plan: &EpistemicStratifiedPlan,
+    scope: &mut AllocationScope<'_, '_>,
+) -> Result<BTreeMap<usize, crate::ast::Rule>> {
     let mut overrides = BTreeMap::new();
     for stratum in &plan.strata {
-        let recursive = ephemeral_compilation(scope, |scope| {
-            let prepared = ephemeral_compilation(scope, |scope| {
-                prepare_epistemic_program_core(&stratum.program, scope)
-            })?;
-            try_reduce_prepared_recursive_epistemic_program_core(&prepared.value, scope)
-        })?;
-        if recursive.value.is_none() {
+        if stratum.recursive_reduced.is_none() {
             continue;
         }
         for &rule_index in &stratum.rule_indices {
@@ -7109,8 +7205,30 @@ fn epistemic_support_of_determined_ordinary_core<'a>(
         .and_then(|bytes| {
             bytes.checked_add(crate::compile::push_vector_allocation_bytes::<&str>(count).ok()?)
         })
+        .and_then(|bytes| {
+            bytes.checked_add(
+                tree_allocation_bytes::<&str, Vec<&crate::ast::Rule>>(program.rules.len()).ok()?,
+            )
+        })
+        .and_then(|bytes| {
+            bytes.checked_add(
+                crate::compile::push_vector_allocation_bytes::<&crate::ast::Rule>(
+                    program.rules.len(),
+                )
+                .ok()?,
+            )
+        })
         .ok_or_else(|| allocation_extent_overflow("support traversal storage overflow"))?;
     let owner = reserve_scratch(scope, bytes)?;
+    let mut rules_by_head: BTreeMap<&'a str, Vec<&'a crate::ast::Rule>> = BTreeMap::new();
+    for rule in &program.rules {
+        if !rule.body.is_empty() {
+            rules_by_head
+                .entry(rule.head.predicate.as_str())
+                .or_default()
+                .push(rule);
+        }
+    }
     let mut support: BTreeSet<&'a str> = BTreeSet::new();
     let mut seen: BTreeSet<&'a str> = BTreeSet::new();
     let mut stack: Vec<&'a str> = vec![predicate];
@@ -7118,27 +7236,26 @@ fn epistemic_support_of_determined_ordinary_core<'a>(
         if !seen.insert(current) {
             continue;
         }
-        for rule in &program.rules {
-            if rule.head.predicate != current || rule.body.is_empty() {
-                continue;
-            }
-            for lit in &rule.body {
-                let referenced = match lit {
-                    BodyLiteral::Positive(atom) | BodyLiteral::Negated(atom) => {
-                        atom.predicate.as_str()
+        if let Some(rules) = rules_by_head.get(current) {
+            for rule in rules {
+                for lit in &rule.body {
+                    let referenced = match lit {
+                        BodyLiteral::Positive(atom) | BodyLiteral::Negated(atom) => {
+                            atom.predicate.as_str()
+                        }
+                        // An epistemic literal in the support means `current` is itself an
+                        // epistemic head; record it and do not descend through the modal.
+                        BodyLiteral::Epistemic(_)
+                        | BodyLiteral::Comparison(_)
+                        | BodyLiteral::IsExpr(_)
+                        | BodyLiteral::Univ(_) => continue,
+                    };
+                    if epistemic_heads.contains(referenced) {
+                        support.insert(referenced);
+                    } else {
+                        // Descend through ordinary derivations toward their epistemic roots.
+                        stack.push(referenced);
                     }
-                    // An epistemic literal in the support means `current` is itself an
-                    // epistemic head; record it and do not descend through the modal.
-                    BodyLiteral::Epistemic(_)
-                    | BodyLiteral::Comparison(_)
-                    | BodyLiteral::IsExpr(_)
-                    | BodyLiteral::Univ(_) => continue,
-                };
-                if epistemic_heads.contains(referenced) {
-                    support.insert(referenced);
-                } else {
-                    // Descend through ordinary derivations toward their epistemic roots.
-                    stack.push(referenced);
                 }
             }
         }
@@ -9021,5 +9138,88 @@ mod tests {
             plan.reductions[0].wcoj_status,
             EpistemicWcojReductionStatus::RequiresPlannerEligibility
         );
+    }
+
+    #[test]
+    fn diamond_dag_epistemic_invariance_avoids_exponential_blowup() {
+        let mut src = String::from("pred base(u32).\nbase(1).\n");
+        const DEPTH: usize = 28;
+        src.push_str("pred a0(u32).\npred b0(u32).\na0(X) :- base(X).\nb0(X) :- base(X).\n");
+        for i in 1..=DEPTH {
+            let prev = i - 1;
+            src.push_str(&format!(
+                "pred a{i}(u32).\npred b{i}(u32).\n\
+                 a{i}(X) :- a{prev}(X).\na{i}(X) :- b{prev}(X).\n\
+                 b{i}(X) :- a{prev}(X).\nb{i}(X) :- b{prev}(X).\n"
+            ));
+        }
+        src.push_str(&format!(
+            "pred e0(u32).\npred e1(u32).\npred e2(u32).\n\
+             e0(X) :- a{DEPTH}(X), know base(X).\n\
+             e1(X) :- a{DEPTH}(X), know e0(X).\n\
+             e2(X) :- a{DEPTH}(X), know e1(X).\n"
+        ));
+
+        let program = parse_program(&src).expect("parse 28-layer diamond epistemic DAG");
+        let start = std::time::Instant::now();
+        let stratified = try_plan_stratified_epistemic_program(&program)
+            .expect("stratify 28-layer diamond DAG")
+            .expect("multi-stratum plan expected");
+        let reduced = reduce_epistemic_program_to_ordinary_for_stratified_schema_from_plan(
+            &program,
+            &stratified,
+        )
+        .expect("reduce stratified schema from plan");
+        let mut schema_compiler = crate::Compiler::new();
+        schema_compiler
+            .infer_schemas_prepared(&reduced)
+            .expect("infer schemas without full compile");
+        let elapsed = start.elapsed();
+
+        assert_eq!(stratified.strata.len(), 3);
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "28-layer diamond DAG (2^28 paths) took {elapsed:?} — memoized invariance should stay sub-second"
+        );
+
+        let mut full_compiler = crate::Compiler::new();
+        full_compiler
+            .compile_prepared_program(&reduced)
+            .expect("full compile parity check");
+        assert_eq!(schema_compiler.schemas(), full_compiler.schemas());
+    }
+
+    #[test]
+    fn stratified_schema_from_plan_matches_standalone_reduction() {
+        let program = parse_program(
+            r#"
+            pred node(u32).
+            pred edge(u32, u32).
+            pred e0(u32).
+            pred reach(u32, u32).
+
+            e0(X) :- node(X), know node(X).
+            reach(X, Y) :- edge(X, Y), know e0(X).
+            reach(X, Z) :- reach(X, Y), edge(Y, Z), know e0(X).
+            "#,
+        )
+        .expect("parse stratified recursive epistemic program");
+
+        let stratified = try_plan_stratified_epistemic_program(&program)
+            .expect("stratify program")
+            .expect("expected stratified plan");
+        assert_eq!(stratified.strata.len(), 2);
+        assert!(stratified.strata[0].recursive_reduced.is_none());
+        assert!(stratified.strata[1].recursive_reduced.is_some());
+
+        let from_plan = reduce_epistemic_program_to_ordinary_for_stratified_schema_from_plan(
+            &program,
+            &stratified,
+        )
+        .expect("from-plan reduction");
+        let standalone = reduce_epistemic_program_to_ordinary_for_stratified_schema(&program)
+            .expect("standalone reduction");
+        assert_eq!(from_plan.rules.len(), standalone.rules.len());
+        assert_eq!(from_plan.predicates.len(), standalone.predicates.len());
     }
 }

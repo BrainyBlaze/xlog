@@ -527,6 +527,40 @@ impl Compiler {
         finish_compiler_stage(result, stage)
     }
 
+    /// Infer and validate relation schemas for an already-prepared program without
+    /// lowering rules, optimizing RIR, or promoting multiway joins.
+    ///
+    /// Populates [`Self::schemas`] identically to [`Self::compile_prepared_program`]
+    /// at a fraction of the compilation cost when only schema metadata is needed.
+    pub fn infer_schemas_prepared(&mut self, program: &Program) -> Result<()> {
+        program.validate_prepared_authored_constraint_identity()?;
+        let program =
+            run_frontend_passes_with_owner(CompilationValue::Unowned(program.clone()), &mut None)?;
+        self.lowerer.prepare_program_for_lowering(&program)
+    }
+
+    /// Allocation-owner counterpart of [`Self::infer_schemas_prepared`].
+    pub fn infer_schemas_prepared_with_allocation_owner(
+        &mut self,
+        program: &Program,
+        scope: &mut CompilationAllocationScope<'_>,
+    ) -> Result<()> {
+        let mut stage = scope.child_scope();
+        let result = (|| {
+            program.validate_prepared_authored_constraint_identity_with_allocation_owner(
+                &mut |bytes| stage.reserve_allocation(bytes),
+            )?;
+            let input = clone_compilation_program(program, &mut stage)?;
+            let program = run_frontend_passes_with_owner(
+                CompilationValue::Owned(input),
+                &mut Some(&mut stage),
+            )?;
+            self.lowerer
+                .prepare_program_for_lowering_with_allocation_owner(&program, &mut stage)
+        })();
+        finish_compiler_stage(result, stage)
+    }
+
     /// Composable program-level entry point.
     ///
     /// `config` is currently consumed only by the promoter when it wires the
