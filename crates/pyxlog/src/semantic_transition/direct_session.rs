@@ -734,6 +734,29 @@ impl PyDirectSemanticSession {
         })
     }
 
+    fn policy_layout_tuple(&self, py: Python<'_>) -> PyResult<Py<PyTuple>> {
+        self.with_session(|s| {
+            let layout = s.policy_layout().map_err(xlog_err)?;
+            let binding = s.model_catalogue_binding();
+            policy_layout_object(py, &layout, binding)
+        })
+    }
+
+    fn feedback_schema_tuple(&self, py: Python<'_>) -> PyResult<Py<PyTuple>> {
+        self.with_session(|s| {
+            let schema = s.feedback_schema().map_err(xlog_err)?;
+            feedback_schema_object(py, &schema)
+        })
+    }
+
+    fn policy_support_layout_tuple(&self, py: Python<'_>) -> PyResult<Py<PyTuple>> {
+        self.with_session(|s| {
+            let binding = s.binding();
+            let (spans, cells) = s.policy_support_layout().map_err(xlog_err)?;
+            policy_support_layout_object(py, binding, spans.into_iter(), cells)
+        })
+    }
+
     fn feedback_schema(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
         self.with_session(|s| {
             let schema = s.feedback_schema().map_err(xlog_err)?;

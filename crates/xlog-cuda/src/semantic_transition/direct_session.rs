@@ -749,6 +749,20 @@ impl DirectSemanticSession {
         self.inner.provider.device().ordinal()
     }
 
+    pub fn model_catalogue_binding(&self) -> SemanticCatalogueBinding {
+        self.inner.model_catalogue_binding()
+    }
+
+    pub fn binding(&self) -> SemanticCatalogueBinding {
+        self.inner.binding()
+    }
+
+    pub fn policy_support_layout(
+        &self,
+    ) -> Result<(Vec<std::ops::Range<usize>>, usize), SemanticTransitionError> {
+        self.inner.policy_support_layout()
+    }
+
     pub fn policy_layout(&self) -> Result<SemanticPolicyLayout, SemanticTransitionError> {
         self.inner.policy_layout()
     }
