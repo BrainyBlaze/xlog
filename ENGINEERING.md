@@ -5,57 +5,56 @@ benchmarks, build scripts, and user-facing documentation. They are merge criteri
 not optional guidance. `CONTRIBUTING.md` describes the contribution workflow;
 `AGENTS.md` adds execution rules for automated contributors.
 
-## Current Human Execution Direction
+## Execution and Delivery Discipline
 
 Implementation must advance the complete governing design through actual production
-code. Following the requested registration of lessons in this file and `AGENTS.md`,
-do not add tests or meta-work, run local component experiments, or loop on isolated
-component improvements. Generic testing and documentation prescriptions below do
-not authorize those activities against this direction. Do not delete existing tests
-or weaken repository checks to conceal this boundary.
+code backed by real verification at the owning boundary.
 
-Runtime runs are permitted only on explicitly authorized RunPod GPUs through the
-real production path. Reading source, compiling, and fixing actual build failures
-are not runtime evidence or permission for local model execution. If a required
-integration check cannot run within this direction, report its exact unmet condition
-to the lead rather than inventing a substitute or bypassing branch protection.
-
-Every coherent change must receive an atomic commit and be pushed promptly. The lead
-owns integration into remote `main`. Source integration and complete runtime
-qualification are distinct: deliver code for integration without waiting for the
-entire project to become qualified, and never claim qualification from a merge.
-Standing human authorization for commit and push must not be replaced by a peer's
-older or narrower interpretation. Resource, installation, and execution limits remain
-separate. No unreviewed bulk staging, unrelated edits, or AI attribution trailers.
+- Write and maintain focused behavior-level tests for changed production semantics
+  rather than relying on compilation alone. Do not delete existing tests or weaken
+  repository checks to hide failures.
+- Run CPU source checks and pure-CPU crate tests (`xlog-core`, `xlog-ir`,
+  `xlog-stats`, `xlog-logic`, `xlog-neural`, and host-side unit tests) locally and
+  in CI. GPU builds, wheel packaging, and CUDA runtime qualification belong on
+  explicitly authorized NVIDIA GPU hosts using the real production path.
+- Make an atomic commit for every coherent change and deliver it through a pull
+  request against `main`. Source integration and GPU runtime qualification are
+  distinct facts: report each separately and never claim runtime or hardware
+  acceptance from a source check or merge alone.
+- No unreviewed bulk staging, unrelated edits, or AI attribution trailers.
 
 ## Source CI and Manual Validation
 
-The human-directed suite and CI sanitation separates source integration from
-expensive validation. The required `production-build` status checks Rust formatting,
-workflow and shell hygiene, and compilation of the CUDA-independent production
-libraries: `xlog-core`, `xlog-ir`, `xlog-stats`, `xlog-logic`, and default-feature
-`xlog-neural`. It does not build the GPU workspace, run tests, or certify a release.
+Source CI separates fast host verification from GPU artifact builds and heavy
+hardware suites. The required `production-build` status in `.github/workflows/ci.yml`
+checks:
 
-GPU builds, including portable PTX and Python wheels, are explicit manual LOCAL
-operations only. No CI workflow may build GPU artifacts, even by manual dispatch
-or on a runner without a physical GPU. Heavy integration/end-to-end suites,
-benchmarks, and certifications are manual, not prerequisites for every source
-contribution. Existing runtime, resource, and release authority still applies:
-manual availability is not execution permission or acceptance evidence.
+1. Rust formatting (`cargo fmt --all --check`), workflow lint (`actionlint`), shell
+   lint (`shellcheck`), and tracked-vs-ignored hygiene.
+2. Host-side Rust compilation across the full production workspace using
+   `XLOG_NO_CUDA_CHECK=1` (all workspace libraries and binaries, `pyxlog`, and
+   `xlog-runtime` unit tests) without invoking `nvcc` or building GPU artifacts.
+3. Pure-CPU unit and integration tests for `xlog-core`, `xlog-ir`, `xlog-stats`,
+   `xlog-logic`, and `xlog-neural`.
+
+GPU builds, including cubin/PTX compilation and Python wheels, remain explicit
+manual or GPU-host operations. No GitHub-hosted CPU workflow builds or publishes GPU
+artifacts. Heavy CUDA integration/end-to-end suites, benchmarks, and certifications
+run on authorized NVIDIA GPU hardware and are reported separately from `production-build`.
 
 Retain unique behavioral regressions and meaningful fixtures. Remove source-spelling
 assertions, obsolete procedures, duplicated execution, and synthetic certification
 claims together with their callers. A CPU oracle comparing an actual GPU result
 or a packaging fixture is not a substitute production backend. Never infer measured
 ZERO TRANSFER, restoration, numerical correctness, or release readiness from a
-green source check or a count of tests. Report manual validation separately from
+green source check or a count of tests. Report GPU validation separately from
 commit, push, and source integration.
 
 Automatic Actions use bounded GitHub-hosted runners, read-only tokens, pinned
 actions, and cancellation of superseded runs. Optional CPU fuzzing and complete
 documentation builds are explicit bounded manual jobs. Documentation publication
 has a separate write-scoped job and preserves `docs-dist` ancestry; package and
-release publication is not performed by Actions.
+release publication is not performed automatically by Actions.
 
 ## Lessons Applied to Production Work
 

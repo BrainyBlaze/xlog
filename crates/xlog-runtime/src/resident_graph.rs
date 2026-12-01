@@ -2062,7 +2062,9 @@ mod tests {
             )],
         };
 
-        let descriptor = resident_node_descriptor(&project);
+        let descriptor = resident_node_descriptor(&project, &mut None)
+            .expect("ordinary descriptor has no allocation callback")
+            .value;
         assert_eq!(
             descriptor,
             "project;column_count=1;computed:U32;constant:u32:7;"
@@ -2073,30 +2075,50 @@ mod tests {
 
     #[test]
     fn resident_node_descriptors_distinguish_local_semantics() {
-        let left = resident_node_descriptor(&RirNode::Join {
-            left: Box::new(RirNode::Unit),
-            right: Box::new(RirNode::Unit),
-            left_keys: vec![0],
-            right_keys: vec![1],
-            join_type: JoinType::Inner,
-        });
-        let right = resident_node_descriptor(&RirNode::Join {
-            left: Box::new(RirNode::Unit),
-            right: Box::new(RirNode::Unit),
-            left_keys: vec![1],
-            right_keys: vec![0],
-            join_type: JoinType::Inner,
-        });
+        let left = resident_node_descriptor(
+            &RirNode::Join {
+                left: Box::new(RirNode::Unit),
+                right: Box::new(RirNode::Unit),
+                left_keys: vec![0],
+                right_keys: vec![1],
+                join_type: JoinType::Inner,
+            },
+            &mut None,
+        )
+        .expect("ordinary descriptor has no allocation callback")
+        .value;
+        let right = resident_node_descriptor(
+            &RirNode::Join {
+                left: Box::new(RirNode::Unit),
+                right: Box::new(RirNode::Unit),
+                left_keys: vec![1],
+                right_keys: vec![0],
+                join_type: JoinType::Inner,
+            },
+            &mut None,
+        )
+        .expect("ordinary descriptor has no allocation callback")
+        .value;
         assert_ne!(left, right);
 
-        let negative_zero = resident_node_descriptor(&RirNode::Filter {
-            input: Box::new(RirNode::Unit),
-            predicate: Expr::Const(ConstValue::F64(-0.0)),
-        });
-        let positive_zero = resident_node_descriptor(&RirNode::Filter {
-            input: Box::new(RirNode::Unit),
-            predicate: Expr::Const(ConstValue::F64(0.0)),
-        });
+        let negative_zero = resident_node_descriptor(
+            &RirNode::Filter {
+                input: Box::new(RirNode::Unit),
+                predicate: Expr::Const(ConstValue::F64(-0.0)),
+            },
+            &mut None,
+        )
+        .expect("ordinary descriptor has no allocation callback")
+        .value;
+        let positive_zero = resident_node_descriptor(
+            &RirNode::Filter {
+                input: Box::new(RirNode::Unit),
+                predicate: Expr::Const(ConstValue::F64(0.0)),
+            },
+            &mut None,
+        )
+        .expect("ordinary descriptor has no allocation callback")
+        .value;
         assert_ne!(negative_zero, positive_zero);
     }
 

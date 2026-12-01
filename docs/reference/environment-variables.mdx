@@ -43,6 +43,7 @@ you build from source. They are read by the `xlog-cuda` build script
 | `XLOG_NO_CUBIN` | Build: skip cubin generation, produce portable PTX only. | strict boolean; default off |
 | `XLOG_CUBIN_ARCHS` | Build: comma-separated cubin targets, trimmed with empty entries removed. An empty value requests no cubin targets. | e.g. `sm_89,sm_120`; default `sm_120` when unset/unreadable |
 | `XLOG_PTX_MAX_VERSION` | Build: replace the portable PTX `.version` directive with the supplied trimmed text. This changes a directive, not the instructions, and does not establish driver compatibility. The helper does not validate a version or compare it to the existing version. | non-empty text; missing/empty/unreadable = no rewrite |
+| `XLOG_NO_CUDA_CHECK` | Build: skip kernel compilation and emit empty embedded kernel data for host-only Rust type-checking (`cargo check` / CI). Does not produce runnable GPU artifacts. | strict boolean; default off |
 | `XLOG_RUSTDOC_NO_CUDA` | Build: skip kernel compilation and emit empty embedded kernel data for documentation builds. `DOCS_RS` is an alternative boolean gate. | strict boolean; default off |
 | `XLOG_SEMANTIC_POLICY_HEADER` | Build with `semantic-policy`: read the supplied numerical policy header, verify its digest, and stage those verified bytes for the kernel build. | path; required with that feature |
 | `XLOG_SEMANTIC_POLICY_SHA256` | Expected digest of that header; a missing, malformed, or mismatching digest stops the build. | exactly 64 hexadecimal digits; required with `semantic-policy` |

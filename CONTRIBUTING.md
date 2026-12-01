@@ -23,14 +23,17 @@ The first public support contract is:
 - NVIDIA GPU
 - CUDA Toolkit 13.x
 
-GitHub-hosted pull-request CI checks source hygiene and compiles only the five
-CUDA-independent production libraries described in
-[the CI policy](ENGINEERING.md#source-ci-and-manual-validation). It neither builds
-GPU artifacts nor runs tests. GPU builds are manual and LOCAL only; heavy
-integration/end-to-end, benchmark, and certification runs are separately selected
-manual procedures. A source change may be reviewed and integrated before runtime
-qualification, but it must not be described as GPU-validated until the real run
-has completed. Fork code requires an isolated, authorized execution host.
+GitHub-hosted pull-request CI checks source hygiene, host-compiles the full Rust
+production workspace under `XLOG_NO_CUDA_CHECK=1` (without invoking `nvcc`), and
+runs pure-CPU unit/integration tests for `xlog-core`, `xlog-ir`, `xlog-stats`,
+`xlog-logic`, and `xlog-neural` as described in
+[the CI policy](ENGINEERING.md#source-ci-and-manual-validation). It never builds
+GPU artifacts or executes CUDA runtime suites. GPU builds, wheel packaging,
+benchmarks, and CUDA certifications run on authorized NVIDIA GPU hosts and are
+reported separately from `production-build`. A source change may be reviewed and
+integrated before GPU qualification, but it must not be described as GPU-validated
+until the real run has completed. Fork code requires an isolated, authorized
+execution host.
 
 ## Local Setup
 
@@ -118,10 +121,12 @@ make lint-workflows
 make lint-shell
 make check-tracked-ignored
 make check
+make test-cpu
 ```
 
-`make test` is the explicit manual workspace suite, not a source check. Runtime
-and resource authority is required independently for it and for certifications.
+`make test` is the explicit full GPU/CUDA workspace suite, not a CPU-only check.
+Runtime and resource authority is required independently for GPU runs and
+certifications.
 
 Example validators require an already installed `pyxlog` wheel in their selected
 Python interpreter. Use the canonical `scripts/install_pyxlog_for_python.py`
