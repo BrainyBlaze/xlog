@@ -1,8 +1,8 @@
 //! Matched grid predictions with a learned feature or a fixed Elman recurrence.
 
 use super::*;
+use crate::causal_snapshot::GridFunctionComparison;
 use xlog_ir::tensor::TensorOperation as Op;
-use xlog_neural::causal_snapshot::GridFunctionComparison;
 
 impl NativeCausalModel {
     pub(super) fn require_editable_functions(&self) -> Result<()> {

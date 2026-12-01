@@ -1,6 +1,6 @@
 use super::*;
 use pyo3::types::PyList;
-use xlog_runtime::causal_decoder::edits::{EditOperand, EditScore, NumericalEdit};
+use xlog_world_model::causal_decoder::edits::{EditOperand, EditScore, NumericalEdit};
 
 fn field<'py>(row: &Bound<'py, PyDict>, name: &str) -> PyResult<Bound<'py, PyAny>> {
     row.get_item(name)?

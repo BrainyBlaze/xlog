@@ -1,7 +1,7 @@
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use std::collections::BTreeMap;
-use xlog_runtime::causal_decoder::grid::{GridAction, GridMemory, GridQuery};
+use xlog_world_model::causal_decoder::grid::{GridAction, GridMemory, GridQuery};
 
 /// Immutable native state of the observed episode at one frame.
 #[pyclass(name = "NativeGridMemory", module = "pyxlog._native", frozen)]

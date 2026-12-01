@@ -16,6 +16,7 @@ members = [
     "crates/xlog-cli",
     "crates/xlog-neural",
     "crates/xlog-induce",
+    "crates/xlog-world-model",
 ]
 
 [workspace.package]
@@ -46,6 +47,7 @@ xlog-prob = { version = "0.12.0", path = "crates/xlog-prob" }
 xlog-runtime = { version = "0.12.0", path = "crates/xlog-runtime" }
 xlog-solve = { version = "0.12.0", path = "crates/xlog-solve" }
 xlog-stats = { version = "0.12.0", path = "crates/xlog-stats" }
+xlog-world-model = { version = "0.12.0", path = "crates/xlog-world-model" }
 
 [workspace.lints.rust]
 unreachable_pub = "warn"

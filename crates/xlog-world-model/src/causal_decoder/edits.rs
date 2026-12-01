@@ -3,12 +3,12 @@
 use super::acquired::ACQUIRED_WIDTH;
 use super::grid::{append, GridMemory};
 use super::*;
+use crate::causal_snapshot::EditAdaptation;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use xlog_ir::tensor::{TensorOperation as Op, TensorParameter};
 use xlog_logic::ast::FuncDef;
-use xlog_neural::causal_snapshot::EditAdaptation;
 
 mod interaction;
 

@@ -97,10 +97,14 @@ jobs:
           set -euo pipefail
           cargo check --locked --workspace --lib --bins --exclude pyxlog
           cargo check --locked -p pyxlog --lib --features extension-module
+          cargo check --locked -p pyxlog --lib --no-default-features --features host-io,extension-module
           cargo check --locked -p xlog-runtime --lib --tests
 
       - name: Run pure-CPU crate tests
+        env:
+          XLOG_NO_CUDA_CHECK: "1"
         run: |
           set -euo pipefail
           cargo test --locked \
             -p xlog-core -p xlog-ir -p xlog-stats -p xlog-logic -p xlog-neural
+          cargo test --locked -p xlog-world-model --lib

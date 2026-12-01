@@ -1524,7 +1524,7 @@ mod tests {
 
     #[test]
     fn rebuild_registry_ablation_query_and_snapshot_contract() {
-        use xlog_neural::causal_snapshot::{
+        use crate::causal_snapshot::{
             CausalSnapshotDescription, NativeAdaptation, OptimizerSnapshot,
         };
 

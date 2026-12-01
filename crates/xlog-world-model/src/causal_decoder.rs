@@ -4,6 +4,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::causal_snapshot::{
+    CausalDecoderSnapshot, CausalSnapshotDescription, NativeAdaptation, OptimizerSnapshot,
+};
+use crate::checkpoint::CausalDecoderCheckpoint;
 use xlog_core::{MemoryBudget, Result, XlogError};
 use xlog_cuda::tensor::{
     LogitSelection, NativeTensor, TensorAdamState, TensorExecutor, TensorInputs, TensorLoss,
@@ -12,10 +16,6 @@ use xlog_cuda::tensor::{
 use xlog_cuda::{CudaProviderBuilder, DlpackManagedTensor};
 use xlog_ir::tensor::{TensorProgram, TensorSignature, TensorValueShape};
 use xlog_logic::function::FunctionRegistry;
-use xlog_neural::causal_decoder::CausalDecoderCheckpoint;
-use xlog_neural::causal_snapshot::{
-    CausalDecoderSnapshot, CausalSnapshotDescription, NativeAdaptation, OptimizerSnapshot,
-};
 
 pub mod acquired;
 mod comparison;
