@@ -72,9 +72,9 @@ pub(crate) struct PyNativeGridWorldModel {
 
 #[pymethods]
 impl PyNativeGridWorldModel {
-    /// Initialize either four independent refinement layers (loops=1) or one tied layer (loops=4).
+    /// Initialize four independent or tied refinements, optionally with a local cell readout.
     #[staticmethod]
-    #[pyo3(signature = (*, device, seed, loops, prior_counts=None, symmetric_prior=false, memory_budget_bytes=8_589_934_592))]
+    #[pyo3(signature = (*, device, seed, loops, prior_counts=None, symmetric_prior=false, local_residual=false, memory_budget_bytes=8_589_934_592))]
     fn create(
         py: Python<'_>,
         device: usize,
@@ -82,10 +82,11 @@ impl PyNativeGridWorldModel {
         loops: usize,
         prior_counts: Option<GridPriorCounts>,
         symmetric_prior: bool,
+        local_residual: bool,
         memory_budget_bytes: u64,
     ) -> PyResult<Self> {
         py.detach(|| {
-            NativeGridWorldModel::create(
+            NativeGridWorldModel::create_with_readout(
                 device,
                 memory_budget_bytes,
                 seed,
@@ -94,6 +95,7 @@ impl PyNativeGridWorldModel {
                     counts: prior_counts,
                     symmetric: symmetric_prior,
                 },
+                local_residual,
             )
         })
         .map(|inner| Self { inner })

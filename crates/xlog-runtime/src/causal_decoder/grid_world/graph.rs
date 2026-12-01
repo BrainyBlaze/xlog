@@ -1,7 +1,10 @@
 //! Registry definitions shared by full-transition training and menu inference.
 
 use super::super::grid::append;
-use super::encoding::{cell_features, PATCH_CELLS};
+use super::encoding::{
+    cell_click_features, cell_features, ACTION_MENU_WIDTH, CELL_FEATURES, LOCAL_CLICK_WIDTH,
+    PATCH_CELLS,
+};
 use super::*;
 use xlog_ir::tensor::{TensorOperation as Op, TensorParameter};
 
@@ -9,8 +12,10 @@ pub(super) const ENCODE: &str = "encode_grid_history";
 pub(super) const REFINE: &str = "predict_grid_transition";
 pub(super) const WORLD: &str = "grid_world";
 pub(super) const HEAD: &str = "grid.outcome.weight";
+pub(super) const LOCAL_HEAD: &str = "grid.local.outcome.weight";
 pub(super) const DEPTHS: usize = 4;
 const HEAD_DIM: usize = 64;
+const LOCAL_WIDTH: usize = 64;
 
 fn spatial(widths: &[usize], width: usize) -> TensorProgram {
     TensorProgram {
@@ -44,6 +49,52 @@ fn linear(body: &mut TensorProgram, input: usize, weight: usize) -> usize {
 
 fn add(body: &mut TensorProgram, left: usize, right: usize) -> usize {
     append(body, Op::Add { left, right })
+}
+
+fn gather(body: &mut TensorProgram, input: usize, indices: Vec<usize>) -> usize {
+    append(body, Op::GatherColumns { input, indices })
+}
+
+/// One shared change-and-colour predictor for every board cell, conditioned on the candidate action.
+fn local_cell_readout(body: &mut TensorProgram, frame: usize, action: usize) -> usize {
+    let mut projection = |name, width| {
+        weight(
+            body,
+            format!("grid.local.{name}.weight"),
+            LOCAL_WIDTH,
+            width,
+        )
+    };
+    let cell_weight = projection("cell", CELL_FEATURES);
+    let action_weight = projection("action", ACTION_MENU_WIDTH);
+    let click_weight = projection("click", LOCAL_CLICK_WIDTH);
+    let output_weight = weight(body, LOCAL_HEAD.into(), GRID_COLORS + 1, LOCAL_WIDTH);
+
+    let action_row = append(
+        body,
+        Op::Row {
+            input: action,
+            row: 0,
+        },
+    );
+    let menu = gather(body, action_row, (0..ACTION_MENU_WIDTH).collect());
+    let projected = linear(body, menu, action_weight);
+    let action_context = append(body, Op::Broadcast { input: projected });
+    let mut columns = Vec::with_capacity(PATCH_CELLS + 1);
+    for sub in 0..PATCH_CELLS {
+        let window = gather(body, frame, cell_features(sub));
+        let cell = linear(body, window, cell_weight);
+        let flags = gather(body, action, cell_click_features(sub).into());
+        let click = linear(body, flags, click_weight);
+        let conditioned = add(body, cell, action_context);
+        let input = add(body, conditioned, click);
+        let hidden = append(body, Op::Tanh { input });
+        columns.push(linear(body, hidden, output_weight));
+    }
+    // Progress is predicted by the global readout.
+    let zero = append(body, Op::Zeros { columns: 1 });
+    columns.push(append(body, Op::Broadcast { input: zero }));
+    append(body, Op::ConcatColumns { inputs: columns })
 }
 
 /// A physical parameter ID is reused on every invocation of a tied block.
@@ -145,22 +196,16 @@ pub(super) fn definitions(loops: usize, encoding: GridEncoding) -> Result<Functi
     let (outputs, inputs) = encoding.projection_shape();
     let name = match encoding {
         GridEncoding::PackedCells => "grid.patch.weight",
-        GridEncoding::CellNeighborhoods => "grid.cell.weight",
+        GridEncoding::CellNeighborhoods | GridEncoding::LocalCellReadout => "grid.cell.weight",
     };
     let projection = weight(&mut encoder, name.into(), outputs, inputs);
     let recurrent = weight(&mut encoder, "grid.history.weight".into(), width, width);
     let project_frame = |body: &mut TensorProgram, frame| match encoding {
         GridEncoding::PackedCells => linear(body, frame, projection),
-        GridEncoding::CellNeighborhoods => {
+        GridEncoding::CellNeighborhoods | GridEncoding::LocalCellReadout => {
             let cells = (0..PATCH_CELLS)
                 .map(|sub| {
-                    let input = append(
-                        body,
-                        Op::GatherColumns {
-                            input: frame,
-                            indices: cell_features(sub),
-                        },
-                    );
+                    let input = gather(body, frame, cell_features(sub));
                     linear(body, input, projection)
                 })
                 .collect();
@@ -182,7 +227,11 @@ pub(super) fn definitions(loops: usize, encoding: GridEncoding) -> Result<Functi
     }
     encoder.output = state;
 
-    let mut decoder = spatial(&[width, action_width, GRID_READOUT], DEPTHS * GRID_READOUT);
+    let decoder_inputs = [width, action_width, GRID_READOUT, encoding.frame_width()];
+    let mut decoder = spatial(
+        encoding.refinement_inputs(&decoder_inputs),
+        DEPTHS * GRID_READOUT,
+    );
     let action = weight(
         &mut decoder,
         "grid.action.weight".into(),
@@ -210,13 +259,22 @@ pub(super) fn definitions(loops: usize, encoding: GridEncoding) -> Result<Functi
     };
     let condition = Some((modulation("scale"), modulation("shift")));
     let head = weight(&mut decoder, HEAD.into(), GRID_READOUT, width);
+    let blocks: Vec<_> = (0..DEPTHS / loops)
+        .map(|layer| Block::new(&mut decoder, &format!("grid.refinement.{layer}"), width))
+        .collect();
+    // Register the local weights after the global weights to preserve their seeded initialization.
+    let prior = if encoding == GridEncoding::LocalCellReadout {
+        let local = local_cell_readout(&mut decoder, 3, 1);
+        add(&mut decoder, 2, local)
+    } else {
+        2
+    };
     let mut outputs = Vec::with_capacity(DEPTHS);
-    for layer in 0..DEPTHS / loops {
-        let block = Block::new(&mut decoder, &format!("grid.refinement.{layer}"), width);
+    for block in blocks {
         for _ in 0..loops {
             state = block.apply(&mut decoder, state, condition);
             let residual = linear(&mut decoder, state, head);
-            let calibrated = add(&mut decoder, residual, 2);
+            let calibrated = add(&mut decoder, residual, prior);
             outputs.push(append(
                 &mut decoder,
                 Op::SoftplusColumn {
@@ -244,7 +302,7 @@ pub(super) fn definitions(loops: usize, encoding: GridEncoding) -> Result<Functi
         &mut full,
         Op::Call {
             function: REFINE.into(),
-            arguments: vec![encoded, 4, 5],
+            arguments: encoding.refinement_inputs(&[encoded, 4, 5, 2]).to_vec(),
         },
     );
     let mut functions = FunctionRegistry::new();
