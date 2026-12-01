@@ -88,6 +88,8 @@ class _GridWorldExampleRequired(TypedDict):
 
 class _GridWorldExample(_GridWorldExampleRequired, total=False):
     role_features: Optional[Sequence[Sequence[float]]]
+    prior_log_probs: Optional[bytes]
+    action_role_features: Optional[bytes]
 
 class _GridWorldPrediction(TypedDict):
     p_changed: list[float]
@@ -101,24 +103,32 @@ class NativeGridWorldModel:
     def create(
         *, device: int, seed: int, loops: Literal[1, 4], prior_counts: Optional[Sequence[Sequence[int]]] = None,
         symmetric_prior: bool = False, local_residual: bool = False, neighbor_copy: bool = False,
-        supervised_local: bool = False, shared_cell_head: bool = False, memory_budget_bytes: int = 8589934592,
+        supervised_local: bool = False, shared_cell_head: bool = False, action_role_width: int = 0,
+        memory_budget_bytes: int = 8589934592,
     ) -> NativeGridWorldModel: ...
     def predict_batch(
         self, frames: Sequence[bytes], available_actions: Sequence[int], actions: Sequence[dict[str, int]],
         *, role_features: Optional[Sequence[Sequence[float]]] = None,
+        prior_log_probs: Optional[Sequence[Optional[bytes]]] = None,
+        action_role_features: Optional[Sequence[Optional[bytes]]] = None, enable_role_features: bool = True,
     ) -> list[_GridWorldPrediction]: ...
     def predict(
         self, frames: Sequence[bytes], available_actions: Sequence[int], action: dict[str, int],
         *, role_features: Optional[Sequence[Sequence[float]]] = None,
+        prior_log_probs: Optional[bytes] = None, action_role_features: Optional[bytes] = None,
+        enable_role_features: bool = True,
     ) -> _GridWorldPrediction: ...
     def fit_batch(
         self, examples: Sequence[_GridWorldExample], *, learning_rate: float,
         changed_weight: Optional[float] = None, change_loss_scale: float = 1.0, weight_decay: float = 0.01,
+        enable_role_features: bool = True,
     ) -> _GridWorldFit: ...
     def fit(
         self, frames: Sequence[bytes], available_actions: Sequence[int], action: dict[str, int],
         next_frame: bytes, progress: Optional[float], *, learning_rate: float, role_features: Optional[Sequence[Sequence[float]]] = None,
         changed_weight: Optional[float] = None, change_loss_scale: float = 1.0, weight_decay: float = 0.01,
+        prior_log_probs: Optional[bytes] = None, action_role_features: Optional[bytes] = None,
+        enable_role_features: bool = True,
     ) -> _GridWorldFit: ...
     @property
     def last_gradient_norms(self) -> dict[str, float]: ...

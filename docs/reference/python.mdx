@@ -168,7 +168,7 @@ The history frames share the device copy of each distinct column-index vector
 during prediction and backpropagation. Both kinds of storage count toward
 `memory_budget_bytes`. The executor can release idle entries when it needs space.
 
-`predict_batch(frames, available_actions, actions)` encodes the history once.
+`predict_batch(frames, available_actions, actions, *, role_features=None, prior_log_probs=None, action_role_features=None, enable_role_features=True)` encodes the history once.
 Each action is a dictionary with a legal `id`. Action 6 also requires integer
 `x` and `y` coordinates in the observed board. The global action token includes
 the clicked colour. Each patch receives its signed horizontal and vertical
@@ -182,11 +182,20 @@ colours share its change probability. Padded output positions carry zero change
 probability and a uniform colour distribution and are excluded from scoring.
 Optional `role_features` supply one vector per 2-by-2 patch, in raster order.
 The model adds these values to the first coordinates of its spatial embedding,
-up to the model width.
+up to the model width. Optional per-action `prior_log_probs` override the fixed
+colour prior for that action with 4,096 rows of 16 normalized little-endian
+float32 log probabilities; `None` falls back to the creation prior. Models
+created with positive `action_role_width` add a zero-initialized projection
+(`grid.action_role.weight`) from per-action `action_role_features` (1,024 patch
+rows of `action_role_width` finite little-endian float32 values) into the
+refinement state before global attention. Passing `enable_role_features=False`
+substitutes zeros for `action_role_features` during prediction or training for
+exact causal ablation.
 
-`fit_batch(examples, learning_rate=rate, changed_weight=None, change_loss_scale=1.0, weight_decay=0.01)`
+`fit_batch(examples, learning_rate=rate, changed_weight=None, change_loss_scale=1.0, weight_decay=0.01, enable_role_features=True)`
 takes dictionaries containing `frames`, `available_actions`, the played `action`,
-`next_frame`, observed nonnegative `progress` and optional `role_features`.
+`next_frame`, observed nonnegative `progress`, optional `role_features`, and
+optional `prior_log_probs` and `action_role_features`.
 Use `progress=None` when its horizon is censored. Only observed progress targets
 contribute to the mean squared-error term. One call makes one AdamW update.
 By default the loss averages NLL equally across all cells visible in both frames
@@ -214,7 +223,9 @@ trainable tensors. A value of 4 shares one block at all four steps and uses 36.
 The optional local readout adds four tensors (12,672 parameters) in either case,
 bringing the totals to 58 and 40, respectively.
 The neighbour-copy readout uses 14 local tensors (24,064 parameters), bringing
-the totals to 68 and 50.
+the totals to 68 and 50. A positive `action_role_width` adds one projection
+tensor (`grid.action_role.weight`), bringing the supervised neighbour-copy
+totals to 69 and 51.
 Use `episode = model.fork()` to continue from the same resident weights, AdamW
 moments and step on the same device. Use `model.fork(reset_optimizer=True)` to
 keep the weights and start with zero moments and update count. The first update
