@@ -16,15 +16,15 @@ pub(super) const INVARIANT_FEATURES: usize = NEIGHBORS + WINDOW_SIDE * WINDOW_SI
 
 const ACTION_TYPES: usize = ACTIONS - 1;
 pub(super) const ACTION_MENU_WIDTH: usize = 2 * ACTION_TYPES;
-const CLICK_XY: usize = ACTION_MENU_WIDTH;
-const CLICK_SUBCELL: usize = CLICK_XY + 2;
-const CLICK_COLOR: usize = CLICK_SUBCELL + PATCH_CELLS;
+const CLICK_XY_WIDTH: usize = 2;
+// Offsets in the click features, starting with the four indicators for the clicked cell.
+const CLICK_COLOR: usize = PATCH_CELLS;
 const CLICK_DISTANCE: usize = CLICK_COLOR + GRID_COLORS;
 const CLICK_RADII: usize = CLICK_DISTANCE + 2;
 const INVERSE_DISTANCE: usize = CLICK_RADII + 2;
 const MATCH_CLICK: usize = INVERSE_DISTANCE + 1;
-const ACTION_FEATURES: usize = MATCH_CLICK + PATCH_CELLS;
-pub(super) const LOCAL_CLICK_WIDTH: usize = 4;
+const CLICK_WIDTH: usize = MATCH_CLICK + PATCH_CELLS;
+const MAX_ACTION_WIDTH: usize = ACTION_MENU_WIDTH + CLICK_XY_WIDTH + CLICK_WIDTH;
 
 /// The encoding is part of the snapshot: it determines both the graph and its input bytes.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +36,7 @@ pub(super) enum GridEncoding {
     LocalCellReadout,
     LocalNeighborReadout,
     LocalSupervisedNeighborReadout,
+    SharedCellHead,
 }
 
 impl GridEncoding {
@@ -49,7 +50,30 @@ impl GridEncoding {
             Self::LocalCellReadout
                 | Self::LocalNeighborReadout
                 | Self::LocalSupervisedNeighborReadout
+                | Self::SharedCellHead
         )
+    }
+
+    fn click_start(self) -> usize {
+        match self {
+            Self::SharedCellHead => ACTION_MENU_WIDTH,
+            _ => ACTION_MENU_WIDTH + CLICK_XY_WIDTH,
+        }
+    }
+
+    pub(super) fn local_click_width(self) -> usize {
+        match self {
+            Self::SharedCellHead => 3,
+            _ => 4,
+        }
+    }
+
+    pub(super) fn cell_click_features(self, sub: usize) -> Vec<usize> {
+        let offsets = [sub, CLICK_RADII, CLICK_RADII + 1, MATCH_CLICK + sub];
+        offsets[..self.local_click_width()]
+            .iter()
+            .map(|offset| self.click_start() + offset)
+            .collect()
     }
 
     pub(super) fn width(self) -> usize {
@@ -67,10 +91,12 @@ impl GridEncoding {
     }
 
     pub(super) fn action_width(self) -> usize {
-        match self {
-            Self::PackedCells => CLICK_COLOR,
-            _ => ACTION_FEATURES,
-        }
+        let click_width = if self.is_packed() {
+            PATCH_CELLS
+        } else {
+            CLICK_WIDTH
+        };
+        self.click_start() + click_width
     }
 
     pub(super) fn frame_width(self) -> usize {
@@ -185,15 +211,6 @@ pub(super) fn invariant_cell_features(sub: usize) -> Vec<usize> {
         .collect()
 }
 
-pub(super) fn cell_click_features(sub: usize) -> [usize; LOCAL_CLICK_WIDTH] {
-    [
-        CLICK_SUBCELL + sub,
-        CLICK_RADII,
-        CLICK_RADII + 1,
-        MATCH_CLICK + sub,
-    ]
-}
-
 pub(super) fn patch_coordinate(cell: usize) -> (usize, usize) {
     let (y, x) = (cell / GRID_SIDE, cell % GRID_SIDE);
     (
@@ -210,7 +227,7 @@ fn cell_in_patch(patch: usize, sub: usize) -> usize {
 
 pub(super) struct ActionFeatures<'a> {
     encoding: GridEncoding,
-    global: [f32; ACTION_FEATURES],
+    global: [f32; MAX_ACTION_WIDTH],
     click: Option<(usize, usize)>,
     frame: &'a GridWorldFrame,
 }
@@ -223,7 +240,7 @@ impl<'a> ActionFeatures<'a> {
         action: GridAction,
     ) -> Result<Self> {
         action.validate(GRID_SIDE, GRID_SIDE)?;
-        let mut global = [0.0; ACTION_FEATURES];
+        let mut global = [0.0; MAX_ACTION_WIDTH];
         for &id in available {
             if !(1..=ACTION_TYPES).contains(&id) || global[ACTION_TYPES + id - 1] != 0.0 {
                 return Err(invalid("invalid or duplicate legal action"));
@@ -239,9 +256,11 @@ impl<'a> ActionFeatures<'a> {
             if color >= GRID_COLORS {
                 return Err(invalid("click must select an observed colour"));
             }
-            global[CLICK_XY] = x as f32 / (GRID_SIDE - 1) as f32;
-            global[CLICK_XY + 1] = y as f32 / (GRID_SIDE - 1) as f32;
-            global[CLICK_COLOR + color] = 1.0;
+            if encoding != GridEncoding::SharedCellHead {
+                global[ACTION_MENU_WIDTH] = x as f32 / (GRID_SIDE - 1) as f32;
+                global[ACTION_MENU_WIDTH + 1] = y as f32 / (GRID_SIDE - 1) as f32;
+            }
+            global[encoding.click_start() + CLICK_COLOR + color] = 1.0;
         }
         Ok(Self {
             encoding,
@@ -258,10 +277,12 @@ impl<'a> ActionFeatures<'a> {
         if let Some((x, y)) = self.click {
             let cell = y * GRID_SIDE + x;
             let (target, sub) = patch_coordinate(cell);
-            rows[target * width + CLICK_SUBCELL + sub] = 1.0;
+            let start = self.encoding.click_start();
+            rows[target * width + start + sub] = 1.0;
             if !self.encoding.is_packed() {
                 let clicked = self.frame[cell];
                 for (patch, row) in rows[width..].chunks_exact_mut(width).enumerate() {
+                    let row = &mut row[start..];
                     let (px, py) = (patch % PATCHES_PER_SIDE, patch / PATCHES_PER_SIDE);
                     let dx = px as i32 - (x / PATCH_SIDE) as i32;
                     let dy = py as i32 - (y / PATCH_SIDE) as i32;

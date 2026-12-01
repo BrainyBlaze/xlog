@@ -145,6 +145,18 @@ weights this local prediction and the four global refinements equally. The local
 stage contributes a fixed zero progress estimate. Only the four refinements learn
 progress. Prediction and reported cell NLL use the final refinement.
 
+With local supervision enabled, pass `shared_cell_head=True` to share the
+global change and colour readout across the four cells of each patch. Each
+refinement normalizes the patch state and takes the 64 features belonging to
+each cell. One tanh layer combines that slot with the cell's 3-by-3 window and
+three click indicators for the clicked cell and the two patch radii. All four
+refinements reuse the window and click projections. A separate projection of
+the normalized global action token predicts progress. Both output projections
+start at zero. The local branches also use the three click indicators. The
+global action token contains the action, legal menu and clicked colour.
+The patch inputs carry relative click geometry and per-cell colour matches.
+Saving the model records the readout and its action encoding for restoration.
+
 The CUDA executor reuses activation, attention and gradient buffers across calls.
 The history frames share the device copy of each distinct column-index vector
 during prediction and backpropagation. Both kinds of storage count toward
