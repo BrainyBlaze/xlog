@@ -23,6 +23,7 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- *(cuda)* release joined cold initial-prefill producer model DLPack aliases in `SemanticTransitionSession::bind_parent` immediately after `initialize_publication` copies and synchronizes model backings into native `PublicationStorage`, preventing duplicate cold model VRAM retention across segment physical memory admission while preserving prefill scope, record, output, and slab metadata until segment retirement.
 - *(runtime)* encode each resident-route certificate node from its local fields once, avoiding repeated recursive plan formatting for deep unary plans while preserving exact expression constants and route identity.
 - *(runtime)* preserve nullary schemas when initializing mutually recursive predicates.
 - *(runtime)* serialize execution statistics through a JSON encoder so diagnostic text and operation names are escaped correctly.

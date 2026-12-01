@@ -217,7 +217,7 @@ pub(super) struct InitialModelContent {
     record: SemanticStateRecord,
     layout: SemanticModelContractLayout,
     memory: ModelMemoryGeometry,
-    model: Option<InitialPrefillTensorOwners>,
+    pub(super) model: Option<InitialPrefillTensorOwners>,
     producer_stream: u64,
     ready_event: cudarc::driver::CudaEvent,
 }
