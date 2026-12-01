@@ -3846,6 +3846,9 @@ fn prepare_model_memory(
         .filter(|tensor| matches!(tensor.layout.role, 18..=25))
     {
         let (allocation, offset) = geometry.location(tensor.layout.role, tensor.layout.index)?;
+        if empty_model_tensor_layout(&tensor.layout) && tensor.data == 0 {
+            continue;
+        }
         if allocations[allocation].data.checked_add(offset as u64) != Some(tensor.data) {
             return Err(publication_input_error(
                 "original tensor does not occupy its producer-declared backing view",
