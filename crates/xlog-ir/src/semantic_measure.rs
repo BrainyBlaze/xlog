@@ -27,6 +27,407 @@ pub enum XgcfNodeType {
     Decision = 5,
 }
 
+/// Differentiable additive-space semiring used to evaluate and differentiate XGCF circuits.
+///
+/// All variants represent conjunction (`And`) as addition (`+`) with multiplicative identity
+/// `0.0` (`Const1`), and parameterize disjunction (`Or` / `Decision`) plus the additive zero
+/// element (`Const0`):
+///
+/// - [`SemiringKind::LogProb`]: exact log-probability `(logsumexp, +, -∞, 0)` with softmax adjoints.
+/// - [`SemiringKind::TropicalMaxPlus`]: MPE / Viterbi `(max, +, -∞, 0)` with symmetric `1/k`
+///   subgradient splitting across tied maximum branches.
+/// - [`SemiringKind::TropicalMinPlus`]: minimum-cost proof `(min, +, +∞, 0)` with symmetric `1/k`
+///   subgradient splitting across tied minimum branches.
+/// - [`SemiringKind::SmoothMax`]: temperature-annealed smooth tropical max
+///   `((1/β) log ∑ exp(β x_i), +, -∞, 0)` with exact `softmax(β x)` gradients (`β = 1` equals
+///   `LogProb`; `β → +∞` converges monotonically to `TropicalMaxPlus`).
+/// - [`SemiringKind::SmoothMin`]: temperature-annealed smooth tropical min
+///   `(-(1/β) log ∑ exp(-β x_i), +, +∞, 0)` with exact `softmin(β x)` gradients (`β → +∞`
+///   converges monotonically to `TropicalMinPlus`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SemiringKind {
+    /// Exact log-probability semiring `(logsumexp, +, -∞, 0)`.
+    LogProb,
+    /// Max-plus tropical (Viterbi / MPE) semiring `(max, +, -∞, 0)`.
+    TropicalMaxPlus,
+    /// Min-plus tropical (shortest-path / min-cost proof) semiring `(min, +, +∞, 0)`.
+    TropicalMinPlus,
+    /// Smooth max-plus relaxation with strictly positive finite inverse temperature `beta`.
+    SmoothMax {
+        /// Strictly positive finite inverse temperature (`beta > 0.0`).
+        beta: f64,
+    },
+    /// Smooth min-plus relaxation with strictly positive finite inverse temperature `beta`.
+    SmoothMin {
+        /// Strictly positive finite inverse temperature (`beta > 0.0`).
+        beta: f64,
+    },
+}
+
+impl SemiringKind {
+    /// Kernel ABI opcode for `LogProb`.
+    pub const MODE_LOG_PROB: u32 = 0;
+    /// Kernel ABI opcode for `TropicalMaxPlus`.
+    pub const MODE_TROPICAL_MAX_PLUS: u32 = 1;
+    /// Kernel ABI opcode for `TropicalMinPlus`.
+    pub const MODE_TROPICAL_MIN_PLUS: u32 = 2;
+    /// Kernel ABI opcode for `SmoothMax`.
+    pub const MODE_SMOOTH_MAX: u32 = 3;
+    /// Kernel ABI opcode for `SmoothMin`.
+    pub const MODE_SMOOTH_MIN: u32 = 4;
+
+    /// Validate semiring hyperparameters (`beta > 0` and finite for smooth variants).
+    pub fn validate(self) -> Result<()> {
+        match self {
+            Self::SmoothMax { beta } | Self::SmoothMin { beta } => {
+                if !beta.is_finite() || beta <= 0.0 {
+                    return Err(XlogError::Compilation(format!(
+                        "semiring inverse temperature beta must be finite and > 0, got {beta}"
+                    )));
+                }
+                Ok(())
+            }
+            Self::LogProb | Self::TropicalMaxPlus | Self::TropicalMinPlus => Ok(()),
+        }
+    }
+
+    /// Return the stable CUDA kernel ABI opcode matching `semantic_measure.cuh`.
+    pub fn kernel_mode(self) -> u32 {
+        match self {
+            Self::LogProb => Self::MODE_LOG_PROB,
+            Self::TropicalMaxPlus => Self::MODE_TROPICAL_MAX_PLUS,
+            Self::TropicalMinPlus => Self::MODE_TROPICAL_MIN_PLUS,
+            Self::SmoothMax { .. } => Self::MODE_SMOOTH_MAX,
+            Self::SmoothMin { .. } => Self::MODE_SMOOTH_MIN,
+        }
+    }
+
+    /// Return the inverse temperature parameter passed to CUDA kernels (`1.0` when unused).
+    pub fn kernel_beta(self) -> f64 {
+        match self {
+            Self::SmoothMax { beta } | Self::SmoothMin { beta } => beta,
+            Self::LogProb | Self::TropicalMaxPlus | Self::TropicalMinPlus => 1.0,
+        }
+    }
+
+    /// Additive zero element (`Const0`) of this semiring.
+    pub fn zero(self) -> f64 {
+        match self {
+            Self::LogProb | Self::TropicalMaxPlus | Self::SmoothMax { .. } => f64::NEG_INFINITY,
+            Self::TropicalMinPlus | Self::SmoothMin { .. } => f64::INFINITY,
+        }
+    }
+
+    /// Multiplicative identity element (`Const1`) of this semiring.
+    pub fn one(self) -> f64 {
+        0.0
+    }
+
+    /// Returns `true` when `value` equals the absorbing additive zero of this semiring.
+    pub fn is_zero(self, value: f64) -> bool {
+        match self {
+            Self::LogProb | Self::TropicalMaxPlus | Self::SmoothMax { .. } => {
+                value.is_infinite() && value.is_sign_negative()
+            }
+            Self::TropicalMinPlus | Self::SmoothMin { .. } => {
+                value.is_infinite() && value.is_sign_positive()
+            }
+        }
+    }
+
+    /// Disjunctive addition (`⊕`) over a slice of branch values.
+    pub fn add_slice(self, values: &[f64]) -> Result<f64> {
+        self.validate()?;
+        for &v in values {
+            if v.is_nan() {
+                return Err(XlogError::Compilation(
+                    "semiring disjunction encountered NaN".to_string(),
+                ));
+            }
+        }
+        if values.is_empty() {
+            return Ok(self.zero());
+        }
+        match self {
+            Self::LogProb => circuit_logsumexp(values),
+            Self::TropicalMaxPlus => {
+                let mut best = f64::NEG_INFINITY;
+                for &v in values {
+                    if v > best {
+                        best = v;
+                    }
+                }
+                Ok(best)
+            }
+            Self::TropicalMinPlus => {
+                let mut best = f64::INFINITY;
+                for &v in values {
+                    if v < best {
+                        best = v;
+                    }
+                }
+                Ok(best)
+            }
+            Self::SmoothMax { beta } => {
+                let mut best = f64::NEG_INFINITY;
+                for &v in values {
+                    if v > best {
+                        best = v;
+                    }
+                }
+                if best.is_infinite() {
+                    return Ok(best);
+                }
+                let mut sum = 0.0;
+                for &v in values {
+                    if !self.is_zero(v) {
+                        sum += (beta * (v - best)).exp();
+                    }
+                }
+                Ok(best + sum.ln() / beta)
+            }
+            Self::SmoothMin { beta } => {
+                let mut best = f64::INFINITY;
+                for &v in values {
+                    if v < best {
+                        best = v;
+                    }
+                }
+                if best.is_infinite() {
+                    return Ok(best);
+                }
+                let mut sum = 0.0;
+                for &v in values {
+                    if !self.is_zero(v) {
+                        sum += (-beta * (v - best)).exp();
+                    }
+                }
+                Ok(best - sum.ln() / beta)
+            }
+        }
+    }
+
+    /// Binary disjunctive addition (`a ⊕ b`).
+    pub fn add2(self, a: f64, b: f64) -> Result<f64> {
+        self.add_slice(&[a, b])
+    }
+
+    /// Normalized reverse-mode derivative (or symmetric Clarke subgradient) weights
+    /// `∂(⊕_i x_i) / ∂x_i` for a slice of branch values.
+    pub fn branch_weights(self, values: &[f64]) -> Result<Vec<f64>> {
+        self.validate()?;
+        for &v in values {
+            if v.is_nan() {
+                return Err(XlogError::Compilation(
+                    "semiring backward branch weights encountered NaN".to_string(),
+                ));
+            }
+        }
+        let mut out = vec![0.0; values.len()];
+        if values.is_empty() {
+            return Ok(out);
+        }
+
+        match self {
+            Self::LogProb | Self::SmoothMax { .. } => {
+                let beta = self.kernel_beta();
+                let mut best = f64::NEG_INFINITY;
+                for &v in values {
+                    if v > best {
+                        best = v;
+                    }
+                }
+                if self.is_zero(best) {
+                    return Ok(out);
+                }
+                if best.is_infinite() && best.is_sign_positive() {
+                    let count = values
+                        .iter()
+                        .filter(|&&v| v.is_infinite() && v.is_sign_positive())
+                        .count();
+                    let share = 1.0 / (count as f64);
+                    for (slot, &v) in out.iter_mut().zip(values.iter()) {
+                        if v.is_infinite() && v.is_sign_positive() {
+                            *slot = share;
+                        }
+                    }
+                    return Ok(out);
+                }
+                let mut sum = 0.0;
+                for (slot, &v) in out.iter_mut().zip(values.iter()) {
+                    if !self.is_zero(v) {
+                        let w = (beta * (v - best)).exp();
+                        *slot = w;
+                        sum += w;
+                    }
+                }
+                if sum > 0.0 {
+                    for slot in &mut out {
+                        *slot /= sum;
+                    }
+                }
+                Ok(out)
+            }
+            Self::SmoothMin { beta } => {
+                let mut best = f64::INFINITY;
+                for &v in values {
+                    if v < best {
+                        best = v;
+                    }
+                }
+                if self.is_zero(best) {
+                    return Ok(out);
+                }
+                if best.is_infinite() && best.is_sign_negative() {
+                    let count = values
+                        .iter()
+                        .filter(|&&v| v.is_infinite() && v.is_sign_negative())
+                        .count();
+                    let share = 1.0 / (count as f64);
+                    for (slot, &v) in out.iter_mut().zip(values.iter()) {
+                        if v.is_infinite() && v.is_sign_negative() {
+                            *slot = share;
+                        }
+                    }
+                    return Ok(out);
+                }
+                let mut sum = 0.0;
+                for (slot, &v) in out.iter_mut().zip(values.iter()) {
+                    if !self.is_zero(v) {
+                        let w = (-beta * (v - best)).exp();
+                        *slot = w;
+                        sum += w;
+                    }
+                }
+                if sum > 0.0 {
+                    for slot in &mut out {
+                        *slot /= sum;
+                    }
+                }
+                Ok(out)
+            }
+            Self::TropicalMaxPlus => {
+                let mut best = f64::NEG_INFINITY;
+                for &v in values {
+                    if v > best {
+                        best = v;
+                    }
+                }
+                if self.is_zero(best) {
+                    return Ok(out);
+                }
+                let count = values.iter().filter(|&&v| v == best).count();
+                let share = 1.0 / (count as f64);
+                for (slot, &v) in out.iter_mut().zip(values.iter()) {
+                    if v == best {
+                        *slot = share;
+                    }
+                }
+                Ok(out)
+            }
+            Self::TropicalMinPlus => {
+                let mut best = f64::INFINITY;
+                for &v in values {
+                    if v < best {
+                        best = v;
+                    }
+                }
+                if self.is_zero(best) {
+                    return Ok(out);
+                }
+                let count = values.iter().filter(|&&v| v == best).count();
+                let share = 1.0 / (count as f64);
+                for (slot, &v) in out.iter_mut().zip(values.iter()) {
+                    if v == best {
+                        *slot = share;
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    /// Binary specialization of [`Self::branch_weights`] avoiding heap allocation.
+    pub fn branch_weights2(self, a: f64, b: f64) -> Result<(f64, f64)> {
+        self.validate()?;
+        if a.is_nan() || b.is_nan() {
+            return Err(XlogError::Compilation(
+                "semiring backward branch weights encountered NaN".to_string(),
+            ));
+        }
+        let a_zero = self.is_zero(a);
+        let b_zero = self.is_zero(b);
+        if a_zero && b_zero {
+            return Ok((0.0, 0.0));
+        }
+        if a_zero {
+            return Ok((0.0, 1.0));
+        }
+        if b_zero {
+            return Ok((1.0, 0.0));
+        }
+        match self {
+            Self::LogProb | Self::SmoothMax { .. } => {
+                let beta = self.kernel_beta();
+                let best = if a > b { a } else { b };
+                if best.is_infinite() && best.is_sign_positive() {
+                    return match (a.is_infinite(), b.is_infinite()) {
+                        (true, true) => Ok((0.5, 0.5)),
+                        (true, false) => Ok((1.0, 0.0)),
+                        (false, true) => Ok((0.0, 1.0)),
+                        (false, false) => Ok((0.0, 0.0)),
+                    };
+                }
+                let wa = (beta * (a - best)).exp();
+                let wb = (beta * (b - best)).exp();
+                let sum = wa + wb;
+                if sum > 0.0 {
+                    Ok((wa / sum, wb / sum))
+                } else {
+                    Ok((0.0, 0.0))
+                }
+            }
+            Self::SmoothMin { beta } => {
+                let best = if a < b { a } else { b };
+                if best.is_infinite() && best.is_sign_negative() {
+                    return match (a.is_infinite(), b.is_infinite()) {
+                        (true, true) => Ok((0.5, 0.5)),
+                        (true, false) => Ok((1.0, 0.0)),
+                        (false, true) => Ok((0.0, 1.0)),
+                        (false, false) => Ok((0.0, 0.0)),
+                    };
+                }
+                let wa = (-beta * (a - best)).exp();
+                let wb = (-beta * (b - best)).exp();
+                let sum = wa + wb;
+                if sum > 0.0 {
+                    Ok((wa / sum, wb / sum))
+                } else {
+                    Ok((0.0, 0.0))
+                }
+            }
+            Self::TropicalMaxPlus => {
+                if a > b {
+                    Ok((1.0, 0.0))
+                } else if b > a {
+                    Ok((0.0, 1.0))
+                } else {
+                    Ok((0.5, 0.5))
+                }
+            }
+            Self::TropicalMinPlus => {
+                if a < b {
+                    Ok((1.0, 0.0))
+                } else if b < a {
+                    Ok((0.0, 1.0))
+                } else {
+                    Ok((0.5, 0.5))
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 /// Host-side structure-of-arrays representation of a compiled probabilistic circuit.
 pub struct Xgcf {
@@ -424,6 +825,331 @@ impl Xgcf {
 
         validate_circuit_gradient_values(&grad_true, &grad_false)?;
         Ok((log_z, grad_true, grad_false))
+    }
+
+    /// Evaluates the circuit under an arbitrary differentiable additive-space [`SemiringKind`].
+    ///
+    /// - For [`SemiringKind::LogProb`], this matches [`Self::eval_log_wmc`] on all valid circuits.
+    /// - For [`SemiringKind::TropicalMaxPlus`] and [`SemiringKind::SmoothMax`], weights represent
+    ///   additive log-scores (higher is better; `Const0 = -∞`).
+    /// - For [`SemiringKind::TropicalMinPlus`] and [`SemiringKind::SmoothMin`], weights represent
+    ///   additive proof costs (lower is better; `Const0 = +∞`).
+    pub fn eval_semiring<F>(&self, semiring: SemiringKind, var_weights: F) -> Result<f64>
+    where
+        F: Fn(u32) -> (f64, f64),
+    {
+        semiring.validate()?;
+        self.validate_structure()?;
+
+        let n = self.node_type.len();
+        let mut values: Vec<f64> = vec![0.0; n];
+        let mut branch_buf: Vec<f64> = Vec::new();
+
+        let num_levels = self.level_offsets.len() - 1;
+        for level in 0..num_levels {
+            let start = self.level_offsets[level] as usize;
+            let end = self.level_offsets[level + 1] as usize;
+            for &node_u32 in &self.level_nodes[start..end] {
+                let idx = node_u32 as usize;
+                let v = match self.node_type[idx] {
+                    XgcfNodeType::Const0 => semiring.zero(),
+                    XgcfNodeType::Const1 => semiring.one(),
+                    XgcfNodeType::Lit => {
+                        let lit = self.lit[idx];
+                        if lit == 0 {
+                            return Err(XlogError::Compilation(format!(
+                                "XGCF invariant violation: LIT node {} has lit=0",
+                                idx
+                            )));
+                        }
+                        let var = lit.unsigned_abs();
+                        let (t, f) = validate_circuit_log_weight_pair(var_weights(var))?;
+                        if lit > 0 {
+                            t
+                        } else {
+                            f
+                        }
+                    }
+                    XgcfNodeType::And => {
+                        let c0 = self.child_offsets[idx] as usize;
+                        let c1 = self.child_offsets[idx + 1] as usize;
+                        if c0 == c1 {
+                            return Err(XlogError::Compilation(format!(
+                                "XGCF eval error: AND node {} has no children",
+                                idx
+                            )));
+                        }
+                        semiring_mul_children(semiring, &self.child_indices[c0..c1], &values)?
+                    }
+                    XgcfNodeType::Or => {
+                        let c0 = self.child_offsets[idx] as usize;
+                        let c1 = self.child_offsets[idx + 1] as usize;
+                        if c0 == c1 {
+                            return Err(XlogError::Compilation(format!(
+                                "XGCF eval error: OR node {} has no children",
+                                idx
+                            )));
+                        }
+                        branch_buf.clear();
+                        for &child in &self.child_indices[c0..c1] {
+                            branch_buf.push(values[child as usize]);
+                        }
+                        semiring.add_slice(&branch_buf)?
+                    }
+                    XgcfNodeType::Decision => {
+                        let var = self.decision_var[idx];
+                        if var == 0 {
+                            return Err(XlogError::Compilation(format!(
+                                "XGCF invariant violation: DECISION node {} has var=0",
+                                idx
+                            )));
+                        }
+                        let child_false = self.decision_child_false[idx] as usize;
+                        let child_true = self.decision_child_true[idx] as usize;
+                        let (t, f) = validate_circuit_log_weight_pair(var_weights(var))?;
+                        let false_branch = semiring_mul2(semiring, f, values[child_false])?;
+                        let true_branch = semiring_mul2(semiring, t, values[child_true])?;
+                        semiring.add2(false_branch, true_branch)?
+                    }
+                };
+                values[idx] = validate_circuit_value(v)?;
+            }
+        }
+
+        Ok(values[self.roots[0] as usize])
+    }
+
+    /// Evaluates the circuit under [`SemiringKind`] and computes reverse-mode gradients
+    /// (or symmetric Clarke subgradients for tropical semirings) with respect to each
+    /// variable's `(true, false)` additive weight pair.
+    pub fn eval_semiring_and_grads(
+        &self,
+        semiring: SemiringKind,
+        var_weights: &[(f64, f64)],
+    ) -> Result<(f64, Vec<f64>, Vec<f64>)> {
+        semiring.validate()?;
+        self.validate_structure()?;
+
+        let max_var = max_var_in_circuit(self)?;
+        let weights_len = (max_var as usize) + 1;
+        if var_weights.len() < weights_len {
+            return Err(XlogError::Compilation(format!(
+                "XGCF eval expects weight table len >= {}, got {}",
+                weights_len,
+                var_weights.len()
+            )));
+        }
+
+        let n = self.node_type.len();
+        let mut values: Vec<f64> = vec![0.0; n];
+        let mut branch_buf: Vec<f64> = Vec::new();
+
+        let num_levels = self.level_offsets.len() - 1;
+        for level in 0..num_levels {
+            let start = self.level_offsets[level] as usize;
+            let end = self.level_offsets[level + 1] as usize;
+            for &node_u32 in &self.level_nodes[start..end] {
+                let idx = node_u32 as usize;
+                let v = match self.node_type[idx] {
+                    XgcfNodeType::Const0 => semiring.zero(),
+                    XgcfNodeType::Const1 => semiring.one(),
+                    XgcfNodeType::Lit => {
+                        let lit = self.lit[idx];
+                        let var = lit.unsigned_abs();
+                        let (t, f) = validate_circuit_log_weight_pair(var_weights[var as usize])?;
+                        if lit > 0 {
+                            t
+                        } else {
+                            f
+                        }
+                    }
+                    XgcfNodeType::And => {
+                        let c0 = self.child_offsets[idx] as usize;
+                        let c1 = self.child_offsets[idx + 1] as usize;
+                        if c0 == c1 {
+                            return Err(XlogError::Compilation(format!(
+                                "XGCF eval error: AND node {} has no children",
+                                idx
+                            )));
+                        }
+                        semiring_mul_children(semiring, &self.child_indices[c0..c1], &values)?
+                    }
+                    XgcfNodeType::Or => {
+                        let c0 = self.child_offsets[idx] as usize;
+                        let c1 = self.child_offsets[idx + 1] as usize;
+                        if c0 == c1 {
+                            return Err(XlogError::Compilation(format!(
+                                "XGCF eval error: OR node {} has no children",
+                                idx
+                            )));
+                        }
+                        branch_buf.clear();
+                        for &child in &self.child_indices[c0..c1] {
+                            branch_buf.push(values[child as usize]);
+                        }
+                        semiring.add_slice(&branch_buf)?
+                    }
+                    XgcfNodeType::Decision => {
+                        let var = self.decision_var[idx];
+                        let child_false = self.decision_child_false[idx] as usize;
+                        let child_true = self.decision_child_true[idx] as usize;
+                        let (t, f) = validate_circuit_log_weight_pair(var_weights[var as usize])?;
+                        let false_branch = semiring_mul2(semiring, f, values[child_false])?;
+                        let true_branch = semiring_mul2(semiring, t, values[child_true])?;
+                        semiring.add2(false_branch, true_branch)?
+                    }
+                };
+                values[idx] = validate_circuit_value(v)?;
+            }
+        }
+
+        let root_idx = self.roots[0] as usize;
+        let root_value = values[root_idx];
+
+        let mut adj: Vec<f64> = vec![0.0; n];
+        adj[root_idx] = 1.0;
+
+        let mut grad_true: Vec<f64> = vec![0.0; weights_len];
+        let mut grad_false: Vec<f64> = vec![0.0; weights_len];
+
+        for level in (0..num_levels).rev() {
+            let start = self.level_offsets[level] as usize;
+            let end = self.level_offsets[level + 1] as usize;
+            for &node_u32 in &self.level_nodes[start..end] {
+                let idx = node_u32 as usize;
+                let a = adj[idx];
+                if a == 0.0 || semiring.is_zero(values[idx]) {
+                    continue;
+                }
+
+                match self.node_type[idx] {
+                    XgcfNodeType::Const0 | XgcfNodeType::Const1 => {}
+                    XgcfNodeType::Lit => {
+                        let lit = self.lit[idx];
+                        let var = lit.unsigned_abs() as usize;
+                        if lit > 0 {
+                            grad_true[var] += a;
+                        } else {
+                            grad_false[var] += a;
+                        }
+                    }
+                    XgcfNodeType::And => {
+                        let c0 = self.child_offsets[idx] as usize;
+                        let c1 = self.child_offsets[idx + 1] as usize;
+                        for &child in &self.child_indices[c0..c1] {
+                            adj[child as usize] += a;
+                        }
+                    }
+                    XgcfNodeType::Or => {
+                        let c0 = self.child_offsets[idx] as usize;
+                        let c1 = self.child_offsets[idx + 1] as usize;
+                        branch_buf.clear();
+                        for &child in &self.child_indices[c0..c1] {
+                            branch_buf.push(values[child as usize]);
+                        }
+                        let weights = semiring.branch_weights(&branch_buf)?;
+                        for (&child, w) in self.child_indices[c0..c1].iter().zip(weights) {
+                            if w != 0.0 {
+                                adj[child as usize] += a * w;
+                            }
+                        }
+                    }
+                    XgcfNodeType::Decision => {
+                        let var = self.decision_var[idx] as usize;
+                        let child_false = self.decision_child_false[idx] as usize;
+                        let child_true = self.decision_child_true[idx] as usize;
+                        let (t, f) = var_weights[var];
+                        let false_branch = semiring_mul2(semiring, f, values[child_false])?;
+                        let true_branch = semiring_mul2(semiring, t, values[child_true])?;
+                        let (w_false, w_true) =
+                            semiring.branch_weights2(false_branch, true_branch)?;
+                        if w_false != 0.0 {
+                            adj[child_false] += a * w_false;
+                            grad_false[var] += a * w_false;
+                        }
+                        if w_true != 0.0 {
+                            adj[child_true] += a * w_true;
+                            grad_true[var] += a * w_true;
+                        }
+                    }
+                }
+            }
+        }
+
+        validate_circuit_gradient_values(&grad_true, &grad_false)?;
+        Ok((root_value, grad_true, grad_false))
+    }
+
+    fn validate_structure(&self) -> Result<()> {
+        if self.roots.len() != 1 {
+            return Err(XlogError::Compilation(format!(
+                "XGCF eval expects exactly 1 root, got {}",
+                self.roots.len()
+            )));
+        }
+        let n = self.node_type.len();
+        if self.child_offsets.len() != n + 1 {
+            return Err(XlogError::Compilation(format!(
+                "XGCF invariant violation: child_offsets len {} != num_nodes+1 ({})",
+                self.child_offsets.len(),
+                n + 1
+            )));
+        }
+        if self.lit.len() != n
+            || self.decision_var.len() != n
+            || self.decision_child_false.len() != n
+            || self.decision_child_true.len() != n
+        {
+            return Err(XlogError::Compilation(
+                "XGCF invariant violation: per-node arrays length mismatch".to_string(),
+            ));
+        }
+        if self.level_offsets.is_empty() || *self.level_offsets.first().unwrap() != 0 {
+            return Err(XlogError::Compilation(
+                "XGCF invariant violation: level_offsets must start at 0".to_string(),
+            ));
+        }
+        if *self.level_offsets.last().unwrap() != self.level_nodes.len() as u32 {
+            return Err(XlogError::Compilation(
+                "XGCF invariant violation: level_offsets last != level_nodes.len".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn semiring_mul2(semiring: SemiringKind, a: f64, b: f64) -> Result<f64> {
+    if a.is_nan() || b.is_nan() {
+        return Err(XlogError::Compilation(
+            "semiring conjunction encountered NaN".to_string(),
+        ));
+    }
+    if semiring.is_zero(a) || semiring.is_zero(b) {
+        return Ok(semiring.zero());
+    }
+    Ok(a + b)
+}
+
+fn semiring_mul_children(semiring: SemiringKind, children: &[u32], values: &[f64]) -> Result<f64> {
+    let mut has_zero = false;
+    let mut acc = semiring.one();
+    for &child in children {
+        let v = values[child as usize];
+        if v.is_nan() {
+            return Err(XlogError::Compilation(
+                "semiring conjunction encountered NaN".to_string(),
+            ));
+        }
+        if semiring.is_zero(v) {
+            has_zero = true;
+        } else {
+            acc += v;
+        }
+    }
+    if has_zero {
+        Ok(semiring.zero())
+    } else {
+        Ok(acc)
     }
 }
 
@@ -1043,4 +1769,294 @@ pub fn levelize_xgcf(
         level_offsets.push(level_nodes.len() as u32);
     }
     Ok((level_offsets, level_nodes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Builds a rich multi-level XGCF circuit exercising Const0, Const1, Lit, And, Or, and Decision:
+    ///   branch_a = x1 ∧ (x2 ∨ ¬x3)
+    ///   branch_b = Decision(x2, false: x3, true: Const1) ∧ x1
+    ///   branch_c = Const0
+    ///   root = Or(branch_a, branch_b, branch_c)
+    fn build_test_circuit() -> Xgcf {
+        // Nodes:
+        // 0: Const0
+        // 1: Const1
+        // 2: Lit(+1)
+        // 3: Lit(+2)
+        // 4: Lit(-3)
+        // 5: Lit(+3)
+        // 6: Or(3, 4)                  -- x2 ∨ ¬x3
+        // 7: And(2, 6)                 -- branch_a
+        // 8: Decision(var=2, f=5, t=1) -- (¬x2 ∧ x3) ∨ (x2 ∧ 1)
+        // 9: And(8, 2)                 -- branch_b
+        // 10: Or(7, 9, 0)              -- root
+        let node_type = vec![
+            XgcfNodeType::Const0,
+            XgcfNodeType::Const1,
+            XgcfNodeType::Lit,
+            XgcfNodeType::Lit,
+            XgcfNodeType::Lit,
+            XgcfNodeType::Lit,
+            XgcfNodeType::Or,
+            XgcfNodeType::And,
+            XgcfNodeType::Decision,
+            XgcfNodeType::And,
+            XgcfNodeType::Or,
+        ];
+        let mut child_indices = Vec::new();
+        let mut child_offsets = Vec::with_capacity(node_type.len() + 1);
+        for (idx, ty) in node_type.iter().enumerate() {
+            child_offsets.push(child_indices.len() as u32);
+            match (idx, ty) {
+                (6, XgcfNodeType::Or) => child_indices.extend_from_slice(&[3, 4]),
+                (7, XgcfNodeType::And) => child_indices.extend_from_slice(&[2, 6]),
+                (9, XgcfNodeType::And) => child_indices.extend_from_slice(&[8, 2]),
+                (10, XgcfNodeType::Or) => child_indices.extend_from_slice(&[7, 9, 0]),
+                _ => {}
+            }
+        }
+        child_offsets.push(child_indices.len() as u32);
+
+        let lit = vec![0, 0, 1, 2, -3, 3, 0, 0, 0, 0, 0];
+        let decision_var = vec![0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0];
+        let decision_child_false = vec![0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0];
+        let decision_child_true = vec![0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0];
+        let roots = vec![10];
+        let (level_offsets, level_nodes) = levelize_xgcf(
+            &node_type,
+            &child_offsets,
+            &child_indices,
+            &decision_child_false,
+            &decision_child_true,
+            &roots,
+        )
+        .expect("levelize test circuit");
+
+        Xgcf {
+            node_type,
+            child_offsets,
+            child_indices,
+            lit,
+            decision_var,
+            decision_child_false,
+            decision_child_true,
+            roots,
+            level_offsets,
+            level_nodes,
+        }
+    }
+
+    #[test]
+    fn log_prob_semiring_matches_canonical_eval_log_wmc_and_smooth_max_beta_one() {
+        let circuit = build_test_circuit();
+        let weights = vec![
+            (0.0, 0.0),
+            ((-0.35_f64), (-1.21_f64)),
+            ((-0.80_f64), (-0.59_f64)),
+            ((-0.22_f64), (-1.62_f64)),
+        ];
+
+        let expected_v = circuit
+            .eval_log_wmc(|var| weights[var as usize])
+            .expect("eval_log_wmc");
+        let (expected_v2, expected_gt, expected_gf) = circuit
+            .eval_log_wmc_and_grads(&weights)
+            .expect("eval_log_wmc_and_grads");
+        assert!((expected_v - expected_v2).abs() < 1e-12);
+
+        for semiring in [SemiringKind::LogProb, SemiringKind::SmoothMax { beta: 1.0 }] {
+            let v = circuit
+                .eval_semiring(semiring, |var| weights[var as usize])
+                .expect("eval_semiring");
+            let (v2, gt, gf) = circuit
+                .eval_semiring_and_grads(semiring, &weights)
+                .expect("eval_semiring_and_grads");
+            assert!(
+                (v - expected_v).abs() < 1e-12,
+                "{semiring:?}: {v} vs {expected_v}"
+            );
+            assert!((v2 - expected_v).abs() < 1e-12);
+            for var in 1..weights.len() {
+                assert!(
+                    (gt[var] - expected_gt[var]).abs() < 1e-12,
+                    "{semiring:?} grad_true[{var}]: {} vs {}",
+                    gt[var],
+                    expected_gt[var]
+                );
+                assert!(
+                    (gf[var] - expected_gf[var]).abs() < 1e-12,
+                    "{semiring:?} grad_false[{var}]: {} vs {}",
+                    gf[var],
+                    expected_gf[var]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn smooth_semiring_gradients_match_central_finite_differences() {
+        let circuit = build_test_circuit();
+        let base_weights = vec![(0.0, 0.0), (-0.45, -1.10), (-0.92, -0.51), (-0.31, -1.38)];
+        let eps = 1e-6;
+
+        for semiring in [
+            SemiringKind::LogProb,
+            SemiringKind::SmoothMax { beta: 0.5 },
+            SemiringKind::SmoothMax { beta: 4.5 },
+            SemiringKind::SmoothMin { beta: 0.5 },
+            SemiringKind::SmoothMin { beta: 4.5 },
+        ] {
+            let (v, gt, gf) = circuit
+                .eval_semiring_and_grads(semiring, &base_weights)
+                .expect("eval_semiring_and_grads");
+            assert!(v.is_finite());
+
+            for var in 1..base_weights.len() {
+                let mut plus = base_weights.clone();
+                let mut minus = base_weights.clone();
+                plus[var].0 += eps;
+                minus[var].0 -= eps;
+                let fd_t = (circuit
+                    .eval_semiring(semiring, |k| plus[k as usize])
+                    .unwrap()
+                    - circuit
+                        .eval_semiring(semiring, |k| minus[k as usize])
+                        .unwrap())
+                    / (2.0 * eps);
+                assert!(
+                    (gt[var] - fd_t).abs() < 1e-6,
+                    "{semiring:?} true[{var}]: analytic={} fd={fd_t}",
+                    gt[var]
+                );
+
+                let mut plus = base_weights.clone();
+                let mut minus = base_weights.clone();
+                plus[var].1 += eps;
+                minus[var].1 -= eps;
+                let fd_f = (circuit
+                    .eval_semiring(semiring, |k| plus[k as usize])
+                    .unwrap()
+                    - circuit
+                        .eval_semiring(semiring, |k| minus[k as usize])
+                        .unwrap())
+                    / (2.0 * eps);
+                assert!(
+                    (gf[var] - fd_f).abs() < 1e-6,
+                    "{semiring:?} false[{var}]: analytic={} fd={fd_f}",
+                    gf[var]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tropical_max_min_exact_values_ties_and_smooth_annealing_convergence() {
+        // Simple 2-way OR of Lit(+1) and Lit(+2), plus Const0 dead branch.
+        let node_type = vec![
+            XgcfNodeType::Const0,
+            XgcfNodeType::Lit,
+            XgcfNodeType::Lit,
+            XgcfNodeType::Or,
+        ];
+        let child_offsets = vec![0, 0, 0, 0, 3];
+        let child_indices = vec![0, 1, 2];
+        let lit = vec![0, 1, 2, 0];
+        let decision_var = vec![0; 4];
+        let decision_child_false = vec![0; 4];
+        let decision_child_true = vec![0; 4];
+        let roots = vec![3];
+        let (level_offsets, level_nodes) = levelize_xgcf(
+            &node_type,
+            &child_offsets,
+            &child_indices,
+            &decision_child_false,
+            &decision_child_true,
+            &roots,
+        )
+        .unwrap();
+        let circuit = Xgcf {
+            node_type,
+            child_offsets,
+            child_indices,
+            lit,
+            decision_var,
+            decision_child_false,
+            decision_child_true,
+            roots,
+            level_offsets,
+            level_nodes,
+        };
+
+        // Strict winner: x1 = -0.2, x2 = -1.5 (for max, x1 wins; for min, x2 wins).
+        let weights = vec![(0.0, 0.0), (-0.2, -2.0), (-1.5, -0.3)];
+        let (vmax, gt_max, _) = circuit
+            .eval_semiring_and_grads(SemiringKind::TropicalMaxPlus, &weights)
+            .unwrap();
+        assert!((vmax - (-0.2)).abs() < 1e-12);
+        assert_eq!(gt_max, vec![0.0, 1.0, 0.0]);
+
+        let (vmin, gt_min, _) = circuit
+            .eval_semiring_and_grads(SemiringKind::TropicalMinPlus, &weights)
+            .unwrap();
+        assert!((vmin - (-1.5)).abs() < 1e-12);
+        assert_eq!(gt_min, vec![0.0, 0.0, 1.0]);
+
+        // Exact tie: x1 = -0.7, x2 = -0.7 -> symmetric 0.5 / 0.5 subgradient AND
+        // huge-beta SmoothMax/SmoothMin must stay normalized to 0.5 / 0.5 (never 1.0 / 1.0).
+        let tied = vec![(0.0, 0.0), (-0.7, -1.0), (-0.7, -1.0)];
+        for semiring in [
+            SemiringKind::TropicalMaxPlus,
+            SemiringKind::TropicalMinPlus,
+            SemiringKind::SmoothMax { beta: 1e18 },
+            SemiringKind::SmoothMin { beta: 1e18 },
+        ] {
+            let (v, gt, _) = circuit.eval_semiring_and_grads(semiring, &tied).unwrap();
+            assert!((v - (-0.7)).abs() < 1e-12, "{semiring:?}: v={v}");
+            assert!((gt[1] - 0.5).abs() < 1e-12, "{semiring:?}: gt={gt:?}");
+            assert!((gt[2] - 0.5).abs() < 1e-12, "{semiring:?}: gt={gt:?}");
+        }
+
+        // Annealing convergence: SmoothMax(beta) -> TropicalMaxPlus monotonically from above,
+        // SmoothMin(beta) -> TropicalMinPlus monotonically from below.
+        let mut prev_smax = f64::INFINITY;
+        let mut prev_smin = f64::NEG_INFINITY;
+        for beta in [1.0, 5.0, 25.0, 200.0] {
+            let smax = circuit
+                .eval_semiring(SemiringKind::SmoothMax { beta }, |k| weights[k as usize])
+                .unwrap();
+            assert!(smax >= vmax - 1e-12 && smax <= prev_smax + 1e-12);
+            prev_smax = smax;
+
+            let smin = circuit
+                .eval_semiring(SemiringKind::SmoothMin { beta }, |k| weights[k as usize])
+                .unwrap();
+            assert!(smin <= vmin + 1e-12 && smin >= prev_smin - 1e-12);
+            prev_smin = smin;
+        }
+        assert!((prev_smax - vmax).abs() < 1e-6);
+        assert!((prev_smin - vmin).abs() < 1e-6);
+    }
+
+    #[test]
+    fn semiring_rejects_invalid_beta_and_nan() {
+        let circuit = build_test_circuit();
+        let weights = vec![(0.0, 0.0), (-0.5, -0.5), (-0.5, -0.5), (-0.5, -0.5)];
+        for bad_beta in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(circuit
+                .eval_semiring(SemiringKind::SmoothMax { beta: bad_beta }, |k| {
+                    weights[k as usize]
+                })
+                .is_err());
+            assert!(circuit
+                .eval_semiring_and_grads(SemiringKind::SmoothMin { beta: bad_beta }, &weights)
+                .is_err());
+        }
+        let nan_weights = vec![(0.0, 0.0), (f64::NAN, 0.0), (0.0, 0.0), (0.0, 0.0)];
+        assert!(circuit
+            .eval_semiring_and_grads(SemiringKind::TropicalMaxPlus, &nan_weights)
+            .is_err());
+    }
 }

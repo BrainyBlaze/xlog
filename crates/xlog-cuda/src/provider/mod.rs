@@ -900,6 +900,25 @@ pub mod circuit_kernels {
     pub const XGCF_COPY_ROOT_CACHED: &str = "xgcf_copy_root_cached";
     pub const XGCF_COPY_ROOT_CACHED_META: &str = "xgcf_copy_root_cached_meta";
     pub const XGCF_COPY_ROOT_CACHED_META_BATCHED: &str = "xgcf_copy_root_cached_meta_batched";
+    pub const XGCF_SEMIRING_FORWARD_LEVEL: &str = "xgcf_semiring_forward_level";
+    pub const XGCF_SEMIRING_BACKWARD_LEVEL_PROPAGATE: &str =
+        "xgcf_semiring_backward_level_propagate";
+    pub const XGCF_SEMIRING_BACKWARD_LEVEL_DECISION_GRAD: &str =
+        "xgcf_semiring_backward_level_decision_grad";
+    pub const XGCF_SEMIRING_BACKWARD_LEVEL_LIT_GRAD: &str = "xgcf_semiring_backward_level_lit_grad";
+    pub const XGCF_SEMIRING_FREE_VAR_APPLY_GRAD: &str = "xgcf_semiring_free_var_apply_grad";
+    pub const XGCF_SEMIRING_FREE_VAR_REDUCE_STAGE: &str = "xgcf_semiring_free_var_reduce_stage";
+    pub const XGCF_SEMIRING_EVAL_ALL_LEVELS_CACHED: &str = "xgcf_semiring_eval_all_levels_cached";
+    pub const XGCF_SEMIRING_BACKWARD_ALL_LEVELS_CACHED: &str =
+        "xgcf_semiring_backward_all_levels_cached";
+    pub const XGCF_SEMIRING_EVAL_ALL_LEVELS_CACHED_BATCHED: &str =
+        "xgcf_semiring_eval_all_levels_cached_batched";
+    pub const XGCF_SEMIRING_BACKWARD_ALL_LEVELS_CACHED_BATCHED: &str =
+        "xgcf_semiring_backward_all_levels_cached_batched";
+    pub const XGCF_SEMIRING_FREE_VAR_APPLY_GRAD_CACHED: &str =
+        "xgcf_semiring_free_var_apply_grad_cached";
+    pub const XGCF_SEMIRING_FREE_VAR_REDUCE_STAGE_CACHED: &str =
+        "xgcf_semiring_free_var_reduce_stage_cached";
 }
 
 /// Kernel function names in the cache module

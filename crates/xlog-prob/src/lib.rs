@@ -27,7 +27,10 @@ pub use compilation::{
     compile_gpu_d4_and_verify, compile_gpu_d4_and_verify_cached, CircuitCompileProfile,
     GpuCompileConfig,
 };
-pub use exact::{ExactDdnnfProgram, ExactResult, GpuConfig, ProbVarInfo};
+pub use exact::{
+    ExactDdnnfProgram, ExactResult, ExactSemiringResult, ExactSemiringResultWithGrads, GpuConfig,
+    ProbVarInfo, QuerySemiringGradients, QuerySemiringValue,
+};
 pub use mc::{
     EvidenceForcing, ForceabilityReason, McCountStrategy, McDeviceResult, McEvalConfig,
     McHotLoopTransfers, McProgram, McResult, McSamplingMethod,
@@ -36,6 +39,7 @@ pub use wfs::{
     evaluate_wfs_rules, evaluate_wfs_with_rules, TruthValue, WfsAtom, WfsConfig, WfsLiteral,
     WfsResult, WfsRule,
 };
+pub use xlog_ir::SemiringKind;
 
 #[cfg(test)]
 pub(crate) mod test_gpu_lock {

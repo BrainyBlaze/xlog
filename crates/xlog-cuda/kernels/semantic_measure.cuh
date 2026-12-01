@@ -416,4 +416,406 @@ __device__ __forceinline__ void accumulate_node_weight_gradients(
     }
 }
 
+// Differentiable additive-space semirings mirroring `xlog_ir::SemiringKind`.
+enum SemiringMode : uint32_t {
+    SEMIRING_LOG_PROB = 0u,
+    SEMIRING_TROPICAL_MAX_PLUS = 1u,
+    SEMIRING_TROPICAL_MIN_PLUS = 2u,
+    SEMIRING_SMOOTH_MAX = 3u,
+    SEMIRING_SMOOTH_MIN = 4u,
+};
+
+__device__ __forceinline__ bool is_min_semiring(uint32_t mode) {
+    return mode == SEMIRING_TROPICAL_MIN_PLUS || mode == SEMIRING_SMOOTH_MIN;
+}
+
+__device__ __forceinline__ double semiring_zero(uint32_t mode) {
+    return is_min_semiring(mode) ? INFINITY : -INFINITY;
+}
+
+__device__ __forceinline__ bool is_semiring_zero(double value, uint32_t mode) {
+    if (is_min_semiring(mode)) {
+        return isinf(value) && value > 0.0;
+    }
+    return isinf(value) && value < 0.0;
+}
+
+__device__ __forceinline__ double semiring_mul2(double a, double b, uint32_t mode) {
+    if (isnan(a) || isnan(b)) {
+        return NAN;
+    }
+    if (is_semiring_zero(a, mode) || is_semiring_zero(b, mode)) {
+        return semiring_zero(mode);
+    }
+    return a + b;
+}
+
+__device__ __forceinline__ double semiring_add2(
+    double a, double b, uint32_t mode, double beta
+) {
+    if (isnan(a) || isnan(b)) {
+        return NAN;
+    }
+    switch (mode) {
+        case SEMIRING_LOG_PROB:
+            return logsumexp2(a, b);
+        case SEMIRING_TROPICAL_MAX_PLUS:
+            return (a > b) ? a : b;
+        case SEMIRING_TROPICAL_MIN_PLUS:
+            return (a < b) ? a : b;
+        case SEMIRING_SMOOTH_MAX: {
+            double m = (a > b) ? a : b;
+            if (isinf(m)) {
+                return m;
+            }
+            double sa = is_semiring_zero(a, mode) ? 0.0 : exp(beta * (a - m));
+            double sb = is_semiring_zero(b, mode) ? 0.0 : exp(beta * (b - m));
+            return m + log(sa + sb) / beta;
+        }
+        case SEMIRING_SMOOTH_MIN: {
+            double m = (a < b) ? a : b;
+            if (isinf(m)) {
+                return m;
+            }
+            double sa = is_semiring_zero(a, mode) ? 0.0 : exp(-beta * (a - m));
+            double sb = is_semiring_zero(b, mode) ? 0.0 : exp(-beta * (b - m));
+            return m - log(sa + sb) / beta;
+        }
+        default:
+            return NAN;
+    }
+}
+
+__device__ __forceinline__ void semiring_branch_weights2(
+    double a, double b, uint32_t mode, double beta, double* wa_out, double* wb_out
+) {
+    *wa_out = 0.0;
+    *wb_out = 0.0;
+    if (isnan(a) || isnan(b)) {
+        return;
+    }
+    bool a_zero = is_semiring_zero(a, mode);
+    bool b_zero = is_semiring_zero(b, mode);
+    if (a_zero && b_zero) {
+        return;
+    }
+    if (a_zero) {
+        *wb_out = 1.0;
+        return;
+    }
+    if (b_zero) {
+        *wa_out = 1.0;
+        return;
+    }
+    switch (mode) {
+        case SEMIRING_LOG_PROB:
+        case SEMIRING_SMOOTH_MAX: {
+            double scale = (mode == SEMIRING_LOG_PROB) ? 1.0 : beta;
+            double best = (a > b) ? a : b;
+            if (isinf(best) && best > 0.0) {
+                bool ai = isinf(a) && a > 0.0;
+                bool bi = isinf(b) && b > 0.0;
+                if (ai && bi) {
+                    *wa_out = 0.5;
+                    *wb_out = 0.5;
+                } else if (ai) {
+                    *wa_out = 1.0;
+                } else if (bi) {
+                    *wb_out = 1.0;
+                }
+                return;
+            }
+            double wa = exp(scale * (a - best));
+            double wb = exp(scale * (b - best));
+            double sum = wa + wb;
+            if (sum > 0.0) {
+                *wa_out = wa / sum;
+                *wb_out = wb / sum;
+            }
+            return;
+        }
+        case SEMIRING_SMOOTH_MIN: {
+            double best = (a < b) ? a : b;
+            if (isinf(best) && best < 0.0) {
+                bool ai = isinf(a) && a < 0.0;
+                bool bi = isinf(b) && b < 0.0;
+                if (ai && bi) {
+                    *wa_out = 0.5;
+                    *wb_out = 0.5;
+                } else if (ai) {
+                    *wa_out = 1.0;
+                } else if (bi) {
+                    *wb_out = 1.0;
+                }
+                return;
+            }
+            double wa = exp(-beta * (a - best));
+            double wb = exp(-beta * (b - best));
+            double sum = wa + wb;
+            if (sum > 0.0) {
+                *wa_out = wa / sum;
+                *wb_out = wb / sum;
+            }
+            return;
+        }
+        case SEMIRING_TROPICAL_MAX_PLUS:
+            if (a > b) {
+                *wa_out = 1.0;
+            } else if (b > a) {
+                *wb_out = 1.0;
+            } else {
+                *wa_out = 0.5;
+                *wb_out = 0.5;
+            }
+            return;
+        case SEMIRING_TROPICAL_MIN_PLUS:
+            if (a < b) {
+                *wa_out = 1.0;
+            } else if (b < a) {
+                *wb_out = 1.0;
+            } else {
+                *wa_out = 0.5;
+                *wb_out = 0.5;
+            }
+            return;
+        default:
+            return;
+    }
+}
+
+template<class Circuit, class Values>
+__device__ __forceinline__ double semiring_add_children(
+    const Circuit& circuit, uint32_t node, const Values& values,
+    uint32_t mode, double beta
+) {
+    const uint32_t child_start = circuit.child_begin(node);
+    const uint32_t child_end = circuit.child_end(node);
+    const bool min_family = is_min_semiring(mode);
+    double best = min_family ? INFINITY : -INFINITY;
+    for (uint32_t i = child_start; i < child_end; ++i) {
+        double v = values[circuit.child(i)];
+        if (isnan(v)) {
+            return NAN;
+        }
+        if (min_family ? (v < best) : (v > best)) {
+            best = v;
+        }
+    }
+    if (mode == SEMIRING_TROPICAL_MAX_PLUS || mode == SEMIRING_TROPICAL_MIN_PLUS) {
+        return best;
+    }
+    if (isinf(best)) {
+        return best;
+    }
+    double scale = (mode == SEMIRING_LOG_PROB) ? 1.0 : beta;
+    double sum = 0.0;
+    for (uint32_t i = child_start; i < child_end; ++i) {
+        double v = values[circuit.child(i)];
+        if (!is_semiring_zero(v, mode)) {
+            double exponent = min_family ? (-scale * (v - best)) : (scale * (v - best));
+            sum += exp(exponent);
+        }
+    }
+    return min_family ? (best - log(sum) / scale) : (best + log(sum) / scale);
+}
+
+template<class Circuit, class Values>
+__device__ __forceinline__ double forward_node_semiring(
+    const Circuit& circuit, uint32_t node,
+    const double* var_log_true, const double* var_log_false,
+    const Values& values, uint32_t mode, double beta
+) {
+    switch (circuit.type(node)) {
+        case XGCF_CONST0:
+            return semiring_zero(mode);
+        case XGCF_CONST1:
+            return 0.0;
+        case XGCF_LIT: {
+            int32_t literal = circuit.literal(node);
+            uint32_t variable = literal > 0
+                ? static_cast<uint32_t>(literal) : static_cast<uint32_t>(-literal);
+            return literal > 0 ? var_log_true[variable] : var_log_false[variable];
+        }
+        case XGCF_AND: {
+            uint32_t start = circuit.child_begin(node);
+            uint32_t end = circuit.child_end(node);
+            bool has_zero = false;
+            double acc = 0.0;
+            for (uint32_t i = start; i < end; ++i) {
+                double v = values[circuit.child(i)];
+                if (isnan(v)) {
+                    return NAN;
+                }
+                if (is_semiring_zero(v, mode)) {
+                    has_zero = true;
+                } else {
+                    acc += v;
+                }
+            }
+            return has_zero ? semiring_zero(mode) : acc;
+        }
+        case XGCF_OR:
+            return semiring_add_children(circuit, node, values, mode, beta);
+        case XGCF_DECISION: {
+            uint32_t variable = circuit.decision_variable(node);
+            uint32_t child_false = circuit.false_child(node);
+            uint32_t child_true = circuit.true_child(node);
+            double fb = semiring_mul2(var_log_false[variable], values[child_false], mode);
+            double tb = semiring_mul2(var_log_true[variable], values[child_true], mode);
+            return semiring_add2(fb, tb, mode, beta);
+        }
+        default:
+            return semiring_zero(mode);
+    }
+}
+
+template<class Circuit, class Values, class Adjoints>
+__device__ __forceinline__ void propagate_node_adjoint_semiring(
+    const Circuit& circuit, uint32_t node, double adjoint,
+    const double* var_log_true, const double* var_log_false,
+    const Values& values, const Adjoints& output,
+    uint32_t mode, double beta
+) {
+    if (adjoint == 0.0 || is_semiring_zero(values[node], mode) || isnan(values[node])) {
+        return;
+    }
+    switch (circuit.type(node)) {
+        case XGCF_AND: {
+            uint32_t begin = circuit.child_begin(node);
+            uint32_t end = circuit.child_end(node);
+            for (uint32_t edge = begin; edge < end; ++edge) {
+                output.add(circuit.child(edge), adjoint);
+            }
+            break;
+        }
+        case XGCF_OR: {
+            uint32_t begin = circuit.child_begin(node);
+            uint32_t end = circuit.child_end(node);
+            const bool min_family = is_min_semiring(mode);
+            double best = min_family ? INFINITY : -INFINITY;
+            for (uint32_t edge = begin; edge < end; ++edge) {
+                double v = values[circuit.child(edge)];
+                if (isnan(v)) {
+                    return;
+                }
+                if (min_family ? (v < best) : (v > best)) {
+                    best = v;
+                }
+            }
+            if (is_semiring_zero(best, mode)) {
+                return;
+            }
+            bool tropical_or_inf = (mode == SEMIRING_TROPICAL_MAX_PLUS)
+                || (mode == SEMIRING_TROPICAL_MIN_PLUS)
+                || isinf(best);
+            if (tropical_or_inf) {
+                uint32_t ties = 0u;
+                for (uint32_t edge = begin; edge < end; ++edge) {
+                    if (values[circuit.child(edge)] == best) {
+                        ++ties;
+                    }
+                }
+                if (ties == 0u) {
+                    return;
+                }
+                double share = adjoint / static_cast<double>(ties);
+                for (uint32_t edge = begin; edge < end; ++edge) {
+                    uint32_t child = circuit.child(edge);
+                    if (values[child] == best) {
+                        output.add(child, share);
+                    }
+                }
+            } else {
+                double scale = (mode == SEMIRING_LOG_PROB) ? 1.0 : beta;
+                double sum = 0.0;
+                for (uint32_t edge = begin; edge < end; ++edge) {
+                    double v = values[circuit.child(edge)];
+                    if (!is_semiring_zero(v, mode)) {
+                        double exponent = min_family ? (-scale * (v - best)) : (scale * (v - best));
+                        sum += exp(exponent);
+                    }
+                }
+                if (sum <= 0.0) {
+                    return;
+                }
+                for (uint32_t edge = begin; edge < end; ++edge) {
+                    uint32_t child = circuit.child(edge);
+                    double v = values[child];
+                    if (is_semiring_zero(v, mode)) {
+                        continue;
+                    }
+                    double exponent = min_family ? (-scale * (v - best)) : (scale * (v - best));
+                    double ratio = exp(exponent) / sum;
+                    if (ratio != 0.0) {
+                        output.add(child, adjoint * ratio);
+                    }
+                }
+            }
+            break;
+        }
+        case XGCF_DECISION: {
+            uint32_t variable = circuit.decision_variable(node);
+            uint32_t child_false = circuit.false_child(node);
+            uint32_t child_true = circuit.true_child(node);
+            double fb = semiring_mul2(var_log_false[variable], values[child_false], mode);
+            double tb = semiring_mul2(var_log_true[variable], values[child_true], mode);
+            double w_false = 0.0;
+            double w_true = 0.0;
+            semiring_branch_weights2(fb, tb, mode, beta, &w_false, &w_true);
+            if (w_false != 0.0) {
+                output.add(child_false, adjoint * w_false);
+            }
+            if (w_true != 0.0) {
+                output.add(child_true, adjoint * w_true);
+            }
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+template<class Circuit, class Values, class Gradients>
+__device__ __forceinline__ void accumulate_node_weight_gradients_semiring(
+    const Circuit& circuit, uint32_t node, double adjoint,
+    const double* var_log_true, const double* var_log_false,
+    const Values& values, const Gradients& output,
+    uint32_t mode, double beta
+) {
+    if (adjoint == 0.0) {
+        return;
+    }
+    if (circuit.type(node) == XGCF_DECISION) {
+        if (is_semiring_zero(values[node], mode) || isnan(values[node])) {
+            return;
+        }
+        uint32_t variable = circuit.decision_variable(node);
+        uint32_t child_false = circuit.false_child(node);
+        uint32_t child_true = circuit.true_child(node);
+        double fb = semiring_mul2(var_log_false[variable], values[child_false], mode);
+        double tb = semiring_mul2(var_log_true[variable], values[child_true], mode);
+        double w_false = 0.0;
+        double w_true = 0.0;
+        semiring_branch_weights2(fb, tb, mode, beta, &w_false, &w_true);
+        if (w_false != 0.0) {
+            output.add_false(variable, adjoint * w_false);
+        }
+        if (w_true != 0.0) {
+            output.add_true(variable, adjoint * w_true);
+        }
+    } else if (circuit.type(node) == XGCF_LIT) {
+        if (values != nullptr && (is_semiring_zero(values[node], mode) || isnan(values[node]))) {
+            return;
+        }
+        int32_t literal = circuit.literal(node);
+        uint32_t variable = literal > 0
+            ? static_cast<uint32_t>(literal) : static_cast<uint32_t>(-literal);
+        if (literal > 0) {
+            output.add_true(variable, adjoint);
+        } else if (literal < 0) {
+            output.add_false(variable, adjoint);
+        }
+    }
+}
+
 } // namespace semantic_measure

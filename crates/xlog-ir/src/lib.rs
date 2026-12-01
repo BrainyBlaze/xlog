@@ -28,3 +28,4 @@ pub use plan::{
     CompiledRule, ExecutionPlan, GeneratedQueryRuleProvenance, PlanBuilder, Scc, Stratum,
 };
 pub use rir::{CompareOp, ConstValue, Expr, JoinType, ProjectExpr, RirNode};
+pub use semantic_measure::SemiringKind;
