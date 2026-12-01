@@ -167,12 +167,19 @@ fn step_input_views_to_py(py: Python<'_>, v: DirectStepInputViews) -> PyResult<P
     d.set_item("caches", caches)?;
     if let Some(tvs) = v.training_views {
         let tv_dict = PyDict::new(py);
-        for (name, tensor) in tvs {
-            tv_dict.set_item(name, crate::dlpack_capsule_from_tensor(py, tensor)?)?;
+        let mut tv_tuple_items: Vec<Py<PyAny>> = Vec::with_capacity(17);
+        for (idx, (name, tensor)) in tvs.into_iter().enumerate() {
+            let cap = crate::dlpack_capsule_from_tensor(py, tensor)?;
+            if idx < 17 {
+                tv_tuple_items.push(cap.clone_ref(py));
+            }
+            tv_dict.set_item(name, cap)?;
         }
         d.set_item("training_views", tv_dict)?;
+        d.set_item("training_view_tuple", PyTuple::new(py, tv_tuple_items)?)?;
     } else {
         d.set_item("training_views", py.None())?;
+        d.set_item("training_view_tuple", py.None())?;
     }
     if let Some(rows) = v.canary_rows {
         d.set_item("canary_rows", rows.to_vec())?;
@@ -1011,20 +1018,23 @@ impl PyDirectSemanticSession {
 
     /// Capture a multi-step resident CUDA graph (`ConditionalCudaGraphSequenceBuilder`).
     /// Invokes `step_callback(step_idx, bank, bank_inputs)` while the CUDA stream is actively capturing.
-    #[pyo3(signature = (step_kinds, step_callback))]
+    #[pyo3(signature = (step_kinds, step_callback, authority_decisions = None))]
     fn capture_segment(
         &self,
         py: Python<'_>,
         step_kinds: Vec<String>,
         step_callback: Bound<'_, PyAny>,
+        authority_decisions: Option<Vec<u8>>,
     ) -> PyResult<u64> {
         let kinds: Vec<SemanticTransitionKind> = step_kinds
             .iter()
             .map(|k| parse_kind(k))
             .collect::<PyResult<_>>()?;
         let stream = self.with_session(|s| Ok(Arc::clone(s.stream())))?;
-        let (_seg_id, mut builder) =
-            self.with_session(|s| s.begin_capture_segment(&kinds).map_err(xlog_err))?;
+        let (_seg_id, mut builder) = self.with_session(|s| {
+            s.begin_capture_segment(&kinds, authority_decisions.as_deref())
+                .map_err(xlog_err)
+        })?;
 
         let capture_res: PyResult<()> = (|| {
             for step_idx in 0..kinds.len() {

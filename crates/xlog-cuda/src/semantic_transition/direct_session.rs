@@ -555,6 +555,7 @@ struct DirectCapturedSegment {
     steps: Vec<DirectPreparedStep>,
     authority_slot: Option<usize>,
     authority_capacity: usize,
+    authority_bytes: u64,
 }
 
 struct DirectCaptureState {
@@ -562,6 +563,7 @@ struct DirectCaptureState {
     steps: Vec<DirectPreparedStep>,
     authority_slot: Option<usize>,
     authority_capacity: usize,
+    authority_bytes: u64,
 }
 
 struct RetainedDirectPolicy {
@@ -1701,6 +1703,7 @@ impl DirectSemanticSession {
     pub fn begin_capture_segment(
         &mut self,
         step_kinds: &[SemanticTransitionKind],
+        authority_decisions: Option<&[u8]>,
     ) -> Result<(u64, ConditionalCudaGraphSequenceBuilder), SemanticTransitionError> {
         if self.active_capture.is_some() {
             return Err(publication_input_error(
@@ -1741,6 +1744,47 @@ impl DirectSemanticSession {
                 break;
             }
         }
+        let authority_bytes: u64 = if let Some(slot) = authority_slot {
+            let dst_ptr = storage.allocations[slot].slice()?.device_ptr_value();
+            if let Some(auth_bytes) = authority_decisions {
+                if auth_bytes.is_empty() || auth_bytes.len() > authority_capacity {
+                    return Err(publication_input_error(
+                        "authority decisions empty or exceed reserved capacity",
+                    ));
+                }
+                sync_htod_slice(&self.inner.stream, auth_bytes, dst_ptr)?;
+                auth_bytes.len() as u64
+            } else {
+                let dir_len = storage.bank_templates[base_bank].len();
+                let cur_ranges = sync_dtoh_vec::<PublicationRange>(
+                    &self.inner.stream,
+                    storage.directories[base_bank].device_ptr_value(),
+                    dir_len,
+                )?;
+                let auth_range = cur_ranges
+                    .iter()
+                    .find(|r| r.role == SemanticStateRole::AuthorityDecisions as u64 && r.index == 0)
+                    .ok_or(SemanticTransitionError::ObservationMismatch)?;
+                let src_ptr = storage.allocations[auth_range.storage_slot as usize]
+                    .slice()?
+                    .device_ptr_value()
+                    + auth_range.offset_bytes;
+                let n = auth_range.length_bytes as usize;
+                if n == 0 || n > authority_capacity {
+                    return Err(publication_input_error(
+                        "current authority record empty or exceeds reserved capacity",
+                    ));
+                }
+                async_dtod(&self.inner.stream, dst_ptr, src_ptr, n)?;
+                self.inner
+                    .stream
+                    .synchronize()
+                    .map_err(|e| runtime_error("authority default copy sync", e))?;
+                auth_range.length_bytes
+            }
+        } else {
+            0
+        };
 
         let mut seen_update = false;
         let mut steps = Vec::with_capacity(step_kinds.len());
@@ -1908,6 +1952,7 @@ impl DirectSemanticSession {
             steps,
             authority_slot,
             authority_capacity,
+            authority_bytes,
         });
         Ok((segment_id, builder))
     }
@@ -2292,103 +2337,72 @@ impl DirectSemanticSession {
         }
 
         let (training_views, canary_rows) = if let Some(tv) = &step.training_view {
-            let rows = tv.row_count() as i64;
-            let cap_len = tv.capacity() as i64;
-            let exp_2d_i64 = |v: DeviceMemoryView<i64>| {
+            use crate::semantic_training_view::SemanticTrainingViewPort;
+            let port_names: [&str; 17] = [
+                "selection",
+                "roster_rows",
+                "objective",
+                "objective_groups",
+                "objective_group_members",
+                "canaries",
+                "token_ids",
+                "mask_labels",
+                "mask_weights",
+                "ar_labels",
+                "retention_labels",
+                "branch_labels",
+                "branch_ids",
+                "source_slots",
+                "logical_positions",
+                "kinds",
+                "parents",
+            ];
+            let mut list = Vec::with_capacity(19);
+            for (port, name) in SemanticTrainingViewPort::ALL.into_iter().zip(port_names) {
+                let (view, shape, strides, dtype) = tv.port(port)?;
+                list.push((
+                    name.to_string(),
+                    export_owned_allocation(
+                        view,
+                        shape,
+                        strides,
+                        dtype,
+                        dev,
+                        Arc::clone(&guard),
+                        pub_arc.clone(),
+                        None,
+                        None,
+                    ),
+                ));
+            }
+            list.push((
+                "critic_terms".to_string(),
                 export_owned_allocation(
-                    view_as_bytes(v),
-                    vec![rows, cap_len],
-                    vec![cap_len, 1],
-                    (0, 64),
-                    dev,
-                    Arc::clone(&guard),
-                    pub_arc.clone(),
-                    None,
-                    None,
-                )
-            };
-            let exp_2d_f32 = |v: DeviceMemoryView<f32>| {
-                export_owned_allocation(
-                    view_as_bytes(v),
-                    vec![rows, cap_len],
-                    vec![cap_len, 1],
+                    view_as_bytes(tv.critic_terms()),
+                    vec![tv.critic_terms().len() as i64],
+                    vec![1],
                     (2, 32),
                     dev,
                     Arc::clone(&guard),
                     pub_arc.clone(),
                     None,
                     None,
-                )
-            };
-            let list = vec![
-                ("token_ids".to_string(), exp_2d_i64(tv.token_ids())),
-                ("mask_labels".to_string(), exp_2d_i64(tv.mask_labels())),
-                ("mask_weights".to_string(), exp_2d_f32(tv.mask_weights())),
-                ("ar_labels".to_string(), exp_2d_i64(tv.ar_labels())),
-                ("retention_labels".to_string(), exp_2d_i64(tv.retention_labels())),
-                ("branch_labels".to_string(), exp_2d_i64(tv.branch_labels())),
-                ("branch_ids".to_string(), exp_2d_i64(tv.branch_ids())),
-                ("source_slots".to_string(), exp_2d_i64(tv.source_slots())),
-                ("logical_positions".to_string(), exp_2d_i64(tv.logical_positions())),
-                ("kinds".to_string(), exp_2d_i64(tv.kinds())),
-                ("parents".to_string(), exp_2d_i64(tv.parents())),
-                (
-                    "selection".to_string(),
-                    export_owned_allocation(
-                        view_as_bytes(tv.selection()),
-                        vec![(tv.selection().len() * size_of::<crate::semantic_training_view::SemanticTrainingViewSelection>() / 8) as i64],
-                        vec![1],
-                        (1, 64),
-                        dev,
-                        Arc::clone(&guard),
-                        pub_arc.clone(),
-                        None,
-                        None,
-                    ),
                 ),
-                (
-                    "objective".to_string(),
-                    export_owned_allocation(
-                        view_as_bytes(tv.objective()),
-                        vec![(tv.objective().len() * size_of::<crate::semantic_training_view::SemanticTrainingObjectiveRecord>() / 8) as i64],
-                        vec![1],
-                        (1, 64),
-                        dev,
-                        Arc::clone(&guard),
-                        pub_arc.clone(),
-                        None,
-                        None,
-                    ),
+            ));
+            list.push((
+                "critic_total".to_string(),
+                export_owned_allocation(
+                    view_as_bytes(tv.critic_total()),
+                    vec![1],
+                    vec![1],
+                    (2, 32),
+                    dev,
+                    Arc::clone(&guard),
+                    pub_arc.clone(),
+                    None,
+                    None,
                 ),
-                (
-                    "critic_terms".to_string(),
-                    export_owned_allocation(
-                        view_as_bytes(tv.critic_terms()),
-                        vec![tv.critic_terms().len() as i64],
-                        vec![1],
-                        (2, 32),
-                        dev,
-                        Arc::clone(&guard),
-                        pub_arc.clone(),
-                        None,
-                        None,
-                    ),
-                ),
-                (
-                    "critic_total".to_string(),
-                    export_owned_allocation(
-                        view_as_bytes(tv.critic_total()),
-                        vec![1],
-                        vec![1],
-                        (2, 32),
-                        dev,
-                        Arc::clone(&guard),
-                        pub_arc.clone(),
-                        None,
-                        None,
-                    ),
-                ),
-            ];
+            ));
             (Some(list), Some(tv.canary_rows()))
         } else {
             (None, None)
@@ -2539,17 +2553,31 @@ impl DirectSemanticSession {
             inputs.numerical_admissibility,
         ]);
         for (role, index, tensor) in inputs.tensors {
-            let (src_ptr, bytes, _) = dlpack_ptr_bytes(&tensor, dev)?;
+            let (src_ptr, bytes, mut src_layout) = dlpack_ptr_bytes(&tensor, dev)?;
+            src_layout.role = role;
+            src_layout.index = index;
             if let Some(range) = storage
                 .continuation_templates
                 .iter()
                 .find(|r| r.role == role && r.index == index)
             {
                 let dst_slice = storage.allocations[range.storage_slot as usize].slice()?;
-                let dst_ptr = dst_slice.device_ptr_value() + range.offset_bytes;
-                let copy_bytes =
-                    bytes.min(dst_slice.len().saturating_sub(range.offset_bytes as usize));
-                copies.push((src_ptr, dst_ptr, copy_bytes));
+                let dst_base = dst_slice.device_ptr_value() + range.offset_bytes;
+                let dst_cap = dst_slice.len().saturating_sub(range.offset_bytes as usize);
+                if let Some(model_layout) = storage.layouts.get(&(role, index)) {
+                    let dst_layout = continuation_allocation_layout(*model_layout)?;
+                    for (src_off, dst_off, chunk) in tensor_copy_plan(&src_layout, &dst_layout)? {
+                        if (dst_off as usize).saturating_add(chunk) > dst_cap {
+                            return Err(publication_input_error(
+                                "continuation copy chunk exceeds destination allocation",
+                            ));
+                        }
+                        copies.push((src_ptr + src_off, dst_base + dst_off, chunk));
+                    }
+                } else {
+                    let copy_bytes = bytes.min(dst_cap);
+                    copies.push((src_ptr, dst_base, copy_bytes));
+                }
             }
             retained.push(tensor);
         }
@@ -3312,86 +3340,7 @@ impl DirectSemanticSession {
             .as_ref()
             .ok_or_else(|| publication_input_error("step continuation not prepared"))?;
 
-        let mut copied_bytes = 0u64;
-        for &(src, dst, bytes) in &cont.copies {
-            async_dtod(&stream, dst, src, bytes)?;
-            copied_bytes = copied_bytes.saturating_add(bytes as u64);
-        }
-
-        let mut cont_inputs = ContinuationInputs {
-            text: cont.text,
-            active_rows: cont.active_rows,
-            active_row_count: cont.active_row_count,
-            numerical_admissibility: cont.numerical_admissibility,
-            transition_kind: cont.kind.code(),
-            authority_bytes: 0,
-            training_selection: step
-                .training_view
-                .as_ref()
-                .map_or(0, |tv| *tv.selection().device_ptr()),
-            model_update_bindings: 0,
-            model_update_binding_count: 0,
-            model_update_admissibility: 0,
-            model_update_refusal: 0,
-            model_update_canary_results: 0,
-            model_update_canaries: 0,
-            numerical_blocks: 0,
-            physical_blocks: 0,
-            model_schema_digest: Identity256::default(),
-            model_identity: Identity256::default(),
-            model_contract: 0,
-            model_contract_bytes: 0,
-            capacity_refusal_source: 0,
-            capacity_refusal: 0,
-            capacity_allocation_ordinal: 0,
-            capacity_bytes: 0,
-        };
-        if let Some(update) = &branch.update {
-            cont_inputs.model_update_bindings = update.model_update_binding.device_ptr_value();
-            cont_inputs.model_update_binding_count = 1;
-            cont_inputs.model_update_admissibility = update.admissibility.device_ptr_value();
-            cont_inputs.model_update_refusal = update.refusal.device_ptr_value();
-            cont_inputs.model_update_canary_results = update.canary_results.device_ptr_value();
-            cont_inputs.model_update_canaries = 5;
-        }
-        let mut cont_rec = self.inner.domain.new_strict_recorder();
-        storage.record(&mut cont_rec);
-        cont_rec.read(&step.reader);
-        cont_rec.read_write(&self.native_work_sink);
-        if let Some(tv) = &step.training_view {
-            cont_rec.read(&tv.selection());
-        }
-        if let Some(update) = &branch.update {
-            cont_rec.read(&update.model_update_binding);
-            cont_rec.read(&update.admissibility);
-            cont_rec.read(&update.refusal);
-            cont_rec.read(&update.canary_results);
-        }
-        let prep_cont_k = self.kernels.prepare_continuation.clone();
         let sink_ptr = self.native_work_sink.device_ptr_value();
-        let copy_cmds = cont.copies.len() as u64;
-        enqueue_recorded(&self.inner.domain, &mut self.inner.poisoned, cont_rec, |enqueue| {
-            unsafe {
-                prep_cont_k.launch_in(
-                    enqueue,
-                    LaunchConfig {
-                        grid_dim: (1, 1, 1),
-                        block_dim: (1, 1, 1),
-                        shared_mem_bytes: 0,
-                    },
-                    (
-                        storage.control.device_ptr_value(),
-                        step.reader.device_ptr_value(),
-                        cont_inputs,
-                        sink_ptr,
-                        copied_bytes,
-                        copy_cmds,
-                    ),
-                )
-            }
-            .map_err(|e| XlogError::Kernel(e.to_string()))
-        })?;
-
         let mut model_work_input = ModelWorkInput::default();
         if let Some(update) = &branch.update {
             let tv = step
@@ -3498,6 +3447,90 @@ impl DirectSemanticSession {
                 .map_err(|e| XlogError::Kernel(e.to_string()))
             })?;
         }
+
+        let mut copied_bytes = 0u64;
+        for &(src, dst, bytes) in &cont.copies {
+            async_dtod(&stream, dst, src, bytes)?;
+            copied_bytes = copied_bytes.saturating_add(bytes as u64);
+        }
+
+        let mut cont_inputs = ContinuationInputs {
+            text: cont.text,
+            active_rows: cont.active_rows,
+            active_row_count: cont.active_row_count,
+            numerical_admissibility: cont.numerical_admissibility,
+            transition_kind: cont.kind.code(),
+            authority_bytes: cap.authority_bytes,
+            training_selection: step
+                .training_view
+                .as_ref()
+                .map_or(0, |tv| *tv.selection().device_ptr()),
+            model_update_bindings: 0,
+            model_update_binding_count: 0,
+            model_update_admissibility: 0,
+            model_update_refusal: 0,
+            model_update_canary_results: 0,
+            model_update_canaries: 0,
+            numerical_blocks: 0,
+            physical_blocks: 0,
+            model_schema_digest: Identity256::default(),
+            model_identity: Identity256::default(),
+            model_contract: 0,
+            model_contract_bytes: 0,
+            capacity_refusal_source: 0,
+            capacity_refusal: 0,
+            capacity_allocation_ordinal: 0,
+            capacity_bytes: 0,
+        };
+        if let Some(update) = &branch.update {
+            let tv = step
+                .training_view
+                .as_ref()
+                .ok_or(SemanticTransitionError::NotBound)?;
+            cont_inputs.model_update_bindings = update.model_update_binding.device_ptr_value();
+            cont_inputs.model_update_binding_count = 1;
+            cont_inputs.model_update_admissibility = update.admissibility.device_ptr_value();
+            cont_inputs.model_update_refusal = update.refusal.device_ptr_value();
+            cont_inputs.model_update_canary_results = update.canary_results.device_ptr_value();
+            cont_inputs.model_update_canaries = *tv.canaries().device_ptr();
+        }
+        let mut cont_rec = self.inner.domain.new_strict_recorder();
+        storage.record(&mut cont_rec);
+        cont_rec.read(&step.reader);
+        cont_rec.read_write(&self.native_work_sink);
+        if let Some(tv) = &step.training_view {
+            cont_rec.read(&tv.selection());
+            cont_rec.read(&tv.canaries());
+        }
+        if let Some(update) = &branch.update {
+            cont_rec.read(&update.model_update_binding);
+            cont_rec.read(&update.admissibility);
+            cont_rec.read(&update.refusal);
+            cont_rec.read(&update.canary_results);
+        }
+        let prep_cont_k = self.kernels.prepare_continuation.clone();
+        let copy_cmds = cont.copies.len() as u64;
+        enqueue_recorded(&self.inner.domain, &mut self.inner.poisoned, cont_rec, |enqueue| {
+            unsafe {
+                prep_cont_k.launch_in(
+                    enqueue,
+                    LaunchConfig {
+                        grid_dim: (1, 1, 1),
+                        block_dim: (1, 1, 1),
+                        shared_mem_bytes: 0,
+                    },
+                    (
+                        storage.control.device_ptr_value(),
+                        step.reader.device_ptr_value(),
+                        cont_inputs,
+                        sink_ptr,
+                        copied_bytes,
+                        copy_cmds,
+                    ),
+                )
+            }
+            .map_err(|e| XlogError::Kernel(e.to_string()))
+        })?;
 
         let policy_desc = if let Some(pol) = &branch.policy {
             if branch.policy_bound {
@@ -3769,6 +3802,7 @@ impl DirectSemanticSession {
                 steps: cap.steps,
                 authority_slot: cap.authority_slot,
                 authority_capacity: cap.authority_capacity,
+                authority_bytes: cap.authority_bytes,
             },
         );
         Ok(id)
@@ -3790,9 +3824,11 @@ impl DirectSemanticSession {
             .ok_or(SemanticTransitionError::NotBound)?;
         if let Some(auth_bytes) = authority_decisions {
             if let Some(slot) = seg.authority_slot {
-                if auth_bytes.len() > seg.authority_capacity {
+                if auth_bytes.len() > seg.authority_capacity
+                    || (seg.authority_bytes != 0 && auth_bytes.len() as u64 != seg.authority_bytes)
+                {
                     return Err(publication_input_error(
-                        "authority decisions exceed reserved capacity",
+                        "authority decisions length differs from captured continuation authority_bytes",
                     ));
                 }
                 let dst = storage.allocations[slot].slice()?.device_ptr_value();
