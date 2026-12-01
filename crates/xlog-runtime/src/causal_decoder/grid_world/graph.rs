@@ -3,7 +3,7 @@
 use super::super::grid::append;
 use super::encoding::{
     cell_features, invariant_cell_features, neighbor_color_columns, ACTION_MENU_WIDTH,
-    CELL_FEATURES, INVARIANT_FEATURES, NEIGHBORS, PATCH_CELLS,
+    CELL_FEATURES, INVARIANT_FEATURES, LOCAL_CLICK_WIDTH, NEIGHBORS, PATCH_CELLS,
 };
 use super::*;
 use xlog_ir::tensor::{TensorOperation as Op, TensorParameter};
@@ -79,7 +79,6 @@ impl CellReadout {
         name: &str,
         menu: usize,
         features: usize,
-        click_width: usize,
         outputs: usize,
         deep: bool,
     ) -> Self {
@@ -87,7 +86,7 @@ impl CellReadout {
             |part, inputs| weight(body, format!("{name}.{part}.weight"), LOCAL_WIDTH, inputs);
         let cell_weight = projection("cell", features);
         let action_weight = projection("action", ACTION_MENU_WIDTH);
-        let click_weight = projection("click", click_width);
+        let click_weight = projection("click", LOCAL_CLICK_WIDTH);
         let output_weight = weight(body, format!("{name}.outcome.weight"), outputs, LOCAL_WIDTH);
         let mut context = linear(body, menu, action_weight);
         let hidden = deep.then(|| {
@@ -175,6 +174,7 @@ fn local_cell_readout(
     frame: usize,
     action: usize,
     encoding: GridEncoding,
+    clicked_component: Option<usize>,
 ) -> (usize, [CellInputs; PATCH_CELLS]) {
     let neighbor_copy = encoding != GridEncoding::LocalCellReadout;
     let action_row = append(
@@ -190,7 +190,6 @@ fn local_cell_readout(
         "grid.local",
         menu,
         CELL_FEATURES,
-        encoding.local_click_width(),
         GRID_COLORS + 1,
         neighbor_copy,
     );
@@ -200,17 +199,40 @@ fn local_cell_readout(
             "grid.neighbor",
             menu,
             INVARIANT_FEATURES,
-            encoding.local_click_width(),
             NEIGHBORS + 1,
             true,
         )
     });
 
+    let local_component = clicked_component.map(|component| {
+        let [_, _, within_two, _] = encoding.cell_click_features(0);
+        let radius = gather(body, action, vec![within_two; PATCH_CELLS]);
+        append(
+            body,
+            Op::Multiply {
+                left: component,
+                right: radius,
+            },
+        )
+    });
     let mut columns = Vec::with_capacity(PATCH_CELLS + 1);
     let cells = std::array::from_fn(|sub| {
         let window = gather(body, frame, cell_features(sub));
         let cell = linear(body, window, direct.cell_weight);
-        let click = gather(body, action, encoding.cell_click_features(sub));
+        let indices = encoding.cell_click_features(sub);
+        let click = if let Some(component) = local_component {
+            let [clicked, within_one, within_two, _] = indices;
+            let geometry = gather(body, action, vec![clicked, within_one, within_two]);
+            let nearby_match = gather(body, component, vec![sub]);
+            append(
+                body,
+                Op::ConcatColumns {
+                    inputs: vec![geometry, nearby_match],
+                },
+            )
+        } else {
+            gather(body, action, indices.into())
+        };
         let mut outcome = direct.outcome(body, cell, click);
         if let Some(layer) = &neighbor {
             let invariant = gather(body, frame, invariant_cell_features(sub));
@@ -228,11 +250,16 @@ fn local_cell_readout(
     (append(body, Op::ConcatColumns { inputs: columns }), cells)
 }
 
-/// One local context per cell, reused with its updated patch slot at every refinement.
+struct CellContext {
+    local: usize,
+    gate: usize,
+}
+
+/// Local context and slot gates are reused at every refinement.
 struct SharedCellHead {
-    contexts: [usize; PATCH_CELLS],
+    contexts: [CellContext; PATCH_CELLS],
     slot_width: usize,
-    slot_weight: usize,
+    patch_weight: usize,
     progress_weight: usize,
 }
 
@@ -243,50 +270,63 @@ impl SharedCellHead {
         encoding: GridEncoding,
     ) -> Self {
         let (slot_width, _) = encoding.projection_shape();
+        let width = encoding.width();
+        let context_width = width - 2 * slot_width;
         let mut projection = |part, inputs| {
             weight(
                 body,
                 format!("grid.global_cell.{part}.weight"),
-                LOCAL_WIDTH,
+                context_width,
                 inputs,
             )
         };
         let cell_weight = projection("cell", CELL_FEATURES);
-        let click_weight = projection("click", encoding.local_click_width());
-        let slot_weight = projection("slot", slot_width);
-        let bias = weight(body, "grid.global_cell.bias".into(), 1, LOCAL_WIDTH);
-        let progress_weight = weight(
-            body,
-            "grid.progress.outcome.weight".into(),
-            1,
-            encoding.width(),
-        );
+        let click_weight = projection("click", LOCAL_CLICK_WIDTH);
+        let patch_weight = projection("patch", width);
+        let bias = weight(body, "grid.global_cell.bias".into(), 1, context_width);
+        let progress_weight = weight(body, "grid.progress.outcome.weight".into(), 1, width);
         let bias = append(body, Op::Parameter { weight: bias });
         let bias = append(body, Op::Broadcast { input: bias });
         let contexts = cells.map(|cell| {
             let window = linear(body, cell.window, cell_weight);
             let click = linear(body, cell.click, click_weight);
             let context = add(body, window, click);
-            add(body, context, bias)
+            let local = add(body, context, bias);
+            let activated = append(body, Op::Tanh { input: local });
+            let gate = gather(body, activated, (0..slot_width).collect());
+            CellContext { local, gate }
         });
         Self {
             contexts,
             slot_width,
-            slot_weight,
+            patch_weight,
             progress_weight,
         }
     }
 
     fn residual(&self, body: &mut TensorProgram, state: usize, outcome_weight: usize) -> usize {
         let norm = layer_norm(body, state);
+        let patch = linear(body, norm, self.patch_weight);
         let mut columns = Vec::with_capacity(PATCH_CELLS + 1);
-        for (sub, &context) in self.contexts.iter().enumerate() {
+        for (sub, context) in self.contexts.iter().enumerate() {
             let start = sub * self.slot_width;
             let slot = gather(body, norm, (start..start + self.slot_width).collect());
-            let projected = linear(body, slot, self.slot_weight);
-            let input = add(body, projected, context);
-            let hidden = append(body, Op::Tanh { input });
-            columns.push(linear(body, hidden, outcome_weight));
+            let gated = append(
+                body,
+                Op::Multiply {
+                    left: slot,
+                    right: context.gate,
+                },
+            );
+            let input = add(body, patch, context.local);
+            let mixed = append(body, Op::Tanh { input });
+            let features = append(
+                body,
+                Op::ConcatColumns {
+                    inputs: vec![slot, gated, mixed],
+                },
+            );
+            columns.push(linear(body, features, outcome_weight));
         }
         columns.push(linear(body, norm, self.progress_weight));
         append(body, Op::ConcatColumns { inputs: columns })
@@ -417,7 +457,13 @@ pub(super) fn definitions(loops: usize, encoding: GridEncoding) -> Result<Functi
     }
     encoder.output = state;
 
-    let decoder_inputs = [width, action_width, GRID_READOUT, encoding.frame_width()];
+    let decoder_inputs = [
+        width,
+        action_width,
+        GRID_READOUT,
+        encoding.frame_width(),
+        PATCH_CELLS,
+    ];
     let shared_cell = encoding == GridEncoding::SharedCellHead;
     let supervised_local = shared_cell || encoding == GridEncoding::LocalSupervisedNeighborReadout;
     let stages = DEPTHS + usize::from(supervised_local);
@@ -451,18 +497,19 @@ pub(super) fn definitions(loops: usize, encoding: GridEncoding) -> Result<Functi
         append(&mut decoder, Op::Broadcast { input: row })
     };
     let condition = Some((modulation("scale"), modulation("shift")));
-    let (outputs, inputs) = if shared_cell {
-        (GRID_COLORS + 1, LOCAL_WIDTH)
+    let outputs = if shared_cell {
+        GRID_COLORS + 1
     } else {
-        (GRID_READOUT, width)
+        GRID_READOUT
     };
-    let head = weight(&mut decoder, HEAD.into(), outputs, inputs);
+    let head = weight(&mut decoder, HEAD.into(), outputs, width);
     let blocks: Vec<_> = (0..DEPTHS / loops)
         .map(|layer| Block::new(&mut decoder, &format!("grid.refinement.{layer}"), width))
         .collect();
     // The local weights follow the refinement blocks in existing snapshots.
     let (prior, shared_head) = if encoding.has_local_readout() {
-        let (local, cells) = local_cell_readout(&mut decoder, 3, 1, encoding);
+        let (local, cells) =
+            local_cell_readout(&mut decoder, 3, 1, encoding, shared_cell.then_some(4));
         let prior = add(&mut decoder, 2, local);
         let shared_head = shared_cell.then(|| SharedCellHead::new(&mut decoder, cells, encoding));
         (prior, shared_head)
@@ -494,6 +541,9 @@ pub(super) fn definitions(loops: usize, encoding: GridEncoding) -> Result<Functi
 
     let mut widths = frames.to_vec();
     widths.extend([action_width, GRID_READOUT]);
+    if shared_cell {
+        widths.push(PATCH_CELLS);
+    }
     let mut full = spatial(&widths, stages * GRID_READOUT);
     full.parameters.extend_from_slice(&encoder.parameters);
     full.parameters.extend_from_slice(&decoder.parameters);
@@ -508,7 +558,7 @@ pub(super) fn definitions(loops: usize, encoding: GridEncoding) -> Result<Functi
         &mut full,
         Op::Call {
             function: REFINE.into(),
-            arguments: encoding.refinement_inputs(&[encoded, 4, 5, 2]).to_vec(),
+            arguments: encoding.refinement_inputs(&[encoded, 4, 5, 2, 6]).to_vec(),
         },
     );
     let mut functions = FunctionRegistry::new();

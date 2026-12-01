@@ -147,15 +147,21 @@ progress. Prediction and reported cell NLL use the final refinement.
 
 With local supervision enabled, pass `shared_cell_head=True` to share the
 global change and colour readout across the four cells of each patch. Each
-refinement normalizes the patch state and takes the 64 features belonging to
-each cell. One tanh layer combines that slot with the cell's 3-by-3 window and
-three click indicators for the clicked cell and the two patch radii. All four
-refinements reuse the window and click projections. A separate projection of
-the normalized global action token predicts progress. Both output projections
-start at zero. The local branches also use the three click indicators. The
-global action token contains the action, legal menu and clicked colour.
-The patch inputs carry relative click geometry and per-cell colour matches.
-Saving the model records the readout and its action encoding for restoration.
+refinement reads 256 features per cell. These include the cell's 64 features
+from the normalized patch state, the same 64 features scaled by learned local
+gates, and 128 features combining the full patch state with the cell's 3-by-3
+window and click indicators. All four refinements reuse each cell's local
+context and gates. A separate projection of the normalized global action token
+predicts progress. Both output projections start at zero.
+
+The local readouts use the clicked-cell flag, the two patch radius indicators,
+and membership in the clicked cell's four-connected region of the same colour.
+The model follows horizontal and vertical neighbours across the visible board,
+then supplies the membership flag only within two patches of the click. The
+global action token contains the action, legal menu and clicked colour. The
+patch inputs carry relative click geometry and per-cell colour matches across
+the board. Saving the model records the readout and its action encoding for
+restoration.
 
 The CUDA executor reuses activation, attention and gradient buffers across calls.
 The history frames share the device copy of each distinct column-index vector
