@@ -1959,6 +1959,13 @@ impl DirectSemanticSession {
                 vec![model_slots],
                 &mut step_res,
             )?);
+            for b in 0..2 {
+                sync_htod_slice(
+                    &self.inner.stream,
+                    &step_inputs.binding_values[b],
+                    step_inputs.bindings[b].device_ptr_value(),
+                )?;
+            }
             let feedback = FeedbackBuffers::allocate(
                 &self.inner.provider,
                 self.feedback_schema()?,
@@ -2051,6 +2058,16 @@ impl DirectSemanticSession {
                     COMPONENT_COUNT,
                 )?;
                 let state = allocate_publication::<DeviceState>(&self.inner.provider, 1)?;
+                async_dtod(
+                    &self.inner.stream,
+                    state.device_ptr_value(),
+                    self.inner.state.device_ptr_value(),
+                    size_of::<DeviceState>(),
+                )?;
+                self.inner
+                    .stream
+                    .synchronize()
+                    .map_err(|e| runtime_error("branch DeviceState init sync", e))?;
                 branches_vec.push(DirectStepBranchState {
                     policy,
                     continuation: None,
@@ -3685,8 +3702,17 @@ impl DirectSemanticSession {
         } else {
             PolicyDescriptor::default()
         };
+        let logits_ptr = if let Some(pol) = &branch.policy {
+            if branch.policy_bound {
+                pol.text_logits.device_ptr_value()
+            } else {
+                branch.logits.device_ptr_value()
+            }
+        } else {
+            branch.logits.device_ptr_value()
+        };
         let mut descriptor = self.inner.descriptor().with_transition(TransitionKernelPointers {
-            logits: branch.logits.device_ptr_value(),
+            logits: logits_ptr,
             support: branch.support.device_ptr_value(),
             receipts: branch.receipts.device_ptr_value(),
             state: branch.state.device_ptr_value(),
