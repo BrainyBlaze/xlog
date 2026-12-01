@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use xlog_cuda::{
     DirectFeedbackIntervention, DirectFoldAssignment, DirectPolicyInputs, DirectPublishedState,
     DirectSemanticSession, DirectStepContinuationInput, DirectStepInputViews, DirectStepOutcome,
-    SemanticCleanConditioningLaw, SemanticEvaluationRuleLibrary, SemanticMaskWeightingLaw,
+    SemanticCleanConditioningLaw, SemanticMaskWeightingLaw,
     SemanticTaskPriorityGoal, SemanticTaskPriorityLevel, SemanticTrainingViewOrigin,
 };
 
@@ -440,16 +440,12 @@ fn parse_priority_levels_py(obj: &Bound<'_, PyAny>) -> PyResult<Vec<SemanticTask
         for g in lvl.try_iter()? {
             let g = g?;
             let (query, truth, weight): (u32, u8, u32) = g.extract()?;
-            let target_truth = match truth {
-                0 => SemanticTruth::Neither,
-                1 => SemanticTruth::True,
-                2 => SemanticTruth::False,
-                3 => SemanticTruth::Both,
-                _ => return Err(invalid("priority goal truth must be 0..=3")),
-            };
+            if truth > 3 {
+                return Err(invalid("priority goal truth must be 0..=3"));
+            }
             goals.push(SemanticTaskPriorityGoal {
                 query,
-                target_truth,
+                target_truth: truth,
                 weight,
             });
         }
