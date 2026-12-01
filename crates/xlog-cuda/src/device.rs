@@ -2016,6 +2016,147 @@ impl CudaFunction {
     }
 }
 
+/// Kill switch that forces direct `cuMemAlloc` / `cuMemFree` instead of the
+/// device's stream-ordered `CUmemoryPool` (`cuMemAllocFromPoolAsync` / `cuMemFreeAsync`).
+pub const ENV_DISABLE_ASYNC_MEMPOOL: &str = "XLOG_DISABLE_ASYNC_MEMPOOL";
+
+/// Release threshold in MiB (or `"max"` / `"unlimited"`) for XLOG's dedicated
+/// CUDA stream-ordered memory pool. Defaults to 256 MiB so active relational
+/// intermediates stay cached in the pool while co-resident GPU runtimes retain
+/// headroom.
+pub const ENV_MEMPOOL_RELEASE_THRESHOLD_MB: &str = "XLOG_CUDA_MEMPOOL_RELEASE_THRESHOLD_MB";
+
+/// Default pool retention threshold (256 MiB).
+pub const DEFAULT_MEMPOOL_RELEASE_THRESHOLD_MB: u64 = 256;
+
+/// Parse `XLOG_CUDA_MEMPOOL_RELEASE_THRESHOLD_MB` into bytes (`max` / `unlimited` -> `u64::MAX`).
+pub fn parse_mempool_release_threshold_bytes(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("max") || trimmed.eq_ignore_ascii_case("unlimited") {
+        return Some(u64::MAX);
+    }
+    trimmed
+        .parse::<u64>()
+        .ok()
+        .map(|mb| mb.saturating_mul(1024 * 1024))
+}
+
+fn configured_mempool_release_threshold_bytes() -> u64 {
+    std::env::var(ENV_MEMPOOL_RELEASE_THRESHOLD_MB)
+        .ok()
+        .and_then(|raw| parse_mempool_release_threshold_bytes(&raw))
+        .unwrap_or(DEFAULT_MEMPOOL_RELEASE_THRESHOLD_MB * 1024 * 1024)
+}
+
+fn async_mempool_disabled() -> bool {
+    xlog_core::resolve_bool(None, ENV_DISABLE_ASYNC_MEMPOOL, false).unwrap_or(false)
+}
+
+/// Dedicated per-device CUDA stream-ordered memory pool (`cuMemPoolCreate`).
+///
+/// Using a dedicated pool instead of mutating the device's default memory pool
+/// keeps XLOG's caching threshold isolated from co-resident frameworks (such as
+/// PyTorch or JAX) in the same process. Every pooled [`RawDeviceAllocation`]
+/// retains an `Arc<OwnedCudaMemoryPool>` so `cuMemPoolDestroy` can never run
+/// while any pooled allocation owner is still alive.
+pub(crate) struct OwnedCudaMemoryPool {
+    pool: sys::CUmemoryPool,
+    context: Arc<CudarcContext>,
+    release_threshold_bytes: u64,
+}
+
+impl std::fmt::Debug for OwnedCudaMemoryPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OwnedCudaMemoryPool")
+            .field("pool", &(self.pool as usize))
+            .field("release_threshold_bytes", &self.release_threshold_bytes)
+            .finish()
+    }
+}
+
+// SAFETY: CUDA `CUmemoryPool` handles are context-bound and thread-safe across
+// streams per the CUDA Driver API specification.
+unsafe impl Send for OwnedCudaMemoryPool {}
+unsafe impl Sync for OwnedCudaMemoryPool {}
+
+impl OwnedCudaMemoryPool {
+    fn try_create(context: &Arc<CudarcContext>) -> Option<Self> {
+        if async_mempool_disabled() {
+            return None;
+        }
+        let supported = context
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED)
+            .ok()?;
+        if supported == 0 {
+            return None;
+        }
+        context.bind_to_thread().ok()?;
+        // SAFETY: `CUmemPoolProps` is a C POD struct whose trailing `reserved`
+        // bytes (and newer CUDA 12.6+/13.x optional fields) must be zeroed.
+        let mut props: sys::CUmemPoolProps = unsafe { std::mem::zeroed() };
+        props.allocType = sys::CUmemAllocationType::CU_MEM_ALLOCATION_TYPE_PINNED;
+        props.handleTypes = sys::CUmemAllocationHandleType::CU_MEM_HANDLE_TYPE_NONE;
+        props.location.type_ = sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE;
+        props.location.id = context.cu_device();
+        let mut pool: sys::CUmemoryPool = std::ptr::null_mut();
+        // SAFETY: context is bound and `props` specifies a valid device location.
+        unsafe {
+            sys::cuMemPoolCreate(&mut pool, &props).result().ok()?;
+        }
+        if pool.is_null() {
+            return None;
+        }
+        let mut threshold = configured_mempool_release_threshold_bytes();
+        // SAFETY: `pool` is valid and `CU_MEMPOOL_ATTR_RELEASE_THRESHOLD` takes `uint64_t*`.
+        let set_attr = unsafe {
+            sys::cuMemPoolSetAttribute(
+                pool,
+                sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RELEASE_THRESHOLD,
+                (&mut threshold as *mut u64).cast::<c_void>(),
+            )
+            .result()
+        };
+        if set_attr.is_err() {
+            // SAFETY: pool was created above and has no live allocations.
+            unsafe {
+                let _ = sys::cuMemPoolDestroy(pool);
+            }
+            return None;
+        }
+        Some(Self {
+            pool,
+            context: Arc::clone(context),
+            release_threshold_bytes: threshold,
+        })
+    }
+
+    pub(crate) fn raw(&self) -> sys::CUmemoryPool {
+        self.pool
+    }
+
+    pub(crate) fn trim(&self, min_bytes_to_keep: usize) -> std::result::Result<(), DriverError> {
+        self.context.bind_to_thread()?;
+        // SAFETY: `self.pool` is owned for the lifetime of `self`.
+        unsafe { sys::cuMemPoolTrimTo(self.pool, min_bytes_to_keep).result() }
+    }
+}
+
+impl Drop for OwnedCudaMemoryPool {
+    fn drop(&mut self) {
+        let _ = self.context.bind_to_thread();
+        // SAFETY: every pooled allocation retains an `Arc<OwnedCudaMemoryPool>`,
+        // so no live allocation owner remains; the driver defers final physical
+        // teardown until any in-flight `cuMemFreeAsync` completes.
+        unsafe {
+            let _ = sys::cuMemPoolTrimTo(self.pool, 0);
+            let _ = sys::cuMemPoolDestroy(self.pool);
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct CudaDeviceInner {
     context: Arc<CudarcContext>,
@@ -2024,6 +2165,7 @@ pub struct CudaDeviceInner {
     modules: RwLock<BTreeMap<String, Arc<LoadedModule>>>,
     lazy_load_lock: Mutex<()>,
     compute_capability: OnceLock<u32>,
+    memory_pool: OnceLock<Option<Arc<OwnedCudaMemoryPool>>>,
 }
 
 impl CudaDeviceInner {
@@ -2083,6 +2225,36 @@ impl CudaDeviceInner {
 
     pub(crate) fn allocation_stream(&self) -> &Arc<CudaStream> {
         &self.allocation_stream
+    }
+
+    /// Return XLOG's lazily initialized per-device stream-ordered `CUmemoryPool`,
+    /// or `None` when a process backing observer is active, when disabled
+    /// (`XLOG_DISABLE_ASYNC_MEMPOOL=1`), or when the device lacks pool support.
+    pub(crate) fn async_memory_pool(&self) -> Option<Arc<OwnedCudaMemoryPool>> {
+        if crate::memory::has_gpu_backing_observer() {
+            return None;
+        }
+        self.memory_pool
+            .get_or_init(|| OwnedCudaMemoryPool::try_create(&self.context).map(Arc::new))
+            .clone()
+    }
+
+    /// Whether this device's stream-ordered `CUmemoryPool` is initialized and active.
+    pub fn uses_async_memory_pool(&self) -> bool {
+        self.memory_pool
+            .get()
+            .and_then(|pool| pool.as_ref())
+            .is_some()
+    }
+
+    /// Release unused cached device bytes from XLOG's stream-ordered memory pool
+    /// down to `min_bytes_to_keep`. No-op if the async pool has not been initialized.
+    pub fn trim_memory_pool(&self, min_bytes_to_keep: usize) -> Result<()> {
+        if let Some(Some(pool)) = self.memory_pool.get() {
+            pool.trim(min_bytes_to_keep)
+                .map_err(|e| XlogError::Kernel(format!("Failed to trim CUDA memory pool: {e}")))?;
+        }
+        Ok(())
     }
 
     pub fn has_func(&self, module_name: &str, func_name: &str) -> bool {
@@ -2405,10 +2577,11 @@ impl CudaDeviceInner {
         src: &Src,
     ) -> ResourceResult<DeviceMemoryView<T>> {
         let _ordinary = crate::cuda_graph::reserve_uncaptured_stream(&self.stream)?;
-        let mut dst = DeviceMemoryView::allocate(
+        let mut dst = DeviceMemoryView::allocate_with_pool(
             Arc::clone(&self.stream),
             Arc::clone(&self.allocation_stream),
             src.len(),
+            self.async_memory_pool(),
         )?;
         self.htod_sync_copy_into(src, &mut dst)?;
         Ok(dst)
@@ -2561,6 +2734,7 @@ impl CudaDevice {
                 modules: RwLock::new(BTreeMap::new()),
                 lazy_load_lock: Mutex::new(()),
                 compute_capability: OnceLock::new(),
+                memory_pool: OnceLock::new(),
             }),
         })
     }
@@ -2598,6 +2772,17 @@ impl CudaDevice {
     pub fn ensure_modules_loaded(&self, module_names: &[&str]) -> Result<()> {
         self.device.ensure_modules_loaded(module_names)
     }
+
+    /// Release unused cached device bytes from XLOG's stream-ordered memory pool
+    /// down to `min_bytes_to_keep`.
+    pub fn trim_memory_pool(&self, min_bytes_to_keep: usize) -> Result<()> {
+        self.device.trim_memory_pool(min_bytes_to_keep)
+    }
+
+    /// Whether this device's stream-ordered `CUmemoryPool` is initialized and active.
+    pub fn uses_async_memory_pool(&self) -> bool {
+        self.device.uses_async_memory_pool()
+    }
 }
 
 // Compile-time assertion: CudaDevice must be Send so pyxlog can use py.allow_threads().
@@ -2611,6 +2796,26 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mempool_release_threshold_parser_handles_mb_and_unlimited() {
+        assert_eq!(parse_mempool_release_threshold_bytes("0"), Some(0));
+        assert_eq!(
+            parse_mempool_release_threshold_bytes("256"),
+            Some(256 * 1024 * 1024)
+        );
+        assert_eq!(
+            parse_mempool_release_threshold_bytes("  1024  "),
+            Some(1024 * 1024 * 1024)
+        );
+        assert_eq!(parse_mempool_release_threshold_bytes("max"), Some(u64::MAX));
+        assert_eq!(
+            parse_mempool_release_threshold_bytes("UNLIMITED"),
+            Some(u64::MAX)
+        );
+        assert_eq!(parse_mempool_release_threshold_bytes(""), None);
+        assert_eq!(parse_mempool_release_threshold_bytes("invalid"), None);
+    }
 
     #[test]
     fn semantic_native_owner_chain_is_send_and_sync() {

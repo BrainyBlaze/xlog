@@ -493,6 +493,57 @@ mod tests {
     }
 
     #[test]
+    fn async_alloc_ready_fence_skips_same_stream_and_orders_cross_stream_and_free() {
+        let mut dependencies = AccessDependencies::after_alloc((7, 1), "alloc_ready");
+        // Same-stream read/write requires zero waits.
+        let mut same_stream_waits = Vec::new();
+        dependencies
+            .prepare(&(7, 1), Access::ReadWrite, |event| {
+                same_stream_waits.push(*event);
+                Ok(())
+            })
+            .unwrap();
+        assert!(same_stream_waits.is_empty());
+
+        // Cross-stream read must wait on alloc_ready.
+        let mut cross_stream_waits = Vec::new();
+        dependencies
+            .prepare(&(7, 2), Access::Read, |event| {
+                cross_stream_waits.push(*event);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(cross_stream_waits, ["alloc_ready"]);
+
+        // Record same-stream write and cross-stream read; stream-ordered free on
+        // stream 1 waits ONLY on stream 2's read (zero waits for stream 1's own work).
+        assert!(dependencies
+            .publish((7, 1), "s1_write", Access::Write)
+            .is_none());
+        assert!(dependencies
+            .publish((7, 2), "s2_read", Access::Read)
+            .is_none());
+        let mut free_on_s1_waits = Vec::new();
+        dependencies
+            .wait_all_on_stream(&(7, 1), |event| {
+                free_on_s1_waits.push(*event);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(free_on_s1_waits, ["s2_read"]);
+
+        // Free on a third stream waits on alloc_ready + s1_write + s2_read.
+        let mut free_on_s3_waits = Vec::new();
+        dependencies
+            .wait_all_on_stream(&(7, 3), |event| {
+                free_on_s3_waits.push(*event);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(free_on_s3_waits, ["alloc_ready", "s1_write", "s2_read"]);
+    }
+
+    #[test]
     fn access_dependencies_preserve_other_streams_until_order_is_proved() {
         let mut dependencies = AccessDependencies::after_write((7, 1), "written");
         assert!(dependencies.publish((7, 2), "read", Access::Read).is_none());
@@ -934,6 +985,7 @@ impl Access {
 /// not subsume another stream's later publication. Only the same ordered stream
 /// frontier is replaced. Record and publication must be serialized by the owner.
 struct AccessDependencies<K, E> {
+    alloc_ready: Option<(K, E)>,
     outstanding_writes: Vec<(K, E)>,
     outstanding_reads: Vec<(K, E)>,
 }
@@ -942,7 +994,16 @@ impl<K: PartialEq, E> AccessDependencies<K, E> {
     #[cfg(test)]
     fn after_write(stream: K, event: E) -> Self {
         Self {
+            alloc_ready: None,
             outstanding_writes: vec![(stream, event)],
+            outstanding_reads: Vec::new(),
+        }
+    }
+
+    fn after_alloc(stream: K, event: E) -> Self {
+        Self {
+            alloc_ready: Some((stream, event)),
+            outstanding_writes: Vec::new(),
             outstanding_reads: Vec::new(),
         }
     }
@@ -953,6 +1014,11 @@ impl<K: PartialEq, E> AccessDependencies<K, E> {
         access: Access,
         mut wait: impl FnMut(&E) -> ResourceResult<()>,
     ) -> ResourceResult<()> {
+        if let Some((alloc_stream, event)) = &self.alloc_ready {
+            if alloc_stream != stream {
+                wait(event)?;
+            }
+        }
         for (writer, event) in &self.outstanding_writes {
             if writer != stream {
                 wait(event)?;
@@ -968,10 +1034,37 @@ impl<K: PartialEq, E> AccessDependencies<K, E> {
         Ok(())
     }
 
+    /// Wait for every recorded dependency (including async allocation readiness,
+    /// writes, and reads) that lives on a stream other than `stream`.
+    /// Same-stream work is already FIFO-ordered by CUDA.
+    fn wait_all_on_stream(
+        &self,
+        stream: &K,
+        mut wait: impl FnMut(&E) -> ResourceResult<()>,
+    ) -> ResourceResult<()> {
+        if let Some((alloc_stream, event)) = &self.alloc_ready {
+            if alloc_stream != stream {
+                wait(event)?;
+            }
+        }
+        for (writer, event) in &self.outstanding_writes {
+            if writer != stream {
+                wait(event)?;
+            }
+        }
+        for (reader, event) in &self.outstanding_reads {
+            if reader != stream {
+                wait(event)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Return retired events to the caller so their destruction occurs after
     /// releasing the enclosing state mutex.
     fn publish(&mut self, stream: K, event: E, access: Access) -> Option<Self> {
         let mut retired = Self {
+            alloc_ready: None,
             outstanding_writes: Vec::new(),
             outstanding_reads: Vec::new(),
         };
@@ -1059,14 +1152,43 @@ impl DeviceAccessDependencies {
                 )
             })?;
             state
-                .outstanding_writes
+                .alloc_ready
                 .iter()
-                .chain(&state.outstanding_reads)
+                .chain(state.outstanding_writes.iter())
+                .chain(state.outstanding_reads.iter())
                 .map(|(_, fence)| Arc::clone(fence))
                 .collect::<Vec<_>>()
         };
         for fence in fences {
             fence.event.synchronize()?;
+        }
+        Ok(())
+    }
+
+    /// Order `stream` after every cross-stream access (and async allocation
+    /// readiness) recorded on this block, using GPU-side `cuStreamWaitEvent`
+    /// with zero host synchronization. Same-stream accesses require no waits.
+    pub(crate) fn wait_on_stream(&self, stream: &Arc<CudaStream>) -> ResourceResult<()> {
+        let execution_id = crate::cuda_graph::stream_execution_id(stream)?;
+        let cross_stream_fences = {
+            let state = self.state.lock().map_err(|_| {
+                ResourceError::Driver(
+                    "cannot order stream free from poisoned device dependency state".into(),
+                )
+            })?;
+            let mut fences = Vec::new();
+            state.wait_all_on_stream(&execution_id, |fence| {
+                fences.push(Arc::clone(fence));
+                Ok(())
+            })?;
+            fences
+        };
+        for fence in cross_stream_fences {
+            stream.wait(&fence.event).map_err(|error| {
+                ResourceError::Driver(format!(
+                    "device stream-ordered free dependency wait failed: {error}"
+                ))
+            })?;
         }
         Ok(())
     }
@@ -1082,10 +1204,40 @@ impl DeviceAccessDependencies {
             allocation: std::sync::OnceLock::new(),
             _allocation_context: context,
             state: Mutex::new(AccessDependencies {
+                alloc_ready: None,
                 outstanding_writes: Vec::new(),
                 outstanding_reads: Vec::new(),
             }),
         }
+    }
+
+    /// Stream-ordered async allocation (`cuMemAllocFromPoolAsync`) recorded on
+    /// `stream`. Same-stream consumers need no wait; cross-stream consumers
+    /// wait on the recorded readiness event without host synchronization.
+    pub(crate) fn after_async_alloc(
+        stream: Arc<CudaStream>,
+        reclamation: Arc<crate::memory::AllocationReclamation>,
+    ) -> ResourceResult<Self> {
+        let execution_id = crate::cuda_graph::stream_execution_id(&stream)?;
+        let context = Arc::clone(stream.context());
+        let event = context.new_event(None)?;
+        event.record(&stream).map_err(|error| {
+            ResourceError::Driver(format!(
+                "device async allocation readiness event record failed: {error}"
+            ))
+        })?;
+        Ok(Self {
+            reclamation,
+            allocation: std::sync::OnceLock::new(),
+            _allocation_context: context,
+            state: Mutex::new(AccessDependencies::after_alloc(
+                execution_id,
+                Arc::new(RetainedAccessEvent {
+                    event,
+                    _stream: stream,
+                }),
+            )),
+        })
     }
     pub(crate) fn pending_event_count(&self) -> usize {
         let state = self

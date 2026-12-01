@@ -88,6 +88,16 @@ pub fn install_gpu_backing_observer(
     Ok(())
 }
 
+/// Fast check for whether a process backing observer has been installed.
+/// When true, allocations must stay on direct `cuMemAlloc` roots so
+/// `cuMemGetAddressRange_v2` confirms the exact allocation extent.
+pub(crate) fn has_gpu_backing_observer() -> bool {
+    BACKING_OBSERVATION
+        .lock()
+        .map(|registry| registry.observer.is_some())
+        .unwrap_or(true)
+}
+
 /// Freeze collector custody and mint one identity before entering a native owner.
 /// Direct allocations and loaded modules share this one generation domain.
 pub(crate) fn begin_gpu_backing_observation(
@@ -788,6 +798,7 @@ struct RawAllocationPayload {
     bytes: usize,
     stream: Arc<CudaStream>,
     allocation_stream: Arc<CudaStream>,
+    async_pool: Option<Arc<crate::device::OwnedCudaMemoryPool>>,
     dependencies: Option<Arc<DeviceAccessDependencies>>,
     reclamation: Arc<AllocationReclamation>,
     free_state: DriverReleaseState,
@@ -962,6 +973,17 @@ impl RawDeviceAllocation {
         manager: Option<Arc<GpuMemoryManager>>,
         reclamation: Arc<AllocationReclamation>,
     ) -> crate::device_runtime::ResourceResult<Arc<Self>> {
+        Self::allocate_with_pool(stream, allocation_stream, bytes, manager, reclamation, None)
+    }
+
+    pub(crate) fn allocate_with_pool(
+        stream: Arc<CudaStream>,
+        allocation_stream: Arc<CudaStream>,
+        bytes: usize,
+        manager: Option<Arc<GpuMemoryManager>>,
+        reclamation: Arc<AllocationReclamation>,
+        async_pool: Option<Arc<crate::device::OwnedCudaMemoryPool>>,
+    ) -> crate::device_runtime::ResourceResult<Arc<Self>> {
         // Reject an already retained uncertainty before capture queries,
         // stream waits or any other CUDA entry. Ordinary active owners still
         // serialize through this same context gate.
@@ -969,10 +991,19 @@ impl RawDeviceAllocation {
             allocation_lifecycle_exclusion(stream.context().cu_ctx() as usize)?.enter()?;
         let _capture_exclusion = crate::cuda_graph::reserve_uncaptured_stream(&stream)?;
         stream.context().bind_to_thread()?;
-        // Preserve the caller-prefix ordering previously carried by a private
-        // ready event without retaining an event per allocation.
-        stream.synchronize()?;
         let (backing_observer, generation) = begin_gpu_backing_observation()?;
+        let debug_poison =
+            manager.is_some() && bytes != 0 && (poison_alloc_enabled() || poison_free_enabled());
+        let selected_pool = if bytes != 0 && backing_observer.is_none() && !debug_poison {
+            async_pool
+        } else {
+            None
+        };
+        if selected_pool.is_none() {
+            // Direct `cuMemAlloc` is not stream-ordered on `stream`; preserve
+            // the caller-prefix ordering before entering synchronous driver allocation.
+            stream.synchronize()?;
+        }
         let mut backing_root = GpuBackingRoot {
             struct_size: std::mem::size_of::<GpuBackingRoot>() as u32,
             kind: 3,
@@ -1007,6 +1038,7 @@ impl RawDeviceAllocation {
                     bytes,
                     stream,
                     allocation_stream,
+                    async_pool: selected_pool,
                     dependencies: None,
                     reclamation: Arc::clone(&reclamation),
                     free_state: DriverReleaseState::Owned,
@@ -1027,6 +1059,40 @@ impl RawDeviceAllocation {
                         .expect("allocation owner present");
                     let ptr = if bytes == 0 {
                         0
+                    } else if let Some(pool) = &payload.async_pool {
+                        let mut dptr: cudarc::driver::sys::CUdeviceptr = 0;
+                        // SAFETY: capture is excluded, context is bound, and `pool`
+                        // is retained for the full lifetime of this allocation.
+                        let first = unsafe {
+                            cudarc::driver::sys::cuMemAllocFromPoolAsync(
+                                &mut dptr,
+                                bytes,
+                                pool.raw(),
+                                payload.stream.cu_stream(),
+                            )
+                            .result()
+                        };
+                        match first {
+                            Ok(()) => dptr,
+                            Err(cudarc::driver::DriverError(
+                                cudarc::driver::sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY,
+                            )) => {
+                                // Trim idle cached pool blocks and retry once before failing.
+                                let _ = pool.trim(0);
+                                // SAFETY: same validated pool and stream as above.
+                                unsafe {
+                                    cudarc::driver::sys::cuMemAllocFromPoolAsync(
+                                        &mut dptr,
+                                        bytes,
+                                        pool.raw(),
+                                        payload.stream.cu_stream(),
+                                    )
+                                    .result()?;
+                                }
+                                dptr
+                            }
+                            Err(error) => return Err(error.into()),
+                        }
                     } else {
                         // SAFETY: capture is excluded and lifecycle address reuse
                         // is serialized. A direct root has its own confirmed extent
@@ -1090,10 +1156,17 @@ impl RawDeviceAllocation {
                             )?;
                         }
                     }
-                    payload.dependencies = Some(Arc::new(DeviceAccessDependencies::after_ready(
-                        Arc::clone(payload.stream.context()),
-                        Arc::clone(&reclamation),
-                    )));
+                    payload.dependencies = Some(Arc::new(if payload.async_pool.is_some() {
+                        DeviceAccessDependencies::after_async_alloc(
+                            Arc::clone(&payload.stream),
+                            Arc::clone(&reclamation),
+                        )?
+                    } else {
+                        DeviceAccessDependencies::after_ready(
+                            Arc::clone(payload.stream.context()),
+                            Arc::clone(&reclamation),
+                        )
+                    }));
                     Ok(())
                 })
             },
@@ -1194,49 +1267,76 @@ impl RawDeviceAllocation {
                         let _capture_exclusion = crate::cuda_graph::reserve_capture_exclusion()?;
                         payload.stream.context().bind_to_thread()?;
                         if payload.free_state != DriverReleaseState::Submitted {
-                            if let Some(dependencies) = &payload.dependencies {
-                                dependencies.synchronize()?;
-                            }
-                            payload.stream.context().bind_to_thread()?;
-                            let poison = payload.manager.is_some()
-                                && payload.bytes != 0
-                                && poison_free_enabled();
-                            if poison {
-                                // SAFETY: all users completed and no free was attempted.
-                                // A failed poison wait may retry on the same serialized
-                                // device-owned stream, where earlier poison is ordered.
-                                unsafe {
-                                    cudarc::driver::sys::cuMemsetD8Async(
-                                        payload.ptr,
-                                        0xDD,
-                                        payload.bytes,
-                                        payload.allocation_stream.cu_stream(),
-                                    )
-                                    .result()?;
+                            if payload.async_pool.is_some() {
+                                // Stream-ordered free: order `payload.stream` after any
+                                // cross-stream accesses on the GPU without host sync,
+                                // then enqueue `cuMemFreeAsync` back to the pool.
+                                if let Some(dependencies) = &payload.dependencies {
+                                    dependencies.wait_on_stream(&payload.stream)?;
                                 }
-                                // SAFETY: the lifecycle permit owns the stream prefix.
-                                unsafe {
-                                    cudarc::driver::result::stream::synchronize(
-                                        payload.allocation_stream.cu_stream(),
-                                    )?;
-                                }
-                            }
-                            payload.free_state.submit(|| {
-                                if payload.bytes != 0 {
-                                    // Stop advertising a logically live range before the driver
-                                    // can reuse its address for another allocation. The armed
-                                    // owner still retains storage/budget on an unknown outcome.
-                                    if payload.manager.is_some() {
-                                        alloc_guard_remove(payload.ptr);
+                                payload.stream.context().bind_to_thread()?;
+                                payload.free_state.submit(|| {
+                                    if payload.bytes != 0 {
+                                        if payload.manager.is_some() {
+                                            alloc_guard_remove(payload.ptr);
+                                        }
+                                        // SAFETY: `payload.stream` is ordered after all
+                                        // accesses and retains the owning `CUmemoryPool`.
+                                        unsafe {
+                                            cudarc::driver::sys::cuMemFreeAsync(
+                                                payload.ptr,
+                                                payload.stream.cu_stream(),
+                                            )
+                                            .result()?;
+                                        }
                                     }
-                                    // SAFETY: all actual-use fences completed; direct free
-                                    // matches the original root and allocation context.
+                                    Ok(())
+                                })?;
+                            } else {
+                                if let Some(dependencies) = &payload.dependencies {
+                                    dependencies.synchronize()?;
+                                }
+                                payload.stream.context().bind_to_thread()?;
+                                let poison = payload.manager.is_some()
+                                    && payload.bytes != 0
+                                    && poison_free_enabled();
+                                if poison {
+                                    // SAFETY: all users completed and no free was attempted.
+                                    // A failed poison wait may retry on the same serialized
+                                    // device-owned stream, where earlier poison is ordered.
                                     unsafe {
-                                        cudarc::driver::result::free_sync(payload.ptr)?;
+                                        cudarc::driver::sys::cuMemsetD8Async(
+                                            payload.ptr,
+                                            0xDD,
+                                            payload.bytes,
+                                            payload.allocation_stream.cu_stream(),
+                                        )
+                                        .result()?;
+                                    }
+                                    // SAFETY: the lifecycle permit owns the stream prefix.
+                                    unsafe {
+                                        cudarc::driver::result::stream::synchronize(
+                                            payload.allocation_stream.cu_stream(),
+                                        )?;
                                     }
                                 }
-                                Ok(())
-                            })?;
+                                payload.free_state.submit(|| {
+                                    if payload.bytes != 0 {
+                                        // Stop advertising a logically live range before the driver
+                                        // can reuse its address for another allocation. The armed
+                                        // owner still retains storage/budget on an unknown outcome.
+                                        if payload.manager.is_some() {
+                                            alloc_guard_remove(payload.ptr);
+                                        }
+                                        // SAFETY: all actual-use fences completed; direct free
+                                        // matches the original root and allocation context.
+                                        unsafe {
+                                            cudarc::driver::result::free_sync(payload.ptr)?;
+                                        }
+                                    }
+                                    Ok(())
+                                })?;
+                            }
                         }
                         if let Some(observer) = &payload.backing_observer {
                             if payload.bytes != 0 {
@@ -1876,15 +1976,25 @@ impl<T: DeviceRepr + 'static> DeviceMemoryView<T> {
         allocation_stream: Arc<CudaStream>,
         len: usize,
     ) -> crate::device_runtime::ResourceResult<Self> {
+        Self::allocate_with_pool(stream, allocation_stream, len, None)
+    }
+
+    pub(crate) fn allocate_with_pool(
+        stream: Arc<CudaStream>,
+        allocation_stream: Arc<CudaStream>,
+        len: usize,
+        async_pool: Option<Arc<crate::device::OwnedCudaMemoryPool>>,
+    ) -> crate::device_runtime::ResourceResult<Self> {
         let bytes = len
             .checked_mul(std::mem::size_of::<T>())
             .ok_or_else(|| ResourceError::Driver("allocation size overflow".into()))?;
-        let allocation = RawDeviceAllocation::allocate(
+        let allocation = RawDeviceAllocation::allocate_with_pool(
             Arc::clone(&stream),
             allocation_stream,
             bytes,
             None,
             Arc::default(),
+            async_pool,
         )?;
         let ptr = allocation.ptr();
         Ok(Self {
@@ -3095,12 +3205,13 @@ impl GpuMemoryManager {
 
         #[cfg(test)]
         self.run_after_local_reservation_hook(bytes);
-        let allocation = RawDeviceAllocation::allocate(
+        let allocation = RawDeviceAllocation::allocate_with_pool(
             Arc::clone(self.device.inner().stream()),
             Arc::clone(self.device.inner().allocation_stream()),
             extent,
             Some(Arc::clone(self)),
             reclamation,
+            self.device.inner().async_memory_pool(),
         )?;
         let raw_ptr = allocation.ptr();
         Ok(TrackedCudaSlice {

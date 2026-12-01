@@ -1,12 +1,15 @@
-//! Stream-bound allocation through the shared raw storage owner.
+//! Stream-ordered device memory resource backed by XLOG's per-device
+//! `CUmemoryPool` (`cuMemAllocFromPoolAsync` / `cuMemFreeAsync`).
 //!
-//! Allocation uses one device-owned lifecycle stream and completes before block
-//! publication. Failed initialization retains actual storage and its byte charge.
-//! Deallocation moves real owners into the existing pending queue. Cold reaping
-//! proves physical free before releasing accounting; pool IDs alone are not
-//! completion evidence. Device/sanitizer qualification remains a separate gate.
-//! Deferred reclamation does not mean an async CUDA pool request: each shared
-//! raw owner is a direct backing root in the original process collector.
+//! When no process backing observer is installed and debug poisoning is off,
+//! allocation and release execute stream-ordered on the caller's stream without
+//! host synchronization; cross-stream accesses are ordered via GPU-side
+//! `cuStreamWaitEvent`. When a process backing observer is active (or
+//! `XLOG_DISABLE_ASYNC_MEMPOOL=1`), allocations transparently fall back to
+//! direct `cuMemAlloc` / `cuMemFree` roots with confirmed backing extents.
+//! Failed initialization retains actual storage and its byte charge.
+//! Deallocation moves real owners into the pending queue; reaping proves
+//! release before refunding budget accounting.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -183,12 +186,13 @@ impl DeviceMemoryResource for AsyncCudaResource {
             ))
         })?;
         reclamation.attach_resource(Arc::clone(&self.outstanding_bytes), bytes)?;
-        let allocation = crate::memory::RawDeviceAllocation::allocate(
+        let allocation = crate::memory::RawDeviceAllocation::allocate_with_pool(
             Arc::clone(&cu_stream),
             Arc::clone(self.device.inner().allocation_stream()),
             bytes,
             None,
             Arc::clone(&reclamation),
+            self.device.inner().async_memory_pool(),
         )?;
         let ptr = allocation.ptr();
         let dependencies = allocation.dependencies();
