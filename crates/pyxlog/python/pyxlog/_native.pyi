@@ -100,7 +100,8 @@ class NativeGridWorldModel:
     @staticmethod
     def create(
         *, device: int, seed: int, loops: Literal[1, 4], prior_counts: Optional[Sequence[Sequence[int]]] = None,
-        symmetric_prior: bool = False, local_residual: bool = False, memory_budget_bytes: int = 8589934592,
+        symmetric_prior: bool = False, local_residual: bool = False, neighbor_copy: bool = False,
+        memory_budget_bytes: int = 8589934592,
     ) -> NativeGridWorldModel: ...
     def predict_batch(
         self, frames: Sequence[bytes], available_actions: Sequence[int], actions: Sequence[dict[str, int]],
@@ -112,12 +113,12 @@ class NativeGridWorldModel:
     ) -> _GridWorldPrediction: ...
     def fit_batch(
         self, examples: Sequence[_GridWorldExample], *, learning_rate: float,
-        changed_weight: Optional[float] = None, weight_decay: float = 0.01,
+        changed_weight: Optional[float] = None, change_loss_scale: float = 1.0, weight_decay: float = 0.01,
     ) -> _GridWorldFit: ...
     def fit(
         self, frames: Sequence[bytes], available_actions: Sequence[int], action: dict[str, int],
         next_frame: bytes, progress: Optional[float], *, learning_rate: float, role_features: Optional[Sequence[Sequence[float]]] = None,
-        changed_weight: Optional[float] = None, weight_decay: float = 0.01,
+        changed_weight: Optional[float] = None, change_loss_scale: float = 1.0, weight_decay: float = 0.01,
     ) -> _GridWorldFit: ...
     @property
     def last_gradient_norms(self) -> dict[str, float]: ...

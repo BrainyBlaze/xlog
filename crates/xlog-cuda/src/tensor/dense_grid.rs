@@ -28,6 +28,8 @@ pub struct DenseGridTarget<'a> {
     pub changed_weight: f32,
     /// Weight per unchanged cell.
     pub kept_weight: f32,
+    /// Binary positive-class weight multiplier. Its log shifts the training logit.
+    pub change_loss_scale: f32,
 }
 
 impl TensorExecutor {
@@ -106,6 +108,15 @@ impl TensorExecutor {
         {
             return Err(failure("invalid dense grid progress or cell weight"));
         }
+        let changed_event_weight = target.changed_weight * target.change_loss_scale;
+        if !target.change_loss_scale.is_finite()
+            || target.change_loss_scale <= 0.0
+            || !changed_event_weight.is_finite()
+        {
+            return Err(failure(
+                "invalid dense grid change loss scale or event weight",
+            ));
+        }
         let current = self.upload_grid(target.current)?;
         let next = self.upload_grid(target.next)?;
         let seed = self.zeros(logits.shape)?;
@@ -132,6 +143,8 @@ impl TensorExecutor {
                 stages,
                 target.changed_weight,
                 target.kept_weight,
+                changed_event_weight,
+                target.change_loss_scale.ln(),
                 target.progress,
                 target.progress_weight,
             ),

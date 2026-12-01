@@ -584,15 +584,23 @@ static __device__ uint64_t grid_cell_offset(uint32_t cell, uint32_t side, uint32
     return static_cast<uint64_t>(token) * stages * patch_width + ((y % 2) * 2 + x % 2) * cell_width;
 }
 
-struct GridDistribution {
+struct GridChange {
     float log_change;
     float log_keep;
+};
+
+static __device__ GridChange grid_change(float logit) {
+    const float tail = log1pf(expf(-fabsf(logit)));
+    return {-fmaxf(-logit, 0.0f) - tail, -fmaxf(logit, 0.0f) - tail};
+}
+
+struct GridDistribution {
+    GridChange event;
     float alternative_max;
     float log_alternative_sum;
 };
 
 static __device__ GridDistribution grid_distribution(const float* logits, uint32_t before) {
-    const float a = logits[0], tail = log1pf(expf(-fabsf(a)));
     float maximum = -INFINITY;
     for (uint32_t c = 0; c < grid_colours; ++c) {
         if (c != before) maximum = fmaxf(maximum, logits[1 + c]);
@@ -601,7 +609,7 @@ static __device__ GridDistribution grid_distribution(const float* logits, uint32
     for (uint32_t c = 0; c < grid_colours; ++c) {
         if (c != before) sum += expf(logits[1 + c] - maximum);
     }
-    return {-fmaxf(-a, 0.0f) - tail, -fmaxf(a, 0.0f) - tail, maximum, logf(sum)};
+    return {grid_change(logits[0]), maximum, logf(sum)};
 }
 
 extern "C" __global__ void tensor_grid_distribution_f32(
@@ -620,10 +628,10 @@ extern "C" __global__ void tensor_grid_distribution_f32(
     }
     const float* row = logits + grid_cell_offset(cell, side, stages) + (stages - 1) * patch_width;
     const auto p = grid_distribution(row, before);
-    dest[0] = expf(p.log_change);
+    dest[0] = expf(p.event.log_change);
     for (uint32_t c = 0; c < grid_colours; ++c) {
-        dest[1 + c] = c == before ? p.log_keep :
-            p.log_change + ((row[1 + c] - p.alternative_max) - p.log_alternative_sum);
+        dest[1 + c] = c == before ? p.event.log_keep :
+            p.event.log_change + ((row[1 + c] - p.alternative_max) - p.log_alternative_sum);
     }
 }
 
@@ -632,7 +640,7 @@ extern "C" __global__ void tensor_grid_distribution_f32(
 extern "C" __global__ void tensor_dense_grid_loss_f32(
     const float* logits, const uint8_t* current, const uint8_t* next, float* gradient,
     float* partials, uint32_t side, uint32_t stages, float changed_weight, float kept_weight,
-    float progress, float progress_weight
+    float changed_event_weight, float log_change_scale, float progress, float progress_weight
 ) {
     const uint32_t cell = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t cells = side * side;
@@ -650,23 +658,29 @@ extern "C" __global__ void tensor_dense_grid_loss_f32(
     } else if (current[cell] != grid_colours && next[cell] != grid_colours) {
         const uint32_t before = current[cell], after = next[cell];
         const bool changed = before != after;
-        const float weight = (changed ? changed_weight : kept_weight) / stages;
+        const float event_weight = (changed ? changed_event_weight : kept_weight) / stages;
+        const float color_weight = changed_weight / stages;
         for (uint32_t stage = 0; stage < stages; ++stage) {
             const uint64_t offset = grid_cell_offset(cell, side, stages) + stage * patch_width;
             const float* row = logits + offset;
             const auto p = grid_distribution(row, before);
-            float nll = -p.log_keep;
-            gradient[offset] = weight * (changed ? -expf(p.log_keep) : expf(p.log_change));
+            const auto event = log_change_scale == 0.0f ? p.event : grid_change(row[0] + log_change_scale);
+            gradient[offset] = event_weight * (changed ? -expf(event.log_keep) : expf(event.log_change));
+            float nll = -p.event.log_keep;
             if (changed) {
-                nll = -p.log_change + (p.alternative_max - row[1 + after]) + p.log_alternative_sum;
+                const float gap = p.alternative_max - row[1 + after];
+                nll = -p.event.log_change + gap + p.log_alternative_sum;
+                loss += log_change_scale == 0.0f ? color_weight * nll :
+                    -event_weight * event.log_change + color_weight * (gap + p.log_alternative_sum);
                 for (uint32_t c = 0; c < grid_colours; ++c) {
                     if (c != before) {
                         const float logp = (row[1 + c] - p.alternative_max) - p.log_alternative_sum;
-                        gradient[offset + 1 + c] = weight * (c == after ? expm1f(logp) : expf(logp));
+                        gradient[offset + 1 + c] = color_weight * (c == after ? expm1f(logp) : expf(logp));
                     }
                 }
+            } else {
+                loss += event_weight * -event.log_keep;
             }
-            loss += weight * nll;
             if (stage + 1 == stages) {
                 if (changed) changed_nll = nll;
                 else kept_nll = nll;

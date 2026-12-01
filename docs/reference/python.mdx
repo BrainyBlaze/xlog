@@ -129,6 +129,16 @@ The same local correction contributes to all four refinement steps. Its output
 weights start at zero, so a newly initialized model predicts the configured
 colour prior. The global readout supplies the progress prediction.
 
+Set both `local_residual=True` and `neighbor_copy=True` to use two local
+branches, each with two 64-unit tanh layers and learned biases. The direct
+branch sees the full window. The neighbour branch uses eight centre-to-neighbour
+equality bits, nine padding indicators, two history comparisons, the legal menu,
+action type and four click indicators. It produces a change logit and one score
+for each of the eight surrounding positions. Each observed neighbour adds its
+score to its own colour logit. Padding contributes zero. Permuting the palette
+therefore permutes the neighbour branch's colour scores and preserves its change
+logit. Both output matrices start at zero.
+
 The CUDA executor reuses activation, attention and gradient buffers across calls.
 The history frames share the device copy of each distinct column-index vector
 during prediction and backpropagation. Both kinds of storage count toward
@@ -150,7 +160,7 @@ Optional `role_features` supply one vector per 2-by-2 patch, in raster order.
 The model adds these values to the first coordinates of its spatial embedding,
 up to the model width.
 
-`fit_batch(examples, learning_rate=rate, changed_weight=None, weight_decay=0.01)`
+`fit_batch(examples, learning_rate=rate, changed_weight=None, change_loss_scale=1.0, weight_decay=0.01)`
 takes dictionaries containing `frames`, `available_actions`, the played `action`,
 `next_frame`, observed nonnegative `progress` and optional `role_features`.
 Use `progress=None` when its horizon is censored. Only observed progress targets
@@ -160,6 +170,12 @@ of each transition in the minibatch. An explicit `changed_weight` from 0 to 1
 weights the changed-cell mean by that fraction and the kept-cell mean by its
 complement, renormalizing over the observed groups with positive weight.
 Passing `0.5` gives both groups equal weight. `fit` uses the same convention.
+With per-cell weighting, a finite positive `change_loss_scale` multiplies the
+binary loss on changed cells and adds its natural logarithm to the change logit
+for training on every visible cell. The denominator remains the number of visible
+cells. Conditional colour and progress retain their original weights. Predictions
+and reported changed/kept NLL use the unshifted logit. An explicit `changed_weight`
+requires `change_loss_scale=1.0`.
 Conditional colour loss is incurred only on changed cells. Training supervises all four refinement
 steps, including their progress predictions, and differentiates through all three
 history frames. The result is a tuple of total loss, final-depth changed and
@@ -173,6 +189,8 @@ of 1,024. A value of 1 gives four independent refinement blocks with 54
 trainable tensors. A value of 4 shares one block at all four steps and uses 36.
 The optional local readout adds four tensors (12,672 parameters) in either case,
 bringing the totals to 58 and 40, respectively.
+The neighbour-copy readout uses 14 local tensors (24,064 parameters), bringing
+the totals to 68 and 50.
 Use `episode = model.fork()` to continue from the same resident weights, AdamW
 moments and step on the same device. Use `model.fork(reset_optimizer=True)` to
 keep the weights and start with zero moments and update count. The first update
@@ -182,8 +200,8 @@ weights, optimizer state and prior in a new snapshot file. Pass that digest to
 `NativeGridWorldModel.restore(path, snapshot_identity=digest, device=0,
 memory_budget_bytes=budget)` to continue training or prediction. Snapshots from
 the original width-512 model restore their six history blocks, packed-cell input
-and original prior. Earlier width-256 snapshots restore their original global
-readout and optimizer state.
+and original prior. Width-256 snapshots restore the global, single-layer local
+or neighbour-copy readout selected at creation together with its optimizer state.
 
 ### Native causal decoder
 
