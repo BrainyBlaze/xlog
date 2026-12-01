@@ -873,12 +873,25 @@ impl PyDirectSemanticSession {
         };
         let ctx_data = world::context_source(semantic_context)?;
         let native_ctx = ctx_data.native_context()?;
+        let editable_owner = ctx_data
+            .owner
+            .declaration
+            .programs
+            .get(ctx_data.index as usize)
+            .map(|prog| cold_task::EditableProgramOwner::from_program(Arc::clone(prog)));
+        let effective_initial = ctx_data
+            .owner
+            .declaration
+            .initial_sources
+            .get(ctx_data.index as usize)
+            .map(String::as_str)
+            .or(initial_program_source.as_deref());
         let content = task_evaluation_spec(
             &values,
             priorities,
-            None,
+            editable_owner,
             &td,
-            initial_program_source.as_deref(),
+            effective_initial,
         )?;
         let spec = content.bind(native_ctx);
         let _ = rule_library;
@@ -1656,12 +1669,25 @@ impl PyDirectSemanticSession {
         };
         let ctx_data = world::context_source(semantic_context)?;
         let native_ctx = ctx_data.native_context()?;
+        let editable_owner = ctx_data
+            .owner
+            .declaration
+            .programs
+            .get(ctx_data.index as usize)
+            .map(|prog| cold_task::EditableProgramOwner::from_program(Arc::clone(prog)));
+        let effective_initial = ctx_data
+            .owner
+            .declaration
+            .initial_sources
+            .get(ctx_data.index as usize)
+            .map(String::as_str)
+            .or(initial_program_source.as_deref());
         let content = task_evaluation_spec(
             &values,
             priorities,
-            None,
+            editable_owner,
             &td,
-            initial_program_source.as_deref(),
+            effective_initial,
         )?;
         let spec = content.bind(native_ctx.clone());
         let _ = program_image;

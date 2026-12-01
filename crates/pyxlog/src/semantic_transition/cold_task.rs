@@ -58,6 +58,20 @@ pub(super) struct EditableProgramOwner {
 }
 
 impl EditableProgramOwner {
+    pub(super) fn from_program(
+        program: Arc<xlog_cuda::SemanticProgramAdmission>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            program,
+            observer_record_offset: 0,
+            rule_library: None,
+            _library_metadata: None,
+            _allocations: None,
+            #[cfg(feature = "semantic-policy")]
+            _actor_metadata: None,
+        })
+    }
+
     pub(super) fn with_rule_library(
         &self,
         library: Arc<xlog_cuda::SemanticEvaluationRuleLibrary>,
