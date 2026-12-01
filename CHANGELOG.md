@@ -6,8 +6,6 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
-- The native grid model can train its local change and colour predictions
-  directly alongside its four global refinements with `supervised_local=True`.
 - Epistemic execution classifies modal dependencies before single-pass planning.
   Acyclic programs use Generate-Propagate-Test; positive FAEEL cycles run to an
   ordinary founded least fixpoint; supported positive exact-tuple
