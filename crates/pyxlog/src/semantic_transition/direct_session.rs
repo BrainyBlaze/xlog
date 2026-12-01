@@ -195,6 +195,59 @@ fn parse_direct_layout(obj: &Bound<'_, PyAny>) -> PyResult<SemanticTensorLayout>
     parse_tensor_layout(&cv)
 }
 
+fn parse_direct_state_records(
+    value: &Bound<'_, PyAny>,
+    budget: &mut usize,
+) -> PyResult<Vec<SemanticStateRecord>> {
+    object_sequence(value, budget)?
+        .iter()
+        .map(|row| {
+            let fields = object_sequence(row, budget)?;
+            if fields.len() != 4 {
+                return Err(invalid(
+                    "direct state record needs (role, index, capacity, bytes)",
+                ));
+            }
+            let role = SemanticStateRole::from_code(
+                ColdValue::read(&fields[0], budget, 0)?.unsigned()?,
+            )
+            .ok_or_else(|| invalid("unknown native state role"))?;
+            if matches!(
+                role,
+                SemanticStateRole::RuntimeContract
+                    | SemanticStateRole::PrefixIdentity
+                    | SemanticStateRole::IntentEntries
+                    | SemanticStateRole::IntentPayload
+                    | SemanticStateRole::Acknowledgements
+            ) {
+                return Err(invalid(
+                    "native-generated runtime contract, prefix identity, intent, or acknowledgement record cannot be supplied by caller",
+                ));
+            }
+            let index = ColdValue::read(&fields[1], budget, 0)?.unsigned()?;
+            let capacity_bytes =
+                usize::try_from(ColdValue::read(&fields[2], budget, 0)?.unsigned()?)
+                    .map_err(|_| invalid("state-record capacity overflows"))?;
+            if !fields[3].is_exact_instance_of::<PyBytes>() {
+                return Err(invalid("state payload requires exact builtin bytes"));
+            }
+            let bytes = fields[3].cast::<PyBytes>()?.as_bytes();
+            *budget = budget
+                .checked_sub(bytes.len())
+                .ok_or_else(|| invalid("direct state records exceed input bound"))?;
+            if bytes.len() > capacity_bytes {
+                return Err(invalid("state payload exceeds declared capacity"));
+            }
+            Ok(SemanticStateRecord {
+                role,
+                index,
+                bytes: bytes.to_vec(),
+                capacity_bytes,
+            })
+        })
+        .collect()
+}
+
 fn parse_direct_parent(
     metadata: &Bound<'_, PyAny>,
     source: &Bound<'_, PyAny>,
@@ -233,7 +286,7 @@ fn parse_direct_parent(
     let prefix_cv = ColdValue::read(prefix, &mut budget, 0)?;
     let prefix_slots = parse_text_slots(&prefix_cv)?;
 
-    let state_records = parse_state_records(records, &mut budget)?;
+    let state_records = parse_direct_state_records(records, &mut budget)?;
 
     let rng_vals: Vec<u64> = md
         .get_item("rng")?
