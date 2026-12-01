@@ -55,6 +55,14 @@ pub(crate) fn is_semantic_transition_module(name: &str) -> bool {
     name == "semantic_transition" || name.starts_with("semantic_transition_")
 }
 
+// All semantic-transition, semantic-hypergraph, and semantic-training-view
+// modules that can be omitted from builds with `XLOG_SKIP_SEMANTIC_KERNELS=1`.
+pub(crate) fn is_semantic_module(name: &str) -> bool {
+    is_semantic_transition_module(name)
+        || name == "semantic_hypergraph"
+        || name == "semantic_training_view"
+}
+
 /// Describes a single CUDA module: the .cu file name, the runtime module name
 /// used by cudarc, and the list of kernel function entry points within.
 pub struct KernelModuleSpec {
@@ -840,5 +848,30 @@ mod tests {
                 spec.cu_name,
             );
         }
+    }
+
+    #[test]
+    fn semantic_module_classification_covers_all_eight_semantic_units() {
+        let semantic: Vec<&str> = KERNEL_CU_NAMES
+            .iter()
+            .copied()
+            .filter(|name| is_semantic_module(name))
+            .collect();
+        assert_eq!(
+            semantic,
+            vec![
+                "semantic_hypergraph",
+                "semantic_training_view",
+                "semantic_transition",
+                "semantic_transition_feedback",
+                "semantic_transition_publication",
+                "semantic_transition_training",
+                "semantic_transition_model",
+                "semantic_transition_policy",
+            ]
+        );
+        assert!(!is_semantic_module("tensor"));
+        assert!(!is_semantic_module("join"));
+        assert!(!is_semantic_module("wcoj"));
     }
 }

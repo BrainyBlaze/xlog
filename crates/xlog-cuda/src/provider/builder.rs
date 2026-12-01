@@ -64,9 +64,9 @@ impl CudaProviderBuilder {
 
     /// Construct and validate the core provider-owned runtime.
     ///
-    /// Semantic-transition modules are loaded lazily on first transition kernel
-    /// lookup so Datalog, ILP, and probabilistic consumers avoid compiling them
-    /// during startup.
+    /// All CUDA modules load lazily on first kernel lookup (or via explicit
+    /// `ensure_modules_loaded` before CUDA stream capture) unless
+    /// `XLOG_EAGER_CUDA_MODULES=1` or `XLOG_WARMUP_PROFILE=1` is enabled.
     pub fn build(self) -> Result<CudaKernelProvider> {
         self.build_with_modules(KernelModuleSet::Core)
     }

@@ -1,15 +1,15 @@
 //! Load the owning consumer's required modules from the canonical kernel manifest.
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 use std::time::Instant;
 
 use cudarc::nvrtc::Ptx;
-use xlog_core::{Result, XlogError};
+use xlog_core::{resolve_bool, Result, XlogError};
 
 use super::{CudaKernelProvider, KernelModuleSource, PtxLoadProfile};
-use crate::device::CudaFunction;
+use crate::device::{CudaDeviceInner, CudaFunction};
 use crate::kernel_manifest_data::{
-    is_semantic_transition_module, KernelModuleSpec, KERNEL_MODULES,
+    is_semantic_module, is_semantic_transition_module, KernelModuleSpec, KERNEL_MODULES,
 };
 use crate::CudaDevice;
 
@@ -21,6 +21,17 @@ pub(super) enum KernelModuleSet {
     Tensor,
 }
 
+/// Look up a runtime kernel module descriptor by its cudarc module name (e.g. `"xlog_join"`).
+pub(crate) fn kernel_module_spec(module_name: &str) -> Option<&'static KernelModuleSpec> {
+    KERNEL_MODULES
+        .iter()
+        .find(|spec| spec.module_name == module_name)
+}
+
+fn eager_cuda_modules_enabled() -> Result<bool> {
+    resolve_bool(None, "XLOG_EAGER_CUDA_MODULES", false)
+}
+
 impl CudaDevice {
     /// Resolve a transition entry in the same module roster used for loading,
     /// lazily loading the owning semantic-transition module on first access.
@@ -28,24 +39,18 @@ impl CudaDevice {
         let module = KERNEL_MODULES.iter().find(|module| {
             is_semantic_transition_module(module.cu_name) && module.kernels.contains(&name)
         })?;
-        if let Some(func) = self.inner().get_func(module.module_name, name) {
-            return Some(func);
-        }
-        static LAZY_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        let _guard = LAZY_LOCK.get_or_init(|| Mutex::new(())).lock().ok()?;
-        if let Some(func) = self.inner().get_func(module.module_name, name) {
-            return Some(func);
-        }
-        let cc = super::detect_compute_capability(self).ok()?;
-        let mut profile = PtxLoadProfile::default();
-        CudaKernelProvider::load_single_module(self, module, cc, false, &mut profile).ok()?;
         self.inner().get_func(module.module_name, name)
     }
 }
 
 impl CudaKernelProvider {
-    fn load_single_module(
-        device: &CudaDevice,
+    /// Preload the named manifest modules before entering CUDA stream capture.
+    pub fn ensure_modules_loaded(&self, module_names: &[&str]) -> Result<()> {
+        self.device.ensure_modules_loaded(module_names)
+    }
+
+    pub(crate) fn load_single_module_inner(
+        device: &CudaDeviceInner,
         spec: &KernelModuleSpec,
         cc: u32,
         profiling: bool,
@@ -57,7 +62,7 @@ impl CudaKernelProvider {
         if spec
             .kernels
             .iter()
-            .all(|name| device.inner().has_func(spec.module_name, name))
+            .all(|name| device.has_func(spec.module_name, name))
         {
             return Ok(());
         }
@@ -83,7 +88,6 @@ impl CudaKernelProvider {
                         .map_err(|error| error.to_string())
                         .and_then(|bytes| {
                             device
-                                .inner()
                                 .load_artifact_bytes(
                                     &bytes,
                                     is_cubin,
@@ -109,7 +113,7 @@ impl CudaKernelProvider {
                     }
                 }
                 KernelModuleSource::EmbeddedPortablePtx { ptx } => {
-                    match device.inner().load_ptx_named(
+                    match device.load_ptx_named(
                         Ptx::from_src(ptx),
                         spec.module_name,
                         &format!("{}.portable.ptx", spec.cu_name),
@@ -148,7 +152,7 @@ impl CudaKernelProvider {
 
         if let Some(t0) = t0 {
             if profiling {
-                device.inner().synchronize().map_err(|e| {
+                device.synchronize().map_err(|e| {
                     XlogError::Kernel(format!("sync after {} load: {}", spec.cu_name, e))
                 })?;
             }
@@ -168,13 +172,21 @@ impl CudaKernelProvider {
 
     /// Load the selected manifest modules without replacing existing complete images.
     ///
-    /// The builder serializes this operation on the canonical device registry.
-    /// Returns a profile only when profiling is enabled and modules were loaded.
+    /// By default (`KernelModuleSet::Core` with neither `XLOG_EAGER_CUDA_MODULES=1`
+    /// nor `XLOG_WARMUP_PROFILE=1`), modules are loaded strictly lazily on first
+    /// kernel lookup (`CudaDeviceInner::get_func`) or explicit `ensure_modules_loaded`
+    /// before CUDA stream capture. `KernelModuleSet::Tensor` preloads only `xlog_tensor`
+    /// so tensor executors stay ready for graph capture.
     pub(super) fn load_kernel_modules(
         device: &Arc<CudaDevice>,
         modules: KernelModuleSet,
         profiling: bool,
     ) -> Result<Option<PtxLoadProfile>> {
+        let eager = eager_cuda_modules_enabled()? || profiling;
+        if !eager && matches!(modules, KernelModuleSet::Core) {
+            return Ok(None);
+        }
+
         let cc = super::detect_compute_capability(device)?;
         let mut profile = PtxLoadProfile::default();
 
@@ -182,12 +194,16 @@ impl CudaKernelProvider {
             if matches!(modules, KernelModuleSet::Tensor) && spec.module_name != "xlog_tensor" {
                 continue;
             }
-            if matches!(modules, KernelModuleSet::Core)
-                && is_semantic_transition_module(spec.cu_name)
+            if matches!(modules, KernelModuleSet::Core) && is_semantic_module(spec.cu_name) {
+                continue;
+            }
+            if matches!(modules, KernelModuleSet::All)
+                && !crate::embedded_kernel_data::SEMANTIC_KERNELS_BUILT
+                && is_semantic_module(spec.cu_name)
             {
                 continue;
             }
-            Self::load_single_module(device, spec, cc, profiling, &mut profile)?;
+            Self::load_single_module_inner(device.inner(), spec, cc, profiling, &mut profile)?;
         }
 
         Ok(if profiling && !profile.per_module_sec.is_empty() {
