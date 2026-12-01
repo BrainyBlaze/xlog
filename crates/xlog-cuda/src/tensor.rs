@@ -11,14 +11,20 @@ use xlog_ir::tensor::{TensorOperation as Op, TensorProgram, TensorSignature, Ten
 use crate::device_runtime::StreamId;
 use crate::dlpack::{export_slice_managed_tensor, DLDataType, DlpackManagedTensor};
 use crate::launch::{LaunchEnqueueError, LaunchRecorder};
-use crate::memory::TrackedCudaSlice;
+use crate::memory::{DeviceMemoryView, TrackedCudaSlice};
 use crate::{CudaFunction, CudaKernelProvider, LaunchAsync, LaunchConfig};
 
 const BLAS_WORKSPACE_BYTES: usize = 4 * 1024 * 1024;
 
+mod dense_grid;
+pub use dense_grid::{
+    DenseGridTarget, GRID_CELLS, GRID_COLORS, GRID_READOUT, GRID_SIDE, GRID_TOKENS,
+};
 mod functions;
 mod training;
+mod workspace;
 pub use training::{TensorAdamState, TensorLoss, TensorTrainingResult};
+use workspace::TensorWorkspace;
 
 /// External inputs supplied to one compiled numerical entrypoint.
 #[derive(Clone, Copy)]
@@ -128,6 +134,7 @@ pub struct TensorExecutor {
     provider: Arc<CudaKernelProvider>,
     stream: StreamId,
     blas: Mutex<BlasState>,
+    workspace: Mutex<TensorWorkspace>,
 }
 
 impl TensorExecutor {
@@ -177,6 +184,7 @@ impl TensorExecutor {
             provider,
             stream,
             blas: Mutex::new(BlasState { handle, workspace }),
+            workspace: Mutex::default(),
         })
     }
 
@@ -199,7 +207,7 @@ impl TensorExecutor {
             .and_then(|n| n.checked_mul(if shape.float32 { 4 } else { 2 }))
             .ok_or_else(|| failure("tensor byte extent overflow"))?;
         Ok(NativeTensor {
-            storage: Arc::new(self.provider.memory().alloc::<u8>(bytes)?),
+            storage: Arc::new(self.workspace_buffer::<u8>(bytes)?),
             shape,
             device: self.provider.device().ordinal(),
         })
@@ -404,6 +412,7 @@ impl TensorExecutor {
         heads: usize,
         kv_heads: usize,
         head_dim: usize,
+        bidirectional: bool,
         read_mass: Option<(usize, usize)>,
     ) -> Result<Option<NativeTensor>> {
         let sequence = query.shape.rows;
@@ -425,7 +434,8 @@ impl TensorExecutor {
         )?;
         drop(q);
         drop(k);
-        let probabilities = self.attention_probabilities(&scores, sequence, head_dim)?;
+        let probabilities =
+            self.attention_probabilities(&scores, sequence, head_dim, bidirectional)?;
         drop(scores);
         let mass = if let Some((query_row, key_row)) = read_mass {
             if query_row >= sequence || key_row >= sequence {
@@ -525,6 +535,10 @@ impl TensorExecutor {
         let value = values[program.output]
             .take()
             .ok_or_else(|| failure("missing numerical output"))?;
+        self.require_finite(&value, "program output")?;
+        if attention_key.is_some() && mass.is_none() {
+            return Err(failure("requested attention layer was not executed"));
+        }
         let mass = mass
             .map(|mass| self.read_logits(&mass, &[0]).map(|values| values[0]))
             .transpose()?;
@@ -563,12 +577,15 @@ impl TensorExecutor {
                 if ids.iter().any(|&id| id as usize >= program.vocabulary) {
                     return Err(failure("token ID is outside the numerical program"));
                 }
-                let mut tokens = self.provider.memory().alloc::<u32>(ids.len())?;
+                let mut tokens = self.workspace_buffer::<u32>(ids.len())?;
                 self.provider
                     .htod_sync_copy_into_tracked(ids, &mut tokens)?;
                 Some(tokens)
             }
-            (TensorSignature::Observations { .. }, TensorInputs::Observations(values)) => {
+            (
+                TensorSignature::Observations { .. } | TensorSignature::Spatial { .. },
+                TensorInputs::Observations(values),
+            ) => {
                 let expected = program.signature.arguments(rows)?;
                 if values.len() != expected.len()
                     || values.iter().zip(expected).any(|(v, shape)| {
@@ -699,6 +716,7 @@ impl TensorExecutor {
                     )?;
                 }
                 Op::Attention {
+                    bidirectional,
                     query,
                     key,
                     value,
@@ -717,6 +735,7 @@ impl TensorExecutor {
                         heads,
                         kv_heads,
                         head_dim,
+                        bidirectional,
                         read_mass,
                     )?;
                     if mass.is_some() {
@@ -792,37 +811,34 @@ impl TensorExecutor {
                 }
             }
         }
-        let output = values[program.output]
-            .as_ref()
-            .ok_or_else(|| failure("missing numerical output"))?;
-        self.require_finite(output, "program output")?;
-        if attention_key.is_some() && attention_mass.is_none() {
-            return Err(failure("requested attention layer was not executed"));
-        }
         Ok((values, attention_mass))
     }
 
-    fn is_finite(&self, tensor: &NativeTensor) -> Result<bool> {
-        let mut invalid = self.provider.memory().alloc::<u32>(1)?;
-        self.provider
-            .htod_sync_copy_into_tracked(&[0u32], &mut invalid)?;
+    fn flag_nonfinite(&self, tensor: &NativeTensor, invalid: &DeviceMemoryView<f32>) -> Result<()> {
         let mut recorder = LaunchRecorder::new_strict(self.stream);
         recorder.read(tensor.storage.as_ref());
-        recorder.read_write(&invalid);
+        recorder.read_write(invalid);
         self.launch(
             recorder,
             "tensor_check_finite_f32",
             grid(tensor.elements().div_ceil(256))?,
             (
                 tensor.pointer(),
-                invalid.device_ptr_value(),
+                *invalid.device_ptr(),
                 tensor.elements() as u64,
             ),
-        )?;
-        let mut flag = [0u32];
+        )
+    }
+
+    fn is_finite(&self, tensor: &NativeTensor) -> Result<bool> {
+        let mut invalid = self.workspace_buffer::<f32>(1)?;
+        self.provider
+            .htod_sync_copy_into_tracked(&[0.0], &mut invalid)?;
+        self.flag_nonfinite(tensor, &invalid.view())?;
+        let mut flag = [0.0];
         self.provider
             .dtoh_sync_copy_into_tracked(&invalid, &mut flag)?;
-        Ok(flag[0] == 0)
+        Ok(flag[0] == 0.0)
     }
 
     fn require_finite(&self, tensor: &NativeTensor, role: &str) -> Result<()> {
@@ -851,10 +867,10 @@ impl TensorExecutor {
             return Ok(Vec::new());
         }
         let count = dimension(indices.len())?;
-        let mut selection = self.provider.memory().alloc::<u32>(indices.len())?;
+        let mut selection = self.workspace_buffer::<u32>(indices.len())?;
         self.provider
             .htod_sync_copy_into_tracked(indices, &mut selection)?;
-        let output = self.provider.memory().alloc::<f32>(indices.len())?;
+        let output = self.workspace_buffer::<f32>(indices.len())?;
         let mut recorder = LaunchRecorder::new_strict(self.stream);
         recorder
             .read(tensor.storage.as_ref())
@@ -934,15 +950,15 @@ impl TensorExecutor {
         }
         let mask = allowed_mask
             .map(|bytes| {
-                let mut mask = self.provider.memory().alloc::<u8>(bytes.len())?;
+                let mut mask = self.workspace_buffer::<u8>(bytes.len())?;
                 self.provider
                     .htod_sync_copy_into_tracked(bytes, &mut mask)?;
                 Ok::<_, XlogError>(mask)
             })
             .transpose()?;
         let groups = tensor.shape.columns.div_ceil(256).min(1024);
-        let partials = self.provider.memory().alloc::<u32>(groups * 5)?;
-        let output = self.provider.memory().alloc::<u32>(5)?;
+        let partials = self.workspace_buffer::<u32>(groups * 5)?;
+        let output = self.workspace_buffer::<u32>(5)?;
         let mut recorder = LaunchRecorder::new_strict(self.stream);
         recorder.read(tensor.storage.as_ref()).write(&partials);
         if let Some(mask) = &mask {
@@ -972,8 +988,8 @@ impl TensorExecutor {
             ),
         )?;
         let sampled = if let Some((seed, sequence, position)) = sampling {
-            let samples = self.provider.memory().alloc::<u64>(groups * 2)?;
-            let selected = self.provider.memory().alloc::<u32>(5)?;
+            let samples = self.workspace_buffer::<u64>(groups * 2)?;
+            let selected = self.workspace_buffer::<u32>(5)?;
             let mut recorder = LaunchRecorder::new_strict(self.stream);
             recorder
                 .read(tensor.storage.as_ref())

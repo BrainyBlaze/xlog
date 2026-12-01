@@ -34,6 +34,7 @@ mod ilp_exact_nary;
 mod io;
 mod kernel_loading;
 pub use builder::CudaProviderBuilder;
+pub(crate) use kernel_loading::kernel_module_spec;
 pub mod kernel_paths;
 mod launch_safe;
 mod probabilistic;
@@ -64,20 +65,8 @@ fn warmup_profiling_enabled() -> Result<bool> {
 }
 
 /// Detect device compute capability as a two-digit number (e.g. 75, 80, 120).
-pub(crate) fn detect_compute_capability(device: &Arc<CudaDevice>) -> Result<u32> {
-    let major = device
-        .inner()
-        .attribute(
-            cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
-        )
-        .map_err(|e| XlogError::Kernel(format!("Failed to query SM major: {}", e)))?;
-    let minor = device
-        .inner()
-        .attribute(
-            cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
-        )
-        .map_err(|e| XlogError::Kernel(format!("Failed to query SM minor: {}", e)))?;
-    Ok((major as u32) * 10 + (minor as u32))
+pub(crate) fn detect_compute_capability(device: &CudaDevice) -> Result<u32> {
+    device.inner().compute_capability()
 }
 
 #[derive(Debug)]
@@ -243,6 +232,13 @@ pub(crate) fn load_module_sources(name: &str, cc: u32) -> Result<Vec<KernelModul
     let locator = kernel_paths::KernelArtifactLocator::from_env();
     let sources = resolve_module_sources_with_locator(name, cc, &locator);
     if sources.is_empty() {
+        if !crate::embedded_kernel_data::SEMANTIC_KERNELS_BUILT
+            && crate::kernel_manifest_data::is_semantic_module(name)
+        {
+            return Err(XlogError::Kernel(format!(
+                "{name}: semantic CUDA module was omitted at build time (rebuild without XLOG_SKIP_SEMANTIC_KERNELS=1)"
+            )));
+        }
         Err(XlogError::Kernel(format!(
             "{name}: no cubin, sidecar portable PTX, or embedded portable PTX found"
         )))
@@ -860,8 +856,6 @@ pub mod pack_kernels {
     pub const HASH_PACKED_KEYS: &str = "hash_packed_keys";
     /// Fused pack + hash in single pass (optimal for join key preparation)
     pub const PACK_AND_HASH_KEYS: &str = "pack_and_hash_keys";
-    /// Fused pack + hash for arbitrary key column counts
-    pub const PACK_AND_HASH_KEYS_GENERIC: &str = "pack_and_hash_keys_generic";
     /// Vectorized pack for 8-byte aligned columns
     pub const PACK_KEYS_ALIGNED: &str = "pack_keys_aligned";
     /// Unpack single column from packed row data
@@ -2982,11 +2976,15 @@ mod tests {
             crate::kernel_manifest_data::KERNEL_CU_NAMES
                 .iter()
                 .copied()
+                .filter(|name| {
+                    crate::embedded_kernel_data::SEMANTIC_KERNELS_BUILT
+                        || !crate::kernel_manifest_data::is_semantic_module(name)
+                })
                 .collect();
 
         assert_eq!(
             embedded_names, manifest_names,
-            "embedded portable PTX table should cover every runtime kernel module"
+            "embedded portable PTX table should cover every built runtime kernel module"
         );
     }
 

@@ -247,11 +247,7 @@ pub(super) fn run_native_work_report(
 ) -> Result<(), SemanticTransitionError> {
     let kernel = provider
         .device()
-        .inner()
-        .get_func(
-            "xlog_semantic_transition",
-            "semantic_cold_model_work_result",
-        )
+        .semantic_transition_kernel("semantic_cold_model_work_result")
         .ok_or_else(|| runtime_error("kernel lookup", "cold model work result unavailable"))?;
     recorder.read(native);
     recorder.write(report);

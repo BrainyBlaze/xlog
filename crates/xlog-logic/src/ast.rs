@@ -30,6 +30,23 @@ fn authored_identity_error(
     })
 }
 
+/// Parse the shared signed/unsigned 64-bit source literal range.
+pub(crate) fn parse_integer_literal(source: &str) -> Option<i128> {
+    let value = source.parse::<i128>().ok()?;
+    (i128::from(i64::MIN)..=i128::from(u64::MAX))
+        .contains(&value)
+        .then_some(value)
+}
+
+/// Default arithmetic type; a declared schema may instead select a narrower type.
+pub(crate) fn integer_literal_type(value: i128) -> ScalarType {
+    if value > i128::from(i64::MAX) {
+        ScalarType::U64
+    } else {
+        ScalarType::I64
+    }
+}
+
 /// A term in an atom
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,8 +55,9 @@ pub enum Term {
     Variable(String),
     /// Anonymous wildcard `_` -- each occurrence is a fresh unnamed variable.
     Anonymous,
-    /// Integer literal.
-    Integer(i64),
+    /// Integer literal in the inclusive range `i64::MIN..=u64::MAX`.
+    /// The wider source payload does not introduce a 128-bit runtime scalar.
+    Integer(i128),
     /// Floating-point literal.
     Float(f64),
     /// Quoted string literal.
@@ -111,10 +129,10 @@ impl Term {
         match self {
             Term::Variable(_) | Term::Anonymous => ScalarType::U64,
             Term::Integer(value) => {
-                if *value >= 0 && *value <= u32::MAX as i64 {
+                if *value >= 0 && *value <= u32::MAX as i128 {
                     ScalarType::U32
                 } else {
-                    ScalarType::I64
+                    integer_literal_type(*value)
                 }
             }
             Term::Float(_) => ScalarType::F64,
@@ -229,8 +247,9 @@ pub enum AggOp {
 pub enum ArithExpr {
     /// Variable reference.
     Variable(String),
-    /// Integer literal.
-    Integer(i64),
+    /// Integer literal in the inclusive range `i64::MIN..=u64::MAX`.
+    /// The wider source payload does not introduce a 128-bit runtime scalar.
+    Integer(i128),
     /// Float literal.
     Float(f64),
 
@@ -978,6 +997,11 @@ pub enum FunctionDimension {
         /// Number of elements along this axis.
         size: usize,
     },
+    /// Positions in an observed field with bidirectional visibility.
+    SpatialPositions {
+        /// Maximum admitted number of positions including global tokens.
+        maximum: usize,
+    },
     /// The complete causal sequence, with no implicit truncation.
     CausalSequence {
         /// Maximum admitted number of original tokens.
@@ -1122,10 +1146,25 @@ pub struct Program {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ProgramMergeReport {
-    pub domains: Vec<usize>,
-    pub predicates: Vec<usize>,
-    pub functions: Vec<usize>,
-    pub rules: Vec<usize>,
+    pub domains: Vec<ProgramMergeDisposition>,
+    pub predicates: Vec<ProgramMergeDisposition>,
+    pub functions: Vec<ProgramMergeDisposition>,
+    pub rules: Vec<ProgramMergeDisposition>,
+}
+
+/// One outcome per source vector element, in source order. Target indices refer
+/// to the destination vector after merging; coalescing never appends an object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProgramMergeDisposition {
+    Admitted {
+        target_index: usize,
+    },
+    Coalesced {
+        target_index: usize,
+        ast_equal: bool,
+    },
+    Private,
+    Unselected,
 }
 
 // Borrowed shape accounting for the same owned AST types. Inline enum/record
@@ -1195,42 +1234,51 @@ impl<'a> AstAllocationSize<'a> {
     }
 
     pub(crate) fn type_ref(&mut self, typ: &TypeRef) -> Result<()> {
-        match typ {
-            TypeRef::Domain(name) => self.text(name),
-            TypeRef::List(inner) => {
-                self.boxes::<TypeRef>(1)?;
-                self.type_ref(inner)
+        let mut current = typ;
+        loop {
+            match current {
+                TypeRef::Domain(name) => return self.text(name),
+                TypeRef::List(inner) => {
+                    self.boxes::<TypeRef>(1)?;
+                    current = inner;
+                }
+                TypeRef::Scalar(_) | TypeRef::Term | TypeRef::Compound | TypeRef::PredRef => {
+                    return Ok(());
+                }
             }
-            TypeRef::Scalar(_) | TypeRef::Term | TypeRef::Compound | TypeRef::PredRef => Ok(()),
         }
     }
 
     pub(crate) fn term(&mut self, term: &Term) -> Result<()> {
-        match term {
-            Term::Variable(name) | Term::String(name) | Term::PredRef(name) => self.text(name),
-            Term::List(items) => {
-                self.vector(items)?;
-                for item in items {
-                    self.term(item)?;
+        let mut stack = vec![term];
+        while let Some(current) = stack.pop() {
+            match current {
+                Term::Variable(name) | Term::String(name) | Term::PredRef(name) => {
+                    self.text(name)?;
                 }
-                Ok(())
-            }
-            Term::Cons { head, tail } => {
-                self.boxes::<Term>(2)?;
-                self.term(head)?;
-                self.term(tail)
-            }
-            Term::Compound { functor, args } => {
-                self.text(functor)?;
-                self.vector(args)?;
-                for arg in args {
-                    self.term(arg)?;
+                Term::List(items) => {
+                    self.vector(items)?;
+                    for item in items.iter().rev() {
+                        stack.push(item);
+                    }
                 }
-                Ok(())
+                Term::Cons { head, tail } => {
+                    self.boxes::<Term>(2)?;
+                    stack.push(tail);
+                    stack.push(head);
+                }
+                Term::Compound { functor, args } => {
+                    self.text(functor)?;
+                    self.vector(args)?;
+                    for arg in args.iter().rev() {
+                        stack.push(arg);
+                    }
+                }
+                Term::Aggregate(aggregate) => self.text(&aggregate.variable)?,
+                Term::Anonymous | Term::Integer(_) | Term::Float(_) | Term::Symbol(_) => {}
             }
-            Term::Aggregate(aggregate) => self.text(&aggregate.variable),
-            Term::Anonymous | Term::Integer(_) | Term::Float(_) | Term::Symbol(_) => Ok(()),
         }
+        Ok(())
     }
 
     pub(crate) fn atom(&mut self, atom: &Atom) -> Result<()> {
@@ -1243,47 +1291,50 @@ impl<'a> AstAllocationSize<'a> {
     }
 
     fn expression(&mut self, expression: &ArithExpr) -> Result<()> {
-        match expression {
-            ArithExpr::Variable(name) => self.text(name),
-            ArithExpr::Integer(_) | ArithExpr::Float(_) => Ok(()),
-            ArithExpr::Add(left, right)
-            | ArithExpr::Sub(left, right)
-            | ArithExpr::Mul(left, right)
-            | ArithExpr::Div(left, right)
-            | ArithExpr::Mod(left, right)
-            | ArithExpr::Min(left, right)
-            | ArithExpr::Max(left, right)
-            | ArithExpr::Pow(left, right) => {
-                self.boxes::<ArithExpr>(2)?;
-                self.expression(left)?;
-                self.expression(right)
-            }
-            ArithExpr::Abs(inner) | ArithExpr::Cast(inner, _) => {
-                self.boxes::<ArithExpr>(1)?;
-                self.expression(inner)
-            }
-            ArithExpr::FuncCall { name, args } => {
-                self.text(name)?;
-                self.vector(args)?;
-                for arg in args {
-                    self.expression(arg)?;
+        let mut stack = vec![expression];
+        while let Some(current) = stack.pop() {
+            match current {
+                ArithExpr::Variable(name) => self.text(name)?,
+                ArithExpr::Integer(_) | ArithExpr::Float(_) => {}
+                ArithExpr::Add(left, right)
+                | ArithExpr::Sub(left, right)
+                | ArithExpr::Mul(left, right)
+                | ArithExpr::Div(left, right)
+                | ArithExpr::Mod(left, right)
+                | ArithExpr::Min(left, right)
+                | ArithExpr::Max(left, right)
+                | ArithExpr::Pow(left, right) => {
+                    self.boxes::<ArithExpr>(2)?;
+                    stack.push(right);
+                    stack.push(left);
                 }
-                Ok(())
-            }
-            ArithExpr::Conditional {
-                cond_left,
-                cond_right,
-                then_expr,
-                else_expr,
-                ..
-            } => {
-                self.boxes::<ArithExpr>(4)?;
-                self.expression(cond_left)?;
-                self.expression(cond_right)?;
-                self.expression(then_expr)?;
-                self.expression(else_expr)
+                ArithExpr::Abs(inner) | ArithExpr::Cast(inner, _) => {
+                    self.boxes::<ArithExpr>(1)?;
+                    stack.push(inner);
+                }
+                ArithExpr::FuncCall { name, args } => {
+                    self.text(name)?;
+                    self.vector(args)?;
+                    for arg in args.iter().rev() {
+                        stack.push(arg);
+                    }
+                }
+                ArithExpr::Conditional {
+                    cond_left,
+                    cond_right,
+                    then_expr,
+                    else_expr,
+                    ..
+                } => {
+                    self.boxes::<ArithExpr>(4)?;
+                    stack.push(else_expr);
+                    stack.push(then_expr);
+                    stack.push(cond_right);
+                    stack.push(cond_left);
+                }
             }
         }
+        Ok(())
     }
 
     pub(crate) fn body(&mut self, body: &[BodyLiteral]) -> Result<()> {
@@ -1505,8 +1556,14 @@ impl FuncDef {
             element: FunctionElement::F32,
             dimensions: vec![rows, FunctionDimension::Fixed { size: width }],
         };
-        let sequence = FunctionDimension::CausalSequence {
-            maximum: max_context,
+        let sequence = if matches!(signature, TensorSignature::Spatial { .. }) {
+            FunctionDimension::SpatialPositions {
+                maximum: max_context,
+            }
+        } else {
+            FunctionDimension::CausalSequence {
+                maximum: max_context,
+            }
         };
         let one = FunctionDimension::Fixed { size: 1 };
         let mut params = Vec::new();
@@ -1525,7 +1582,11 @@ impl FuncDef {
         let result = match signature {
             TensorSignature::Observations {
                 input_widths,
-                output_rows,
+                output_width,
+                ..
+            }
+            | TensorSignature::Spatial {
+                input_widths,
                 output_width,
             } => {
                 for (id, &width) in input_widths.iter().enumerate() {
@@ -1534,14 +1595,18 @@ impl FuncDef {
                         typ: Some(tensor(sequence.clone(), width)),
                     });
                 }
-                params.push(FuncParam {
-                    name: "prediction_position".into(),
-                    typ: Some(ScalarType::U32.into()),
-                });
-                tensor(
-                    FunctionDimension::Fixed { size: *output_rows },
-                    *output_width,
-                )
+                if let TensorSignature::Observations { output_rows, .. } = signature {
+                    params.push(FuncParam {
+                        name: "prediction_position".into(),
+                        typ: Some(ScalarType::U32.into()),
+                    });
+                    tensor(
+                        FunctionDimension::Fixed { size: *output_rows },
+                        *output_width,
+                    )
+                } else {
+                    tensor(sequence, *output_width)
+                }
             }
             TensorSignature::Decoder => {
                 params.push(FuncParam {
@@ -1708,6 +1773,44 @@ impl Program {
     /// Create an empty program.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// All declared and atom-referenced relation signatures in the native AST.
+    /// This traversal establishes the shared extraction and dependency-graph
+    /// universe. Repeated signatures are retained for arity validation.
+    pub(crate) fn relation_signatures(&self) -> impl Iterator<Item = (&str, usize)> {
+        let atoms = self
+            .rules
+            .iter()
+            .flat_map(|rule| {
+                std::iter::once(&rule.head).chain(rule.body.iter().filter_map(BodyLiteral::atom))
+            })
+            .chain(
+                self.constraints
+                    .iter()
+                    .flat_map(|constraint| constraint.body.iter().filter_map(BodyLiteral::atom)),
+            )
+            .chain(self.queries.iter().map(|query| &query.atom))
+            .chain(self.prob_facts.iter().map(|fact| &fact.atom))
+            .chain(
+                self.annotated_disjunctions
+                    .iter()
+                    .flat_map(|disjunction| disjunction.choices.iter().map(|choice| &choice.atom)),
+            )
+            .chain(self.evidence.iter().map(|evidence| &evidence.atom))
+            .chain(self.prob_queries.iter().map(|query| &query.atom))
+            .chain(
+                self.neural_predicates
+                    .iter()
+                    .map(|declaration| &declaration.predicate),
+            )
+            .chain(self.learnable_rules.iter().flat_map(|rule| {
+                std::iter::once(&rule.head).chain(rule.body.iter().filter_map(BodyLiteral::atom))
+            }));
+        self.predicates
+            .iter()
+            .map(|declaration| (declaration.name.as_str(), declaration.arity()))
+            .chain(atoms.map(|atom| (atom.predicate.as_str(), atom.terms.len())))
     }
 
     /// Assign or validate stable authored identities before any program transforms.
@@ -1946,71 +2049,98 @@ impl Program {
             .map(|p| p.name.as_str())
             .collect();
 
-        let _private_funcs: HashSet<&str> = other
-            .functions
-            .iter()
-            .filter(|f| f.is_private)
-            .map(|f| f.name.as_str())
-            .collect();
-
         // Merge predicate declarations (only public ones)
-        for (source_index, pred) in other.predicates.iter().enumerate() {
+        for pred in &other.predicates {
             if pred.is_private {
+                report.predicates.push(ProgramMergeDisposition::Private);
                 continue;
             }
             // Check if this is in the import list (if specified)
             if let Some(items) = imported_items {
                 if !items.contains(&pred.name) {
+                    report.predicates.push(ProgramMergeDisposition::Unselected);
                     continue;
                 }
             }
             // Avoid duplicate declarations
-            if !self.predicates.iter().any(|p| p.name == pred.name) {
+            if let Some(target_index) = self.predicates.iter().position(|p| p.name == pred.name) {
+                report.predicates.push(ProgramMergeDisposition::Coalesced {
+                    target_index,
+                    ast_equal: self.predicates[target_index] == *pred,
+                });
+            } else {
+                report.predicates.push(ProgramMergeDisposition::Admitted {
+                    target_index: self.predicates.len(),
+                });
                 self.predicates.push(pred.clone());
-                report.predicates.push(source_index);
             }
         }
 
         // Merge functions (only public ones)
-        for (source_index, func) in other.functions.iter().enumerate() {
+        for func in &other.functions {
             if func.is_private {
+                report.functions.push(ProgramMergeDisposition::Private);
                 continue;
             }
             if let Some(items) = imported_items {
                 if !items.contains(&func.name) {
+                    report.functions.push(ProgramMergeDisposition::Unselected);
                     continue;
                 }
             }
             // Avoid duplicate functions
-            if !self.functions.iter().any(|f| f.name == func.name) {
+            if let Some(target_index) = self.functions.iter().position(|f| f.name == func.name) {
+                report.functions.push(ProgramMergeDisposition::Coalesced {
+                    target_index,
+                    ast_equal: self.functions[target_index] == *func,
+                });
+            } else {
+                report.functions.push(ProgramMergeDisposition::Admitted {
+                    target_index: self.functions.len(),
+                });
                 self.functions.push(func.clone());
-                report.functions.push(source_index);
             }
         }
 
         // Merge rules (facts and rules for public predicates)
-        for (source_index, rule) in other.rules.iter().enumerate() {
+        for rule in &other.rules {
             // Skip if the head predicate is private
             if private_preds.contains(rule.head.predicate.as_str()) {
+                report.rules.push(ProgramMergeDisposition::Private);
                 continue;
             }
             // Check import list for facts/rules
             if let Some(items) = imported_items {
                 if !items.contains(&rule.head.predicate) {
+                    report.rules.push(ProgramMergeDisposition::Unselected);
                     continue;
                 }
             }
-            if !self.rules.iter().any(|existing| existing == rule) {
+            if let Some(target_index) = self.rules.iter().position(|existing| existing == rule) {
+                report.rules.push(ProgramMergeDisposition::Coalesced {
+                    target_index,
+                    ast_equal: true,
+                });
+            } else {
+                report.rules.push(ProgramMergeDisposition::Admitted {
+                    target_index: self.rules.len(),
+                });
                 self.rules.push(rule.clone());
-                report.rules.push(source_index);
             }
         }
 
         // Merge domains
-        for (source_index, domain) in other.domains.iter().enumerate() {
-            if !self.domains.iter().any(|d| d.name == domain.name) {
+        for domain in &other.domains {
+            if let Some(target_index) = self.domains.iter().position(|d| d.name == domain.name) {
+                report.domains.push(ProgramMergeDisposition::Coalesced {
+                    target_index,
+                    ast_equal: self.domains[target_index] == *domain,
+                });
+            } else {
+                report.domains.push(ProgramMergeDisposition::Admitted {
+                    target_index: self.domains.len(),
+                });
                 self.domains.push(domain.clone());
-                report.domains.push(source_index);
             }
         }
 

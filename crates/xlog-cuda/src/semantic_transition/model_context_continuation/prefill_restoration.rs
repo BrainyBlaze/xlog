@@ -1601,6 +1601,7 @@ impl SemanticTransitionSession {
                 model_content: Some(model_content),
                 output_content: Some(output_content),
                 consumer_stream: None,
+                external_memory: None,
             });
         }
         while original.copy_cursor < original.cache_copies.len() {
@@ -1618,8 +1619,8 @@ impl SemanticTransitionSession {
                         .ok_or(SemanticTransitionError::ObservationMismatch)?,
                 );
                 submitted =
-                    enqueue_recorded(&self.domain, &mut original.poisoned, recorder, |_| {
-                        copy.enqueue()
+                    enqueue_recorded(&self.domain, &mut original.poisoned, recorder, |enqueue| {
+                        copy.enqueue_admitted(enqueue)
                     });
             }
             if copy.submitted() && !original.copy_dma_recorded {

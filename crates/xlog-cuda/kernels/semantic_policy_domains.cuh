@@ -410,26 +410,6 @@ __device__ void semantic_policy_uniform_domains_body(PolicyDescriptor p,PolicyUn
     __syncthreads();
 }
 
-extern "C" __global__ void semantic_policy_uniform_domains(PolicyDescriptor p,PolicyUniformDescriptor u,
-        uint64_t components_pointer,uint64_t support_pointer,uint64_t snapshot_bytes) {
-    semantic_policy_uniform_domains_body<false>(p,u,components_pointer,support_pointer,snapshot_bytes,
-        {policy_uniform::ReferenceKind::ProspectiveFamily,0,0,UINT32_MAX});
-    if(u.group.kind) {
-        auto group=u;
-        for(uint32_t root=0;root<3;++root) {
-            group.outputs[root]=u.group.outputs[root];group.roots[root]=u.group.roots[root];
-        }
-        group.status=u.group.status;
-        semantic_policy_uniform_domains_body<true>(p,group,components_pointer,support_pointer,0,
-            {u.group.kind==1 ? policy_uniform::ReferenceKind::CurrentActor
-                            : policy_uniform::ReferenceKind::FixedDemonstration,
-             u.group.actor_rows,u.group.edit_rows,uint32_t(u.group.demonstrated_lane)});
-    }
-    if(threadIdx.x==0 && u.transfer_target) {
-        policy_uniform::merge_work(u.transfer_target,*reinterpret_cast<const semantic_graph::NativeWorkTally*>(u.work));
-        reinterpret_cast<PolicyUniformDescriptor*>(p.numerical.uniform)->transferred=1;
-    }
-}
 
 // Export aliases never become authoritative. Compare their exact bits with
 // the retained producer labels before draw; invalid bounds are a numerical

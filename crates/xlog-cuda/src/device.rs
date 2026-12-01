@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::ffi::{c_void, CString};
 use std::path::Path;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use cudarc::driver::result::{self, DriverError};
 use cudarc::driver::{
@@ -417,77 +417,73 @@ impl RetainedDeviceMemoryCommand {
         self.source.as_ref()
     }
 
-    pub(crate) fn enqueue(&mut self) -> ResourceResult<()> {
+    /// Submit the original command using the caller's admitted byte ranges.
+    pub(crate) fn enqueue_admitted(
+        &mut self,
+        enqueue: &crate::launch::CudaEnqueue<'_>,
+    ) -> ResourceResult<()> {
         if self.completed {
             return Ok(());
         }
         if let Some(error) = self.completion_failure {
             return Err(DriverError(error).into());
         }
-        if self.entered || crate::cuda_graph::stream_execution_id(&self.stream)? != self.stream_id {
+        let stream = enqueue.stream();
+        if self.entered || crate::cuda_graph::stream_execution_id(stream)? != self.stream_id {
             return Err(DriverError(sys::CUresult::CUDA_ERROR_INVALID_VALUE).into());
         }
         if self.completion_entered {
             self.completion
-                .resolve_original_on(&self.stream)
+                .resolve_original_on(stream)
                 .map_err(|error| {
                     self.completion_failure = self.completion.known_completion_failure();
                     error
                 })?;
-            self.completion = ExecutionCompletion::new(self.stream.context())?;
+            self.completion = ExecutionCompletion::new(stream.context())?;
             self.completion_entered = false;
         }
-        let mut accesses = vec![self.destination.access(Access::Write)?];
-        if let Some(source) = &self.source {
-            accesses.push(source.access(Access::Read)?);
-        }
-        let destination = &self.destination;
-        let bytes = destination.len();
-        let source = &self.source;
+        let proof = enqueue.memory_access()?;
+        let bytes = self.destination.len();
+        let mut destination = proof.write(&self.destination)?;
+        let (destination_ptr, _destination_guard) = destination.device_ptr_mut(stream);
+        let source = self
+            .source
+            .as_ref()
+            .map(|source| proof.read(source))
+            .transpose()?;
+        let source = source.as_ref().map(|source| source.device_ptr(stream));
+        // A failed event/manifest prefix is distinct from memory-command
+        // entry. Only a positively unentered memory suffix may be rearmed.
+        self.completion_entered = true;
         let entered = &mut self.entered;
         let submitted = &mut self.submitted;
-        let completion = &mut self.completion;
-        let completion_entered = &mut self.completion_entered;
         let completion_failure = &mut self.completion_failure;
-        let stream = &self.stream;
-        with_memory_access(Arc::clone(stream), accesses, |proof| {
-            let mut destination = proof.write(destination)?;
-            let (destination_ptr, _destination_guard) = destination.device_ptr_mut(stream);
-            let source = source
-                .as_ref()
-                .map(|source| proof.read(source))
-                .transpose()?;
-            let source = source.as_ref().map(|source| source.device_ptr(stream));
-            // A failed event/manifest prefix is distinct from memory-command
-            // entry. Only a positively unentered memory suffix may be rearmed.
-            *completion_entered = true;
-            let result = completion.submit(stream, None, || {
-                // SAFETY: original typed views and their access proof retain
-                // both exact byte extents through this one driver command.
-                unsafe {
-                    *entered = true;
-                    let submitted_result = match source.as_ref() {
-                        Some((source_ptr, _guard)) => sys::cuMemcpyDtoDAsync_v2(
-                            destination_ptr,
-                            *source_ptr,
-                            bytes,
-                            stream.cu_stream(),
-                        )
-                        .result(),
-                        None => sys::cuMemsetD8Async(destination_ptr, 0, bytes, stream.cu_stream())
-                            .result(),
-                    };
-                    if let Err(error) = &submitted_result {
-                        *completion_failure = known_command_submission_failure(error);
+        self.completion.submit(stream, None, || {
+            *entered = true;
+            // SAFETY: the original typed views and the caller's access proof
+            // retain both exact byte ranges and validate their access on this stream.
+            let result = unsafe {
+                match source.as_ref() {
+                    Some((source_ptr, _guard)) => sys::cuMemcpyDtoDAsync_v2(
+                        destination_ptr,
+                        *source_ptr,
+                        bytes,
+                        stream.cu_stream(),
+                    )
+                    .result(),
+                    None => {
+                        sys::cuMemsetD8Async(destination_ptr, 0, bytes, stream.cu_stream()).result()
                     }
-                    submitted_result?;
-                    *submitted = true;
                 }
-                Ok(())
-            });
+            };
+            if let Err(error) = &result {
+                *completion_failure = known_command_submission_failure(error);
+            }
             result?;
+            *submitted = true;
             Ok(())
-        })
+        })?;
+        Ok(())
     }
 
     pub(crate) fn resolve(&mut self) -> std::result::Result<(), DriverError> {
@@ -2026,6 +2022,8 @@ pub struct CudaDeviceInner {
     stream: Arc<CudaStream>,
     allocation_stream: Arc<CudaStream>,
     modules: RwLock<BTreeMap<String, Arc<LoadedModule>>>,
+    lazy_load_lock: Mutex<()>,
+    compute_capability: OnceLock<u32>,
 }
 
 impl CudaDeviceInner {
@@ -2094,7 +2092,61 @@ impl CudaDeviceInner {
             .is_some_and(|module| module.functions.contains_key(func_name))
     }
 
-    pub fn get_func(&self, module_name: &str, func_name: &str) -> Option<CudaFunction> {
+    pub(crate) fn compute_capability(&self) -> Result<u32> {
+        if let Some(&cc) = self.compute_capability.get() {
+            return Ok(cc);
+        }
+        let major = self
+            .attribute(
+                cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
+            )
+            .map_err(|e| XlogError::Kernel(format!("Failed to query SM major: {}", e)))?;
+        let minor = self
+            .attribute(
+                cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+            )
+            .map_err(|e| XlogError::Kernel(format!("Failed to query SM minor: {}", e)))?;
+        let cc = (major as u32) * 10 + (minor as u32);
+        let _ = self.compute_capability.set(cc);
+        Ok(cc)
+    }
+
+    /// Ensure the manifest module `module_name` (e.g. `"xlog_join"`) is loaded
+    /// on this device. Safe to call concurrently; returns immediately once the
+    /// module is present in the device registry.
+    pub fn ensure_module_loaded(&self, module_name: &str) -> Result<()> {
+        if self.modules.read().unwrap().contains_key(module_name) {
+            return Ok(());
+        }
+        let spec = crate::provider::kernel_module_spec(module_name).ok_or_else(|| {
+            XlogError::Kernel(format!("Unknown CUDA kernel module '{module_name}'"))
+        })?;
+        let _guard = self.lazy_load_lock.lock().map_err(|_| {
+            XlogError::Kernel("CUDA lazy module loader lock is poisoned".to_string())
+        })?;
+        if self.modules.read().unwrap().contains_key(module_name) {
+            return Ok(());
+        }
+        let cc = self.compute_capability()?;
+        let mut profile = crate::provider::PtxLoadProfile::default();
+        crate::provider::CudaKernelProvider::load_single_module_inner(
+            self,
+            spec,
+            cc,
+            false,
+            &mut profile,
+        )
+    }
+
+    /// Preload multiple manifest modules before entering CUDA stream capture.
+    pub fn ensure_modules_loaded(&self, module_names: &[&str]) -> Result<()> {
+        for &module_name in module_names {
+            self.ensure_module_loaded(module_name)?;
+        }
+        Ok(())
+    }
+
+    fn lookup_loaded_func(&self, module_name: &str, func_name: &str) -> Option<CudaFunction> {
         let modules = self.modules.read().unwrap();
         let module = modules.get(module_name)?;
         let (function_name, _) = module.functions.get_key_value(func_name)?;
@@ -2104,6 +2156,16 @@ impl CudaDeviceInner {
             stream: self.stream.clone(),
             _module: module.clone(),
         })
+    }
+
+    pub fn get_func(&self, module_name: &str, func_name: &str) -> Option<CudaFunction> {
+        if let Some(func) = self.lookup_loaded_func(module_name, func_name) {
+            return Some(func);
+        }
+        // Lazily load manifest modules on first kernel lookup. Unknown or
+        // capture-blocked modules return None without disturbing loaded images.
+        self.ensure_module_loaded(module_name).ok()?;
+        self.lookup_loaded_func(module_name, func_name)
     }
 
     pub fn load_file(
@@ -2497,6 +2559,8 @@ impl CudaDevice {
                 stream,
                 allocation_stream,
                 modules: RwLock::new(BTreeMap::new()),
+                lazy_load_lock: Mutex::new(()),
+                compute_capability: OnceLock::new(),
             }),
         })
     }
@@ -2527,6 +2591,12 @@ impl CudaDevice {
 
     pub fn ordinal(&self) -> usize {
         self.device.ordinal()
+    }
+
+    /// Preload the named manifest modules on this device (for example, before
+    /// beginning CUDA stream capture where module loading is forbidden).
+    pub fn ensure_modules_loaded(&self, module_names: &[&str]) -> Result<()> {
+        self.device.ensure_modules_loaded(module_names)
     }
 }
 

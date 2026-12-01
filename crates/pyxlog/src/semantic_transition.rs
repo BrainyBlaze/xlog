@@ -8230,15 +8230,15 @@ fn parse_parent(
     Ok(parent)
 }
 
-fn text_slot_fields(slot: &SemanticTextSlot) -> (u64, u64, u64, u64, u64, u64, u64, u64) {
+fn text_slot_fields(slot: &SemanticTextSlot) -> (u64, u64, u64, u64, bool, bool, bool, u64) {
     (
         slot.token,
         slot.logical_position,
         slot.kind,
         slot.provenance,
-        slot.valid,
-        slot.committed,
-        slot.recomputed,
+        slot.valid != 0,
+        slot.committed != 0,
+        slot.recomputed != 0,
         slot.provenance_record,
     )
 }
@@ -17339,13 +17339,14 @@ pub(crate) struct PySemanticCompletedExecutionObservation {
 #[pymethods]
 impl PySemanticCompletedExecutionObservation {
     #[getter]
+    /// Work accounted by the original native and model recorders.
     fn device_work(&self) -> u64 {
         self.inner.quantities()[0]
     }
 
     #[getter]
-    fn model_work(&self) -> u64 {
-        self.inner.quantities()[1]
+    fn model_work(&self) -> Option<u64> {
+        self.inner.model_operator_work()
     }
 
     #[getter]
@@ -21967,6 +21968,13 @@ impl PySemanticPublishedParent {
     }
 }
 
+#[cfg(feature = "semantic-policy")]
+enum InitialPrefillAdmission<'a> {
+    RegisteredModel,
+    Recorded(&'a xlog_cuda::SemanticColdModelWork),
+    ExternalMemory(xlog_cuda::SemanticSegmentColdCapacity),
+}
+
 fn issue_initial_prefill_stage(
     py: Python<'_>,
     task_use: Py<PySemanticTransitionTaskUse>,
@@ -21974,7 +21982,7 @@ fn issue_initial_prefill_stage(
     layout: SemanticInitialSourceLayout,
     layout_parts: Py<PyTuple>,
     model_generation: u64,
-    #[cfg(feature = "semantic-policy")] work: Option<&xlog_cuda::SemanticColdModelWork>,
+    #[cfg(feature = "semantic-policy")] admission: InitialPrefillAdmission<'_>,
 ) -> PyResult<Py<PySemanticInitialPrefillStage>> {
     let prefix_len = layout.prefill_tokens.len();
     let session = task_use.borrow(py).session.clone_ref(py);
@@ -21982,9 +21990,16 @@ fn issue_initial_prefill_stage(
         let session_ref = session.borrow(py);
         let mut owner = session_ref.owner()?;
         #[cfg(feature = "semantic-policy")]
-        let begun = match work {
-            Some(work) => owner.begin_prepared_initial_prefill(work, layout, model_generation),
-            None => owner.begin_initial_prefill(layout, model_generation),
+        let begun = match admission {
+            InitialPrefillAdmission::RegisteredModel => {
+                owner.begin_initial_prefill(layout, model_generation)
+            }
+            InitialPrefillAdmission::Recorded(work) => {
+                owner.begin_prepared_initial_prefill(work, layout, model_generation)
+            }
+            InitialPrefillAdmission::ExternalMemory(capacity) => {
+                owner.begin_initial_prefill_with_external_memory(layout, model_generation, capacity)
+            }
         };
         #[cfg(not(feature = "semantic-policy"))]
         let begun = owner.begin_initial_prefill(layout, model_generation);
@@ -22030,7 +22045,8 @@ impl PySemanticTransitionTaskUse {
     /// Return ``(source, prefix, prefill_tokens, ring_head)`` for this task's
     /// admitted observed mapping. ``source`` is the original 32-row active
     /// ring and ``prefix`` is its ordered committed predecessor; each row has
-    /// the eight fields accepted by ``bind_parent``. ``prefill_tokens`` are
+    /// the eight fields accepted by ``bind_parent``, including Python booleans
+    /// for ``valid``, ``committed``, and ``recomputed``. ``prefill_tokens`` are
     /// exactly the tokens whose model cache must be computed before that bind.
     /// This imported-phase layout is not a model-cache or publication witness.
     #[pyo3(signature = (*, prefix_capacity, feedback_capacity, max_position, pad_token, provenance_capacity_records))]
@@ -22104,7 +22120,7 @@ impl PySemanticTransitionTaskUse {
             parts,
             model_generation,
             #[cfg(feature = "semantic-policy")]
-            None,
+            InitialPrefillAdmission::RegisteredModel,
         )
     }
 
@@ -22728,6 +22744,7 @@ impl PySemanticTransitionController {
     }
 
     /// Freeze actual model-work capacities for the complete original step roster.
+    /// A zero capacity records native invocations within the original call budget.
     #[cfg(feature = "semantic-policy")]
     #[pyo3(signature = (task_use, *, layouts))]
     fn finalize_segment_layout(
@@ -26430,6 +26447,7 @@ impl PySemanticTransitionController {
         session.install_checkpoint_prefix(py, &pending)?;
         let checkpoint = session.seal_owned_checkpoint(py, &pool, &pending)?;
         session.complete_checkpoint_export(&pending)?;
+        task_use.state()?.snapshot = snapshot;
         Ok(checkpoint)
     }
 
@@ -26751,15 +26769,14 @@ impl PySemanticTransitionController {
     /// MASK=2 and FEEDBACK=3; invalid feedback slots leave physical gaps.
     /// The original transient ``tensor_owner`` retains model tensors in
     /// their original order followed by these services at role 0 indices
-    /// N through N+5. A model with a sealed physical-parameter roster must
-    /// also supply FP64[N_physical,2,3] numerical_blocks for Proposal/replay,
-    /// at index N+6. Acquired replay supplies its verified schema digest and
+    /// N through N+5. Proposal can supply FP64[N_physical,2,3] numerical_blocks
+    /// at index N+6 if its model has a sealed physical-parameter roster.
+    /// Acquired replay with blocks supplies its verified schema digest and
     /// model identity; a prepared branch instead supplies the same bank's
     /// ``model_owner`` and no host identities. Native retains its
     /// private acquired model-contract snapshot and reads it on each replay. Both
     /// actor-reference and full-objective rows contain B, ordinary and U;
-    /// Update has no pre-draw block tensor. Model storage owners cannot
-    /// substitute for this capture.
+    /// Update binds any gradient bounds with its original model output.
     /// ``consumer_stream`` is explicit (or legacy stream 1); 0 and 2 are refused.
     /// Native validation checks the acquired source, prefix, services and
     /// generations before pending ranges enter the sole publication CAS. A
@@ -26864,7 +26881,7 @@ impl PySemanticTransitionController {
 
     /// Bind the complete original model backing produced by this recorded
     /// update. The transient witness covers allocations, typed model views,
-    /// Bool8[1] numerical admissibility and FP64[P,2,3] common gradient bounds.
+    /// Bool8[1] numerical admissibility and any supplied FP64[P,2,3] gradient bounds.
     /// Rows follow the original physical parameter roster; regions are actor/full
     /// and columns are B/O/U for the whole original joint Update. XLOG retains a
     /// private snapshot and checks 100*O <= B in each region before joint publication.
@@ -26878,7 +26895,7 @@ impl PySemanticTransitionController {
     /// XLOG computes every canary measurement, resource tally and refusal on device.
     /// ``bank`` identifies the recorded branch that owns these original outputs.
     #[cfg(feature = "semantic-policy")]
-    #[pyo3(signature = (task_use, *, step, bank, tensors, model_allocations, model_storages, model_views, numerical_admissibility, numerical_blocks, slab_backing, slab_bytes, baseline_forward, candidate_forward, canary_comparison, allocation_owner, consumer_stream))]
+    #[pyo3(signature = (task_use, *, step, bank, tensors, model_allocations, model_storages, model_views, numerical_admissibility, numerical_blocks=None, slab_backing, slab_bytes, baseline_forward, candidate_forward, canary_comparison, allocation_owner, consumer_stream))]
     #[expect(
         clippy::too_many_arguments,
         reason = "prepared update binding retains model geometry and numerical admissibility"
@@ -26894,7 +26911,7 @@ impl PySemanticTransitionController {
         model_storages: &Bound<'_, PyAny>,
         model_views: &Bound<'_, PyAny>,
         numerical_admissibility: &Bound<'_, PyAny>,
-        numerical_blocks: &Bound<'_, PyAny>,
+        numerical_blocks: Option<&Bound<'_, PyAny>>,
         slab_backing: &Bound<'_, PyAny>,
         slab_bytes: &Bound<'_, PyAny>,
         baseline_forward: &PySemanticModelForwardWitness,
@@ -26914,7 +26931,7 @@ impl PySemanticTransitionController {
             model_storages,
             model_views,
             numerical_admissibility,
-            Some(numerical_blocks),
+            numerical_blocks,
             slab_backing,
             slab_bytes,
             baseline_forward,
@@ -30312,27 +30329,26 @@ impl PySemanticTransitionController {
                 };
                 self.check_import_callback(py, &issued, &acquired, import, &expected)?;
                 let arguments = object_sequence(&continuation, &mut budget)?;
-                let (blocks, schema, identity, tensors_index, owner_index) = if kind
-                    == SemanticTransitionKind::Proposal
-                {
-                    if arguments.len() != 11 {
-                        return Err(invalid("final proposal continuation requires seven CUDA services, sealed model identities, tensors and its retained tensor owner"));
+                let (blocks, schema, identity, tensors_index) = match (kind, arguments.len()) {
+                    (_, 8) => (None, None, None, 6),
+                    (SemanticTransitionKind::Proposal, 11) => {
+                        let blocks = (!arguments[6].is_none()).then_some(&arguments[6]);
+                        (
+                            blocks,
+                            blocks.map(|_| &arguments[7]),
+                            blocks.map(|_| &arguments[8]),
+                            9,
+                        )
                     }
-                    (
-                        Some(&arguments[6]),
-                        Some(&arguments[7]),
-                        Some(&arguments[8]),
-                        9,
-                        10,
-                    )
-                } else {
-                    if arguments.len() != 8 {
+                    (SemanticTransitionKind::Proposal, _) => {
+                        return Err(invalid("final proposal continuation requires six CUDA services, tensors and their retained owner, plus both sealed model identities when numerical blocks are supplied"));
+                    }
+                    _ => {
                         return Err(invalid("final non-drawing continuation requires six CUDA services, tensors and its retained tensor owner"));
                     }
-                    (None, None, None, 6, 7)
                 };
                 let tensor_owner =
-                    arguments[owner_index].extract::<PyRef<'_, PySemanticTensorOwner>>()?;
+                    arguments[tensors_index + 1].extract::<PyRef<'_, PySemanticTensorOwner>>()?;
                 self.bind_continuation_in_execution(
                     py,
                     &issued,
@@ -30939,7 +30955,7 @@ impl PySemanticTransitionController {
         if matches!(parent, ContentStepRef::Prepared(_))
             && (model_schema_digest.is_some()
                 || model_identity.is_some()
-                || numerical_blocks.is_some() != model_owner.is_some())
+                || (numerical_blocks.is_some() && model_owner.is_none()))
         {
             return Err(invalid("prepared numerical blocks require their same-bank model tensor owner and no host model identities"));
         }
@@ -35355,9 +35371,9 @@ impl PySemanticTransitionController {
         let _operation = TensorProducerOperation::begin(&self.session.borrow(py))?;
         self.session.borrow(py).require_creator()?;
         self.require_read_issued(task_use)?;
-        if (expected_kind == SemanticTransitionKind::Update) != numerical_blocks.is_some() {
+        if numerical_blocks.is_some() && expected_kind != SemanticTransitionKind::Update {
             return Err(invalid(
-                "Update requires its complete common gradient bounds",
+                "only Update model output accepts a gradient bounds table",
             ));
         }
         if bank > 1 {
@@ -35510,7 +35526,7 @@ impl PySemanticTransitionController {
                 model_memory,
                 tensors,
                 numerical_admissibility,
-                numerical_blocks.ok_or_else(|| invalid("Update gradient bounds are absent"))?,
+                numerical_blocks,
                 slab_backing,
                 &baseline_forward.inner,
                 &candidate_forward.inner,

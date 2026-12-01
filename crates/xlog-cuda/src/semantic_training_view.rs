@@ -12,8 +12,9 @@ use crate::provider::resident_schedule::{validate_execution_domain, ResidentExec
 #[cfg(feature = "semantic-policy")]
 use crate::semantic_transition::OriginalNativeCommand;
 use crate::semantic_transition::{
-    Identity256, SemanticPublishedIdentity, SemanticReplayAppendBinding, SemanticRngBinding,
-    SemanticTaskContentIdentity, SemanticTransitionError, SemanticTransitionKind,
+    Identity256, PublicationRange, SemanticPublishedIdentity, SemanticReplayAppendBinding,
+    SemanticRngBinding, SemanticTaskContentIdentity, SemanticTransitionError,
+    SemanticTransitionKind,
 };
 use crate::{
     CudaFunction, CudaKernelProvider, DeviceRepr, LaunchAsync, LaunchConfig, SemanticTruth,
@@ -706,7 +707,7 @@ const _: () = assert!(size_of::<SemanticTrainingReplayAppendEntry>() == 384);
 
 struct TrainingPublicationBinding {
     word: DeviceMemoryView<u64>,
-    directories: [DeviceMemoryView<u64>; 2],
+    directories: [DeviceMemoryView<PublicationRange>; 2],
     storage: DeviceMemoryView<u64>,
     entries: [DeviceMemoryView<u8>; 2],
     payloads: [DeviceMemoryView<u8>; 2],
@@ -1478,7 +1479,7 @@ impl SemanticSelectedTrainingView {
                 *publication.directories[0].device_ptr(),
                 *publication.directories[1].device_ptr(),
             ],
-            directory_count: (publication.directories[0].len() / 16) as u64,
+            directory_count: publication.directories[0].len() as u64,
             publication_storage: *publication.storage.device_ptr(),
             publication_storage_count: (publication.storage.len() / 3) as u64,
             append_entries: [
@@ -2059,7 +2060,7 @@ impl SemanticTrainingViewArena {
         // These are the charged visits of the same select/gather kernels. Each
         // possible branch uses the finite original roster, not the active prefix.
         let table_slots = sum(&[
-            extent(publication.directories[0].len() / 16)?,
+            extent(publication.directories[0].len())?,
             members,
             extent(self.raw.len())?,
             rows,
@@ -2211,7 +2212,7 @@ impl SemanticTrainingViewArena {
     pub(crate) fn bind_publication(
         &mut self,
         publication_word: DeviceMemoryView<u64>,
-        directories: [DeviceMemoryView<u64>; 2],
+        directories: [DeviceMemoryView<PublicationRange>; 2],
         storage: DeviceMemoryView<u64>,
         entries: [DeviceMemoryView<u8>; 2],
         payloads: [DeviceMemoryView<u8>; 2],
@@ -2226,7 +2227,6 @@ impl SemanticTrainingViewArena {
             || publication_word.len() != 1
             || directories[0].len() != directories[1].len()
             || directories[0].is_empty()
-            || !directories[0].len().is_multiple_of(16)
             || storage.is_empty()
             || !storage.len().is_multiple_of(3)
             || entries.iter().any(|view| view.len() < queue_bytes)

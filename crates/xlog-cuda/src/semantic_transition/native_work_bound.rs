@@ -117,6 +117,28 @@ fn native_tally_initialization_ceiling() -> [u64; 9] {
     [1, 0, 0, 0, 0, 0, 0, 0, 11 * size_of::<u64>() as u64]
 }
 
+fn admitted_structure_control_dma_ceiling() -> [u64; 9] {
+    [
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        size_of::<PublicationControl>() as u64,
+    ]
+}
+
+fn admitted_parent_handoff_dma_ceiling() -> [u64; 9] {
+    [1, 0, 0, 0, 0, 0, 0, 0, size_of::<PublicationLease>() as u64]
+}
+
+fn cold_report_read_dma_ceiling() -> [u64; 9] {
+    [1, 0, 0, 0, 0, 0, 0, 0, 15 * size_of::<u64>() as u64]
+}
+
 /// Each admitted row can be reset once and can contain one invocation marker.
 /// Initialization also clears all three words of the authentic original rows.
 /// These are finite entitlements, not reached-work charges.
@@ -142,6 +164,16 @@ pub(super) fn model_scratch_native_work_ceiling(
             size_of::<u64>() as u64,
         )?,
     ])
+}
+
+/// Each captured invocation records two counter reads and three counter writes.
+pub(super) fn model_invocation_counter_native_work_ceiling(
+    capacity: usize,
+) -> Result<[u64; 9], SemanticTransitionError> {
+    let calls = u64::try_from(capacity).map_err(|_| native_work_ceiling_overflow())?;
+    let reads = ceiling_product(calls, 2)?;
+    let bytes = ceiling_product(calls, 3 * size_of::<u64>() as u64)?;
+    Ok([calls, reads, 0, 0, 0, 0, 0, 0, bytes])
 }
 
 /// The original continuation retains six FP64 bounds per physical block.
@@ -299,6 +331,10 @@ pub(crate) struct ColdNativeAllowance {
     submitted_dma_ceiling: [u64; 9],
     original_cohort_dma: Option<(Identity256, [u64; 9])>,
     native_initialization_claimed: bool,
+    admitted_structure_read_claimed: bool,
+    admitted_parent_handoff_claimed: bool,
+    report_read_dma_covered: bool,
+    cold_report_read_dma: Option<[u64; 9]>,
     model_input_generations:
         Option<std::sync::Weak<prepared_source_content::OriginalModelInputGenerations>>,
     model_scratch_ceiling: Option<[u64; 9]>,
@@ -749,6 +785,10 @@ impl ColdNativeAllowance {
             submitted_dma_ceiling: [0; 9],
             original_cohort_dma: None,
             native_initialization_claimed: false,
+            admitted_structure_read_claimed: false,
+            admitted_parent_handoff_claimed: false,
+            report_read_dma_covered: false,
+            cold_report_read_dma: None,
             model_input_generations: None,
             model_scratch_ceiling: None,
             prepared_scratch_initialization: [0; 9],
@@ -801,7 +841,10 @@ impl ColdNativeAllowance {
         &mut self,
         events: usize,
     ) -> Result<(), SemanticTransitionError> {
-        if !self.is_model_context_report() || self.model_scratch_ceiling.is_some() {
+        if !self.is_model_context_report()
+            || self.model_scratch_ceiling.is_some()
+            || self.report_read_dma_covered
+        {
             return Err(SemanticTransitionError::ObservationMismatch);
         }
         let bytes = events
@@ -827,6 +870,7 @@ impl ColdNativeAllowance {
         }
         add_native_work_ceiling(&mut self.submitted_dma_ceiling, dma)?;
         self.model_context_ceiling = Some(ceiling);
+        self.report_read_dma_covered = true;
         Ok(())
     }
 
@@ -1361,6 +1405,15 @@ impl ColdNativeAllowance {
         if let Some((_, dma)) = self.original_cohort_dma {
             add_native_work_ceiling(&mut ceiling, dma)?;
         }
+        if self.admitted_structure_read_claimed {
+            add_native_work_ceiling(&mut ceiling, admitted_structure_control_dma_ceiling())?;
+        }
+        if self.admitted_parent_handoff_claimed {
+            add_native_work_ceiling(&mut ceiling, admitted_parent_handoff_dma_ceiling())?;
+        }
+        if let Some(dma) = self.cold_report_read_dma {
+            add_native_work_ceiling(&mut ceiling, dma)?;
+        }
         native_work_ceiling_units(ceiling)?;
         Ok(ceiling)
     }
@@ -1376,6 +1429,53 @@ impl ColdNativeAllowance {
             native_tally_initialization_ceiling(),
         )?;
         self.native_initialization_claimed = true;
+        Ok(())
+    }
+
+    pub(super) fn claim_admitted_structure_control_read(
+        &mut self,
+    ) -> Result<(), SemanticTransitionError> {
+        if self.purpose != SemanticColdModelWorkPurpose::PrivatePrefix
+            || self.admitted_structure_read_claimed
+        {
+            return Err(publication_input_error(
+                "admitted structure control read requires its sole original Prefix allowance",
+            ));
+        }
+        add_native_work_ceiling(
+            &mut self.submitted_dma_ceiling,
+            admitted_structure_control_dma_ceiling(),
+        )?;
+        self.admitted_structure_read_claimed = true;
+        Ok(())
+    }
+
+    pub(super) fn claim_admitted_parent_handoff_read(
+        &mut self,
+    ) -> Result<(), SemanticTransitionError> {
+        if self.purpose != SemanticColdModelWorkPurpose::PrivatePrefix
+            || self.admitted_parent_handoff_claimed
+        {
+            return Err(publication_input_error(
+                "admitted parent handoff read requires its sole original Prefix allowance",
+            ));
+        }
+        add_native_work_ceiling(
+            &mut self.submitted_dma_ceiling,
+            admitted_parent_handoff_dma_ceiling(),
+        )?;
+        self.admitted_parent_handoff_claimed = true;
+        Ok(())
+    }
+
+    pub(super) fn claim_cold_report_read_dma(&mut self) -> Result<(), SemanticTransitionError> {
+        if self.report_read_dma_covered {
+            return Ok(());
+        }
+        let dma = cold_report_read_dma_ceiling();
+        add_native_work_ceiling(&mut self.submitted_dma_ceiling, dma)?;
+        self.cold_report_read_dma = Some(dma);
+        self.report_read_dma_covered = true;
         Ok(())
     }
 
@@ -3610,54 +3710,56 @@ pub(super) fn step_input_producer_geometry_native_work_ceiling(
         .window_capacity
         .checked_add(contract.feedback_capacity)
         .ok_or_else(native_work_ceiling_overflow)?;
-    let sum = |a: u64, b: u64| a.checked_add(b).ok_or_else(native_work_ceiling_overflow);
-    let product = |a: u64, b: u64| a.checked_mul(b).ok_or_else(native_work_ceiling_overflow);
-    let pairs = |count: u64| product(count, count.saturating_sub(1)).map(|value| value / 2);
-    // Storage validation; role/table/layout validation; original output alias
-    // scans; every binding's full directory/layout scans and fixed layout words;
-    // mutually exclusive previous-binding scans; final copied range lookups.
-    let mut visits = sum(s, pairs(s)?)?;
-    visits = sum(
-        visits,
-        u64::try_from(role_count).map_err(|_| native_work_ceiling_overflow())?,
-    )?;
-    visits = sum(visits, sum(6, d)?)?;
-    visits = sum(visits, sum(n, product(t, sum(n, 1)?)?)?)?;
-    visits = sum(visits, pairs(t)?)?;
-    visits = sum(visits, product(n, sum(sum(sum(1, n)?, t)?, d)?)?)?;
-    visits = sum(visits, 22 + 44 + 6)?;
-    visits = sum(visits, product(6, sum(s, 2)?)?)?;
+    let active_ranges = directory
+        .iter()
+        .filter(|range| matches!(range.role, 51..=54))
+        .count() as u64;
+    let model_inputs = plans
+        .iter()
+        .filter(|plan| matches!(plan.role, 18..=25))
+        .count() as u64;
+    let earlier_inputs = plans.iter().filter(|plan| plan.role < 18).count() as u64;
+    let copied_inputs = plans
+        .iter()
+        .filter(|plan| !matches!(plan.role, 1 | 4 | 5 | 18..=25));
+    let copied_count = copied_inputs.clone().count() as u64;
+    let range_lookup = u64::from(u64::BITS - n.leading_zeros());
+    let layout_lookup = u64::from(u64::BITS - t.leading_zeros());
+    let output_span = ceiling_sum([s, 2])?;
     let words = (size_of::<SemanticTensorLayout>() / 8) as u64;
-    visits = sum(
-        visits,
-        product(k, sum(sum(sum(1, product(2, n)?)?, t)?, words)?)?,
-    )?;
-    visits = sum(visits, product(pairs(k)?, sum(n, 1)?)?)?;
-    visits = sum(visits, product(k, sum(product(2, sum(s, 2)?)?, 4)?)?)?;
-    visits = sum(visits, product(k, sum(n, 1)?)?)?;
+    let visits = ceiling_sum([
+        s,
+        ceiling_product(s, s.saturating_sub(1))? / 2,
+        // The ordered directory and layout rosters are validated together.
+        u64::try_from(role_count).map_err(|_| native_work_ceiling_overflow())?,
+        range_lookup,
+        d,
+        n,
+        t,
+        ceiling_product(active_ranges, d)?,
+        22 + 44 + 6,
+        ceiling_product(6, output_span)?,
+        ceiling_product(k, 1 + 2 * range_lookup + layout_lookup + words)?,
+        // Model bindings only compare backing against earlier nonmodel inputs.
+        ceiling_product(
+            ceiling_product(model_inputs, earlier_inputs)?,
+            1 + range_lookup,
+        )?,
+        // Copied outputs also check their spans against all prior bindings.
+        ceiling_product(
+            copied_count,
+            ceiling_sum([ceiling_product(2, output_span)?, 3, k])?,
+        )?,
+        ceiling_product(k, 1 + range_lookup)?,
+    ])?;
     add_native_work_ceiling(&mut ceiling, [0, visits, 0, 0, 0, 0, 0, 0, 0])?;
-    let bytes = sum(
+    let bytes = ceiling_sum([
         size_of::<PublicationHeader>() as u64,
         (32 * size_of::<SourceSlot>()) as u64,
-    )?;
-    add_native_work_ceiling(
-        &mut ceiling,
-        [
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            sum(bytes, product(k, size_of::<PublicationRange>() as u64)?)?,
-        ],
-    )?;
-    for plan in plans
-        .iter()
-        .filter(|plan| !matches!(plan.role, 1 | 4 | 5 | 18..=25))
-    {
+        ceiling_product(k, size_of::<PublicationRange>() as u64)?,
+    ])?;
+    add_native_work_ceiling(&mut ceiling, [0, 0, 0, 0, 0, 0, 0, 0, bytes])?;
+    for plan in copied_inputs {
         add_native_work_ceiling(
             &mut ceiling,
             [

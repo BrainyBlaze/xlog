@@ -300,6 +300,7 @@ fn lower(config: &Value, max_context: usize) -> Result<TensorProgram> {
         let attended = emit(
             &mut program,
             Op::Attention {
+                bidirectional: false,
                 query,
                 key,
                 value,

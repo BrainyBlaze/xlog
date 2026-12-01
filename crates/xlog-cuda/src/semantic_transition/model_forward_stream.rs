@@ -1805,8 +1805,7 @@ impl SemanticTransitionSession {
     fn model_stream_kernel(&self, name: &str) -> Result<CudaFunction, SemanticTransitionError> {
         self.provider
             .device()
-            .inner()
-            .get_func("xlog_semantic_transition", name)
+            .semantic_transition_kernel(name)
             .ok_or_else(|| {
                 runtime_error("model stream kernel lookup", format!("{name} unavailable"))
             })

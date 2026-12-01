@@ -5224,6 +5224,15 @@ impl Executor {
             recorder
         };
         let graph_capture_started = diagnostics.as_ref().map(|_| std::time::Instant::now());
+        // Preload resident kernel modules before beginning CUDA stream capture,
+        // where on-demand driver module loading is forbidden.
+        self.provider
+            .ensure_modules_loaded(&[
+                "xlog_resident_relational",
+                "xlog_resident_filter_project",
+                "xlog_resident_schedule",
+            ])
+            .map_err(runtime_error)?;
         let mut sequence =
             ConditionalCudaGraphSequenceBuilder::new(&stream).map_err(conditional_graph_error)?;
         let capture_topology =

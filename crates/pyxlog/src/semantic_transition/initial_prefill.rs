@@ -7,6 +7,7 @@ struct InitialPrefillGeometry {
     model_generation: u64,
     memory_capacity_bytes: u64,
     other_external_cuda_bytes: u64,
+    model_work_capacity: Option<usize>,
 }
 
 pub(super) struct InitialPrefillPreparation {
@@ -18,9 +19,10 @@ pub(super) struct InitialPrefillPreparation {
     initialize_callback: Py<PyAny>,
     work: Option<Py<PySemanticColdModelWork>>,
     prepared: Option<Py<PyAny>>,
+    _external_preparation: Option<Py<PyAny>>,
     stage: Option<Py<PySemanticInitialPrefillStage>>,
     result: Option<Py<PyAny>>,
-    report: Option<xlog_cuda::SemanticColdModelWorkResult>,
+    joined: bool,
     executing: bool,
     prepare_entered: bool,
     initialize_entered: bool,
@@ -87,7 +89,7 @@ impl PySemanticTransitionSession {
                 .lock()
                 .map_err(|_| invalid("initial prefill custody mutex is poisoned"))?;
             if std::ptr::eq(&*original.task_use.borrow(py), task_use)
-                && (original.report.is_none() || original.executing || original.failed)
+                && (!original.joined || original.executing || original.failed)
             {
                 return Err(invalid(
                     "parent binding requires the original completed initial preparation join",
@@ -126,11 +128,39 @@ impl PySemanticTransitionSession {
     }
 }
 
+impl PySemanticInitialPrefillStage {
+    fn bind_external_memory(&self, py: Python<'_>, slab: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.require_active(py)?;
+        let session = self.session.borrow(py);
+        let _operation = TensorProducerOperation::begin(&session)?;
+        let stream = session
+            .owner()?
+            .initial_prefill_external_stream(&self.lease)
+            .map_err(xlog_err)?;
+        let check = || self.require_active(py);
+        validate_producer_device_guarded(slab, session.device_ordinal, &check)?;
+        let slab = crate::dlpack_from_py_for_stream_guarded(
+            slab,
+            i64::try_from(stream)
+                .map_err(|_| invalid("consumer stream exceeds DLPack address space"))?,
+            &check,
+        )?;
+        check()?;
+        let bound = session
+            .owner()?
+            .bind_initial_prefill_external_memory(&self.lease, slab)
+            .map_err(xlog_err);
+        bound
+    }
+}
+
 #[pymethods]
 impl PySemanticTransitionTaskUse {
     /// Prepare and initialize one original pre-parent model invocation. Retain
     /// both callback objects across Pending; a retry joins, never calls them again.
-    #[pyo3(signature = (prepare_callback, initialize_callback, *, prefix_capacity, feedback_capacity, max_position, pad_token, provenance_capacity_records, model_generation, memory_capacity_bytes, other_external_cuda_bytes))]
+    /// With `model_work_capacity=0`, preparation receives the concrete stream and
+    /// returns `(preparation, slab_backing)` for the fixed CUDA pool.
+    #[pyo3(signature = (prepare_callback, initialize_callback, *, prefix_capacity, feedback_capacity, max_position, pad_token, provenance_capacity_records, model_generation, memory_capacity_bytes, other_external_cuda_bytes, model_work_capacity=None))]
     #[expect(
         clippy::too_many_arguments,
         reason = "the original prefill binds source, model and memory geometry"
@@ -148,12 +178,19 @@ impl PySemanticTransitionTaskUse {
         model_generation: u64,
         memory_capacity_bytes: u64,
         other_external_cuda_bytes: u64,
+        model_work_capacity: Option<usize>,
     ) -> PyResult<(Py<PySemanticInitialPrefillStage>, Py<PyAny>)> {
         if !prepare_callback.bind(py).is_callable() || !initialize_callback.bind(py).is_callable() {
             return Err(invalid(
                 "initial prefill requires two original callable owners",
             ));
         }
+        if model_work_capacity.is_some_and(|capacity| capacity != 0) {
+            return Err(invalid(
+                "initial prefill accepts zero capacity or the original callback-defined work layout",
+            ));
+        }
+        let external = model_work_capacity == Some(0);
         let issued = slf.borrow(py);
         let session = issued.session.borrow(py);
         session.require_creator()?;
@@ -174,6 +211,7 @@ impl PySemanticTransitionTaskUse {
             model_generation,
             memory_capacity_bytes,
             other_external_cuda_bytes,
+            model_work_capacity,
         };
         let existing = session
             .initial_prefill_preparation
@@ -221,9 +259,10 @@ impl PySemanticTransitionTaskUse {
                 initialize_callback: initialize_callback.clone_ref(py),
                 work: None,
                 prepared: None,
+                _external_preparation: None,
                 stage: None,
                 result: None,
-                report: None,
+                joined: false,
                 executing: false,
                 prepare_entered: false,
                 initialize_entered: false,
@@ -261,7 +300,7 @@ impl PySemanticTransitionTaskUse {
         }
         let mut native_pending = false;
         let result = (|| {
-            if retained()?.work.is_none() {
+            if !external && retained()?.work.is_none() {
                 let inner = session
                     .owner()?
                     .prepare_initial_prefill_cold_model_work(
@@ -281,12 +320,32 @@ impl PySemanticTransitionTaskUse {
                 )?;
                 retained()?.work = Some(work);
             }
-            let work = retained()?
-                .work
-                .as_ref()
-                .map(|work| work.clone_ref(py))
-                .ok_or_else(|| invalid("initial preparation lost its original native report"))?;
-            if retained()?.prepared.is_none() {
+            let work = retained()?.work.as_ref().map(|work| work.clone_ref(py));
+            if external && retained()?.stage.is_none() {
+                let (scope, layout) = {
+                    let original = retained()?;
+                    (Arc::clone(&original.scope), original.layout.clone())
+                };
+                let parts = initial_source_parts(py, layout.clone())?;
+                issued.state()?.begin_prepared_initial_prefill(&scope)?;
+                let stage = issue_initial_prefill_stage(
+                    py,
+                    slf.clone_ref(py),
+                    scope,
+                    layout,
+                    parts,
+                    model_generation,
+                    InitialPrefillAdmission::ExternalMemory(
+                        xlog_cuda::SemanticSegmentColdCapacity {
+                            segment_capacity_bytes: memory_capacity_bytes,
+                            other_external_cuda_bytes,
+                        },
+                    ),
+                )?;
+                retained()?.stage = Some(stage);
+            }
+            let needs_preparation = retained()?.prepared.is_none();
+            if let (true, Some(work)) = (needs_preparation, work.as_ref()) {
                 let work_ref = work.borrow(py);
                 let _callback =
                     ColdCallbackScope::enter(py, &session, &work_ref, work.clone_ref(py))?;
@@ -297,13 +356,48 @@ impl PySemanticTransitionTaskUse {
                     .unbind();
                 retained()?.prepared = Some(prepared);
             }
+            if external && needs_preparation {
+                let stage = retained()?
+                    .stage
+                    .as_ref()
+                    .ok_or_else(|| invalid("external prefill lost its original stage"))?
+                    .clone_ref(py);
+                let stage = stage.borrow(py);
+                let stream = session
+                    .owner()?
+                    .initial_prefill_external_stream(&stage.lease)
+                    .map_err(xlog_err)?;
+                retained()?.prepare_entered = true;
+                let result = prepare_callback.bind(py).call1((stream,))?;
+                retained()?._external_preparation = Some(result.clone().unbind());
+                if !result.is_exact_instance_of::<PyTuple>() {
+                    return Err(invalid(
+                        "external prefill requires (preparation, slab_backing)",
+                    ));
+                }
+                let result = result.cast::<PyTuple>()?;
+                if result.len() != 2 {
+                    return Err(invalid(
+                        "external prefill requires (preparation, slab_backing)",
+                    ));
+                }
+                let slab = result.get_item(1)?;
+                retained()?.prepared = Some(result.get_item(0)?.unbind());
+                stage.bind_external_memory(py, &slab)?;
+            }
             if retained()?.stage.is_none() {
                 let (scope, layout) = {
                     let original = retained()?;
                     (Arc::clone(&original.scope), original.layout.clone())
                 };
                 let parts = initial_source_parts(py, layout.clone())?;
-                let original_work = work.borrow(py).custody(py)?.inner.clone();
+                let original_work = work
+                    .as_ref()
+                    .ok_or_else(|| invalid("initial preparation lost its original native report"))?
+                    .borrow(py)
+                    .custody(py)?
+                    .inner
+                    .clone();
                 issued.state()?.begin_prepared_initial_prefill(&scope)?;
                 let stage = issue_initial_prefill_stage(
                     py,
@@ -312,7 +406,7 @@ impl PySemanticTransitionTaskUse {
                     layout,
                     parts,
                     model_generation,
-                    Some(&original_work),
+                    InitialPrefillAdmission::Recorded(&original_work),
                 )?;
                 retained()?.stage = Some(stage);
             }
@@ -332,9 +426,14 @@ impl PySemanticTransitionTaskUse {
                             .clone_ref(py),
                     )
                 };
-                let work_ref = work.borrow(py);
-                let _callback =
-                    ColdCallbackScope::enter(py, &session, &work_ref, work.clone_ref(py))?;
+                let work_ref = work.as_ref().map(|work| work.borrow(py));
+                let _callback = work
+                    .as_ref()
+                    .zip(work_ref.as_ref())
+                    .map(|(work, work_ref)| {
+                        ColdCallbackScope::enter(py, &session, work_ref, work.clone_ref(py))
+                    })
+                    .transpose()?;
                 retained()?.initialize_entered = true;
                 let result = initialize_callback
                     .bind(py)
@@ -342,23 +441,43 @@ impl PySemanticTransitionTaskUse {
                     .unbind();
                 retained()?.result = Some(result);
             }
-            if retained()?.report.is_none() {
-                let work_ref = work.borrow(py);
-                let custody = work_ref.custody(py)?;
+            if !retained()?.joined {
                 let mut owner = session.owner()?;
-                let stream = owner
-                    .cold_model_work_stream(&custody.inner)
-                    .map_err(xlog_err)?;
-                match owner.finish_initial_prefill_cold_model_work(
-                    &custody.inner,
-                    &[stream],
-                    xlog_cuda::SemanticColdModelWorkDisposition::Complete,
-                ) {
-                    Ok(report) => retained()?.report = Some(report),
-                    Err(error) => {
+                let completion = if let Some(work) = &work {
+                    let work_ref = work.borrow(py);
+                    let custody = work_ref.custody(py)?;
+                    let stream = owner
+                        .cold_model_work_stream(&custody.inner)
+                        .map_err(xlog_err)?;
+                    let completion = owner
+                        .finish_initial_prefill_cold_model_work(
+                            &custody.inner,
+                            &[stream],
+                            xlog_cuda::SemanticColdModelWorkDisposition::Complete,
+                        )
+                        .map(|_| ());
+                    if completion.is_err() {
                         native_pending = owner
                             .initial_prefill_cold_model_work_pending(&custody.inner)
                             .map_err(xlog_err)?;
+                    }
+                    completion
+                } else {
+                    let stage = retained()?
+                        .stage
+                        .as_ref()
+                        .ok_or_else(|| invalid("external prefill lost its original stage"))?
+                        .clone_ref(py);
+                    let completion = owner.finish_initial_prefill_external(&stage.borrow(py).lease);
+                    native_pending = matches!(
+                        &completion,
+                        Err(xlog_cuda::SemanticTransitionError::NativeCompletionPending { .. })
+                    );
+                    completion
+                };
+                match completion {
+                    Ok(()) => retained()?.joined = true,
+                    Err(error) => {
                         let original = xlog_err(error);
                         if !native_pending {
                             return Err(original);

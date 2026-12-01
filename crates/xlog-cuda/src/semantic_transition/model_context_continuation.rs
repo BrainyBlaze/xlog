@@ -1383,11 +1383,7 @@ impl SemanticTransitionSession {
         let execute = self
             .provider
             .device()
-            .inner()
-            .get_func(
-                "xlog_semantic_transition",
-                "semantic_publication_continue_model_context",
-            )
+            .semantic_transition_kernel("semantic_publication_continue_model_context")
             .ok_or_else(|| {
                 runtime_error("kernel lookup", "original model continuation unavailable")
             })?;
@@ -1574,6 +1570,7 @@ impl SemanticTransitionSession {
                     .output_content
                     .take()
                     .expect("authenticated original output content"),
+                _external_slab: stage.external_memory.and_then(|memory| memory.slab),
                 record: InitialPrefillRecord {
                     predecessor: identity,
                     semantic_root: header.semantic_digest,

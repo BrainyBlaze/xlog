@@ -90,6 +90,11 @@ static void cudaGraphSetConditional(cudaGraphConditionalHandle handle, unsigned 
 }
 
 #include "../kernels/semantic_transition.cu"
+#include "../kernels/semantic_transition_feedback.cu"
+#include "../kernels/semantic_transition_publication.cu"
+#include "../kernels/semantic_transition_training.cu"
+#include "../kernels/semantic_transition_model.cu"
+#include "../kernels/semantic_transition_policy.cu"
 
 static void require(bool condition, const char* message) {
     if (!condition) { std::cerr << message << '\n'; std::exit(1); }
@@ -643,7 +648,7 @@ static void unbounded_policy_refusal_preserves_acquired_publication() {
             control.reader_gate=1;
             execution.support[0]=2;semantic_transition_execute(descriptor);
         },"malformed inactive TEXT support reached publication begin");
-        descriptor.publication.operation=2;semantic_transition_execute(descriptor);descriptor.publication.operation=0;
+        descriptor.publication.operation=2;semantic_transition_publication_command(descriptor);descriptor.publication.operation=0;
         require(lease.active==1 && !lease.status,"publication refusal did not acquire its actual reader");
         const auto original_bank=bank,original_inactive=inactive;
         semantic_transition_execute(descriptor);
@@ -661,7 +666,7 @@ static void unbounded_policy_refusal_preserves_acquired_publication() {
         require(std::memcmp(&cleanup,&empty,sizeof(empty))==0 && !execution.state.retired_roots_mask,
             "unbounded policy refusal retired an inactive root before publication begin");
         execution.check_protected_root();
-        descriptor.publication.operation=3;semantic_transition_execute(descriptor);
+        descriptor.publication.operation=3;semantic_transition_publication_command(descriptor);
         require(!lease.status && !lease.active && !control.reader_counts[0] && !control.reader_gate,
             "completed ordinary refusal prevented its actual reader release");
     }
@@ -681,12 +686,15 @@ static void backward_nonfinite_cotangent_reaches_integrity_trap() {
     std::array<double,136> coefficients{};coefficients[73]=NAN;
     std::vector<uint32_t> scratch(SCRATCH_BYTES/sizeof(uint32_t));
     uint64_t status=0;
+    semantic_graph::NativeWorkTally work{},retained_work{};
+    model_policy::ScalarWorkTally scalar_work{};
     Descriptor descriptor{};descriptor.scratch=reinterpret_cast<uint64_t>(scratch.data());
     descriptor.backward.cotangents=reinterpret_cast<uint64_t>(coefficients.data());
     descriptor.backward.status=reinterpret_cast<uint64_t>(&status);
-    semantic_policy_backward(descriptor);
+    descriptor.backward.work=reinterpret_cast<uint64_t>(&retained_work);
+    semantic_policy_backward(descriptor,work,scalar_work);
     require(status==1,"actual backward did not diagnose its nonfinite original cotangent");
-    require_content_trap([&] { semantic_transition_execute(descriptor); },
+    require_content_trap([&] { semantic_transition_policy_backward(descriptor); },
         "actual backward wrapper returned a failed derivative without an integrity trap");
 }
 #endif

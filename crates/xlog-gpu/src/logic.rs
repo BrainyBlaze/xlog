@@ -1,5 +1,7 @@
 //! GPU-accelerated evaluation of compiled Datalog programs.
 
+pub use xlog_logic::normalize_program_for_execution;
+
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -5987,15 +5989,6 @@ fn add_logical_row_count(
 
 const DEFAULT_EPISTEMIC_MAX_MODELS_PER_REDUCTION: usize = 1024;
 
-/// Normalize a parsed program through the pre-compilation passes used by execution.
-///
-/// This helper does not resolve imports; import-aware callers merge them first. It
-/// expands user-defined functions with the entry program's recursion limit, normalizes
-/// meta and list builtins, and desugars shared-variable epistemic constraints.
-pub fn normalize_program_for_execution(mut program: Program) -> Result<Program> {
-    normalize_program_for_execution_core(program, &mut None)
-}
-
 fn acquire_compilation(
     scope: &mut Option<&mut CompilationAllocationScope<'_>>,
     bytes: u64,
@@ -6219,6 +6212,9 @@ fn normalize_program_for_execution_core(
     mut program: Program,
     scope: &mut Option<&mut CompilationAllocationScope<'_>>,
 ) -> Result<Program> {
+    if scope.is_none() {
+        return xlog_logic::normalize_program_for_execution(program);
+    }
     if program.authored_constraint_source_bound.is_some() {
         validate_authored_constraint_identity_with_scope(&program, scope)?;
     } else {
@@ -7105,38 +7101,6 @@ fn schema_from_terms_core(
     Ok(Schema::new(columns))
 }
 
-/// Desugar a shared-variable epistemic constraint — a constraint with at least one
-/// epistemic literal and a variable appearing in more than one term position across the body
-/// (the join `:- know p(X), possible q(X).`, the diagonal `:- know p(X, X).`, or the
-/// negated-difference `:- q(X), not know p(X).`) — into an ordinary extraction rule plus a
-/// single-occurrence modal over it:
-///
-/// ```text
-///   :- BodyLit1, BodyLit2, ..., BodyLitN.
-///        ==> __epi_join_N(Vars) :- ord(BodyLit1), ..., ord(BodyLitN).
-///            :- know __epi_join_N(Vars).
-/// ```
-///
-/// where `ord` ordinary-izes each modal literal (`know/possible r(..)` -> `r(..)`,
-/// `not know/possible r(..)` -> `not r(..)`) and keeps non-modal literals unchanged. For a
-/// base/EDB or purely-ordinary-derived modal target `know r == possible r == r`, so the
-/// ordinary join `__epi_join_N` is exactly the set of variable bindings the constraint
-/// forbids; the single-occurrence `:- know __epi_join_N(Vars)` then routes through the
-/// existing variable-keyed world-view constraint path, which prunes the world view to empty —
-/// with NO new kernel. Applied at the normalization choke point so BOTH the reduced ordinary
-/// materialization and the epistemic planner observe the helper relation (an EIR-only rewrite
-/// is accepted at planning but the helper is never materialized).
-///
-/// Guarded to non-modal-derived targets (where the `know == possible == ordinary`
-/// equivalence holds); a constraint with a modal-derived target is left unchanged and falls
-/// through to the core compiler's existing shared-variable rejection. Single-occurrence
-/// variable-keyed modal, distinct-variable multi-literal, and ground constraints have no
-/// repeated variable and are likewise untouched.
-fn desugar_shared_variable_epistemic_constraints(mut program: Program) -> Program {
-    desugar_shared_variable_epistemic_constraints_core(program, &mut None)
-        .expect("unbounded constraint desugaring has no owner refusal")
-}
-
 fn reserve_compilation_tree<K, V>(
     scope: &mut Option<&mut CompilationAllocationScope<'_>>,
     count: usize,
@@ -7292,13 +7256,6 @@ fn ordinaryize_modal_literal(lit: &BodyLiteral) -> BodyLiteral {
     }
 }
 
-/// True if some variable occurs in more than one atom term position across the constraint
-/// body — the signature of a join / diagonal / negated-difference the core compiler rejects.
-fn constraint_has_shared_variable(body: &[BodyLiteral]) -> bool {
-    constraint_has_shared_variable_core(body, &mut None)
-        .expect("unbounded variable census has no owner refusal")
-}
-
 fn constraint_has_shared_variable_core(
     body: &[BodyLiteral],
     scope: &mut Option<&mut CompilationAllocationScope<'_>>,
@@ -7323,13 +7280,6 @@ fn constraint_has_shared_variable_core(
         }
     }
     Ok(counts.values().any(|&count| count > 1))
-}
-
-/// Ordered DISTINCT variable names appearing in atom positions across the constraint body
-/// (first-appearance order), used as the extracted helper relation's columns.
-fn distinct_body_variables(body: &[BodyLiteral]) -> Vec<String> {
-    distinct_body_variables_core(body, &mut None)
-        .expect("unbounded variable collection has no owner refusal")
 }
 
 fn distinct_body_variables_core(

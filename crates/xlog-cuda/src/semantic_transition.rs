@@ -4000,6 +4000,8 @@ struct InitialPrefillStage {
     model_content: Option<InitialPrefillTensorOwners>,
     output_content: Option<InitialPrefillTensorOwners>,
     consumer_stream: Option<u64>,
+    #[cfg(feature = "semantic-policy")]
+    external_memory: Option<initial_model::InitialPrefillExternalMemory>,
 }
 
 /// Storage needed by the original forward after the one-use prefill stage has
@@ -4013,6 +4015,8 @@ struct RetainedInitialPrefillContent {
     model: InitialPrefillTensorOwners,
     #[cfg(feature = "semantic-policy")]
     output: InitialPrefillTensorOwners,
+    #[cfg(feature = "semantic-policy")]
+    _external_slab: Option<PreparedSemanticTensor>,
     #[cfg(feature = "semantic-policy")]
     record: InitialPrefillRecord,
 }
@@ -4504,6 +4508,7 @@ pub fn initial_source_layout(
             provenance: 1,
             valid: 1,
             committed: 1,
+            recomputed: 1,
             ..SemanticTextSlot::default()
         });
         prefill_tokens.push(token);
@@ -5253,11 +5258,7 @@ fn enqueue_numerical_block_snapshot(
     let bytes = u64::try_from(bytes).map_err(|_| SemanticTransitionError::GenerationExhausted)?;
     let execute = provider
         .device()
-        .inner()
-        .get_func(
-            "xlog_semantic_transition",
-            "semantic_numerical_block_snapshot",
-        )
+        .semantic_transition_kernel("semantic_numerical_block_snapshot")
         .ok_or_else(|| runtime_error("kernel lookup", "block bound snapshot unavailable"))?;
     let mut recorder = domain.new_strict_recorder();
     recorder.read(source);
@@ -6138,7 +6139,7 @@ struct PublicationStorageEntry {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct PublicationRange {
+pub(crate) struct PublicationRange {
     role: u64,
     index: u64,
     storage_slot: u64,
@@ -7398,8 +7399,11 @@ trait PublicationByteStorage:
         self,
     ) -> Result<SemanticLearningPhaseAdmission, SemanticTransitionError>;
     fn learning_admission_decode_bound(bytes: usize) -> Result<usize, SemanticTransitionError>;
-    fn reserve_decode(&self, _bytes: usize) -> Result<(), SemanticTransitionError> {
-        Ok(())
+    fn reserve_decode(
+        &self,
+        _bytes: usize,
+    ) -> Result<Option<SemanticReplayMaterialReservation>, SemanticTransitionError> {
+        Ok(None)
     }
     fn evaluation_origin_budget(&self) -> Option<&SemanticReplayMaterialBudget> {
         None
@@ -7791,7 +7795,6 @@ impl SemanticReplayMaterialReservation {
                     bytes: PublicationMaterialByteAllocation::Owned(bytes),
                     reservation: Some(self),
                     readback_reservation: None,
-                    decode_reservation: Mutex::new(None),
                     _metadata_reservation: Some(metadata),
                     _shared_metadata: None,
                 }),
@@ -7823,7 +7826,6 @@ impl SemanticReplayMaterialReservation {
                     bytes: PublicationMaterialByteAllocation::Shared(bytes),
                     reservation: Some(self),
                     readback_reservation: None,
-                    decode_reservation: Mutex::new(None),
                     _metadata_reservation: None,
                     _shared_metadata: None,
                 }),
@@ -8321,7 +8323,6 @@ impl SemanticReplayLoadedMaterial {
                 bytes: PublicationMaterialByteAllocation::Retained(self.bytes),
                 reservation: None,
                 readback_reservation: None,
-                decode_reservation: Mutex::new(None),
                 _metadata_reservation: Some(owner_metadata),
                 _shared_metadata: Some(metadata),
             }),
@@ -8348,7 +8349,7 @@ impl SemanticReplayLoadedMaterial {
     }
 
     /// A checked view of the same original payload allocation and reservation.
-    /// Keep one mutable view for the canonical decoded-material cache.
+    /// The decoded cache and its reservation belong to the view that reads it.
     pub fn slice_payload(
         &self,
         range: std::ops::Range<usize>,
@@ -8533,7 +8534,6 @@ struct PublicationMaterialBytesOwner {
     bytes: PublicationMaterialByteAllocation,
     reservation: Option<SemanticReplayMaterialReservation>,
     readback_reservation: Option<Arc<SemanticReplayMaterialReservation>>,
-    decode_reservation: Mutex<Option<SemanticReplayMaterialReservation>>,
     _metadata_reservation: Option<SemanticReplayMaterialReservation>,
     _shared_metadata: Option<Arc<SemanticReplayMaterialReservation>>,
 }
@@ -8563,7 +8563,6 @@ impl PublicationMaterialBytes {
                 bytes: PublicationMaterialByteAllocation::Owned(bytes),
                 reservation,
                 readback_reservation: None,
-                decode_reservation: Mutex::new(None),
                 _metadata_reservation: None,
                 _shared_metadata: None,
             }),
@@ -8598,7 +8597,6 @@ impl PublicationMaterialBytes {
                 bytes: PublicationMaterialByteAllocation::Owned(bytes),
                 reservation: None,
                 readback_reservation: reservation,
-                decode_reservation: Mutex::new(None),
                 _metadata_reservation: None,
                 _shared_metadata: None,
             }),
@@ -8702,24 +8700,16 @@ impl PublicationByteStorage for PublicationMaterialBytes {
     fn learning_admission_decode_bound(_bytes: usize) -> Result<usize, SemanticTransitionError> {
         Ok(0)
     }
-    fn reserve_decode(&self, bytes: usize) -> Result<(), SemanticTransitionError> {
+    fn reserve_decode(
+        &self,
+        bytes: usize,
+    ) -> Result<Option<SemanticReplayMaterialReservation>, SemanticTransitionError> {
         let Some(budget) = self.budget() else {
-            return Ok(());
+            return Ok(None);
         };
-        let mut original = self
-            .owner
-            .decode_reservation
-            .lock()
-            .map_err(|_| SemanticTransitionError::Poisoned)?;
-        if original.is_some() {
-            return Err(publication_input_error(
-                "loaded replay material cannot repeat its original decoder",
-            ));
-        }
         let bytes =
             u64::try_from(bytes).map_err(|_| SemanticTransitionError::GenerationExhausted)?;
-        *original = Some(budget.reserve_owned(bytes, bytes)?);
-        Ok(())
+        budget.reserve_owned(bytes, bytes).map(Some)
     }
 }
 
@@ -11740,6 +11730,7 @@ struct PublicationMaterialStorage<B> {
     graph: SemanticRootMaterial,
     learning_phases: Vec<SemanticLearningPhaseRecord>,
     evaluation_fork: Option<SemanticEvaluationForkOrigin>,
+    _decode_reservation: Option<SemanticReplayMaterialReservation>,
 }
 
 impl OwnedPublicationMaterial {
@@ -12145,6 +12136,25 @@ fn relocate_publication_codebooks(
     Ok(publication_abi_bytes(actual))
 }
 
+fn hash_semantic_transition_kernel_sources(hash: &mut Sha256) {
+    hash.update(include_bytes!("../kernels/semantic_transition.cu"));
+    hash.update(include_bytes!("../kernels/semantic_transition_feedback.cu"));
+    hash.update(include_bytes!(
+        "../kernels/semantic_transition_publication.cu"
+    ));
+    hash.update(include_bytes!("../kernels/semantic_transition_training.cu"));
+    hash.update(include_bytes!("../kernels/semantic_transition_model.cu"));
+    hash.update(include_bytes!("../kernels/semantic_transition_policy.cu"));
+    hash.update(include_bytes!("../kernels/semantic_transition_device.cuh"));
+    hash.update(include_bytes!(
+        "../kernels/semantic_transition_task_program.cuh"
+    ));
+    hash.update(include_bytes!(
+        "../kernels/semantic_model_forward_stream.cuh"
+    ));
+    hash.update(include_bytes!("../kernels/semantic_hypergraph.cuh"));
+}
+
 fn publication_material_runtime() -> [u8; 32] {
     static IDENTITY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
     *IDENTITY.get_or_init(|| {
@@ -12176,7 +12186,7 @@ fn publication_material_runtime() -> [u8; 32] {
         hash.update(include_bytes!("semantic_transition/model_catalogue.rs"));
         hash.update(include_bytes!("semantic_transition/evaluation_fork.rs"));
         hash.update(include_bytes!("semantic_transition/rule_control.rs"));
-        hash.update(include_bytes!("../kernels/semantic_transition.cu"));
+        hash_semantic_transition_kernel_sources(&mut hash);
         hash.update(include_bytes!("../kernels/philox.cuh"));
         hash.update(include_bytes!("../kernels/semantic_conditional_policy.cuh"));
         hash.update(include_bytes!("../kernels/semantic_program.cuh"));
@@ -12842,7 +12852,7 @@ impl<B: PublicationByteStorage> PublicationMaterialStorage<B> {
         mode: &PublicationMaterialMode<'_, B>,
     ) -> Result<Self, SemanticTransitionError> {
         let bytes = owner.as_ref();
-        owner.reserve_decode(Self::decode_allocation_bound(bytes)?)?;
+        let decode_reservation = owner.reserve_decode(Self::decode_allocation_bound(bytes)?)?;
         let mut reader = SemanticMaterialReader::new(bytes);
         if reader.take(26).map_err(SemanticTransitionError::Semantic)?
             != b"XLOG-PUBLICATION-MATERIAL\0"
@@ -12978,6 +12988,7 @@ impl<B: PublicationByteStorage> PublicationMaterialStorage<B> {
             graph,
             learning_phases,
             evaluation_fork,
+            _decode_reservation: decode_reservation,
         };
         material.validate_mode(mode)?;
 
@@ -13611,18 +13622,30 @@ impl PublicationStorage {
         input: &SemanticContinuationInput<D>,
         prepared: bool,
     ) -> Result<(Option<usize>, Identity256, Identity256), SemanticTransitionError> {
-        let expected = if kind == SemanticTransitionKind::Proposal {
-            self.physical_parameter_roster.as_ref().map(Vec::len)
-        } else {
-            None
+        let expected = match (kind, input.numerical_blocks.is_some()) {
+            (_, false) => None,
+            (SemanticTransitionKind::Proposal, true) => Some(
+                self.physical_parameter_roster
+                    .as_ref()
+                    .ok_or_else(|| {
+                        publication_input_error(
+                            "proposal block bounds require their original physical parameter roster",
+                        )
+                    })?
+                    .len(),
+            ),
+            (_, true) => {
+                return Err(publication_input_error(
+                    "only Proposal continuation accepts block bounds",
+                ))
+            }
         };
         let host_identities = expected.is_some() && !prepared;
-        if input.numerical_blocks.is_some() != expected.is_some()
-            || input.model_schema_digest.is_some() != host_identities
+        if input.model_schema_digest.is_some() != host_identities
             || input.model_identity.is_some() != host_identities
         {
             return Err(publication_input_error(
-                "proposal block bounds require their original roster; only acquired replay accepts host model identities",
+                "acquired proposal block bounds require their original host model identities",
             ));
         }
         let schema = input.model_schema_digest.unwrap_or_default();
@@ -14117,11 +14140,7 @@ impl PreparedContinuation {
         }
         let execute = provider
             .device()
-            .inner()
-            .get_func(
-                "xlog_semantic_transition",
-                "semantic_publication_prepare_continuation",
-            )
+            .semantic_transition_kernel("semantic_publication_prepare_continuation")
             .ok_or_else(|| {
                 runtime_error("kernel lookup", "continuation preparation unavailable")
             })?;
@@ -14144,10 +14163,21 @@ impl PreparedContinuation {
         domain: &ResidentExecutionDomain,
         poisoned: &mut bool,
         native_work: Option<DeviceMemoryView<u64>>,
+        update_bounds: Option<(&TrackedCudaSlice<f64>, &DeviceMemoryView<u8>)>,
     ) -> Result<(), SemanticTransitionError> {
+        let mut inputs = self.inputs;
         let mut recorder = domain.new_strict_recorder();
         self.storage.record(&mut recorder);
         recorder.read(&self.reader);
+        if let Some((snapshot, contract)) = update_bounds {
+            // The snapshot was copied from this bank's bound model output.
+            inputs.numerical_blocks = snapshot.device_ptr_value();
+            inputs.physical_blocks = (snapshot.len() / 6) as u64;
+            inputs.model_contract = *contract.device_ptr();
+            inputs.model_contract_bytes = contract.len() as u64;
+            recorder.read(snapshot);
+            recorder.read(contract);
+        }
         if let Some(work) = &native_work {
             recorder.read_write(work);
         }
@@ -14173,7 +14203,7 @@ impl PreparedContinuation {
         let arguments = (
             self.storage.control.device_ptr_value(),
             *self.reader.device_ptr(),
-            self.inputs,
+            inputs,
             native_work.as_ref().map_or(0, |work| *work.device_ptr()),
             copied_bytes,
             copy_commands,
@@ -14446,6 +14476,8 @@ struct PublishedReaderRetirement {
     identity: SemanticPublishedIdentity,
     consumers: Arc<Mutex<OriginalStepConsumers>>,
     retire_content: bool,
+    #[cfg(feature = "semantic-policy")]
+    admission: Option<SemanticSegmentInstructionAdmission>,
     content_quiesced: bool,
     command: OriginalNativeCommand,
     read: Arc<Mutex<PublicationRead<PublicationLease>>>,
@@ -14766,8 +14798,8 @@ fn plan_step_inputs(
                 && slot == other_slot
                 && span == other_span
                 && matches!(*role, 1 | 16 | 17);
-            let same_model =
-                bank == other_bank && matches!(*role, 18..=25) && matches!(*other_role, 18..=25);
+            // Both banks can reference the same immutable model backing.
+            let same_model = matches!(*role, 18..=25) && matches!(*other_role, 18..=25);
             if slot == other_slot
                 && span.start < other_span.end
                 && other_span.start < span.end
@@ -14895,11 +14927,7 @@ impl PreparedStepInputs {
         }
         let execute = provider
             .device()
-            .inner()
-            .get_func(
-                "xlog_semantic_transition",
-                "semantic_publication_step_inputs",
-            )
+            .semantic_transition_kernel("semantic_publication_step_inputs")
             .ok_or_else(|| {
                 runtime_error(
                     "kernel lookup",
@@ -15753,6 +15781,7 @@ pub struct SemanticCompletedExecutionObservation {
     successor: Option<SemanticPublishedIdentity>,
     model_binding: Option<(u64, Identity256)>,
     quantities: [u64; 4],
+    model_operator_work_recorded: bool,
     transfers: Arc<SemanticPreparedSegmentTransfers>,
 }
 
@@ -15760,6 +15789,13 @@ pub struct SemanticCompletedExecutionObservation {
 impl SemanticCompletedExecutionObservation {
     pub fn quantities(&self) -> [u64; 4] {
         self.quantities
+    }
+
+    /// Arithmetic work recorded by the model producer. Invocation-only
+    /// execution leaves this measurement to the external resource observer.
+    pub fn model_operator_work(&self) -> Option<u64> {
+        self.model_operator_work_recorded
+            .then_some(self.quantities[1])
     }
 
     /// Original whole-segment snapshots, shared by every step in its roster.
@@ -16386,6 +16422,8 @@ struct PreparedStepStorage {
     observed_parent: Option<PublicationHeader>,
     #[cfg(feature = "semantic-policy")]
     observed_result: Option<PreparedStepResult>,
+    #[cfg(feature = "semantic-policy")]
+    observed_execution_work: Option<ExecutionWork>,
     result: TrackedCudaSlice<PreparedStepResult>,
     training_origin: Option<DeviceMemoryView<SemanticTrainingViewOriginRecord>>,
     training_view: Option<Arc<SemanticSelectedTrainingView>>,
@@ -16674,7 +16712,7 @@ struct PreparedModelWork {
     recording: ModelWorkRecording,
     second_recording: Option<ModelWorkRecording>,
     content_banks: BTreeMap<usize, usize>,
-    device: TrackedCudaSlice<ModelWorkEvent>,
+    device: Option<TrackedCudaSlice<ModelWorkEvent>>,
     actual: TrackedCudaSlice<u64>,
     reset: CudaFunction,
     invocation: CudaFunction,
@@ -16691,6 +16729,7 @@ struct ModelWorkInput {
     events: u64,
     count: u64,
     bound: u64,
+    invocation_counter: u64,
 }
 
 #[repr(C)]
@@ -16733,7 +16772,7 @@ struct ModelUpdateCanaryInputs {
     native_work: u64,
 }
 
-const _: () = assert!(size_of::<ModelUpdateCanaryInputs>() == 296);
+const _: () = assert!(size_of::<ModelUpdateCanaryInputs>() == 304);
 
 struct ModelUpdateCanaryInputsParam(ModelUpdateCanaryInputs);
 
@@ -16759,15 +16798,23 @@ impl PreparedModelWork {
         reservation: &mut crate::memory::GpuMemoryReservation,
         capacity: usize,
     ) -> Result<Self, SemanticTransitionError> {
-        Self::allocate_rosters(provider, reservation, capacity, false)
+        Self::allocate_rosters(provider, reservation, capacity, false, false)
     }
 
     fn allocate_banked(
         provider: &Arc<CudaKernelProvider>,
         reservation: &mut crate::memory::GpuMemoryReservation,
-        capacity: usize,
+        layout: PreparedStepLayout,
     ) -> Result<Self, SemanticTransitionError> {
-        Self::allocate_rosters(provider, reservation, capacity, true)
+        Self::allocate_rosters(
+            provider,
+            reservation,
+            layout
+                .invocation_limit
+                .unwrap_or(layout.model_work_capacity),
+            true,
+            layout.invocation_limit.is_some(),
+        )
     }
 
     fn allocate_rosters(
@@ -16775,35 +16822,46 @@ impl PreparedModelWork {
         reservation: &mut crate::memory::GpuMemoryReservation,
         capacity: usize,
         banked: bool,
+        invocations_only: bool,
     ) -> Result<Self, SemanticTransitionError> {
-        let recording = ModelWorkRecording::new(capacity).map_err(publication_input_error)?;
-        let second_recording = banked
-            .then(|| ModelWorkRecording::new(capacity))
-            .transpose()
-            .map_err(publication_input_error)?;
-        let event_capacity = capacity
-            .checked_mul(if banked { 2 } else { 1 })
-            .ok_or(SemanticTransitionError::GenerationExhausted)?;
+        let recording = || {
+            if invocations_only {
+                Ok(ModelWorkRecording::for_native_invocations(capacity))
+            } else {
+                ModelWorkRecording::new(capacity).map_err(publication_input_error)
+            }
+        };
+        let first = recording()?;
+        let second_recording = banked.then(recording).transpose()?;
+        let device = if invocations_only {
+            None
+        } else {
+            let event_capacity = capacity
+                .checked_mul(if banked { 2 } else { 1 })
+                .ok_or(SemanticTransitionError::GenerationExhausted)?;
+            Some(
+                reservation
+                    .alloc(event_capacity)
+                    .map_err(|error| runtime_error("original model work allocation", error))?,
+            )
+        };
+        let counters = if invocations_only { 1 } else { capacity };
         let reset = provider
             .device()
-            .inner()
-            .get_func("xlog_semantic_transition", "semantic_model_work_reset")
+            .semantic_transition_kernel("semantic_model_work_reset")
             .ok_or_else(|| runtime_error("kernel lookup", "model work reset unavailable"))?;
         let invocation = provider
             .device()
-            .inner()
-            .get_func("xlog_semantic_transition", "semantic_model_invocation")
+            .semantic_transition_kernel("semantic_model_invocation")
             .ok_or_else(|| runtime_error("kernel lookup", "model invocation marker unavailable"))?;
         Ok(Self {
-            recording,
+            recording: first,
             second_recording,
             content_banks: BTreeMap::new(),
-            device: reservation
-                .alloc(event_capacity)
-                .map_err(|error| runtime_error("original model work allocation", error))?,
+            device,
             actual: reservation
                 .alloc(
-                    capacity
+                    counters
                         .checked_mul(3)
                         .ok_or(SemanticTransitionError::GenerationExhausted)?,
                 )
@@ -16816,9 +16874,10 @@ impl PreparedModelWork {
         })
     }
 
-    #[cfg(feature = "semantic-policy")]
     fn record_reads(&self, recorder: &mut LaunchRecorder) {
-        recorder.read(&self.device);
+        if let Some(device) = &self.device {
+            recorder.read(device);
+        }
         recorder.read(&self.actual);
     }
 
@@ -16843,7 +16902,7 @@ impl PreparedModelWork {
 
     fn next_slot(&self) -> Result<usize, &'static str> {
         match self.capture_bank {
-            Some(0) => Ok(self.recording.events().len()),
+            Some(0) => Ok(self.recording.occurrences()),
             Some(1) => Ok(self.replay_cursor),
             None if self.uncaptured_recording => Ok(self.recording.events().len()),
             _ => Err("model work event requires an active prepared bank capture"),
@@ -16933,7 +16992,7 @@ impl PreparedModelWork {
             self.recording.require_model_invocations()?;
             self.recording.freeze()?;
         } else {
-            if self.replay_cursor != self.recording.events().len() {
+            if self.replay_cursor != self.recording.occurrences() {
                 return Err("second model branch omitted original work occurrences");
             }
             let second = self
@@ -17062,21 +17121,50 @@ impl PreparedModelWork {
         native_work: Option<&DeviceMemoryView<u64>>,
     ) -> Result<(), SemanticTransitionError> {
         let slot = self.next_slot().map_err(publication_input_error)?;
-        if slot >= self.actual.len() / 3 {
+        let count_only = self.recording.native_invocations().is_some();
+        if slot >= self.recording.capacity() {
             return Err(publication_input_error(
                 "model invocation exceeds its original cold event capacity",
             ));
         }
-        let actual = self
-            .actual
-            .device_ptr_value()
-            .checked_add((slot * 3 * size_of::<u64>()) as u64)
-            .ok_or(SemanticTransitionError::GenerationExhausted)?;
-        let event = ModelWorkEvent::invocation(actual).map_err(publication_input_error)?;
-        self.record_event(event).map_err(publication_input_error)?;
-        self.reset_slots(domain, poisoned, slot, 1, native_work)?;
+        let actual = if count_only {
+            match self.capture_bank {
+                Some(0) => self
+                    .recording
+                    .push_native_invocation()
+                    .map_err(publication_input_error)?,
+                Some(1) if slot < self.recording.occurrences() => {
+                    self.second_recording
+                        .as_mut()
+                        .ok_or(SemanticTransitionError::ObservationMismatch)?
+                        .push_native_invocation()
+                        .map_err(publication_input_error)?;
+                    self.replay_cursor += 1;
+                }
+                _ => {
+                    return Err(publication_input_error(
+                        "model invocation changed its original bank recording",
+                    ))
+                }
+            }
+            self.actual.device_ptr_value()
+        } else {
+            let actual = self
+                .actual
+                .device_ptr_value()
+                .checked_add((slot * 3 * size_of::<u64>()) as u64)
+                .ok_or(SemanticTransitionError::GenerationExhausted)?;
+            let event = ModelWorkEvent::invocation(actual).map_err(publication_input_error)?;
+            self.record_event(event).map_err(publication_input_error)?;
+            self.reset_slots(domain, poisoned, slot, 1, native_work)?;
+            actual
+        };
         let mut recorder = domain.new_strict_recorder();
-        recorder.write(&self.actual);
+        if count_only {
+            recorder.read_write(&self.actual);
+        } else {
+            recorder.write(&self.actual);
+        }
         if let Some(work) = native_work {
             recorder.read_write(work);
         }
@@ -17091,7 +17179,11 @@ impl PreparedModelWork {
                         block_dim: (1, 1, 1),
                         shared_mem_bytes: 0,
                     },
-                    (actual, native_work.map_or(0, |work| *work.device_ptr())),
+                    (
+                        actual,
+                        native_work.map_or(0, |work| *work.device_ptr()),
+                        u64::from(count_only),
+                    ),
                 )
             }
             .map_err(|error| XlogError::Kernel(error.to_string()))
@@ -17106,6 +17198,13 @@ impl PreparedModelWork {
     ) -> Result<u64, SemanticTransitionError> {
         if actual.len() != self.actual.len() || self.recording.frozen_bound().is_none() {
             return Err(SemanticTransitionError::ObservationMismatch);
+        }
+        if let Some(expected) = self.recording.native_invocations() {
+            return match actual {
+                [calls, 0, 1] if executed && *calls == expected as u64 => Ok(*calls),
+                [0, 0, 0] if !executed => Ok(0),
+                _ => Err(SemanticTransitionError::ObservationMismatch),
+            };
         }
         let mut calls = 0u64;
         let mut original_markers = 0u64;
@@ -17157,21 +17256,28 @@ impl PreparedModelWork {
         self.recording_for_bank(bank).events()
     }
 
-    fn event_view_for_bank(&self, bank: usize) -> DeviceMemoryView<ModelWorkEvent> {
+    fn event_view_for_bank(&self, bank: usize) -> Option<DeviceMemoryView<ModelWorkEvent>> {
         let begin = bank * (self.actual.len() / 3);
-        self.device
-            .view()
-            .slice(begin..begin + self.events_for_bank(bank).len())
+        self.device.as_ref().map(|device| {
+            device
+                .view()
+                .slice(begin..begin + self.events_for_bank(bank).len())
+        })
     }
 
     fn descriptor_for_bank(&self, bank: usize) -> ModelWorkInput {
         let recording = self.recording_for_bank(bank);
         ModelWorkInput {
-            events: *self.event_view_for_bank(bank).device_ptr(),
-            count: recording.events().len() as u64,
+            events: self
+                .event_view_for_bank(bank)
+                .map_or(0, |view| *view.device_ptr()),
+            count: recording.occurrences() as u64,
             bound: recording
                 .frozen_bound()
                 .expect("original work frozen before enqueue"),
+            invocation_counter: recording
+                .native_invocations()
+                .map_or(0, |_| self.actual.device_ptr_value()),
         }
     }
 }
@@ -17873,15 +17979,13 @@ impl FeedbackBuffers {
         } = plan;
         let encode = provider
             .device()
-            .inner()
-            .get_func("xlog_semantic_transition", "semantic_feedback_encode")
+            .semantic_transition_kernel("semantic_feedback_encode")
             .ok_or_else(|| {
                 runtime_error("kernel lookup", "semantic feedback kernel unavailable")
             })?;
         let project = provider
             .device()
-            .inner()
-            .get_func("xlog_semantic_transition", "semantic_feedback_project")
+            .semantic_transition_kernel("semantic_feedback_project")
             .ok_or_else(|| {
                 runtime_error("kernel lookup", "semantic feedback projection unavailable")
             })?;
@@ -18613,7 +18717,7 @@ fn validate_parent_records(
             || slot.token >= TEXT_CARDINALITY as u64
             || !matches!(slot.provenance, 1 | 2)
             || slot.provenance_record >= parent.provenance_records
-            || slot.recomputed > 1
+            || slot.recomputed != 1
         {
             return Err(publication_input_error(
                 "committed prefix source is not the exact ordered valid prefix",
@@ -20522,13 +20626,13 @@ const _: () = assert!(std::mem::offset_of!(PolicyUniformDescriptor, group) == 17
 const _: () = assert!(size_of::<PolicyAdjointNumericalDescriptor>() == 96);
 const _: () = assert!(size_of::<PolicyDescriptor>() == 776);
 const _: () = assert!(size_of::<PolicyBackward>() == 296);
-const _: () = assert!(size_of::<Descriptor>() == 1488);
+const _: () = assert!(size_of::<Descriptor>() == 1496);
 const _: () = assert!(std::mem::offset_of!(PolicyBackward, work) == 176);
 const _: () = assert!(std::mem::offset_of!(PolicyBackward, baseline_snapshot) == 184);
 const _: () = assert!(std::mem::offset_of!(PolicyBackward, score_cotangent_snapshot) == 192);
 const _: () = assert!(std::mem::offset_of!(PolicyBackward, numerical) == 200);
-const _: () = assert!(std::mem::offset_of!(Descriptor, policy_work) == 1472);
-const _: () = assert!(std::mem::offset_of!(Descriptor, policy_score) == 1480);
+const _: () = assert!(std::mem::offset_of!(Descriptor, policy_work) == 1480);
+const _: () = assert!(std::mem::offset_of!(Descriptor, policy_score) == 1488);
 const OBSERVATION_BYTES: usize =
     size_of::<DeviceState>() + COMPONENT_COUNT * size_of::<SemanticTransitionReceipt>();
 
@@ -20571,7 +20675,7 @@ mod task_state_contract {
     #[test]
     fn task_state_bank_includes_actual_query_receipts() {
         assert_eq!(size_of::<DeviceState>(), 7568);
-        assert_eq!(size_of::<Descriptor>(), 1488);
+        assert_eq!(size_of::<Descriptor>(), 1496);
     }
 
     #[test]
@@ -21477,6 +21581,9 @@ pub struct SemanticTransitionSession {
     state: TrackedCudaSlice<DeviceState>,
     pinned: PinnedObservation,
     execute: CudaFunction,
+    execute_publication_command: CudaFunction,
+    #[cfg(feature = "semantic-policy")]
+    execute_policy_backward: CudaFunction,
     #[cfg(feature = "semantic-policy")]
     policy: Option<PolicyStorage>,
     #[cfg(feature = "semantic-policy")]
@@ -21601,10 +21708,14 @@ impl SemanticSegmentColdCapacity {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PreparedStepLayout {
     model_work_capacity: usize,
+    invocation_limit: Option<usize>,
 }
 
 impl PreparedStepLayout {
     fn model_work_bytes(self) -> Result<u64, SemanticTransitionError> {
+        if self.invocation_limit.is_some() {
+            return Ok((3 * size_of::<u64>()) as u64);
+        }
         self.model_work_capacity
             .checked_mul(2 * size_of::<ModelWorkEvent>() + 3 * size_of::<u64>())
             .and_then(|bytes| u64::try_from(bytes).ok())
@@ -22472,6 +22583,23 @@ impl SemanticTransitionSession {
             &mut PreparedSegmentCompletionObservations,
         ) -> &mut PreparedStepCompletionObservations,
     ) -> Result<(), SemanticTransitionError> {
+        if certificate.bound() == 0 {
+            let expected = certificate.model_call_count();
+            if !events.is_empty()
+                || expected == 0
+                || consumed != expected
+                || consumed != certificate.event_count()
+            {
+                return Err(SemanticTransitionError::ObservationMismatch);
+            }
+            let receipt = self.prepared_completion_read(actual, |bundle| {
+                observations(bundle).model_calls.entry(0).or_default()
+            })?;
+            if receipt.as_slice() != [expected, 0, 1] {
+                return Err(SemanticTransitionError::ObservationMismatch);
+            }
+            return Ok(());
+        }
         if u64::try_from(events.len()).ok() != Some(certificate.event_count())
             || consumed > certificate.event_count()
         {
@@ -22738,7 +22866,7 @@ impl SemanticTransitionSession {
                 {
                     return Err(SemanticTransitionError::ObservationMismatch);
                 }
-                if work.model_bound == 0 {
+                if work.model_bound == 0 && work.model_events == 0 {
                     if !work.validate_model_certificates([], state.status == 11) {
                         return Err(SemanticTransitionError::ObservationMismatch);
                     }
@@ -23081,6 +23209,7 @@ impl SemanticTransitionSession {
                 {
                     prepared.observed_parent = Some(parent);
                     prepared.observed_result = Some(result);
+                    prepared.observed_execution_work = Some(state.execution_work);
                     prepared.observed_outcome = Some(outcome.clone());
                 }
                 outcomes.push(outcome);
@@ -23183,6 +23312,7 @@ impl SemanticTransitionSession {
                     .expect("retained original prepared owner");
                 prepared.observed_parent = Some(parent);
                 prepared.observed_result = Some(result);
+                prepared.observed_execution_work = Some(state.execution_work);
                 prepared.observed_outcome = Some(outcome.clone());
             }
             outcomes.push(outcome);
@@ -24498,11 +24628,7 @@ impl SemanticTransitionSession {
         let execute = self
             .provider
             .device()
-            .inner()
-            .get_func(
-                "xlog_semantic_transition",
-                "semantic_publication_replace_model_storage",
-            )
+            .semantic_transition_kernel("semantic_publication_replace_model_storage")
             .ok_or_else(|| {
                 runtime_error(
                     "kernel lookup",
@@ -25312,15 +25438,17 @@ impl SemanticTransitionSession {
             let Some(work) = prepared.policy_work.as_mut() else {
                 continue;
             };
-            let capacity = prepared
+            let recording = &prepared
                 .model_work
                 .as_ref()
                 .ok_or(SemanticTransitionError::NotBound)?
-                .actual
-                .len()
-                / 3;
-            let mut ceiling =
-                native_work_bound::model_scratch_native_work_ceiling(capacity, false)?;
+                .recording;
+            let capacity = recording.capacity();
+            let mut ceiling = if recording.native_invocations().is_some() {
+                native_work_bound::model_invocation_counter_native_work_ceiling(capacity)?
+            } else {
+                native_work_bound::model_scratch_native_work_ceiling(capacity, false)?
+            };
             native_work_bound::add_native_work_ceiling(&mut ceiling, binding_ceiling)?;
             native_work_bound::add_native_work_ceiling(
                 &mut ceiling,
@@ -25565,7 +25693,10 @@ impl SemanticTransitionSession {
             &SemanticPublishedLease,
         )>,
     ) -> Result<Vec<SemanticPreparedStep>, SemanticTransitionError> {
-        self.ensure_rebindable()?;
+        self.ensure_rebindable_for_segment(
+            #[cfg(feature = "semantic-policy")]
+            admission,
+        )?;
         self.require_authenticated_task_observations()?;
         let external_floor = cold_capacity.external_floor()?;
         let transitions = transitions.collect::<Vec<_>>();
@@ -25762,6 +25893,14 @@ impl SemanticTransitionSession {
             PreparedSegmentSource::AdmittedPublication => {
                 let (_, parent) = admission.ok_or(SemanticTransitionError::NotBound)?;
                 let header = parent.model_context_header()?;
+                if let Some(allowance) = self.graph.cold_work_allowance() {
+                    allowance
+                        .lock()
+                        .map_err(|_| {
+                            publication_input_error("original cold native allowance is poisoned")
+                        })?
+                        .claim_admitted_structure_control_read()?;
+                }
                 let control = self.publication_read(storage.control.view())?[0];
                 if control.abi != 1
                     || control.instance != parent.identity.instance
@@ -26093,8 +26232,7 @@ impl SemanticTransitionSession {
         let kernel = |name| {
             self.provider
                 .device()
-                .inner()
-                .get_func("xlog_semantic_transition", name)
+                .semantic_transition_kernel(name)
                 .ok_or_else(|| runtime_error("kernel lookup", format!("{name} unavailable")))
         };
         let admit = kernel("semantic_publication_step_admit")?;
@@ -26454,6 +26592,8 @@ impl SemanticTransitionSession {
                     observed_parent: None,
                     #[cfg(feature = "semantic-policy")]
                     observed_result: None,
+                    #[cfg(feature = "semantic-policy")]
+                    observed_execution_work: None,
                     result,
                     training_origin: training_origins
                         .as_ref()
@@ -26725,13 +26865,41 @@ impl SemanticTransitionSession {
         for ((step, events), token) in rows.iter().zip(&build.tokens) {
             build.check_retained(step, &self.publication_issuer)?;
             self.check_prepared_cold(step)?;
-            if step.token != *token || *events == 0 {
+            if step.token != *token {
                 return Err(publication_input_error(
-                    "segment finalization requires every original ordered numerical step and its positive model-work capacity",
+                    "segment finalization requires every original ordered numerical step",
                 ));
             }
+            let invocation_limit = if *events == 0 {
+                #[cfg(feature = "semantic-policy")]
+                {
+                    let calls = build
+                        .program_steps
+                        .get(token)
+                        .map(|step| step.budget[2])
+                        .filter(|calls| *calls != 0)
+                        .ok_or_else(|| {
+                            publication_input_error(
+                                "invocation-only recording requires the original program's call budget",
+                            )
+                        })?;
+                    Some(
+                        usize::try_from(calls)
+                            .map_err(|_| SemanticTransitionError::GenerationExhausted)?,
+                    )
+                }
+                #[cfg(not(feature = "semantic-policy"))]
+                {
+                    return Err(publication_input_error(
+                        "invocation-only recording requires an admitted model program",
+                    ));
+                }
+            } else {
+                None
+            };
             let layout = PreparedStepLayout {
                 model_work_capacity: *events,
+                invocation_limit,
             };
             bytes = bytes
                 .checked_add(layout.late_native_bytes()?)
@@ -26864,7 +27032,7 @@ impl SemanticTransitionSession {
             if reservation.remaining_bytes().checked_sub(bytes).is_none() {
                 return Err(SemanticTransitionError::ObservationMismatch);
             }
-            PreparedModelWork::allocate_banked(&self.provider, reservation, event_capacity)?
+            PreparedModelWork::allocate_banked(&self.provider, reservation, layout)?
         };
         let original = OriginalNativeCommand::new(&self.domain)?;
         #[cfg(feature = "semantic-policy")]
@@ -26872,7 +27040,7 @@ impl SemanticTransitionSession {
             allowance
                 .lock()
                 .map_err(|_| publication_input_error("original scratch allowance is poisoned"))?
-                .register_prepared_scratch_initialization(event_capacity)?;
+                .register_prepared_scratch_initialization(work.actual.len() / 3)?;
         }
         let owner = Arc::clone(
             self.prepared_segment
@@ -27000,6 +27168,11 @@ impl SemanticTransitionSession {
             .model_work
             .as_ref()
             .ok_or_else(|| publication_input_error("model work requires its cold reservation"))?;
+        if work.recording.native_invocations().is_some() {
+            return Err(publication_input_error(
+                "invocation-only recording has no model operation buffer",
+            ));
+        }
         let capacity = i64::try_from(work.actual.len() / 3)
             .map_err(|_| SemanticTransitionError::GenerationExhausted)?;
         // SAFETY: this is the entire padding-free U64 allocation, retained by
@@ -27852,6 +28025,7 @@ impl SemanticTransitionSession {
             .clone();
         let original_parent = prepared.observed_parent;
         let original_result = prepared.observed_result;
+        let original_work = prepared.observed_execution_work;
         let reader = prepared.reader.view();
         let result = prepared.result.view();
         let mut streams = original.consumer_streams.clone();
@@ -27875,6 +28049,7 @@ impl SemanticTransitionSession {
                 .as_ref()
                 .ok_or(SemanticTransitionError::ObservationMismatch)?;
             let actual = work.actual.view();
+            let model_operator_work_recorded = work.recording.native_invocations().is_none();
             let actual = self.publication_read(actual)?;
             if result.abi == 0 {
                 if lease.active != 0
@@ -27905,6 +28080,7 @@ impl SemanticTransitionSession {
                     successor: None,
                     model_binding: None,
                     quantities: [0; 4],
+                    model_operator_work_recorded,
                     transfers,
                 });
             }
@@ -27974,20 +28150,11 @@ impl SemanticTransitionSession {
                 return Err(SemanticTransitionError::ObservationMismatch);
             }
             let work = state.execution_work;
-            if work.overflow != 0
+            // Completion has already checked this bank's combined model and
+            // child work against every original recording and device receipt.
+            if original_work != Some(work)
+                || work.overflow != 0
                 || work.model_once.checked_add(work.native_attempt) != Some(work.raw)
-                || (transition != SemanticTransitionKind::Drain
-                    && !work.validate_model(
-                        &self.steps[&step.token]
-                            .prepared
-                            .as_ref()
-                            .expect("retained original step")
-                            .model_work
-                            .as_ref()
-                            .expect("original work checked above")
-                            .recording,
-                        false,
-                    ))
             {
                 return Err(SemanticTransitionError::ObservationMismatch);
             }
@@ -28012,6 +28179,7 @@ impl SemanticTransitionSession {
                 successor: (result.advanced == 1).then(|| identity(result.header)),
                 model_binding: Some((parent.model_generation, parent.model_geometry_digest)),
                 quantities: [work.raw, work.model_once, work.native_attempt, calls],
+                model_operator_work_recorded,
                 transfers,
             })
         })();
@@ -28134,7 +28302,7 @@ impl SemanticTransitionSession {
                     }),
                     branch.state.view(),
                     forwards,
-                    work.recording.events().len() as u64,
+                    work.recording.occurrences() as u64,
                 )
             };
             let selection = self.publication_read(selection)?[0];
@@ -31184,21 +31352,20 @@ impl SemanticTransitionSession {
         let kind = self.prepared_transition_kind(step)?;
         let (physical_blocks, model_schema_digest, model_identity) =
             storage.continuation_block_contract(kind, &continuation, true)?;
-        let model_contract = if physical_blocks.is_some() || kind == SemanticTransitionKind::Update
-        {
-            if let Some(model_witness) = model_owner {
-                self.checked_prepared_tensor_owner(step, model_witness)?;
-                let owner = &self.steps[&step.token];
-                if owner.content[model_witness.index].model_bank != Some(bank) {
-                    return Err(publication_input_error(
-                        "prepared block bounds require the same bank's retained model owners",
-                    ));
-                }
-            } else if kind != SemanticTransitionKind::Update {
+        if let Some(model_witness) = model_owner {
+            self.checked_prepared_tensor_owner(step, model_witness)?;
+            let owner = &self.steps[&step.token];
+            if owner.content[model_witness.index].model_bank != Some(bank) {
                 return Err(publication_input_error(
-                    "prepared proposal blocks and their model-content witness must be supplied together",
+                    "prepared continuation model owner must retain the original bank",
                 ));
             }
+        } else if physical_blocks.is_some() {
+            return Err(publication_input_error(
+                "prepared proposal blocks require their model-content witness",
+            ));
+        }
+        let model_contract = if physical_blocks.is_some() {
             Some(
                 self.steps[&step.token]
                     .inputs
@@ -31210,11 +31377,6 @@ impl SemanticTransitionSession {
                     .ok_or(SemanticTransitionError::ObservationMismatch)?,
             )
         } else {
-            if model_owner.is_some() {
-                return Err(publication_input_error(
-                    "prepared model-content witness has no original block-bound consumer",
-                ));
-            }
             None
         };
         let mut service_layouts =
@@ -31446,33 +31608,6 @@ impl SemanticTransitionSession {
                 "continuation witness has the wrong original service roster",
             ));
         }
-        let (physical_blocks, numerical_block_snapshot) = if kind == SemanticTransitionKind::Update
-        {
-            let blocks = storage
-                .physical_parameter_roster
-                .as_ref()
-                .ok_or_else(|| {
-                    publication_input_error(
-                        "Update gradient bounds require the original physical parameter roster",
-                    )
-                })?
-                .len();
-            let snapshot = owner
-                .prepared
-                .as_ref()
-                .expect("prepared Update owner")
-                .branches[bank]
-                .numerical_block_snapshot
-                .as_ref()
-                .ok_or_else(|| {
-                    publication_input_error(
-                        "Update gradient bounds lack their reserved native slot",
-                    )
-                })?;
-            (Some(blocks), Some(Arc::clone(snapshot)))
-        } else {
-            (physical_blocks, numerical_block_snapshot)
-        };
         let binding = Arc::new(TextBindingStorage {
             inputs: services,
             capacity_refusal,
@@ -31606,7 +31741,7 @@ impl SemanticTransitionSession {
         model_memory: SemanticModelMemory,
         tensors: Vec<SemanticTensorInput>,
         admissibility: SemanticTensorInput,
-        numerical_blocks: DlpackManagedTensor,
+        numerical_blocks: Option<DlpackManagedTensor>,
         slab_backing: SemanticTensorInput,
         baseline_forward: &SemanticModelForwardWitness,
         candidate_forward: &SemanticModelForwardWitness,
@@ -31621,7 +31756,7 @@ impl SemanticTransitionSession {
             model_memory,
             tensors,
             admissibility,
-            Some(numerical_blocks),
+            numerical_blocks,
             slab_backing,
             baseline_forward,
             candidate_forward,
@@ -31732,11 +31867,18 @@ impl SemanticTransitionSession {
         let tensor_count = tensors.len();
         let numerical_blocks = match (expected, numerical_blocks) {
             (SemanticTransitionKind::Update, Some(tensor)) => {
-                let blocks = self.prepared_publication()?.physical_parameter_roster.as_ref()
-                    .ok_or_else(|| publication_input_error(
-                        "Update gradient bounds require the original physical parameter roster",
-                    ))?.len();
-                let index = u64::try_from(allocation_count).ok()
+                let blocks = self
+                    .prepared_publication()?
+                    .physical_parameter_roster
+                    .as_ref()
+                    .ok_or_else(|| {
+                        publication_input_error(
+                            "Update gradient bounds require the original physical parameter roster",
+                        )
+                    })?
+                    .len();
+                let index = u64::try_from(allocation_count)
+                    .ok()
                     .and_then(|index| index.checked_add(1))
                     .ok_or(SemanticTransitionError::GenerationExhausted)?;
                 Some(SemanticTensorInput {
@@ -31747,10 +31889,12 @@ impl SemanticTransitionSession {
                     native_allocation: None,
                 })
             }
-            (SemanticTransitionKind::Control, None) => None,
-            _ => return Err(publication_input_error(
-                "Update requires its complete common gradient bounds; Control owns no gradient table",
-            )),
+            (_, None) => None,
+            _ => {
+                return Err(publication_input_error(
+                    "only Update model output accepts a gradient bounds table",
+                ))
+            }
         };
         model_memory.allocations.append(&mut tensors);
         model_memory.allocations.push(admissibility);
@@ -31772,7 +31916,7 @@ impl SemanticTransitionSession {
             (SemanticTransitionKind::Update, [admissibility, blocks]) => {
                 (admissibility, Some(blocks))
             }
-            (SemanticTransitionKind::Control, [admissibility]) => (admissibility, None),
+            (_, [admissibility]) => (admissibility, None),
             _ => {
                 return Err(publication_input_error(
                     "model output differs from its original numerical producer roster",
@@ -32687,13 +32831,14 @@ impl SemanticTransitionSession {
                             "prepared model banks require their matched frozen original rosters",
                         ));
                     }
-                    let events = recording.events();
-                    writes.push(state_restoration::OriginalDeviceWrite::new(
-                        &self.stream,
-                        events,
-                        work.event_view_for_bank(bank),
-                        false,
-                    )?);
+                    if let Some(destination) = work.event_view_for_bank(bank) {
+                        writes.push(state_restoration::OriginalDeviceWrite::new(
+                            &self.stream,
+                            recording.events(),
+                            destination,
+                            false,
+                        )?);
+                    }
                 }
                 for branch in &prepared.branches {
                     if let Some(update) = &branch.model_update {
@@ -33019,7 +33164,9 @@ impl SemanticTransitionSession {
                 custody.record(&mut recorder);
             }
             if let Some(work) = &prepared.model_work {
-                recorder.read(&work.device);
+                if let Some(device) = &work.device {
+                    recorder.read(device);
+                }
                 recorder.read_write(&work.actual);
             }
             let inputs = owner
@@ -33196,6 +33343,8 @@ impl SemanticTransitionSession {
             model_content: None,
             output_content: None,
             consumer_stream: None,
+            #[cfg(feature = "semantic-policy")]
+            external_memory: None,
         });
         Ok(SemanticInitialPrefillLease {
             issuer: Arc::clone(&self.publication_issuer),
@@ -33308,6 +33457,16 @@ impl SemanticTransitionSession {
                 "initial prefill roster belongs to another stage, stream or forward order",
             ));
         }
+        #[cfg(feature = "semantic-policy")]
+        if stage
+            .external_memory
+            .as_ref()
+            .is_some_and(|memory| !memory.is_bound())
+        {
+            return Err(publication_input_error(
+                "initial prefill requires its admitted external memory before model execution",
+            ));
+        }
         if tensors.is_empty()
             || tensors.iter().any(|tensor| {
                 if model {
@@ -33394,6 +33553,16 @@ impl SemanticTransitionSession {
                 "nonempty initial prefix requires its original model prefill stage",
             )
         })?;
+        #[cfg(feature = "semantic-policy")]
+        if stage
+            .external_memory
+            .as_ref()
+            .is_some_and(|memory| !memory.is_joined())
+        {
+            return Err(publication_input_error(
+                "initial parent requires the original external prefill stream join",
+            ));
+        }
         let model = stage.model_content.as_ref().ok_or_else(|| {
             publication_input_error("initial prefill has no original model-content witness")
         })?;
@@ -33582,7 +33751,9 @@ impl SemanticTransitionSession {
             .as_ref()
             .ok_or(SemanticTransitionError::NotBound)?
             .layout;
-        if parent.role_counts[15] != ground_layout.queries as u64 {
+        if parent.role_counts[SemanticStateRole::FeedbackStatements as usize - 1]
+            != ground_layout.queries as u64
+        {
             return Err(publication_input_error(
                 "feedback statement count differs from the original task query roster",
             ));
@@ -33675,11 +33846,19 @@ impl SemanticTransitionSession {
                 payload: PublicationPayload::Metadata(record.bytes.clone().into()),
             });
         }
-        let statements = self
+        let feedback_statements = self
             .feedback_statement_bytes()?
             .into_iter()
-            .map(<[u8]>::to_vec)
-            .collect::<Vec<_>>();
+            .enumerate()
+            .map(|(index, statement)| {
+                (
+                    SemanticStateRole::FeedbackStatements as u64,
+                    index as u64,
+                    statement.to_vec(),
+                    statement.len(),
+                    0,
+                )
+            });
         let layout_rows: Vec<_> = layouts.values().copied().collect();
         let prefix_capacity = usize::try_from(parent.prefix_capacity)
             .ok()
@@ -33708,9 +33887,6 @@ impl SemanticTransitionSession {
                 0,
             ),
             (15, 0, vec![0; feedback_capacity], feedback_capacity, 0),
-            (16, 0, statements[0].clone(), statements[0].len(), 0),
-            (16, 1, statements[1].clone(), statements[1].len(), 0),
-            (16, 2, statements[2].clone(), statements[2].len(), 0),
             (
                 33,
                 0,
@@ -33739,7 +33915,10 @@ impl SemanticTransitionSession {
                 tensor_table_capacity(layout_rows.len(), 32 + parent.feedback_capacity)?,
                 0,
             ),
-        ] {
+        ]
+        .into_iter()
+        .chain(feedback_statements)
+        {
             plans.push(PublicationAllocationPlan {
                 role,
                 index,
@@ -33951,35 +34130,60 @@ impl SemanticTransitionSession {
         if let Ok(_predecessor) = &result {
             #[cfg(feature = "semantic-policy")]
             let predecessor = *_predecessor;
-            // Publication joins the original model and output snapshots. Only
-            // their one-use stage closes: the actual model and output owners remain
-            // retained by this Session until stream-safe release.
-            self.retained_initial_prefill =
-                self.initial_prefill
-                    .take()
-                    .map(|mut stage| RetainedInitialPrefillContent {
-                        scope: stage.scope,
-                        task_identity: stage.task_identity,
+            // `initialize_publication` already synchronized `self.stream`, copied
+            // every model backing into native PublicationStorage, and cleared
+            // `self.publication_uploads`. Release duplicate cold producer model
+            // DLPack owners immediately once joined so external CUDA allocators
+            // can reclaim the cold model before segment physical memory admission,
+            // while retaining scope/record/output metadata until segment retirement.
+            if let Some(initial) = &mut self.initial_model {
+                initial.model = None;
+            }
+            self.retained_initial_prefill = self.initial_prefill.take().map(|mut stage| {
+                let model = {
+                    let retained_model =
+                        stage.model_content.take().expect("verified model content");
+                    #[cfg(feature = "semantic-policy")]
+                    let joined = stage
+                        .external_memory
+                        .as_ref()
+                        .is_some_and(|memory| memory.is_joined());
+                    #[cfg(not(feature = "semantic-policy"))]
+                    let joined = false;
+                    if joined {
+                        InitialPrefillTensorOwners {
+                            tensors: Vec::new(),
+                        }
+                    } else {
+                        retained_model
+                    }
+                };
+                RetainedInitialPrefillContent {
+                    scope: stage.scope,
+                    task_identity: stage.task_identity,
+                    task_epoch: stage.task_epoch,
+                    model_generation: stage.model_generation,
+                    model,
+                    #[cfg(feature = "semantic-policy")]
+                    output: stage
+                        .output_content
+                        .take()
+                        .expect("verified output content"),
+                    #[cfg(feature = "semantic-policy")]
+                    _external_slab: stage.external_memory.and_then(|memory| memory.slab),
+                    #[cfg(feature = "semantic-policy")]
+                    record: InitialPrefillRecord {
+                        predecessor,
+                        semantic_root: header.semantic_digest,
+                        task_identity,
                         task_epoch: stage.task_epoch,
+                        task_content,
                         model_generation: stage.model_generation,
-                        model: stage.model_content.take().expect("verified model content"),
-                        #[cfg(feature = "semantic-policy")]
-                        output: stage
-                            .output_content
-                            .take()
-                            .expect("verified output content"),
-                        #[cfg(feature = "semantic-policy")]
-                        record: InitialPrefillRecord {
-                            predecessor,
-                            semantic_root: header.semantic_digest,
-                            task_identity,
-                            task_epoch: stage.task_epoch,
-                            task_content,
-                            model_generation: stage.model_generation,
-                            tokens: stage.layout.prefill_tokens,
-                            mapping: stage.layout.prefill_mapping,
-                        },
-                    });
+                        tokens: stage.layout.prefill_tokens,
+                        mapping: stage.layout.prefill_mapping,
+                    },
+                }
+            });
         } else {
             self.poisoned = true;
         }
@@ -34689,7 +34893,7 @@ impl SemanticTransitionSession {
         if let Some(work) = &native_work {
             recorder.read_write(work);
         }
-        let execute = self.execute.clone();
+        let execute = self.execute_publication_command.clone();
         let reader = if operation == 2 || operation == 3 {
             token.map(|token| {
                 self.readers
@@ -37159,7 +37363,7 @@ impl SemanticTransitionSession {
                 recorder.read(&state.receipt);
                 recorder.read(&state.input);
                 recorder.read(&self.readers[&parent.token].device);
-                let execute = self.execute.clone();
+                let execute = self.execute_publication_command.clone();
                 let OriginalDeliveryAcknowledgementState {
                     command, poisoned, ..
                 } = &mut *state;
@@ -38698,6 +38902,7 @@ impl SemanticTransitionSession {
             graph,
             learning_phases: original.learning_phases.clone(),
             evaluation_fork: self.evaluation_fork.clone(),
+            _decode_reservation: None,
         };
         (|| {
             if original.control.is_some() {
@@ -39786,15 +39991,13 @@ impl SemanticTransitionSession {
                 "publication reader still owns aliases or an admitted transition",
             ));
         }
-        self.handoff_published_reader(lease, consumer_streams)
-    }
-
-    fn handoff_published_reader(
-        &mut self,
-        lease: &mut SemanticPublishedLease,
-        consumer_streams: &[u64],
-    ) -> Result<(), SemanticTransitionError> {
-        self.retire_original_published_reader(lease, consumer_streams, false)
+        self.retire_original_published_reader(
+            lease,
+            consumer_streams,
+            false,
+            #[cfg(feature = "semantic-policy")]
+            None,
+        )
     }
 
     fn retire_original_published_reader(
@@ -39802,6 +40005,7 @@ impl SemanticTransitionSession {
         lease: &mut SemanticPublishedLease,
         consumer_streams: &[u64],
         retire_content: bool,
+        #[cfg(feature = "semantic-policy")] admission: Option<&SemanticSegmentInstructionAdmission>,
     ) -> Result<(), SemanticTransitionError> {
         let _ordinary = crate::cuda_graph::reserve_uncaptured_stream(&self.stream)
             .map_err(|error| runtime_error("reader retirement stream admission", error))?;
@@ -39829,9 +40033,15 @@ impl SemanticTransitionSession {
         if retire_content {
             self.require_step_content_retirement(lease)?;
         }
+        #[cfg(feature = "semantic-policy")]
+        match admission {
+            Some(admission) => {
+                self.require_closed_evaluations_for_admitted_segment(admission, lease)?
+            }
+            None if reader.retirement_owner.is_none() => self.require_closed_evaluations()?,
+            None => (),
+        }
         if reader.retirement_owner.is_none() {
-            #[cfg(feature = "semantic-policy")]
-            self.require_closed_evaluations()?;
             self.ensure_retirement_quiescent(lease.token)?;
             let consumers = Arc::new(Mutex::new(OriginalStepConsumers::new(
                 &self.stream,
@@ -39853,6 +40063,8 @@ impl SemanticTransitionSession {
                 identity: lease.identity,
                 consumers,
                 retire_content,
+                #[cfg(feature = "semantic-policy")]
+                admission: admission.cloned(),
                 content_quiesced: false,
                 command,
                 read: Arc::clone(&read),
@@ -39875,6 +40087,16 @@ impl SemanticTransitionSession {
         let mut original = original
             .lock()
             .map_err(|_| publication_input_error("original reader retirement owner poisoned"))?;
+        #[cfg(feature = "semantic-policy")]
+        match (original.admission.as_ref(), admission) {
+            (None, None) => (),
+            (Some(retained), Some(current)) if retained.same_handle(current) => (),
+            _ => {
+                return Err(publication_input_error(
+                    "reader retirement changed its original instruction admission",
+                ));
+            }
+        }
         let consumers = Arc::clone(&original.consumers);
         let mut consumers = consumers
             .lock()
@@ -39980,12 +40202,24 @@ impl SemanticTransitionSession {
                 .lock()
                 .map_err(|_| publication_input_error("original reader retirement owner poisoned"))?
                 .retire_content;
-            self.retire_original_published_reader(lease, consumer_streams, retire_content)?;
+            self.retire_original_published_reader(
+                lease,
+                consumer_streams,
+                retire_content,
+                #[cfg(feature = "semantic-policy")]
+                None,
+            )?;
             if !retire_content {
                 self.quiesce_step_content(lease, consumer_streams)?;
             }
         } else if lease.active {
-            self.retire_original_published_reader(lease, consumer_streams, true)?;
+            self.retire_original_published_reader(
+                lease,
+                consumer_streams,
+                true,
+                #[cfg(feature = "semantic-policy")]
+                None,
+            )?;
         } else {
             // A reader-only handoff retains this step. Its later consumers
             // have a distinct final-use occasion, without another Release.
@@ -40520,7 +40754,7 @@ impl SemanticTransitionSession {
                     }
                 }
             }
-            prepared.enqueue(&self.domain, &mut self.poisoned, native_work)
+            prepared.enqueue(&self.domain, &mut self.poisoned, native_work, None)
         })();
         if let Err(error) = result {
             self.poisoned = true;
@@ -40642,11 +40876,19 @@ impl SemanticTransitionSession {
             .map_err(|e| runtime_error("domain validation", e))?;
         let execute = provider
             .device()
-            .inner()
-            .get_func("xlog_semantic_transition", "semantic_transition_execute")
+            .semantic_transition_kernel("semantic_transition_execute")
             .ok_or_else(|| {
                 runtime_error("kernel lookup", "semantic transition kernel unavailable")
             })?;
+        let execute_publication_command = provider
+            .device()
+            .semantic_transition_kernel("semantic_transition_publication_command")
+            .ok_or_else(|| runtime_error("kernel lookup", "publication command unavailable"))?;
+        #[cfg(feature = "semantic-policy")]
+        let execute_policy_backward = provider
+            .device()
+            .semantic_transition_kernel("semantic_transition_policy_backward")
+            .ok_or_else(|| runtime_error("kernel lookup", "policy backward unavailable"))?;
         let admission = graph
             .admission()
             .expect("transition owner validated admission");
@@ -40825,6 +41067,9 @@ impl SemanticTransitionSession {
             state,
             pinned,
             execute,
+            execute_publication_command,
+            #[cfg(feature = "semantic-policy")]
+            execute_policy_backward,
             #[cfg(feature = "semantic-policy")]
             policy: None,
             #[cfg(feature = "semantic-policy")]
@@ -42651,16 +42896,12 @@ impl SemanticTransitionSession {
                 "publication replay reservation differs from its retained original training arena",
             ));
         }
-        // SAFETY: the native control, directory and storage ABIs contain only u64 words.
+        // SAFETY: the native control and storage ABIs contain only u64 words.
         let control = unsafe { storage.control.view().cast::<u64>() }
             .ok_or(SemanticTransitionError::ObservationMismatch)?;
         let word = control
             .try_slice(1..2)
             .ok_or(SemanticTransitionError::ObservationMismatch)?;
-        let directory = |bank: usize| {
-            unsafe { storage.directories[bank].view().cast::<u64>() }
-                .ok_or(SemanticTransitionError::ObservationMismatch)
-        };
         let allocation = |bank: usize, role: SemanticStateRole| {
             let range = storage.bank_templates[bank]
                 .iter()
@@ -42681,7 +42922,7 @@ impl SemanticTransitionSession {
         };
         arena.bind_publication(
             word,
-            [directory(0)?, directory(1)?],
+            storage.directories.each_ref().map(TrackedCudaSlice::view),
             unsafe { storage.storage.view().cast::<u64>() }
                 .ok_or(SemanticTransitionError::ObservationMismatch)?,
             [
@@ -43016,7 +43257,7 @@ impl SemanticTransitionSession {
             for destination in &pending.destinations {
                 recorder.write(destination);
             }
-            let execute = self.execute.clone();
+            let execute = self.execute_publication_command.clone();
             let command = pending
                 .work
                 .command
@@ -43496,7 +43737,7 @@ impl SemanticTransitionSession {
         Ok(task.spec())
     }
 
-    /// Native learned-value projection for the three fixed queries, in query order.
+    /// Native learned-value projection for the admitted queries, in query order.
     /// Each payload is a length-delimited canonical predicate/arity/argument
     /// byte sequence followed by the ordered, length-delimited qualifier values.
     /// Encoding-domain and schema-digest service headers are excluded. The
@@ -43520,7 +43761,7 @@ impl SemanticTransitionSession {
         let mut hash = Sha256::new();
         hash.update(b"xlog.native.semantic-value-feedback-adapter.v2\0");
         hash.update(include_bytes!("semantic_transition.rs"));
-        hash.update(include_bytes!("../kernels/semantic_transition.cu"));
+        hash_semantic_transition_kernel_sources(&mut hash);
         hash.update(include_bytes!("../kernels/philox.cuh"));
         hash.update(include_bytes!("../kernels/semantic_feedback_encoding.cuh"));
         hash.update(include_bytes!("../kernels/semantic_world_measure.cuh"));
@@ -44136,11 +44377,7 @@ impl SemanticTransitionSession {
             execute: self
                 .provider
                 .device()
-                .inner()
-                .get_func(
-                    "xlog_semantic_transition",
-                    "semantic_policy_uniform_domains",
-                )
+                .semantic_transition_kernel("semantic_policy_uniform_domains")
                 .ok_or_else(|| {
                     runtime_error("kernel lookup", "uniform policy domains unavailable")
                 })?,
@@ -44468,16 +44705,40 @@ impl SemanticTransitionSession {
             } else {
                 None
             };
-            let prepared = self.steps[&step.token]
-                .prepared
-                .as_ref()
-                .expect("retained original step");
+            let owner = &self.steps[&step.token];
+            let prepared = owner.prepared.as_ref().expect("retained original step");
             let branch = &prepared.branches[bank];
+            let update_bounds = if branch
+                .model_update
+                .as_ref()
+                .and_then(|update| update.output.as_ref())
+                .is_some_and(|output| output.numerical_blocks.is_some())
+            {
+                let snapshot = branch
+                    .numerical_block_snapshot
+                    .as_deref()
+                    .ok_or(SemanticTransitionError::ObservationMismatch)?;
+                let contract = owner
+                    .inputs
+                    .as_ref()
+                    .and_then(|inputs| {
+                        inputs.views[bank].get(&(SemanticStateRole::ModelContract as u64, 0))
+                    })
+                    .ok_or(SemanticTransitionError::ObservationMismatch)?;
+                Some((snapshot, contract))
+            } else {
+                None
+            };
             branch
                 .continuation
                 .as_ref()
                 .expect("checked original continuation")
-                .enqueue(&self.domain, &mut self.poisoned, Some(continuation_work))?;
+                .enqueue(
+                    &self.domain,
+                    &mut self.poisoned,
+                    Some(continuation_work),
+                    update_bounds,
+                )?;
             if let Some(update) = &branch.model_update {
                 let training_view = prepared.training_view.as_ref().ok_or_else(|| {
                     publication_input_error("prepared update has no native training view")
@@ -45342,8 +45603,7 @@ impl SemanticTransitionSession {
         let reduce = self
             .provider
             .device()
-            .inner()
-            .get_func("xlog_semantic_transition", "semantic_group_critic_reduce")
+            .semantic_transition_kernel("semantic_group_critic_reduce")
             .ok_or_else(|| publication_input_error("group critic reducer is unavailable"))?;
         let mut recorder = self.domain.new_strict_recorder();
         recorder.read(&terms);
@@ -45710,7 +45970,7 @@ impl SemanticTransitionSession {
             &self.domain,
             &mut self.poisoned,
             recorder,
-            self.execute.clone(),
+            self.execute_policy_backward.clone(),
             descriptor,
             &owner.coefficients,
             None,
@@ -46391,7 +46651,7 @@ impl SemanticTransitionSession {
         )?;
         let _ordinary = crate::cuda_graph::reserve_uncaptured_stream(&self.stream)
             .map_err(|e| runtime_error("policy backward stream admission", e))?;
-        let execute = self.execute.clone();
+        let execute = self.execute_policy_backward.clone();
         let layout = policy.layout.clone();
         let binding = tape.binding;
         let support_cells = tape.support.len();
@@ -47573,6 +47833,19 @@ impl SemanticTransitionSession {
     }
 
     fn ensure_rebindable(&self) -> Result<(), SemanticTransitionError> {
+        self.ensure_rebindable_for_segment(
+            #[cfg(feature = "semantic-policy")]
+            None,
+        )
+    }
+
+    fn ensure_rebindable_for_segment(
+        &self,
+        #[cfg(feature = "semantic-policy")] admission: Option<(
+            &SemanticSegmentInstructionAdmission,
+            &SemanticPublishedLease,
+        )>,
+    ) -> Result<(), SemanticTransitionError> {
         #[cfg(feature = "semantic-policy")]
         if self.publication.is_none() && self.initial_cold_model_work.is_some() {
             return Err(publication_input_error(
@@ -47583,6 +47856,12 @@ impl SemanticTransitionSession {
             return Err(publication_input_error(
                 "an imported task's initial prefill stage cannot be rebound",
             ));
+        }
+        #[cfg(feature = "semantic-policy")]
+        if let Some((admission, parent)) = admission {
+            self.ensure_quiescent()?;
+            self.require_closed_evaluations_for_admitted_segment(admission, parent)?;
+            return self.require_rebinding_state();
         }
         self.ensure_rebindable_with_prefill()
     }
@@ -48026,8 +48305,7 @@ impl SemanticTransitionSession {
         }
         recorder.read(io.support);
         if let Some(work) = io.model_work {
-            recorder.read(&work.device);
-            recorder.read(&work.actual);
+            work.record_reads(&mut recorder);
         }
         if let Some(custody) = io.replay_custody {
             custody.record(&mut recorder);
@@ -48311,6 +48589,7 @@ mod tests {
                 events: base + 80,
                 count: base + 88,
                 bound: base + 96,
+                invocation_counter: 0,
             },
         };
         let first = shared.with_transition(original(1024));
@@ -51350,6 +51629,7 @@ mod text_parent_tests {
             model_allocations.push(bytes);
         }
         let mut material = PublicationMaterial {
+            _decode_reservation: None,
             bank: PublicationBank {
                 header,
                 source: [SemanticTextSlot::default(); 32],

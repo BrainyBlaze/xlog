@@ -97,6 +97,173 @@ python scripts/install_pyxlog_for_python.py --python /usr/local/bin/python \
   --features extension-module,host-io,arrow-device-import
 ```
 
+### Native whole-frame grid model
+
+`NativeGridWorldModel.create(device=0, seed=seed, loops=4, prior_counts=counts)`
+initializes a native spatial transformer. Each input frame is 4,096 bytes in row-major
+order. Supply three frames from oldest to newest, using colour 16 for padding or
+missing history. Colours 0 through 15 are observable. The optional `prior_counts`
+is a 16-by-16 table of played colour transitions with one pseudocount per entry.
+By default the initial distribution uses the row for the observed colour.
+Pass `symmetric_prior=True` to pool the diagonal and off-diagonal counts. The
+initial probability of change is then the total off-diagonal mass divided by the
+total mass. Each alternative colour receives one fifteenth of this probability.
+Omitting the table gives every observed cell a copy probability of 0.99 and
+distributes the remaining probability equally across the other fifteen colours.
+
+The encoder applies the same learned projection to a 3-by-3 window around every
+cell in each frame. Its 163 inputs include nine one-hot colours, eight
+neighbour-to-centre equality indicators, a change indicator relative to the
+preceding frame and an equality indicator relative to two frames earlier. A
+comparison requires both cells to be visible. The window uses padding at the
+board edge. Four projected cells form each 2-by-2 patch. The three frames share
+the projection and feed a recurrent update followed by global attention.
+
+Pass `local_residual=True` at creation to give each cell a direct path from its
+current 3-by-3 window to the change and colour logits. All cells share a
+64-unit tanh layer. It combines the 163
+window features with the action type, legal menu and four click indicators.
+These indicate whether the cell was clicked, whether its patch is within one
+or two patches of the click, and whether its colour matches the clicked cell.
+The same local correction contributes to all four refinement steps. Its output
+weights start at zero, so a newly initialized model predicts the configured
+colour prior. The global readout supplies the progress prediction.
+
+Set both `local_residual=True` and `neighbor_copy=True` to use two local
+branches, each with two 64-unit tanh layers and learned biases. The direct
+branch sees the full window. The neighbour branch uses eight centre-to-neighbour
+equality bits, nine padding indicators, two history comparisons, the legal menu,
+action type and four click indicators. It produces a change logit and one score
+for each of the eight surrounding positions. Each observed neighbour adds its
+score to its own colour logit. Padding contributes zero. Permuting the palette
+therefore permutes the neighbour branch's colour scores and preserves its change
+logit. Both output matrices start at zero.
+
+With both branches enabled, pass `supervised_local=True` to apply the next-frame
+loss directly to the fixed colour prior plus both learned corrections. Training
+weights this local prediction and the four global refinements equally. The local
+stage contributes a fixed zero progress estimate. Only the four refinements learn
+progress. Prediction and reported cell NLL use the final refinement.
+
+With local supervision enabled, pass `shared_cell_head=True` to share the
+global change and colour readout across the four cells of each patch. Each
+refinement reads 256 features per cell. These include the cell's 64 features
+from the normalized patch state, the same 64 features scaled by learned local
+gates, and 128 features combining the full patch state with the cell's 3-by-3
+window and click indicators. All four refinements reuse each cell's local
+context and gates. A separate projection of the normalized global action token
+predicts progress. Both output projections start at zero.
+
+The local readouts use the clicked-cell flag, the two patch radius indicators,
+and membership in the clicked cell's four-connected region of the same colour.
+The model follows horizontal and vertical neighbours across the visible board,
+then supplies the membership flag only within two patches of the click. The
+global action token contains the action, legal menu and clicked colour. The
+patch inputs carry relative click geometry and per-cell colour matches across
+the board. Saving the model records the readout and its action encoding for
+restoration.
+
+The CUDA executor reuses activation, attention and gradient buffers across calls.
+The history frames share the device copy of each distinct column-index vector
+during prediction and backpropagation. Both kinds of storage count toward
+`memory_budget_bytes`. The executor can release idle entries when it needs space.
+
+`predict_batch(frames, available_actions, actions, *, role_features=None, prior_log_probs=None, action_role_features=None, enable_role_features=True)` encodes the history once.
+Each action is a dictionary with a legal `id`. Action 6 also requires integer
+`x` and `y` coordinates in the observed board. The global action token includes
+the clicked colour. Each patch receives its signed horizontal and vertical
+offsets from the clicked patch divided by 31, indicators for Chebyshev radii one and
+two, inverse distance `1/(1+|dx|+|dy|)` in patch units, and a colour-match flag
+for each of its four cells. The clicked cell is marked within its patch. Each
+result contains
+`p_changed[4096]`, `color_log_probs[4096][16]` and `expected_progress`.
+The original colour receives the probability of keeping the cell. The other
+colours share its change probability. Padded output positions carry zero change
+probability and a uniform colour distribution and are excluded from scoring.
+Optional `role_features` supply one vector per 2-by-2 patch, in raster order.
+The model adds these values to the first coordinates of its spatial embedding,
+up to the model width. Optional per-action `prior_log_probs` override the fixed
+colour prior for that action with 4,096 rows of 16 normalized little-endian
+float32 log probabilities; `None` falls back to the creation prior. Models
+created with positive `action_role_width` add a zero-initialized projection
+(`grid.action_role.weight`) from per-action `action_role_features` (1,024 patch
+rows of `action_role_width` finite little-endian float32 values) into the
+refinement state before global attention. Passing `enable_role_features=False`
+substitutes zeros for `action_role_features` during prediction or training for
+exact causal ablation.
+
+`fit_batch(examples, learning_rate=rate, changed_weight=None, change_loss_scale=1.0, weight_decay=0.01, enable_role_features=True)`
+takes dictionaries containing `frames`, `available_actions`, the played `action`,
+`next_frame`, observed nonnegative `progress`, optional `role_features`, and
+optional `prior_log_probs` and `action_role_features`.
+Use `progress=None` when its horizon is censored. Only observed progress targets
+contribute to the mean squared-error term. One call makes one AdamW update.
+By default the loss averages NLL equally across all cells visible in both frames
+of each transition in the minibatch. An explicit `changed_weight` from 0 to 1
+weights the changed-cell mean by that fraction and the kept-cell mean by its
+complement, renormalizing over the observed groups with positive weight.
+Passing `0.5` gives both groups equal weight. `fit` uses the same convention.
+With per-cell weighting, a finite positive `change_loss_scale` multiplies the
+binary loss on changed cells and adds its natural logarithm to the change logit
+for training on every visible cell. The denominator remains the number of visible
+cells. Conditional colour and progress retain their original weights. Predictions
+and reported changed/kept NLL use the unshifted logit. An explicit `changed_weight`
+requires `change_loss_scale=1.0`.
+Conditional colour loss is incurred only on changed cells. Training supervises all four refinement
+steps, including their progress predictions, and differentiates through all three
+history frames. The result is a tuple of total loss, final-depth changed and
+kept NLL, the joint gradient norm and the update count. An absent cell group has
+NLL `None`. `last_gradient_norms` exposes the mean data gradient by physical
+parameter before clipping or weight decay.
+
+Both choices of `loops` use four history blocks and four action-conditioned
+refinement steps at width 256 with four attention heads and a feed-forward width
+of 1,024. A value of 1 gives four independent refinement blocks with 54
+trainable tensors. A value of 4 shares one block at all four steps and uses 36.
+The optional local readout adds four tensors (12,672 parameters) in either case,
+bringing the totals to 58 and 40, respectively.
+The neighbour-copy readout uses 14 local tensors (24,064 parameters), bringing
+the totals to 68 and 50. A positive `action_role_width` adds one projection
+tensor (`grid.action_role.weight`), bringing the supervised neighbour-copy
+totals to 69 and 51.
+Use `episode = model.fork()` to continue from the same resident weights, AdamW
+moments and step on the same device. Use `model.fork(reset_optimizer=True)` to
+keep the weights and start with zero moments and update count. The first update
+on that fork returns step 1. Fitting either model publishes new weights and
+moments only to that model. `save(path)` returns the SHA-256 digest of the registered definitions,
+weights, optimizer state and prior in a new snapshot file. Pass that digest to
+`NativeGridWorldModel.restore(path, snapshot_identity=digest, device=0,
+memory_budget_bytes=budget)` to continue training or prediction. Snapshots from the original width-512 model restore their six history blocks, packed-cell input
+and original prior. Width-256 snapshots restore the global, single-layer local
+or neighbour-copy readout selected at creation together with its optimizer state,
+choice of local supervision, acquired spatial definitions, language version and
+acquisition rules.
+
+`NativeGridWorldModel` supports typed spatial self-modification (`T2`/`T3`/`T4`)
+through the same `FunctionRegistry` and snapshot path:
+- `install_spatial_editor(seed=...)` installs `grid::edit_features`, `grid::edit_score`,
+  and the zero-valued initial acquisition rule `grid::initial_rule`.
+- `enumerate_spatial_edits(target=None, limit=16, seed=..., shared_seed=False)` samples
+  typed `SpatialEdit` dictionaries for new spatial residual definitions (`target=None`),
+  extensions of retained definitions (`target=def_name`), or versioned acquisition rules
+  (`target=rule_name`) while enforcing the active `language_version`.
+- `apply_spatial_edit(edit, seed=...)` inserts an executable `FuncDef` (`feature::...`
+  with a zero-initialized residual projection, or `rule::...` with a zero-initialized
+  rule delta) on an isolated fork, preserving all predecessors. `apply_spatial_edit_control`
+  builds a capacity-matched seeded linear feature control with identical parameter budget.
+- `fit_batch(..., trainable_only=True)` updates only the active newly inserted spatial
+  definition while keeping base weights and predecessors frozen; `predict_batch(...,
+  disabled_definition=name)` replaces every call to `name` (including nested calls inside
+  composing definitions) with typed zeros and reports `disabled_calls`.
+- `revise_language(constraint)` forks an immutable language version (`L1::...`) with an
+  executable usage constraint (`require_state_context_coupling`,
+  `require_definition_reference`, or `forbid_uncoupled_state_band`) while keeping older
+  programs executable; `check_spatial_edit_admissible(edit)` tests admissibility under the
+  active version.
+- `summarize_history(frames)`, `score_spatial_edits(summary, edits, rule=...)`, and
+  `fit_spatial_edit_preference(summary, left, right, left_loss, right_loss, rule=...)`
+  score and train versioned acquisition rules (`A0 -> A1 -> A2`) on GPU.
+
 ### Native causal decoder
 
 `NativeCausalModel` imports a local dense Qwen3 checkpoint and executes its

@@ -1,7 +1,9 @@
 [package]
 name = "xlog-integration"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
 publish = false
 description = "Workspace-only integration targets for XLOG cross-crate GPU/runtime coverage"
 
@@ -63,11 +65,11 @@ name = "wcoj_paper_class"
 harness = false
 
 [[bench]]
-name = "wcoj_w37_helper_split"
+name = "wcoj_helper_split"
 harness = false
 
 [[bench]]
-name = "wcoj_w38_stream_mux"
+name = "wcoj_stream_mux"
 harness = false
 
 [[bin]]

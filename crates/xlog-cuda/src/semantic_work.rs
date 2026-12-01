@@ -442,6 +442,7 @@ pub(crate) struct ModelWorkRecording {
     capacity: usize,
     events: Vec<ModelWorkEvent>,
     saved: HashSet<(u64, u64)>,
+    native_invocations: Option<usize>,
     bound: u64,
     minimum: u64,
     frozen: bool,
@@ -501,17 +502,22 @@ impl ModelWorkRecording {
         Ok(FrozenModelWorkRecording {
             bound: self.bound,
             minimum: self.minimum,
-            event_count: u64::try_from(self.events.len())
+            event_count: u64::try_from(self.occurrences())
                 .map_err(|_| "model event count overflow")?,
-            model_call_count: self
-                .events
-                .iter()
-                .try_fold(0u64, |count, event| {
-                    count.checked_add(u64::from(
-                        event.kind == ModelWorkKind::ModelInvocation as u64,
-                    ))
-                })
-                .ok_or("model invocation count overflow")?,
+            model_call_count: match self.native_invocations {
+                Some(calls) => {
+                    u64::try_from(calls).map_err(|_| "model invocation count overflow")?
+                }
+                None => self
+                    .events
+                    .iter()
+                    .try_fold(0u64, |count, event| {
+                        count.checked_add(u64::from(
+                            event.kind == ModelWorkKind::ModelInvocation as u64,
+                        ))
+                    })
+                    .ok_or("model invocation count overflow")?,
+            },
         })
     }
 
@@ -531,13 +537,53 @@ impl ModelWorkRecording {
             capacity,
             events,
             saved,
+            native_invocations: None,
             bound: 0,
             minimum: 0,
             frozen: false,
         })
     }
 
+    pub(crate) fn for_native_invocations(capacity: usize) -> Self {
+        Self {
+            capacity,
+            events: Vec::new(),
+            saved: HashSet::new(),
+            native_invocations: Some(0),
+            bound: 0,
+            minimum: 0,
+            frozen: false,
+        }
+    }
+
+    pub(crate) fn native_invocations(&self) -> Option<usize> {
+        self.native_invocations
+    }
+
+    pub(crate) fn occurrences(&self) -> usize {
+        self.native_invocations.unwrap_or(self.events.len())
+    }
+
+    pub(crate) fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub(crate) fn push_native_invocation(&mut self) -> Result<(), &'static str> {
+        let calls = self
+            .native_invocations
+            .as_mut()
+            .ok_or("model invocations require their original counter")?;
+        if self.frozen || *calls >= self.capacity {
+            return Err("model invocation exceeds its original capture allowance");
+        }
+        *calls += 1;
+        Ok(())
+    }
+
     pub(crate) fn push(&mut self, event: ModelWorkEvent) -> Result<(), &'static str> {
+        if self.native_invocations.is_some() {
+            return Err("this model producer records invocations only");
+        }
         if self.frozen {
             return Err("original model work is already frozen");
         }
@@ -566,7 +612,10 @@ impl ModelWorkRecording {
 
     #[cfg(any(test, feature = "semantic-policy"))]
     pub(crate) fn freeze(&mut self) -> Result<u64, &'static str> {
-        if self.frozen || self.events.is_empty() || self.bound == 0 {
+        if self.frozen
+            || self.occurrences() == 0
+            || (self.native_invocations.is_none() && self.bound == 0)
+        {
             return Err("model work requires one nonempty original recording and a single freeze");
         }
         self.freeze_cold()
@@ -585,11 +634,15 @@ impl ModelWorkRecording {
 
     #[cfg(feature = "semantic-policy")]
     pub(crate) fn require_model_invocations(&self) -> Result<(), &'static str> {
-        if !self
-            .events
-            .iter()
-            .any(|event| event.kind == ModelWorkKind::ModelInvocation as u64)
-        {
+        let marked = self.native_invocations.map_or_else(
+            || {
+                self.events
+                    .iter()
+                    .any(|event| event.kind == ModelWorkKind::ModelInvocation as u64)
+            },
+            |calls| calls != 0,
+        );
+        if !marked {
             return Err("model work lacks its original executed-call marker; zero is not an unobserved call count");
         }
         Ok(())
@@ -623,7 +676,7 @@ pub(crate) struct ExecutionWork {
 }
 
 impl ExecutionWork {
-    #[cfg(any(test, feature = "semantic-policy"))]
+    #[cfg(test)]
     pub(crate) fn validate_model(
         &self,
         recording: &ModelWorkRecording,

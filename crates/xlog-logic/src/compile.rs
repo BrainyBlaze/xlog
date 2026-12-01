@@ -1517,6 +1517,18 @@ impl FrontendPass {
     }
 }
 
+/// The exact prepared-source boundary shared by ordinary compilation and extraction.
+pub(crate) fn prepare_program_frontend(program: Program) -> Result<(Program, Vec<String>)> {
+    program.validate_prepared_authored_constraint_identity()?;
+    let generated_query_heads = generated_query_heads_for_program(&program)?;
+    let program =
+        match run_frontend_passes_with_owner(CompilationValue::Unowned(program), &mut None)? {
+            CompilationValue::Unowned(program) => program,
+            CompilationValue::Owned(_) => unreachable!("ordinary unowned frontend output"),
+        };
+    Ok((program, generated_query_heads))
+}
+
 fn clone_compilation_program(
     program: &Program,
     scope: &mut CompilationAllocationScope<'_>,
@@ -2269,6 +2281,20 @@ mod tests {
                 "#,
             )
             .expect("distinct source-ordered is-expression targets must remain valid");
+    }
+
+    #[test]
+    fn compiler_accepts_comparisons_on_calculated_variables() {
+        for body in [
+            "value(X), A is X + 1, A > 1, B is A * 2, B < 10",
+            "B < 10, value(X), A > 1, A is X + 1, B is A * 2",
+        ] {
+            Compiler::new()
+                .compile(&format!(
+                    "pred value(i64). pred result(i64). value(2). result(B) :- {body}. ?- result(B)."
+                ))
+                .expect("comparisons must wait until their calculated operands exist");
+        }
     }
 
     #[test]

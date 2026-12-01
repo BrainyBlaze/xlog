@@ -516,7 +516,6 @@ impl SemanticReplayMaterialBudget {
                 }),
                 reservation: Some(reservation),
                 readback_reservation: None,
-                decode_reservation: Mutex::new(None),
                 _metadata_reservation: Some(metadata),
                 _shared_metadata: None,
             }),
