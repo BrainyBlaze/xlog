@@ -458,6 +458,29 @@ struct SpatialEditSite {
     callee_coupling: BTreeMap<String, CouplingSources>,
 }
 
+fn rebuild_spatial_registry(
+    loops: usize,
+    encoding: GridEncoding,
+    action_role_width: Option<usize>,
+    spatial_insertions: &[SpatialInsertion],
+    extra_parameters: &[TensorParameter],
+    existing: &FunctionRegistry,
+) -> Result<FunctionRegistry> {
+    let mut rebuilt = graph::definitions_with_insertions(
+        loops,
+        encoding,
+        action_role_width,
+        spatial_insertions,
+        extra_parameters,
+    )?;
+    for func in existing.functions() {
+        if !matches!(func.name.as_str(), ENCODE | REFINE | WORLD) {
+            rebuilt.register(func.clone())?;
+        }
+    }
+    Ok(rebuilt)
+}
+
 impl NativeGridWorldModel {
     fn spatial_editor(&self) -> Result<&SpatialEditorConfig> {
         self.config
@@ -566,31 +589,29 @@ impl NativeGridWorldModel {
         let opt = self.model.executor.optimizer(id, &tensor)?;
         self.model.parameters.push(tensor);
         self.model.optimizers.insert(id, opt);
+        self.model.adaptation.trainable.push(id);
         self.config.extra_parameters.push(parameter);
         Ok(id)
     }
 
-    fn rebuild_compiled_graphs(&mut self, mut registry: FunctionRegistry) -> Result<()> {
-        let base_registry = graph::definitions_with_insertions(
+    fn rebuild_compiled_graphs(&mut self, registry: FunctionRegistry) -> Result<()> {
+        let rebuilt = rebuild_spatial_registry(
             self.config.loops,
             self.config.encoding,
             self.config.action_role_width,
             &self.config.spatial_insertions,
             &self.config.extra_parameters,
+            &registry,
         )?;
-        for name in [ENCODE, REFINE, WORLD] {
-            let body = base_registry.numerical(name)?.clone();
-            register(&mut registry, name, body)?;
-        }
-        let encoder = registry.compile_numerical(ENCODE, GRID_TOKENS, 0, None)?;
-        let decoder = registry.compile_numerical(REFINE, GRID_TOKENS, 0, None)?;
-        let training = registry.compile_numerical(WORLD, GRID_TOKENS, 0, None)?;
+        let encoder = rebuilt.compile_numerical(ENCODE, GRID_TOKENS, 0, None)?;
+        let decoder = rebuilt.compile_numerical(REFINE, GRID_TOKENS, 0, None)?;
+        let training = rebuilt.compile_numerical(WORLD, GRID_TOKENS, 0, None)?;
         if training.parameters.len() != self.model.parameters.len() {
             return Err(invalid(
                 "rebuilt spatial graph parameter count differs from resident tensors",
             ));
         }
-        self.model.functions = Arc::new(registry);
+        self.model.functions = Arc::new(rebuilt);
         self.model.version = Arc::new(());
         self.encoder = Arc::new(encoder);
         self.decoder = Arc::new(decoder);
@@ -1499,5 +1520,234 @@ mod tests {
         };
         assert!(!edit_coupling(&blind, &empty).interaction);
         assert!(edit_coupling(&coupled, &empty).interaction);
+    }
+
+    #[test]
+    fn rebuild_registry_ablation_query_and_snapshot_contract() {
+        use xlog_neural::causal_snapshot::{
+            CausalSnapshotDescription, NativeAdaptation, OptimizerSnapshot,
+        };
+
+        let encoding = GridEncoding::SharedCellHead;
+        let width = encoding.width();
+        let role_width = Some(28usize);
+        let loops = 1usize;
+
+        let mut registry = graph::definitions(loops, encoding, role_width).unwrap();
+        let base_params = registry.numerical(WORLD).unwrap().parameters.len();
+        let mut extra_params: Vec<TensorParameter> = Vec::new();
+        let mut insertions: Vec<SpatialInsertion> = Vec::new();
+        fn push_param(
+            extra_params: &mut Vec<TensorParameter>,
+            base_params: usize,
+            p: TensorParameter,
+        ) -> usize {
+            let id = base_params + extra_params.len();
+            extra_params.push(p);
+            id
+        }
+
+        let make_body = |signature: TensorSignature| TensorProgram {
+            signature,
+            parameters: Vec::new(),
+            operations: Vec::new(),
+            output: 0,
+            vocabulary: GRID_COLORS,
+            max_context: GRID_TOKENS,
+        };
+        let score_abi = |out: usize| TensorSignature::Pure {
+            input_widths: vec![width, SPATIAL_DESCRIPTOR],
+            output_width: out,
+        };
+        let feat_abi = TensorSignature::Spatial {
+            input_widths: vec![width, width],
+            output_width: SPATIAL_EDIT_WIDTH,
+        };
+
+        // 1. Install spatial editor (A0).
+        let h_p = TensorParameter { name: "grid::editor::history".into(), shape: vec![SPATIAL_EDIT_WIDTH, width], float32: true };
+        let e_p = TensorParameter { name: "grid::editor::edit".into(), shape: vec![SPATIAL_EDIT_WIDTH, SPATIAL_DESCRIPTOR], float32: true };
+        let o_p = TensorParameter { name: "grid::editor::readout".into(), shape: vec![1, SPATIAL_EDIT_WIDTH], float32: true };
+        push_param(&mut extra_params, base_params, h_p.clone());
+        push_param(&mut extra_params, base_params, e_p.clone());
+        push_param(&mut extra_params, base_params, o_p.clone());
+
+        let mut features = make_body(score_abi(SPATIAL_EDIT_WIDTH));
+        features.parameters = vec![h_p, e_p];
+        features.operations = vec![
+            Op::Argument { argument: 0 },
+            Op::Argument { argument: 1 },
+            Op::Linear { input: 0, weight: 0 },
+            Op::Linear { input: 1, weight: 1 },
+            Op::Add { left: 2, right: 3 },
+            Op::Tanh { input: 4 },
+        ];
+        features.output = 5;
+        register(&mut registry, SPATIAL_EDITOR_FEATURES, features).unwrap();
+
+        let mut base = make_body(score_abi(1));
+        base.parameters.push(o_p);
+        base.operations = vec![
+            Op::Argument { argument: 0 },
+            Op::Argument { argument: 1 },
+            Op::Call { function: SPATIAL_EDITOR_FEATURES.into(), arguments: vec![0, 1] },
+            Op::Linear { input: 2, weight: 0 },
+        ];
+        base.output = 3;
+        register(&mut registry, SPATIAL_EDITOR_BASE, base).unwrap();
+
+        let mut initial = make_body(score_abi(1));
+        initial.operations.push(Op::Zeros { columns: 1 });
+        register(&mut registry, SPATIAL_INITIAL_RULE, initial).unwrap();
+
+        registry = rebuild_spatial_registry(loops, encoding, role_width, &insertions, &extra_params, &registry).unwrap();
+        assert_eq!(registry.compile_numerical(WORLD, GRID_TOKENS, 0, None).unwrap().parameters.len(), base_params + extra_params.len());
+
+        // 2. Install F1.
+        let f1_name = "feature::test_f1".to_string();
+        let f1_ro_spec = TensorParameter { name: format!("{f1_name}::readout"), shape: vec![SPATIAL_EDIT_WIDTH, SPATIAL_EDIT_WIDTH], float32: true };
+        let f1_pr_spec = TensorParameter { name: format!("{f1_name}::projection"), shape: vec![width, SPATIAL_EDIT_WIDTH], float32: true };
+        let f1_ro = push_param(&mut extra_params, base_params, f1_ro_spec.clone());
+        let f1_pr = push_param(&mut extra_params, base_params, f1_pr_spec.clone());
+        let mut f1_body = make_body(feat_abi.clone());
+        f1_body.parameters.push(f1_ro_spec);
+        f1_body.operations = vec![
+            Op::Argument { argument: 0 },
+            Op::Argument { argument: 1 },
+            Op::GatherColumns { input: 0, indices: (0..SPATIAL_EDIT_WIDTH).collect() },
+            Op::GatherColumns { input: 1, indices: (0..SPATIAL_EDIT_WIDTH).collect() },
+            Op::Multiply { left: 2, right: 3 },
+            Op::Linear { input: 4, weight: 0 },
+        ];
+        f1_body.output = 5;
+        registry.register(FuncDef::numerical(f1_name.clone(), f1_body).unwrap()).unwrap();
+        insertions.push(SpatialInsertion {
+            function: f1_name.clone(),
+            readout_param: f1_ro,
+            projection_param: f1_pr,
+            readout_name: format!("{f1_name}::readout"),
+            projection_name: format!("{f1_name}::projection"),
+            is_control: false,
+        });
+        registry = rebuild_spatial_registry(loops, encoding, role_width, &insertions, &extra_params, &registry).unwrap();
+        let (_, dc1) = registry.compile_numerical_with_intervention(REFINE, GRID_TOKENS, 0, None, Some(&f1_name)).unwrap();
+        assert_eq!(dc1, 1);
+
+        // 3. Install F2 composing F1.
+        let f2_name = "feature::test_f2".to_string();
+        let f2_ro_spec = TensorParameter { name: format!("{f2_name}::readout"), shape: vec![SPATIAL_EDIT_WIDTH, SPATIAL_EDIT_WIDTH], float32: true };
+        let f2_pr_spec = TensorParameter { name: format!("{f2_name}::projection"), shape: vec![width, SPATIAL_EDIT_WIDTH], float32: true };
+        let f2_ro = push_param(&mut extra_params, base_params, f2_ro_spec.clone());
+        let f2_pr = push_param(&mut extra_params, base_params, f2_pr_spec.clone());
+        let mut f2_body = make_body(feat_abi);
+        f2_body.parameters.push(f2_ro_spec);
+        f2_body.operations = vec![
+            Op::Argument { argument: 0 },
+            Op::Argument { argument: 1 },
+            Op::Call { function: f1_name.clone(), arguments: vec![0, 1] },
+            Op::GatherColumns { input: 1, indices: (0..SPATIAL_EDIT_WIDTH).collect() },
+            Op::Multiply { left: 2, right: 3 },
+            Op::Linear { input: 4, weight: 0 },
+        ];
+        f2_body.output = 5;
+        registry.register(FuncDef::numerical(f2_name.clone(), f2_body).unwrap()).unwrap();
+        insertions.push(SpatialInsertion {
+            function: f2_name.clone(),
+            readout_param: f2_ro,
+            projection_param: f2_pr,
+            readout_name: format!("{f2_name}::readout"),
+            projection_name: format!("{f2_name}::projection"),
+            is_control: false,
+        });
+        registry = rebuild_spatial_registry(loops, encoding, role_width, &insertions, &extra_params, &registry).unwrap();
+        let (_, dc_f1) = registry.compile_numerical_with_intervention(REFINE, GRID_TOKENS, 0, None, Some(&f1_name)).unwrap();
+        let (_, dc_f2) = registry.compile_numerical_with_intervention(REFINE, GRID_TOKENS, 0, None, Some(&f2_name)).unwrap();
+        assert_eq!(dc_f1, 2);
+        assert_eq!(dc_f2, 1);
+
+        // 4. Install A1 and A2(A1) rules + compile query_edit_scores (combined=false & true).
+        let a1_name = "rule::test_a1".to_string();
+        let a1_ro_spec = TensorParameter { name: format!("{a1_name}::readout"), shape: vec![1, SPATIAL_EDIT_WIDTH], float32: true };
+        push_param(&mut extra_params, base_params, a1_ro_spec.clone());
+        let mut a1_body = make_body(score_abi(1));
+        a1_body.parameters.push(a1_ro_spec);
+        a1_body.operations = vec![
+            Op::Argument { argument: 0 },
+            Op::Argument { argument: 1 },
+            Op::Call { function: SPATIAL_EDITOR_FEATURES.into(), arguments: vec![0, 1] },
+            Op::GatherColumns { input: 1, indices: (0..SPATIAL_EDIT_WIDTH).collect() },
+            Op::Multiply { left: 2, right: 3 },
+            Op::Linear { input: 4, weight: 0 },
+            Op::Call { function: SPATIAL_INITIAL_RULE.into(), arguments: vec![0, 1] },
+            Op::Add { left: 6, right: 5 },
+        ];
+        a1_body.output = 7;
+        register(&mut registry, &a1_name, a1_body).unwrap();
+
+        let a2_name = "rule::test_a2".to_string();
+        let a2_ro_spec = TensorParameter { name: format!("{a2_name}::readout"), shape: vec![1, SPATIAL_EDIT_WIDTH], float32: true };
+        push_param(&mut extra_params, base_params, a2_ro_spec.clone());
+        let mut a2_body = make_body(score_abi(1));
+        a2_body.parameters.push(a2_ro_spec);
+        a2_body.operations = vec![
+            Op::Argument { argument: 0 },
+            Op::Argument { argument: 1 },
+            Op::Call { function: a1_name.clone(), arguments: vec![0, 1] },
+            Op::GatherColumns { input: 2, indices: vec![0; SPATIAL_EDIT_WIDTH] },
+            Op::GatherColumns { input: 1, indices: (0..SPATIAL_EDIT_WIDTH).collect() },
+            Op::Multiply { left: 3, right: 4 },
+            Op::Linear { input: 5, weight: 0 },
+            Op::Call { function: a1_name.clone(), arguments: vec![0, 1] },
+            Op::Add { left: 7, right: 6 },
+        ];
+        a2_body.output = 8;
+        register(&mut registry, &a2_name, a2_body).unwrap();
+        registry = rebuild_spatial_registry(loops, encoding, role_width, &insertions, &extra_params, &registry).unwrap();
+
+        for combined in [false, true] {
+            let mut qreg = registry.clone();
+            let mut q = make_body(TensorSignature::Observations {
+                input_widths: vec![width, SPATIAL_DESCRIPTOR, SPATIAL_DESCRIPTOR],
+                output_rows: if combined { 2 } else { 4 },
+                output_width: 1,
+            });
+            q.parameters = registry.numerical(WORLD).unwrap().parameters.clone();
+            let h = append(&mut q, Op::Argument { argument: 0 });
+            let hr = append(&mut q, Op::Row { input: h, row: 0 });
+            let mut outs = Vec::new();
+            for i in 0..2 {
+                let d = append(&mut q, Op::Argument { argument: i + 1 });
+                let dr = append(&mut q, Op::Row { input: d, row: 0 });
+                let b = append(&mut q, Op::Call { function: SPATIAL_EDITOR_BASE.into(), arguments: vec![hr, dr] });
+                let r = append(&mut q, Op::Call { function: a2_name.clone(), arguments: vec![hr, dr] });
+                if combined {
+                    outs.push(append(&mut q, Op::Add { left: b, right: r }));
+                } else {
+                    outs.extend([b, r]);
+                }
+            }
+            q.output = append(&mut q, Op::Stack { inputs: outs });
+            register(&mut qreg, "grid::query_edit_scores", q).unwrap();
+            let compiled = qreg.compile_numerical("grid::query_edit_scores", 1, 0, None).unwrap();
+            assert_eq!(compiled.parameters.len(), base_params + extra_params.len());
+        }
+
+        // 5. Verify CausalSnapshotDescription::tensors() passes with all extra parameters in trainable + optimizers.
+        let total = base_params + extra_params.len();
+        let optimizers = (0..total).map(|parameter| OptimizerSnapshot { parameter, step: 0 }).collect();
+        let adaptation = NativeAdaptation {
+            trainable: (0..total).collect(),
+            ..Default::default()
+        };
+        let desc = CausalSnapshotDescription::new(
+            Arc::new(registry),
+            WORLD.into(),
+            [0u8; 32],
+            optimizers,
+            adaptation,
+            Vec::new(),
+        );
+        let tensors = desc.tensors().unwrap();
+        assert_eq!(tensors.len(), total * 4);
     }
 }
