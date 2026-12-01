@@ -62,17 +62,10 @@ scripts/repro/
 /scratchpad/
 /dist-fix3/
 
-# Committed example artifacts must stay visible to git-based release tooling.
-!examples/neural/baseline/deepproblog/**/data/
-!examples/neural/baseline/deepproblog/**/data/**
-!examples/neural/baseline/results/**/*.log
-!examples/neural/results/**/*.log
-!examples/neural/results/**/*.pt
-
-# CLUTRR generated datasets are CC-BY-NC 4.0 (facebookresearch/clutrr) and are
-# not redistributed in this MIT/Apache repository — regenerate locally, see
-# examples/neural/baseline/deepproblog/CLUTRR/data/ATTRIBUTION.md
-examples/neural/baseline/deepproblog/CLUTRR/data/data_*/
+# Experiment run outputs and model checkpoints (reproduce locally; do not commit raw dumps)
+docs/experiments/*/results/
+examples/neural/results/track_*/
+!examples/neural/results/evidence/**
 
 .docs/
 
@@ -84,12 +77,6 @@ fuzz/artifacts/
 docs/generated/
 /.site-rustdoc/
 /.site-dist/
-
-# DeepProbLog baseline generated artifacts
-examples/neural/baseline/deepproblog/*/snapshot/
-examples/neural/baseline/deepproblog/HWF/models/
-examples/neural/baseline/deepproblog/HWF/pretrain-sym_net/
-examples/neural/baseline/results/deepproblog_gpu_sequential/*.time
 
 # PyO3 build artifacts
 crates/pyxlog/python/pyxlog/*.so

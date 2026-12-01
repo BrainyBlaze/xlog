@@ -1,2 +1,0 @@
-train_acc=0.8544 eval_acc=0.8400 epochs=12
-FINAL_METRIC: eval_acc=0.8400, threshold=none
