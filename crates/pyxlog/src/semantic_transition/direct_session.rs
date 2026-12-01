@@ -634,12 +634,13 @@ impl PyDirectSemanticSession {
         context_source: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let admission_records = parse_admission(py, predicates, records, supports)?;
-        let caps = SemanticHypergraphCapacities {
-            roots: capacities.0,
-            statements: capacities.1,
-            supports: capacities.2,
-            versions: capacities.3,
-        };
+        let caps = SemanticHypergraphCapacities::try_new(
+            capacities.0,
+            capacities.1,
+            capacities.2,
+            capacities.3,
+        )
+        .map_err(xlog_err)?;
         let limits = SemanticAdmissionLimits {
             max_records: admission_limits.0,
             max_terms: admission_limits.1,
@@ -1605,12 +1606,13 @@ impl PyDirectSemanticSession {
             .map(Arc::clone);
         let _ = rule_library;
         let native_rule_lib = None;
-        let caps = SemanticHypergraphCapacities {
-            roots: capacities.0,
-            statements: capacities.1,
-            supports: capacities.2,
-            versions: capacities.3,
-        };
+        let caps = SemanticHypergraphCapacities::try_new(
+            capacities.0,
+            capacities.1,
+            capacities.2,
+            capacities.3,
+        )
+        .map_err(xlog_err)?;
         let session = DirectSemanticSession::restore_checkpoint(
             &PathBuf::from(path),
             device,
