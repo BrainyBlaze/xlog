@@ -14476,6 +14476,8 @@ struct PublishedReaderRetirement {
     identity: SemanticPublishedIdentity,
     consumers: Arc<Mutex<OriginalStepConsumers>>,
     retire_content: bool,
+    #[cfg(feature = "semantic-policy")]
+    admission: Option<SemanticSegmentInstructionAdmission>,
     content_quiesced: bool,
     command: OriginalNativeCommand,
     read: Arc<Mutex<PublicationRead<PublicationLease>>>,
@@ -25691,7 +25693,10 @@ impl SemanticTransitionSession {
             &SemanticPublishedLease,
         )>,
     ) -> Result<Vec<SemanticPreparedStep>, SemanticTransitionError> {
-        self.ensure_rebindable()?;
+        self.ensure_rebindable_for_segment(
+            #[cfg(feature = "semantic-policy")]
+            admission,
+        )?;
         self.require_authenticated_task_observations()?;
         let external_floor = cold_capacity.external_floor()?;
         let transitions = transitions.collect::<Vec<_>>();
@@ -39955,15 +39960,13 @@ impl SemanticTransitionSession {
                 "publication reader still owns aliases or an admitted transition",
             ));
         }
-        self.handoff_published_reader(lease, consumer_streams)
-    }
-
-    fn handoff_published_reader(
-        &mut self,
-        lease: &mut SemanticPublishedLease,
-        consumer_streams: &[u64],
-    ) -> Result<(), SemanticTransitionError> {
-        self.retire_original_published_reader(lease, consumer_streams, false)
+        self.retire_original_published_reader(
+            lease,
+            consumer_streams,
+            false,
+            #[cfg(feature = "semantic-policy")]
+            None,
+        )
     }
 
     fn retire_original_published_reader(
@@ -39971,6 +39974,7 @@ impl SemanticTransitionSession {
         lease: &mut SemanticPublishedLease,
         consumer_streams: &[u64],
         retire_content: bool,
+        #[cfg(feature = "semantic-policy")] admission: Option<&SemanticSegmentInstructionAdmission>,
     ) -> Result<(), SemanticTransitionError> {
         let _ordinary = crate::cuda_graph::reserve_uncaptured_stream(&self.stream)
             .map_err(|error| runtime_error("reader retirement stream admission", error))?;
@@ -39998,9 +40002,15 @@ impl SemanticTransitionSession {
         if retire_content {
             self.require_step_content_retirement(lease)?;
         }
+        #[cfg(feature = "semantic-policy")]
+        match admission {
+            Some(admission) => {
+                self.require_closed_evaluations_for_admitted_segment(admission, lease)?
+            }
+            None if reader.retirement_owner.is_none() => self.require_closed_evaluations()?,
+            None => (),
+        }
         if reader.retirement_owner.is_none() {
-            #[cfg(feature = "semantic-policy")]
-            self.require_closed_evaluations()?;
             self.ensure_retirement_quiescent(lease.token)?;
             let consumers = Arc::new(Mutex::new(OriginalStepConsumers::new(
                 &self.stream,
@@ -40022,6 +40032,8 @@ impl SemanticTransitionSession {
                 identity: lease.identity,
                 consumers,
                 retire_content,
+                #[cfg(feature = "semantic-policy")]
+                admission: admission.cloned(),
                 content_quiesced: false,
                 command,
                 read: Arc::clone(&read),
@@ -40044,6 +40056,16 @@ impl SemanticTransitionSession {
         let mut original = original
             .lock()
             .map_err(|_| publication_input_error("original reader retirement owner poisoned"))?;
+        #[cfg(feature = "semantic-policy")]
+        match (original.admission.as_ref(), admission) {
+            (None, None) => (),
+            (Some(retained), Some(current)) if retained.same_handle(current) => (),
+            _ => {
+                return Err(publication_input_error(
+                    "reader retirement changed its original instruction admission",
+                ));
+            }
+        }
         let consumers = Arc::clone(&original.consumers);
         let mut consumers = consumers
             .lock()
@@ -40149,12 +40171,24 @@ impl SemanticTransitionSession {
                 .lock()
                 .map_err(|_| publication_input_error("original reader retirement owner poisoned"))?
                 .retire_content;
-            self.retire_original_published_reader(lease, consumer_streams, retire_content)?;
+            self.retire_original_published_reader(
+                lease,
+                consumer_streams,
+                retire_content,
+                #[cfg(feature = "semantic-policy")]
+                None,
+            )?;
             if !retire_content {
                 self.quiesce_step_content(lease, consumer_streams)?;
             }
         } else if lease.active {
-            self.retire_original_published_reader(lease, consumer_streams, true)?;
+            self.retire_original_published_reader(
+                lease,
+                consumer_streams,
+                true,
+                #[cfg(feature = "semantic-policy")]
+                None,
+            )?;
         } else {
             // A reader-only handoff retains this step. Its later consumers
             // have a distinct final-use occasion, without another Release.
@@ -47768,6 +47802,19 @@ impl SemanticTransitionSession {
     }
 
     fn ensure_rebindable(&self) -> Result<(), SemanticTransitionError> {
+        self.ensure_rebindable_for_segment(
+            #[cfg(feature = "semantic-policy")]
+            None,
+        )
+    }
+
+    fn ensure_rebindable_for_segment(
+        &self,
+        #[cfg(feature = "semantic-policy")] admission: Option<(
+            &SemanticSegmentInstructionAdmission,
+            &SemanticPublishedLease,
+        )>,
+    ) -> Result<(), SemanticTransitionError> {
         #[cfg(feature = "semantic-policy")]
         if self.publication.is_none() && self.initial_cold_model_work.is_some() {
             return Err(publication_input_error(
@@ -47778,6 +47825,12 @@ impl SemanticTransitionSession {
             return Err(publication_input_error(
                 "an imported task's initial prefill stage cannot be rebound",
             ));
+        }
+        #[cfg(feature = "semantic-policy")]
+        if let Some((admission, parent)) = admission {
+            self.ensure_quiescent()?;
+            self.require_closed_evaluations_for_admitted_segment(admission, parent)?;
+            return self.require_rebinding_state();
         }
         self.ensure_rebindable_with_prefill()
     }
