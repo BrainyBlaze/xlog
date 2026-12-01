@@ -28,6 +28,68 @@ const CLICK_WIDTH: usize = MATCH_CLICK + PATCH_CELLS;
 const MAX_ACTION_WIDTH: usize = ACTION_MENU_WIDTH + CLICK_XY_WIDTH + CLICK_WIDTH;
 pub(super) const LOCAL_CLICK_WIDTH: usize = 4;
 
+pub(super) fn read_f32(word: &[u8]) -> f32 {
+    f32::from_le_bytes(word.try_into().expect("one float32 word"))
+}
+
+/// Separate the change event from the alternative colour distribution, including for nearly certain keeps.
+pub(super) fn factorized_prior(bytes: &[u8], before: usize) -> Result<[f32; GRID_COLORS + 1]> {
+    let logs: [f64; GRID_COLORS] =
+        std::array::from_fn(|i| f64::from(read_f32(&bytes[i * 4..(i + 1) * 4])));
+    if logs.iter().any(|logp| !logp.is_finite()) {
+        return Err(invalid("prior_log_probs must be finite on visible cells"));
+    }
+    let alternatives = || {
+        logs.iter()
+            .enumerate()
+            .filter_map(|(i, &v)| (i != before).then_some(v))
+    };
+    let largest = alternatives().fold(f64::NEG_INFINITY, f64::max);
+    let change = largest
+        + alternatives()
+            .map(|v| (v - largest).exp())
+            .sum::<f64>()
+            .ln();
+    let keep = logs[before];
+    let largest = change.max(keep);
+    let normalizer = largest + ((change - largest).exp() + (keep - largest).exp()).ln();
+    if normalizer.abs() >= 5e-4 {
+        return Err(invalid(
+            "prior_log_probs must be normalized on each visible cell",
+        ));
+    }
+    let mut row = [0.0; GRID_COLORS + 1];
+    row[0] = (change - keep) as f32;
+    for (out, logp) in row[1..].iter_mut().zip(logs) {
+        *out = (logp - change) as f32;
+    }
+    Ok(row)
+}
+
+/// Append an unconditioned action token before raster-ordered patch roles.
+pub(super) fn upload_action_roles(
+    executor: &TensorExecutor,
+    width: usize,
+    patch_rows: Option<&[u8]>,
+) -> Result<NativeTensor> {
+    let mut tensor = executor.allocate_tensor(TensorValueShape {
+        rows: GRID_TOKENS,
+        columns: width,
+        float32: true,
+    })?;
+    let row_bytes = width * size_of::<f32>();
+    let zero_bytes = if patch_rows.is_some() {
+        row_bytes
+    } else {
+        GRID_TOKENS * row_bytes
+    };
+    executor.write_tensor(&mut tensor, 0, &vec![0; zero_bytes])?;
+    if let Some(data) = patch_rows {
+        executor.write_tensor(&mut tensor, row_bytes, data)?;
+    }
+    Ok(tensor)
+}
+
 /// The encoding is part of the snapshot: it determines both the graph and its input bytes.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -11,6 +11,7 @@ use xlog_ir::tensor::{TensorOperation as Op, TensorParameter};
 pub(super) const ENCODE: &str = "encode_grid_history";
 pub(super) const REFINE: &str = "predict_grid_transition";
 pub(super) const WORLD: &str = "grid_world";
+pub(super) const ACTION_ROLE_WEIGHT: &str = "grid.action_role.weight";
 const HEAD: &str = "grid.outcome.weight";
 pub(super) const DEPTHS: usize = 4;
 const HEAD_DIM: usize = 64;
@@ -410,9 +411,22 @@ impl Block {
     }
 }
 
-pub(super) fn definitions(loops: usize, encoding: GridEncoding) -> Result<FunctionRegistry> {
+pub(super) fn definitions(
+    loops: usize,
+    encoding: GridEncoding,
+    role_width: Option<usize>,
+) -> Result<FunctionRegistry> {
     if !matches!(loops, 1 | DEPTHS) {
         return Err(invalid("grid refinement loops must be one or four"));
+    }
+    if role_width.is_some_and(|width| {
+        width == 0
+            || u32::try_from(width).is_err()
+            || width > isize::MAX as usize / (GRID_TOKENS * size_of::<f32>())
+    }) {
+        return Err(invalid(
+            "action role width exceeds the native observation dimensions",
+        ));
     }
     let width = encoding.width();
     let action_width = encoding.action_width();
@@ -467,10 +481,10 @@ pub(super) fn definitions(loops: usize, encoding: GridEncoding) -> Result<Functi
     let shared_cell = encoding == GridEncoding::SharedCellHead;
     let supervised_local = shared_cell || encoding == GridEncoding::LocalSupervisedNeighborReadout;
     let stages = DEPTHS + usize::from(supervised_local);
-    let mut decoder = spatial(
-        encoding.refinement_inputs(&decoder_inputs),
-        stages * GRID_READOUT,
-    );
+    let mut decoder_widths = encoding.refinement_inputs(&decoder_inputs).to_vec();
+    let role_input = decoder_widths.len();
+    decoder_widths.extend(role_width);
+    let mut decoder = spatial(&decoder_widths, stages * GRID_READOUT);
     let action = weight(
         &mut decoder,
         "grid.action.weight".into(),
@@ -516,6 +530,11 @@ pub(super) fn definitions(loops: usize, encoding: GridEncoding) -> Result<Functi
     } else {
         (2, None)
     };
+    if let Some(columns) = role_width {
+        let projection = weight(&mut decoder, ACTION_ROLE_WEIGHT.into(), width, columns);
+        let roles = linear(&mut decoder, role_input, projection);
+        state = add(&mut decoder, state, roles);
+    }
     let mut outputs = Vec::with_capacity(stages);
     if supervised_local {
         outputs.push(prior);
@@ -544,6 +563,8 @@ pub(super) fn definitions(loops: usize, encoding: GridEncoding) -> Result<Functi
     if shared_cell {
         widths.push(PATCH_CELLS);
     }
+    let full_role_input = widths.len();
+    widths.extend(role_width);
     let mut full = spatial(&widths, stages * GRID_READOUT);
     full.parameters.extend_from_slice(&encoder.parameters);
     full.parameters.extend_from_slice(&decoder.parameters);
@@ -554,11 +575,15 @@ pub(super) fn definitions(loops: usize, encoding: GridEncoding) -> Result<Functi
             arguments: vec![0, 1, 2, 3],
         },
     );
+    let mut arguments = encoding.refinement_inputs(&[encoded, 4, 5, 2, 6]).to_vec();
+    if role_width.is_some() {
+        arguments.push(full_role_input);
+    }
     full.output = append(
         &mut full,
         Op::Call {
             function: REFINE.into(),
-            arguments: encoding.refinement_inputs(&[encoded, 4, 5, 2, 6]).to_vec(),
+            arguments,
         },
     );
     let mut functions = FunctionRegistry::new();

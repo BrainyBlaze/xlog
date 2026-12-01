@@ -43,6 +43,8 @@ pub struct GridWorldReadout {
     pub neighbor_copy: bool,
     /// Read each refined cell slot with shared weights and its local window. Requires local supervision.
     pub shared_cell_head: bool,
+    /// Number of action-specific role features per spatial patch. Zero omits their projection.
+    pub action_role_width: usize,
 }
 
 impl From<bool> for GridWorldReadout {
@@ -51,6 +53,7 @@ impl From<bool> for GridWorldReadout {
             local_residual,
             neighbor_copy: false,
             shared_cell_head: false,
+            action_role_width: 0,
         }
     }
 }
@@ -76,6 +79,17 @@ fn invalid(message: impl std::fmt::Display) -> XlogError {
     XlogError::Compilation(format!("grid world model: {message}"))
 }
 
+/// Public information for a single proposed action, in raster-ordered little-endian FP32.
+#[derive(Default)]
+pub struct GridWorldActionInputs {
+    /// Sixteen normalized log probabilities per cell, before observing this action's outcome.
+    pub prior_log_probs: Option<Vec<u8>>,
+    /// One row per 2-by-2 patch at the width saved with the model.
+    pub action_role_features: Option<Vec<u8>>,
+    /// Omit the action-specific role contribution for this prediction or update.
+    pub disable_role_features: bool,
+}
+
 /// One actually played transition, with history ordered from oldest to newest.
 pub struct GridWorldExample {
     /// Three public frames at the decision boundary.
@@ -90,6 +104,8 @@ pub struct GridWorldExample {
     pub progress: Option<f32>,
     /// Optional aligned additive features, one row per patch in raster order.
     pub role_features: Option<Vec<Vec<f32>>>,
+    /// Public prior and roles at the decision boundary for the played action.
+    pub action_inputs: GridWorldActionInputs,
 }
 
 /// Normalized action-conditioned predictions for the whole board.
@@ -126,6 +142,8 @@ struct Configuration {
     encoding: GridEncoding,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     symmetric_prior: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    action_role_width: Option<usize>,
 }
 
 impl Configuration {
@@ -180,6 +198,7 @@ pub struct NativeGridWorldModel {
     config: Configuration,
     prior: [[f32; GRID_COLORS + 1]; GRID_COLORS],
     positions: NativeTensor,
+    empty_action_roles: Option<NativeTensor>,
     encoder: Arc<TensorProgram>,
     decoder: Arc<TensorProgram>,
     training: Arc<TensorProgram>,
@@ -279,8 +298,14 @@ impl NativeGridWorldModel {
             prior_counts: prior.counts,
             encoding,
             symmetric_prior: prior.symmetric,
+            action_role_width: (readout.action_role_width != 0)
+                .then_some(readout.action_role_width),
         };
-        let functions = Arc::new(graph::definitions(loops, config.encoding)?);
+        let functions = Arc::new(graph::definitions(
+            loops,
+            config.encoding,
+            config.action_role_width,
+        )?);
         let program = functions.numerical(WORLD)?;
         let weight_bytes = program
             .parameters
@@ -291,7 +316,9 @@ impl NativeGridWorldModel {
         let mut parameters = Vec::with_capacity(program.parameters.len());
         let mut optimizers = BTreeMap::new();
         for (id, p) in program.parameters.iter().enumerate() {
-            let zero = p.name.ends_with(".outcome.weight") || p.name.ends_with(".bias");
+            let zero = p.name.ends_with(".outcome.weight")
+                || p.name.ends_with(".bias")
+                || p.name == graph::ACTION_ROLE_WEIGHT;
             let tensor = initialize_matrix(&executor, p, (!zero).then_some(&mut random))?;
             optimizers.insert(id, executor.optimizer(id, &tensor)?);
             parameters.push(tensor);
@@ -330,12 +357,17 @@ impl NativeGridWorldModel {
         let training = compile(WORLD)?;
         let width = config.encoding.width();
         let positions = upload(&model.executor, &position_rows(width), width)?;
+        let empty_action_roles = config
+            .action_role_width
+            .map(|width| encoding::upload_action_roles(&model.executor, width, None))
+            .transpose()?;
         let prior = config.prior();
         Ok(Self {
             model,
             config,
             prior,
             positions,
+            empty_action_roles,
             encoder: Arc::new(encoder),
             decoder: Arc::new(decoder),
             training: Arc::new(training),
@@ -350,6 +382,7 @@ impl NativeGridWorldModel {
             config: self.config.clone(),
             prior: self.prior,
             positions: self.positions.clone(),
+            empty_action_roles: self.empty_action_roles.clone(),
             encoder: Arc::clone(&self.encoder),
             decoder: Arc::clone(&self.decoder),
             training: Arc::clone(&self.training),
@@ -387,7 +420,7 @@ impl NativeGridWorldModel {
         let (model, bytes) =
             NativeCausalModel::from_snapshot(path, snapshot_identity, device, memory_budget_bytes)?;
         let config: Configuration = serde_json::from_slice(&bytes).map_err(invalid)?;
-        let expected = graph::definitions(config.loops, config.encoding)?;
+        let expected = graph::definitions(config.loops, config.encoding, config.action_role_width)?;
         for name in [WORLD, ENCODE, REFINE] {
             if model.functions.numerical(name)? != expected.numerical(name)? {
                 return Err(invalid(
@@ -441,16 +474,59 @@ impl NativeGridWorldModel {
         Ok(inputs)
     }
 
-    fn prior_input(&self, frame: &GridWorldFrame) -> Result<NativeTensor> {
+    fn prior_input(
+        &self,
+        frame: &GridWorldFrame,
+        log_probs: Option<&[u8]>,
+    ) -> Result<NativeTensor> {
+        const ROW_BYTES: usize = GRID_COLORS * size_of::<f32>();
+        if log_probs.is_some_and(|data| data.len() != GRID_CELLS * ROW_BYTES) {
+            return Err(invalid(
+                "prior_log_probs requires 4096 rows of 16 little-endian float32 log probabilities",
+            ));
+        }
         let mut rows = vec![0.0; GRID_TOKENS * GRID_READOUT];
         for (cell, &colour) in frame.iter().enumerate() {
             if let Some(prior) = self.prior.get(colour as usize) {
                 let (patch, sub) = patch_coordinate(cell);
                 let start = patch * GRID_READOUT + sub * (GRID_COLORS + 1);
-                rows[start..start + prior.len()].copy_from_slice(prior);
+                let row = &mut rows[start..start + prior.len()];
+                if let Some(logs) = log_probs {
+                    let offset = cell * ROW_BYTES;
+                    let logs = &logs[offset..offset + ROW_BYTES];
+                    row.copy_from_slice(&encoding::factorized_prior(logs, colour as usize)?);
+                } else {
+                    row.copy_from_slice(prior);
+                }
             }
         }
         upload(&self.model.executor, &rows, GRID_READOUT)
+    }
+
+    fn action_role_input(&self, inputs: &GridWorldActionInputs) -> Result<Option<NativeTensor>> {
+        let Some(data) = inputs.action_role_features.as_deref() else {
+            return Ok(self.empty_action_roles.clone());
+        };
+        let width = self.config.action_role_width.ok_or_else(|| {
+            invalid("action_role_features require a model created with action_role_width")
+        })?;
+        if data.len() != (GRID_TOKENS - 1) * width * size_of::<f32>()
+            || data
+                .chunks_exact(4)
+                .any(|word| !encoding::read_f32(word).is_finite())
+        {
+            return Err(invalid(format!(
+                "action_role_features require 1024 rows of {width} finite float32 values"
+            )));
+        }
+        if inputs.disable_role_features {
+            return Ok(self.empty_action_roles.clone());
+        }
+        Ok(Some(encoding::upload_action_roles(
+            &self.model.executor,
+            width,
+            Some(data),
+        )?))
     }
 
     /// Encode the history once, then refine each legal action.
@@ -461,6 +537,23 @@ impl NativeGridWorldModel {
         actions: &[GridAction],
         roles: Option<&[Vec<f32>]>,
     ) -> Result<Vec<GridWorldPrediction>> {
+        self.predict_conditioned_batch(frames, available, actions, roles, None)
+    }
+
+    /// Refine menu actions using their individual priors and inferred roles on one shared encoding.
+    pub fn predict_conditioned_batch(
+        &self,
+        frames: [&GridWorldFrame; 3],
+        available: &[usize],
+        actions: &[GridAction],
+        roles: Option<&[Vec<f32>]>,
+        action_inputs: Option<&[GridWorldActionInputs]>,
+    ) -> Result<Vec<GridWorldPrediction>> {
+        if action_inputs.is_some_and(|rows| rows.len() != actions.len()) {
+            return Err(invalid(
+                "action inputs must be aligned with the proposed menu",
+            ));
+        }
         if actions.is_empty() {
             return Ok(Vec::new());
         }
@@ -470,7 +563,8 @@ impl NativeGridWorldModel {
             .map(|&action| ActionFeatures::new(self.config.encoding, current, available, action))
             .collect::<Result<Vec<_>>>()?;
         let history = self.history_inputs(frames, roles)?;
-        let prior = self.prior_input(current)?;
+        let defaults = GridWorldActionInputs::default();
+        let mut default_prior = None;
         let (enc_weights, dec_weights) = self
             .model
             .parameters
@@ -485,14 +579,29 @@ impl NativeGridWorldModel {
         )?;
         actions
             .iter()
-            .map(|action| {
+            .enumerate()
+            .map(|(index, action)| {
+                let inputs = action_inputs.map_or(&defaults, |rows| &rows[index]);
+                let prior = if let Some(logs) = inputs.prior_log_probs.as_deref() {
+                    self.prior_input(current, Some(logs))?
+                } else {
+                    if default_prior.is_none() {
+                        default_prior = Some(self.prior_input(current, None)?);
+                    }
+                    default_prior.as_ref().expect("initialized above").clone()
+                };
+                let roles = self.action_role_input(inputs)?;
                 let (action, component) = action.upload(&self.model.executor)?;
-                let mut inputs = vec![encoded.clone(), action, prior.clone(), history[2].clone()];
+                let mut inputs = vec![encoded.clone(), action, prior];
+                if self.config.encoding.has_local_readout() {
+                    inputs.push(history[2].clone());
+                }
                 inputs.extend(component);
+                inputs.extend(roles);
                 let (logits, _) = self.model.executor.execute_inputs(
                     &self.decoder,
                     dec_weights,
-                    TensorInputs::Observations(self.config.encoding.refinement_inputs(&inputs)),
+                    TensorInputs::Observations(&inputs),
                     0,
                     None,
                     None,
@@ -610,8 +719,10 @@ impl NativeGridWorldModel {
             )?
             .upload(&self.model.executor)?;
             inputs.push(action);
-            inputs.push(self.prior_input(current)?);
+            inputs
+                .push(self.prior_input(current, example.action_inputs.prior_log_probs.as_deref())?);
             inputs.extend(component);
+            inputs.extend(self.action_role_input(&example.action_inputs)?);
             observations.push(inputs);
         }
         let batch_size = examples.len() as f64;
