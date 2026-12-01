@@ -843,6 +843,30 @@ impl DirectSemanticSession {
     /// 9 §7.3 coefficients, 5 canaries, optional replay-append queue).
     /// Build a `SemanticTrainingCanarySource` directly from this session's bound
     /// symbolic task observation (zero cold-task custody!).
+    pub fn task_content(
+        &self,
+    ) -> Result<(SemanticTaskContentIdentity, Vec<crate::SemanticTruth>), SemanticTransitionError> {
+        let (task, _) = self
+            .inner
+            .task
+            .as_ref()
+            .ok_or(SemanticTransitionError::NotBound)?;
+        Ok((task.content_identity(), task.observation.actual_truths.clone()))
+    }
+
+    pub fn structural_cost_descriptor(
+        &self,
+    ) -> Result<SemanticStructuralCostDescriptor, SemanticTransitionError> {
+        let (task, _) = self
+            .inner
+            .task
+            .as_ref()
+            .ok_or(SemanticTransitionError::NotBound)?;
+        let qcount = u32::try_from(task.spec.queries.len())
+            .map_err(|_| SemanticTransitionError::GenerationExhausted)?;
+        semantic_structural_cost_descriptor(task.spec.program.editable_program(), qcount)
+    }
+
     pub fn training_canary_source(
         &self,
     ) -> Result<SemanticTrainingCanarySource, SemanticTransitionError> {

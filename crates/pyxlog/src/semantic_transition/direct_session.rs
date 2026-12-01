@@ -401,7 +401,10 @@ fn parse_direct_parent(
         source: source_arr,
         prefix: prefix_slots,
         ring_head: get_u64("ring_head")?,
-        provenance_records: 0,
+        provenance_records: match md.get_item("provenance_records")? {
+            Some(v) if !v.is_none() => v.extract::<u64>()?,
+            _ => 0,
+        },
         prefix_capacity: get_u64("prefix_capacity")?,
         feedback_capacity: get_u64("feedback_capacity")?,
         max_position: get_u64("max_position")?,
@@ -773,6 +776,18 @@ impl PyDirectSemanticSession {
             d.set_item("feature_width", schema.feature_width)?;
             Ok(d.unbind())
         })
+    }
+
+    fn task_content(&self, py: Python<'_>) -> PyResult<TaskContentRead> {
+        let obs = self.with_session(|s| s.task_content().map_err(xlog_err))?;
+        task_content_read(py, obs)
+    }
+
+    fn structural_cost_descriptor(&self, py: Python<'_>) -> PyResult<Py<PyTuple>> {
+        let desc = self.with_session(|s| s.structural_cost_descriptor().map_err(xlog_err))?;
+        Ok((PyBytes::new(py, desc.unit.as_bytes()), desc.cap)
+            .into_pyobject(py)?
+            .unbind())
     }
 
     fn published_state(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
