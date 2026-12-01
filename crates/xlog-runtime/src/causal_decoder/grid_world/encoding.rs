@@ -1,6 +1,7 @@
 //! Public observations supplied to the registered history encoder and action decoder.
 
 use super::*;
+use std::collections::VecDeque;
 
 const CELL_COLORS: usize = GRID_COLORS + 1;
 const PATCH_SIDE: usize = 2;
@@ -104,13 +105,14 @@ impl GridEncoding {
         }
     }
 
-    /// Refinement takes the encoded state, action, prior and, for the local readout, current frame.
-    pub(super) fn refinement_inputs<T>(self, inputs: &[T; 4]) -> &[T] {
-        if self.has_local_readout() {
-            inputs
-        } else {
-            &inputs[..3]
-        }
+    /// State, action and prior, followed by the current frame and clicked component as needed.
+    pub(super) fn refinement_inputs<T>(self, inputs: &[T]) -> &[T] {
+        let count = match self {
+            Self::SharedCellHead => 5,
+            Self::PackedCells | Self::CellNeighborhoods => 3,
+            _ => 4,
+        };
+        &inputs[..count]
     }
 
     pub(super) fn frame_rows(self, frames: [&GridWorldFrame; 3], time: usize) -> Result<Vec<f32>> {
@@ -261,7 +263,39 @@ impl<'a> ActionFeatures<'a> {
         })
     }
 
-    pub(super) fn upload(&self, executor: &TensorExecutor) -> Result<NativeTensor> {
+    /// Mark the entire four-connected region before the graph applies the local click radius.
+    fn clicked_component(&self) -> Vec<f32> {
+        let mut rows = vec![0.0; GRID_TOKENS * PATCH_CELLS];
+        let Some((x, y)) = self.click else {
+            return rows;
+        };
+        let cell = y * GRID_SIDE + x;
+        let color = self.frame[cell];
+        let (patch, sub) = patch_coordinate(cell);
+        rows[patch * PATCH_CELLS + sub] = 1.0;
+        let mut queue = VecDeque::from([(x as isize, y as isize)]);
+        let board = 0..GRID_SIDE as isize;
+        while let Some((x, y)) = queue.pop_front() {
+            for (nx, ny) in [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)] {
+                if !board.contains(&nx) || !board.contains(&ny) {
+                    continue;
+                }
+                let cell = ny as usize * GRID_SIDE + nx as usize;
+                let (patch, sub) = patch_coordinate(cell);
+                let mark = &mut rows[patch * PATCH_CELLS + sub];
+                if self.frame[cell] == color && *mark == 0.0 {
+                    *mark = 1.0;
+                    queue.push_back((nx, ny));
+                }
+            }
+        }
+        rows
+    }
+
+    pub(super) fn upload(
+        &self,
+        executor: &TensorExecutor,
+    ) -> Result<(NativeTensor, Option<NativeTensor>)> {
         let width = self.encoding.action_width();
         let mut rows = vec![0.0; GRID_TOKENS * width];
         rows[..width].copy_from_slice(&self.global[..width]);
@@ -290,6 +324,10 @@ impl<'a> ActionFeatures<'a> {
                 }
             }
         }
-        upload(executor, &rows, width)
+        let action = upload(executor, &rows, width)?;
+        let component = (self.encoding == GridEncoding::SharedCellHead)
+            .then(|| upload(executor, &self.clicked_component(), PATCH_CELLS))
+            .transpose()?;
+        Ok((action, component))
     }
 }

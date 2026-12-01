@@ -486,8 +486,9 @@ impl NativeGridWorldModel {
         actions
             .iter()
             .map(|action| {
-                let action = action.upload(&self.model.executor)?;
-                let inputs = [encoded.clone(), action, prior.clone(), history[2].clone()];
+                let (action, component) = action.upload(&self.model.executor)?;
+                let mut inputs = vec![encoded.clone(), action, prior.clone(), history[2].clone()];
+                inputs.extend(component);
                 let (logits, _) = self.model.executor.execute_inputs(
                     &self.decoder,
                     dec_weights,
@@ -601,16 +602,16 @@ impl NativeGridWorldModel {
                 example.frames.each_ref().map(Box::as_ref),
                 example.role_features.as_deref(),
             )?;
-            inputs.push(
-                ActionFeatures::new(
-                    self.config.encoding,
-                    current,
-                    &example.available_actions,
-                    example.action,
-                )?
-                .upload(&self.model.executor)?,
-            );
+            let (action, component) = ActionFeatures::new(
+                self.config.encoding,
+                current,
+                &example.available_actions,
+                example.action,
+            )?
+            .upload(&self.model.executor)?;
+            inputs.push(action);
             inputs.push(self.prior_input(current)?);
+            inputs.extend(component);
             observations.push(inputs);
         }
         let batch_size = examples.len() as f64;

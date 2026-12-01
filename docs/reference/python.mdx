@@ -155,7 +155,9 @@ context and gates. A separate projection of the normalized global action token
 predicts progress. Both output projections start at zero.
 
 The local readouts use the clicked-cell flag, the two patch radius indicators,
-and a colour-match flag active only within two patches of the click. The
+and membership in the clicked cell's four-connected region of the same colour.
+The model follows horizontal and vertical neighbours across the visible board,
+then supplies the membership flag only within two patches of the click. The
 global action token contains the action, legal menu and clicked colour. The
 patch inputs carry relative click geometry and per-cell colour matches across
 the board. Saving the model records the readout and its action encoding for

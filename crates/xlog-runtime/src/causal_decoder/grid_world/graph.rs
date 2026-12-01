@@ -174,6 +174,7 @@ fn local_cell_readout(
     frame: usize,
     action: usize,
     encoding: GridEncoding,
+    clicked_component: Option<usize>,
 ) -> (usize, [CellInputs; PATCH_CELLS]) {
     let neighbor_copy = encoding != GridEncoding::LocalCellReadout;
     let action_row = append(
@@ -203,26 +204,26 @@ fn local_cell_readout(
         )
     });
 
-    let match_radius = (encoding == GridEncoding::SharedCellHead).then(|| {
+    let local_component = clicked_component.map(|component| {
         let [_, _, within_two, _] = encoding.cell_click_features(0);
-        gather(body, action, vec![within_two])
+        let radius = gather(body, action, vec![within_two; PATCH_CELLS]);
+        append(
+            body,
+            Op::Multiply {
+                left: component,
+                right: radius,
+            },
+        )
     });
     let mut columns = Vec::with_capacity(PATCH_CELLS + 1);
     let cells = std::array::from_fn(|sub| {
         let window = gather(body, frame, cell_features(sub));
         let cell = linear(body, window, direct.cell_weight);
         let indices = encoding.cell_click_features(sub);
-        let click = if let Some(radius) = match_radius {
-            let [clicked, within_one, within_two, same_color] = indices;
+        let click = if let Some(component) = local_component {
+            let [clicked, within_one, within_two, _] = indices;
             let geometry = gather(body, action, vec![clicked, within_one, within_two]);
-            let color_match = gather(body, action, vec![same_color]);
-            let nearby_match = append(
-                body,
-                Op::Multiply {
-                    left: radius,
-                    right: color_match,
-                },
-            );
+            let nearby_match = gather(body, component, vec![sub]);
             append(
                 body,
                 Op::ConcatColumns {
@@ -456,7 +457,13 @@ pub(super) fn definitions(loops: usize, encoding: GridEncoding) -> Result<Functi
     }
     encoder.output = state;
 
-    let decoder_inputs = [width, action_width, GRID_READOUT, encoding.frame_width()];
+    let decoder_inputs = [
+        width,
+        action_width,
+        GRID_READOUT,
+        encoding.frame_width(),
+        PATCH_CELLS,
+    ];
     let shared_cell = encoding == GridEncoding::SharedCellHead;
     let supervised_local = shared_cell || encoding == GridEncoding::LocalSupervisedNeighborReadout;
     let stages = DEPTHS + usize::from(supervised_local);
@@ -501,7 +508,8 @@ pub(super) fn definitions(loops: usize, encoding: GridEncoding) -> Result<Functi
         .collect();
     // The local weights follow the refinement blocks in existing snapshots.
     let (prior, shared_head) = if encoding.has_local_readout() {
-        let (local, cells) = local_cell_readout(&mut decoder, 3, 1, encoding);
+        let (local, cells) =
+            local_cell_readout(&mut decoder, 3, 1, encoding, shared_cell.then_some(4));
         let prior = add(&mut decoder, 2, local);
         let shared_head = shared_cell.then(|| SharedCellHead::new(&mut decoder, cells, encoding));
         (prior, shared_head)
@@ -533,6 +541,9 @@ pub(super) fn definitions(loops: usize, encoding: GridEncoding) -> Result<Functi
 
     let mut widths = frames.to_vec();
     widths.extend([action_width, GRID_READOUT]);
+    if shared_cell {
+        widths.push(PATCH_CELLS);
+    }
     let mut full = spatial(&widths, stages * GRID_READOUT);
     full.parameters.extend_from_slice(&encoder.parameters);
     full.parameters.extend_from_slice(&decoder.parameters);
@@ -547,7 +558,7 @@ pub(super) fn definitions(loops: usize, encoding: GridEncoding) -> Result<Functi
         &mut full,
         Op::Call {
             function: REFINE.into(),
-            arguments: encoding.refinement_inputs(&[encoded, 4, 5, 2]).to_vec(),
+            arguments: encoding.refinement_inputs(&[encoded, 4, 5, 2, 6]).to_vec(),
         },
     );
     let mut functions = FunctionRegistry::new();
