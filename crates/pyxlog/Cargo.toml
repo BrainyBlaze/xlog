@@ -31,10 +31,12 @@ xlog-neural = { workspace = true, features = ["python"] }
 xlog-runtime.workspace = true
 xlog-ir.workspace = true
 xlog-induce.workspace = true
+xlog-world-model = { workspace = true, optional = true }
 
 [features]
-default = ["host-io"]
+default = ["host-io", "world-model"]
 host-io = ["xlog-prob/host-io"]
+world-model = ["dep:xlog-world-model"]
 extension-module = ["pyo3/extension-module"]
 arrow-device-import = ["xlog-cuda/arrow-device-import"]
 semantic-policy = ["xlog-cuda/semantic-policy"]

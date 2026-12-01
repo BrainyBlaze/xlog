@@ -62,10 +62,12 @@ build-host-io:
 check:
 	XLOG_NO_CUDA_CHECK=1 cargo check --locked --workspace --lib --bins --exclude pyxlog
 	XLOG_NO_CUDA_CHECK=1 cargo check --locked -p pyxlog --lib --features extension-module
+	XLOG_NO_CUDA_CHECK=1 cargo check --locked -p pyxlog --lib --no-default-features --features host-io,extension-module
 	XLOG_NO_CUDA_CHECK=1 cargo check --locked -p xlog-runtime --lib --tests
 
 test-cpu:
 	cargo test --locked -p xlog-core -p xlog-ir -p xlog-stats -p xlog-logic -p xlog-neural
+	XLOG_NO_CUDA_CHECK=1 cargo test --locked -p xlog-world-model --lib
 
 # Heavy GPU/CUDA native tests and certification require NVIDIA GPU hardware.
 test:

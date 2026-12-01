@@ -1,0 +1,23 @@
+[package]
+name = "xlog-world-model"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Checkpoint-backed causal decoder, SafeTensors snapshots, and native grid world model for XLOG"
+readme = "../../README.md"
+publish = false
+
+[dependencies]
+xlog-core.workspace = true
+xlog-cuda.workspace = true
+xlog-ir.workspace = true
+xlog-logic.workspace = true
+safetensors = "0.7"
+serde = { version = "1.0", features = ["derive", "rc"] }
+serde_json.workspace = true
+sha2 = "0.11"
+
+[lints]
+workspace = true

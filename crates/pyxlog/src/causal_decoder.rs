@@ -7,8 +7,8 @@ use pyo3::prelude::*;
 #[cfg(feature = "host-io")]
 use pyo3::types::PyBytes;
 use pyo3::types::PyDict;
-use xlog_runtime::causal_decoder::grid::GridFitScope;
-use xlog_runtime::causal_decoder::{NativeCausalModel, NativeLogits};
+use xlog_world_model::causal_decoder::grid::GridFitScope;
+use xlog_world_model::causal_decoder::{NativeCausalModel, NativeLogits};
 
 use super::{dlpack_capsule_from_tensor, types::xlog_err};
 
