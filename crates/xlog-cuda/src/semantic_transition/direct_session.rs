@@ -702,12 +702,13 @@ impl DirectSemanticSession {
         context: Option<&SemanticFrozenModelContext>,
         semantic_context: Option<&SemanticWorldContext>,
     ) -> Result<Self, SemanticTransitionError> {
-        let inner = SemanticTransitionSession::from_hypergraph_with_model_context(
+        let mut inner = SemanticTransitionSession::from_hypergraph_with_model_context(
             graph,
             program,
             context,
             semantic_context,
         )?;
+        inner.replay_material_budget = Some(SemanticReplayMaterialBudget::new(1024 * 1024 * 1024)?);
         let kernels = DirectKernelCache::load(&inner.provider)?;
         let native_work_sink = allocate_publication::<u64>(&inner.provider, 16)?;
         Ok(Self {
