@@ -62,9 +62,13 @@ impl CudaProviderBuilder {
         self
     }
 
-    /// Construct and validate the complete provider-owned runtime.
+    /// Construct and validate the core provider-owned runtime.
+    ///
+    /// Semantic-transition modules are loaded lazily on first transition kernel
+    /// lookup so Datalog, ILP, and probabilistic consumers avoid compiling them
+    /// during startup.
     pub fn build(self) -> Result<CudaKernelProvider> {
-        self.build_with_modules(KernelModuleSet::All)
+        self.build_with_modules(KernelModuleSet::Core)
     }
 
     /// Construct a dense executor with only its tensor module and cuBLAS.
