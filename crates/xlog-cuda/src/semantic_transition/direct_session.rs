@@ -3937,7 +3937,18 @@ impl DirectSemanticSession {
         let graph = builder
             .instantiate()
             .map_err(|e| runtime_error("CUDA graph instantiate", e))?;
+        let node_count = graph.node_count().unwrap_or(0);
         let id = cap.segment_id;
+        eprintln!(
+            "[direct_session] finish_capture_segment seg={} top_nodes={} calling upload_cold",
+            id, node_count
+        );
+        graph
+            .upload_cold(&self.inner.stream)
+            .map_err(|e| runtime_error("CUDA graph cold upload", e))?;
+        eprintln!("[direct_session] finish_capture_segment seg={} upload_cold OK", id);
+        self.inner.graph.enter_transition();
+        self.inner.retain_graph_retirement(&graph);
         self.segments.insert(
             id,
             DirectCapturedSegment {
@@ -3952,11 +3963,15 @@ impl DirectSemanticSession {
         Ok(id)
     }
 
-    pub fn launch_segment(
+    /// Cold authority ingress before opening the CUPTI ZERO TRANSFER interval.
+    pub fn upload_segment_authority(
         &mut self,
         segment_id: u64,
         authority_decisions: Option<&[u8]>,
-    ) -> Result<DirectHostIoDelta, SemanticTransitionError> {
+    ) -> Result<(), SemanticTransitionError> {
+        let Some(auth_bytes) = authority_decisions else {
+            return Ok(());
+        };
         let storage = self
             .inner
             .publication
@@ -3966,19 +3981,28 @@ impl DirectSemanticSession {
             .segments
             .get(&segment_id)
             .ok_or(SemanticTransitionError::NotBound)?;
-        if let Some(auth_bytes) = authority_decisions {
-            if let Some(slot) = seg.authority_slot {
-                if auth_bytes.len() > seg.authority_capacity
-                    || (seg.authority_bytes != 0 && auth_bytes.len() as u64 != seg.authority_bytes)
-                {
-                    return Err(publication_input_error(
-                        "authority decisions length differs from captured continuation authority_bytes",
-                    ));
-                }
-                let dst = storage.allocations[slot].slice()?.device_ptr_value();
-                sync_htod_slice(&self.inner.stream, auth_bytes, dst)?;
+        if let Some(slot) = seg.authority_slot {
+            if auth_bytes.len() > seg.authority_capacity
+                || (seg.authority_bytes != 0 && auth_bytes.len() as u64 != seg.authority_bytes)
+            {
+                return Err(publication_input_error(
+                    "authority decisions length differs from captured continuation authority_bytes",
+                ));
             }
+            let dst = storage.allocations[slot].slice()?.device_ptr_value();
+            sync_htod_slice(&self.inner.stream, auth_bytes, dst)?;
         }
+        Ok(())
+    }
+
+    pub fn launch_segment(
+        &mut self,
+        segment_id: u64,
+    ) -> Result<DirectHostIoDelta, SemanticTransitionError> {
+        let seg = self
+            .segments
+            .get(&segment_id)
+            .ok_or(SemanticTransitionError::NotBound)?;
         let before = self.inner.host_io_stats();
         seg.graph
             .launch(&self.inner.stream)

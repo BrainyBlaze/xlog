@@ -1509,13 +1509,15 @@ impl PyDirectSemanticSession {
         } else {
             None
         };
+        // Cold authority ingress runs strictly before the CUPTI ZERO TRANSFER interval.
+        self.with_session(|s| {
+            s.upload_segment_authority(segment_id, authority_decisions.as_deref())
+                .map_err(xlog_err)
+        })?;
         if let Some(obs) = &observer {
             obs.begin(py, operation_ordinal)?;
         }
-        let launch_res = self.with_session(|s| {
-            s.launch_segment(segment_id, authority_decisions.as_deref())
-                .map_err(xlog_err)
-        });
+        let launch_res = self.with_session(|s| s.launch_segment(segment_id).map_err(xlog_err));
         let mut cupti_json: Option<String> = None;
         if let Some(obs) = &observer {
             let _ = obs.finish(py);
