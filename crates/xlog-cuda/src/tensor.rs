@@ -22,7 +22,9 @@ pub use dense_grid::{
 };
 mod functions;
 mod training;
+mod workspace;
 pub use training::{TensorAdamState, TensorLoss, TensorTrainingResult};
+use workspace::TensorWorkspace;
 
 /// External inputs supplied to one compiled numerical entrypoint.
 #[derive(Clone, Copy)]
@@ -132,6 +134,7 @@ pub struct TensorExecutor {
     provider: Arc<CudaKernelProvider>,
     stream: StreamId,
     blas: Mutex<BlasState>,
+    workspace: Mutex<TensorWorkspace>,
 }
 
 impl TensorExecutor {
@@ -181,6 +184,7 @@ impl TensorExecutor {
             provider,
             stream,
             blas: Mutex::new(BlasState { handle, workspace }),
+            workspace: Mutex::default(),
         })
     }
 
@@ -203,7 +207,7 @@ impl TensorExecutor {
             .and_then(|n| n.checked_mul(if shape.float32 { 4 } else { 2 }))
             .ok_or_else(|| failure("tensor byte extent overflow"))?;
         Ok(NativeTensor {
-            storage: Arc::new(self.provider.memory().alloc::<u8>(bytes)?),
+            storage: Arc::new(self.workspace_buffer::<u8>(bytes)?),
             shape,
             device: self.provider.device().ordinal(),
         })
@@ -573,7 +577,7 @@ impl TensorExecutor {
                 if ids.iter().any(|&id| id as usize >= program.vocabulary) {
                     return Err(failure("token ID is outside the numerical program"));
                 }
-                let mut tokens = self.provider.memory().alloc::<u32>(ids.len())?;
+                let mut tokens = self.workspace_buffer::<u32>(ids.len())?;
                 self.provider
                     .htod_sync_copy_into_tracked(ids, &mut tokens)?;
                 Some(tokens)
@@ -827,7 +831,7 @@ impl TensorExecutor {
     }
 
     fn is_finite(&self, tensor: &NativeTensor) -> Result<bool> {
-        let mut invalid = self.provider.memory().alloc::<f32>(1)?;
+        let mut invalid = self.workspace_buffer::<f32>(1)?;
         self.provider
             .htod_sync_copy_into_tracked(&[0.0], &mut invalid)?;
         self.flag_nonfinite(tensor, &invalid.view())?;
@@ -863,10 +867,10 @@ impl TensorExecutor {
             return Ok(Vec::new());
         }
         let count = dimension(indices.len())?;
-        let mut selection = self.provider.memory().alloc::<u32>(indices.len())?;
+        let mut selection = self.workspace_buffer::<u32>(indices.len())?;
         self.provider
             .htod_sync_copy_into_tracked(indices, &mut selection)?;
-        let output = self.provider.memory().alloc::<f32>(indices.len())?;
+        let output = self.workspace_buffer::<f32>(indices.len())?;
         let mut recorder = LaunchRecorder::new_strict(self.stream);
         recorder
             .read(tensor.storage.as_ref())
@@ -946,15 +950,15 @@ impl TensorExecutor {
         }
         let mask = allowed_mask
             .map(|bytes| {
-                let mut mask = self.provider.memory().alloc::<u8>(bytes.len())?;
+                let mut mask = self.workspace_buffer::<u8>(bytes.len())?;
                 self.provider
                     .htod_sync_copy_into_tracked(bytes, &mut mask)?;
                 Ok::<_, XlogError>(mask)
             })
             .transpose()?;
         let groups = tensor.shape.columns.div_ceil(256).min(1024);
-        let partials = self.provider.memory().alloc::<u32>(groups * 5)?;
-        let output = self.provider.memory().alloc::<u32>(5)?;
+        let partials = self.workspace_buffer::<u32>(groups * 5)?;
+        let output = self.workspace_buffer::<u32>(5)?;
         let mut recorder = LaunchRecorder::new_strict(self.stream);
         recorder.read(tensor.storage.as_ref()).write(&partials);
         if let Some(mask) = &mask {
@@ -984,8 +988,8 @@ impl TensorExecutor {
             ),
         )?;
         let sampled = if let Some((seed, sequence, position)) = sampling {
-            let samples = self.provider.memory().alloc::<u64>(groups * 2)?;
-            let selected = self.provider.memory().alloc::<u32>(5)?;
+            let samples = self.workspace_buffer::<u64>(groups * 2)?;
+            let selected = self.workspace_buffer::<u32>(5)?;
             let mut recorder = LaunchRecorder::new_strict(self.stream);
             recorder
                 .read(tensor.storage.as_ref())
