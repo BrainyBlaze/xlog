@@ -81,26 +81,82 @@ __device__ __forceinline__ uint32_t upper_bound_u32(
     return lo;
 }
 
+// Advance a cursor inside sorted `arr[lo..n)` to the first index with `arr[idx] >= target`
+// using exponential galloping followed by bounded binary search.
+__device__ __forceinline__ uint32_t gallop_lower_bound_u32(
+    const uint32_t* __restrict__ arr, uint32_t lo, uint32_t n, uint32_t target) {
+    if (lo >= n || arr[lo] >= target) {
+        return lo;
+    }
+    uint32_t step = 1u;
+    uint32_t hi = lo + 1u;
+    while (hi < n && arr[hi] < target) {
+        lo = hi;
+        step <<= 1;
+        uint32_t next = lo + step;
+        hi = (next > lo && next < n) ? next : n;
+    }
+    while (lo < hi) {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        if (arr[mid] < target) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
 // Count the number of common values between two sorted u32
 // ranges `[a, a+na)` and `[b, b+nb)`. Both ranges are assumed
-// strictly ascending (deduped by caller), so a single sorted
-// merge pass with no equal-element bookkeeping is sufficient.
+// strictly ascending (deduped by caller). Switches to galloping
+// search when one list is >= 8x longer than the other to handle
+// skewed high-degree hubs in O(min * log(max)) instead of O(max).
 __device__ __forceinline__ uint32_t intersect_count(
     const uint32_t* __restrict__ a, uint32_t na,
     const uint32_t* __restrict__ b, uint32_t nb) {
-    uint32_t ia = 0, ib = 0;
-    uint32_t cnt = 0;
+    if (na == 0u || nb == 0u) {
+        return 0u;
+    }
+    if (na <= (nb >> 3)) {
+        uint32_t cnt = 0u;
+        uint32_t ib = 0u;
+        for (uint32_t ia = 0u; ia < na && ib < nb; ia++) {
+            uint32_t va = a[ia];
+            ib = gallop_lower_bound_u32(b, ib, nb, va);
+            if (ib < nb && b[ib] == va) {
+                cnt += 1u;
+                ib += 1u;
+            }
+        }
+        return cnt;
+    }
+    if (nb <= (na >> 3)) {
+        uint32_t cnt = 0u;
+        uint32_t ia = 0u;
+        for (uint32_t ib = 0u; ib < nb && ia < na; ib++) {
+            uint32_t vb = b[ib];
+            ia = gallop_lower_bound_u32(a, ia, na, vb);
+            if (ia < na && a[ia] == vb) {
+                cnt += 1u;
+                ia += 1u;
+            }
+        }
+        return cnt;
+    }
+    uint32_t ia = 0u, ib = 0u;
+    uint32_t cnt = 0u;
     while (ia < na && ib < nb) {
         uint32_t va = a[ia];
         uint32_t vb = b[ib];
         if (va == vb) {
-            cnt += 1;
-            ia += 1;
-            ib += 1;
+            cnt += 1u;
+            ia += 1u;
+            ib += 1u;
         } else if (va < vb) {
-            ia += 1;
+            ia += 1u;
         } else {
-            ib += 1;
+            ib += 1u;
         }
     }
     return cnt;
@@ -108,8 +164,8 @@ __device__ __forceinline__ uint32_t intersect_count(
 
 // Same as `intersect_count` but emits each match into the three
 // output columns at positions `out_base + 0..k-1`, where `k` is
-// the returned count. Caller has reserved exactly that many
-// slots via the count-pass + prefix-sum.
+// the returned count. Preserves exact ascending Z order in both
+// balanced and skewed galloping modes.
 __device__ __forceinline__ uint32_t intersect_emit_xyz(
     uint32_t x, uint32_t y,
     const uint32_t* __restrict__ a, uint32_t na,
@@ -118,8 +174,45 @@ __device__ __forceinline__ uint32_t intersect_emit_xyz(
     uint32_t* __restrict__ out_x,
     uint32_t* __restrict__ out_y,
     uint32_t* __restrict__ out_z) {
-    uint32_t ia = 0, ib = 0;
-    uint32_t emitted = 0;
+    if (na == 0u || nb == 0u) {
+        return 0u;
+    }
+    if (na <= (nb >> 3)) {
+        uint32_t emitted = 0u;
+        uint32_t ib = 0u;
+        for (uint32_t ia = 0u; ia < na && ib < nb; ia++) {
+            uint32_t va = a[ia];
+            ib = gallop_lower_bound_u32(b, ib, nb, va);
+            if (ib < nb && b[ib] == va) {
+                uint32_t pos = out_base + emitted;
+                out_x[pos] = x;
+                out_y[pos] = y;
+                out_z[pos] = va;
+                emitted += 1u;
+                ib += 1u;
+            }
+        }
+        return emitted;
+    }
+    if (nb <= (na >> 3)) {
+        uint32_t emitted = 0u;
+        uint32_t ia = 0u;
+        for (uint32_t ib = 0u; ib < nb && ia < na; ib++) {
+            uint32_t vb = b[ib];
+            ia = gallop_lower_bound_u32(a, ia, na, vb);
+            if (ia < na && a[ia] == vb) {
+                uint32_t pos = out_base + emitted;
+                out_x[pos] = x;
+                out_y[pos] = y;
+                out_z[pos] = vb;
+                emitted += 1u;
+                ia += 1u;
+            }
+        }
+        return emitted;
+    }
+    uint32_t ia = 0u, ib = 0u;
+    uint32_t emitted = 0u;
     while (ia < na && ib < nb) {
         uint32_t va = a[ia];
         uint32_t vb = b[ib];
@@ -128,13 +221,13 @@ __device__ __forceinline__ uint32_t intersect_emit_xyz(
             out_x[pos] = x;
             out_y[pos] = y;
             out_z[pos] = va;
-            emitted += 1;
-            ia += 1;
-            ib += 1;
+            emitted += 1u;
+            ia += 1u;
+            ib += 1u;
         } else if (va < vb) {
-            ia += 1;
+            ia += 1u;
         } else {
-            ib += 1;
+            ib += 1u;
         }
     }
     return emitted;

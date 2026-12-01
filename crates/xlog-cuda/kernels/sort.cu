@@ -1,6 +1,7 @@
 // kernels/sort.cu
 #include <cstdint>
 #include "totalorder.cuh"
+#include "warp_primitives.cuh"
 
 /**
  * GPU Radix Sort Kernels
@@ -9,7 +10,8 @@
  *
  * Algorithm Overview:
  * - Uses 8 passes (32 bits / 4 bits per pass = 8 passes)
- * - Each pass: histogram -> prefix sum -> scatter
+ * - Each pass: warp-aggregated histogram -> parallel digit prefix sum ->
+ *   warp-cooperative O(1) stable rank computation -> scatter
  *
  * IMPORTANT: This is a STABLE sort. Elements with the same digit retain
  * their relative input order. This is required for radix sort correctness.
@@ -20,7 +22,8 @@
 #define RADIX_SIZE (1 << RADIX_BITS)  // 16 buckets
 
 /**
- * Compute histogram of radix digits for current pass.
+ * Compute histogram of radix digits for current pass using warp-private
+ * shared histograms (__match_any_sync) with zero shared-memory atomics.
  *
  * Output layout is digit-major for efficient per-digit prefix scans:
  *   histograms[digit * grid_size + block] = count
@@ -32,30 +35,41 @@ extern "C" __global__ void radix_histogram(
     uint32_t* __restrict__ histograms,  // [RADIX_SIZE * grid_size] (digit-major)
     uint32_t shift
 ) {
-    __shared__ uint32_t local_hist[RADIX_SIZE];
+    __shared__ uint32_t warp_hist[32][RADIX_SIZE];
 
-    // Initialize local histogram
-    if (threadIdx.x < RADIX_SIZE) {
-        local_hist[threadIdx.x] = 0;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp_id = tid >> 5;
+    const uint32_t num_warps = (blockDim.x + 31u) >> 5;
+    const uint32_t active = __activemask();
+
+    if (lane < RADIX_SIZE) {
+        warp_hist[warp_id][lane] = 0u;
     }
-    __syncthreads();
+    __syncwarp(active);
 
     uint32_t actual = num_rows_device[0];
     if (actual > row_cap) {
         actual = row_cap;
     }
-    uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (gid < actual) {
-        uint32_t digit = (keys[gid] >> shift) & (RADIX_SIZE - 1);
-        atomicAdd(&local_hist[digit], 1);
+    uint32_t gid = blockIdx.x * blockDim.x + tid;
+    bool valid = (gid < actual);
+    uint32_t digit = valid ? ((keys[gid] >> shift) & (RADIX_SIZE - 1u)) : 0u;
+
+    uint32_t valid_mask = __ballot_sync(active, valid);
+    uint32_t peers = __match_any_sync(active, valid ? digit : 0xffffffffu) & valid_mask;
+    uint32_t leader = valid ? (uint32_t)(__ffs((int)peers) - 1) : 32u;
+    if (valid && lane == leader) {
+        warp_hist[warp_id][digit] = (uint32_t)__popc(peers);
     }
     __syncthreads();
 
-    // Write local histogram to global
-    if (threadIdx.x < RADIX_SIZE) {
-        uint32_t grid_size = gridDim.x;
-        uint32_t digit = threadIdx.x;
-        histograms[digit * grid_size + blockIdx.x] = local_hist[digit];
+    if (tid < RADIX_SIZE) {
+        uint32_t total = 0u;
+        for (uint32_t w = 0u; w < num_warps; w++) {
+            total += warp_hist[w][tid];
+        }
+        histograms[tid * gridDim.x + blockIdx.x] = total;
     }
 }
 
@@ -64,8 +78,8 @@ extern "C" __global__ void radix_histogram(
  *
  * prefix_sums[d] = sum_{k<d} total_count[k]
  *
- * This kernel assumes `radix_histogram` has populated `histograms` in digit-major layout:
- *   histograms[d * grid_size + block]
+ * Parallelizes the reduction across 16 coalesced threads per digit when
+ * launched with >= 256 threads (falls back to 1 thread per digit otherwise).
  */
 extern "C" __global__ void compute_digit_prefix_sums(
     const uint32_t* __restrict__ histograms,  // [RADIX_SIZE * grid_size] (digit-major)
@@ -73,21 +87,39 @@ extern "C" __global__ void compute_digit_prefix_sums(
     uint32_t* __restrict__ prefix_sums        // [RADIX_SIZE]
 ) {
     __shared__ uint32_t totals[RADIX_SIZE];
+    const uint32_t tid = threadIdx.x;
 
-    uint32_t digit = threadIdx.x;
-    if (digit < RADIX_SIZE) {
-        uint32_t sum = 0;
-        const uint32_t base = digit * grid_size;
-        for (uint32_t b = 0; b < grid_size; b++) {
+    if (blockDim.x >= 256u) {
+        if (tid < 256u) {
+            const uint32_t digit = tid >> 4;   // 0..15
+            const uint32_t sub = tid & 15u;    // 0..15
+            const uint32_t base = digit * grid_size;
+            uint32_t sum = 0u;
+            for (uint32_t b = sub; b < grid_size; b += 16u) {
+                sum += histograms[base + b];
+            }
+            // Reduce within each 16-lane half-warp (lanes 0..15 and 16..31).
+#pragma unroll
+            for (uint32_t offset = 8u; offset > 0u; offset >>= 1) {
+                sum += __shfl_down_sync(0xffffffffu, sum, offset, 16);
+            }
+            if (sub == 0u) {
+                totals[digit] = sum;
+            }
+        }
+    } else if (tid < RADIX_SIZE) {
+        uint32_t sum = 0u;
+        const uint32_t base = tid * grid_size;
+        for (uint32_t b = 0u; b < grid_size; b++) {
             sum += histograms[base + b];
         }
-        totals[digit] = sum;
+        totals[tid] = sum;
     }
     __syncthreads();
 
-    if (threadIdx.x == 0) {
-        uint32_t running = 0;
-        for (uint32_t d = 0; d < RADIX_SIZE; d++) {
+    if (tid == 0u) {
+        uint32_t running = 0u;
+        for (uint32_t d = 0u; d < RADIX_SIZE; d++) {
             uint32_t t = totals[d];
             prefix_sums[d] = running;
             running += t;
@@ -96,14 +128,9 @@ extern "C" __global__ void compute_digit_prefix_sums(
 }
 
 /**
- * Compute per-element ranks within each digit group.
- * This ensures stable sorting by assigning each element its position
- * within elements of the same digit based on input order.
- *
- * @param keys Input keys
- * @param num_rows Number of elements
- * @param ranks Output: rank of each element within its digit group
- * @param shift Bit shift for current pass
+ * Compute per-element stable ranks within each digit group using
+ * __match_any_sync intra-warp popcount + exclusive prefix across warp
+ * histograms (O(1) per thread instead of O(BLOCK_SIZE)).
  */
 extern "C" __global__ void compute_ranks(
     const uint32_t* __restrict__ keys,
@@ -112,43 +139,47 @@ extern "C" __global__ void compute_ranks(
     uint32_t* __restrict__ ranks,
     uint32_t shift
 ) {
-    __shared__ uint32_t block_digits[BLOCK_SIZE];
+    __shared__ uint32_t warp_hist[32][RADIX_SIZE];
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp_id = tid >> 5;
+    const uint32_t num_warps = (blockDim.x + 31u) >> 5;
+    const uint32_t active = __activemask();
+
+    if (lane < RADIX_SIZE) {
+        warp_hist[warp_id][lane] = 0u;
+    }
+    __syncwarp(active);
 
     uint32_t actual = num_rows_device[0];
     if (actual > row_cap) {
         actual = row_cap;
     }
-    uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
-    uint32_t block_start = blockIdx.x * blockDim.x;
-    uint32_t block_end = min(block_start + BLOCK_SIZE, actual);
-    // Blocks entirely past the live rows (block_start >= actual, possible
-    // whenever the grid was sized from row_cap while the device row count
-    // is smaller) must not write: the unguarded subtraction underflows and
-    // lets every thread through the rank-write guard below.
-    uint32_t block_count = block_end > block_start ? block_end - block_start : 0;
+    uint32_t gid = blockIdx.x * blockDim.x + tid;
+    bool valid = (gid < actual);
+    uint32_t my_digit = valid ? ((keys[gid] >> shift) & (RADIX_SIZE - 1u)) : 0u;
 
-    // Load this thread's digit into shared memory
-    uint32_t my_digit = 0;
-    if (gid < actual) {
-        my_digit = (keys[gid] >> shift) & (RADIX_SIZE - 1);
-        block_digits[threadIdx.x] = my_digit;
+    uint32_t valid_mask = __ballot_sync(active, valid);
+    uint32_t peers = __match_any_sync(active, valid ? my_digit : 0xffffffffu) & valid_mask;
+    uint32_t in_warp_rank = valid ? (uint32_t)__popc(peers & ((1u << lane) - 1u)) : 0u;
+    if (valid && in_warp_rank == 0u) {
+        warp_hist[warp_id][my_digit] = (uint32_t)__popc(peers);
     }
     __syncthreads();
 
-    // Compute rank for each element by counting prior elements with same digit
-    // Process elements in order to ensure stability
-    if (threadIdx.x < block_count) {
-        uint32_t my_rank = 0;
-        uint32_t target_digit = block_digits[threadIdx.x];
-
-        // Count elements before this one with the same digit
-        for (uint32_t i = 0; i < threadIdx.x; i++) {
-            if (block_digits[i] == target_digit) {
-                my_rank++;
-            }
+    if (tid < RADIX_SIZE) {
+        uint32_t running = 0u;
+        for (uint32_t w = 0u; w < num_warps; w++) {
+            uint32_t c = warp_hist[w][tid];
+            warp_hist[w][tid] = running;
+            running += c;
         }
+    }
+    __syncthreads();
 
-        ranks[gid] = my_rank;
+    if (valid) {
+        ranks[gid] = warp_hist[warp_id][my_digit] + in_warp_rank;
     }
 }
 
@@ -279,16 +310,17 @@ extern "C" __global__ void apply_permutation_bytes(
     }
     if (gid < actual) {
         uint32_t src_idx = permutation[gid];
-        // 64-bit byte offsets. A row index times an element width is a BYTE
-        // count, and it passes 2^32 once the column reaches 4 GiB -- 2^30 rows
-        // for a 4-byte column. Computed in uint32_t it wraps, and because this
-        // kernel writes at the computed address the wrapped rows land on top of
-        // live ones: the result is silently wrong, and differently wrong on
-        // every launch. Same idiom as `keys_equal` in join.cu.
-        const uint64_t dst = (uint64_t)gid * elem_size;
-        const uint64_t src = (uint64_t)src_idx * elem_size;
-        for (uint32_t b = 0; b < elem_size; b++) {
-            output[dst + b] = input[src + b];
+        // 64-bit byte offsets to avoid 32-bit wrap past 4 GiB columns.
+        if (elem_size == 8u && (((uintptr_t)input | (uintptr_t)output) & 7u) == 0u) {
+            ((uint64_t*)output)[gid] = ((const uint64_t*)input)[src_idx];
+        } else if (elem_size == 4u && (((uintptr_t)input | (uintptr_t)output) & 3u) == 0u) {
+            ((uint32_t*)output)[gid] = ((const uint32_t*)input)[src_idx];
+        } else {
+            const uint64_t dst = (uint64_t)gid * elem_size;
+            const uint64_t src = (uint64_t)src_idx * elem_size;
+            for (uint32_t b = 0; b < elem_size; b++) {
+                output[dst + b] = input[src + b];
+            }
         }
     }
 }

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstring>
 #include "totalorder.cuh"
+#include "warp_primitives.cuh"
 
 #define BLOCK_SIZE 256
 
@@ -136,8 +137,6 @@ extern "C" __global__ void mark_unique_and_scan_columnar(
     uint32_t* __restrict__ prefix_sum,
     uint32_t* __restrict__ block_sums
 ) {
-    __shared__ uint32_t temp[BLOCK_SIZE];
-
     uint32_t tid = threadIdx.x;
     uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
 
@@ -216,29 +215,17 @@ extern "C" __global__ void mark_unique_and_scan_columnar(
         }
     }
 
-    temp[tid] = val;
-    __syncthreads();
-
-    // Inclusive scan within block (Hillis-Steele).
-    for (uint32_t stride = 1; stride < BLOCK_SIZE; stride *= 2) {
-        uint32_t left_val = 0;
-        if (tid >= stride) {
-            left_val = temp[tid - stride];
-        }
-        __syncthreads();
-        temp[tid] += left_val;
-        __syncthreads();
-    }
-
-    uint32_t inclusive = temp[tid];
-    uint32_t exclusive = (tid == 0) ? 0 : temp[tid - 1];
+    uint32_t exclusive = 0u;
+    uint32_t inclusive = 0u;
+    uint32_t block_total = 0u;
+    xlog_block_scan_bit(val != 0u, exclusive, inclusive, block_total);
 
     if (row < row_cap) {
         prefix_sum[row] = exclusive;
     }
 
-    if (tid == BLOCK_SIZE - 1) {
-        block_sums[blockIdx.x] = inclusive;
+    if (tid == blockDim.x - 1u) {
+        block_sums[blockIdx.x] = block_total;
     }
 }
 

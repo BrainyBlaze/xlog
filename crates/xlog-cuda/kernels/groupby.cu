@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <cfloat>
+#include "warp_primitives.cuh"
 
 // Detect group boundaries in sorted data
 extern "C" __global__ void detect_group_boundaries(
@@ -80,7 +81,8 @@ extern "C" __global__ void capture_num_groups(
     }
 }
 
-// Count aggregation per group (outputs u64 to match predicate declarations)
+// Count aggregation per group (outputs u64 to match predicate declarations).
+// Warp-aggregated via __match_any_sync: 1 global atomic per distinct group per warp.
 extern "C" __global__ void groupby_count(
     const uint8_t* __restrict__ is_boundary,
     const uint32_t* __restrict__ group_ids,
@@ -91,10 +93,16 @@ extern "C" __global__ void groupby_count(
     if (tid >= num_rows) return;
 
     uint32_t group = group_ids[tid];
-    atomicAdd(&counts[group], 1ULL);
+    uint32_t active = __activemask();
+    uint32_t peers = __match_any_sync(active, group);
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t leader = (uint32_t)(__ffs((int)peers) - 1);
+    if (lane == leader) {
+        atomicAdd(&counts[group], (unsigned long long)__popc(peers));
+    }
 }
 
-// Sum aggregation per group
+// Sum aggregation per group (segmented warp reduction: 1 atomic per contiguous run).
 extern "C" __global__ void groupby_sum(
     const uint32_t* __restrict__ values,
     const uint32_t* __restrict__ group_ids,
@@ -105,7 +113,23 @@ extern "C" __global__ void groupby_sum(
     if (tid >= num_rows) return;
 
     uint32_t group = group_ids[tid];
-    atomicAdd((unsigned long long*)&sums[group], (unsigned long long)values[tid]);
+    unsigned long long v = (unsigned long long)values[tid];
+    uint32_t active = __activemask();
+    uint32_t lane = threadIdx.x & 31u;
+    bool is_head = false;
+    uint32_t run_end = 32u;
+    xlog_warp_run_bounds(active, group, is_head, run_end);
+
+#pragma unroll
+    for (uint32_t offset = 1u; offset < 32u; offset <<= 1) {
+        unsigned long long other = __shfl_down_sync(active, v, offset);
+        if (lane + offset < run_end) {
+            v += other;
+        }
+    }
+    if (is_head) {
+        atomicAdd((unsigned long long*)&sums[group], v);
+    }
 }
 
 // Sum aggregation per group over u64 values, consumed by the aggregate-fused
@@ -120,10 +144,26 @@ extern "C" __global__ void groupby_sum_u64(
     if (tid >= num_rows) return;
 
     uint32_t group = group_ids[tid];
-    atomicAdd((unsigned long long*)&sums[group], (unsigned long long)values[tid]);
+    unsigned long long v = (unsigned long long)values[tid];
+    uint32_t active = __activemask();
+    uint32_t lane = threadIdx.x & 31u;
+    bool is_head = false;
+    uint32_t run_end = 32u;
+    xlog_warp_run_bounds(active, group, is_head, run_end);
+
+#pragma unroll
+    for (uint32_t offset = 1u; offset < 32u; offset <<= 1) {
+        unsigned long long other = __shfl_down_sync(active, v, offset);
+        if (lane + offset < run_end) {
+            v += other;
+        }
+    }
+    if (is_head) {
+        atomicAdd((unsigned long long*)&sums[group], v);
+    }
 }
 
-// Min aggregation per group
+// Min aggregation per group (segmented warp reduction).
 extern "C" __global__ void groupby_min(
     const uint32_t* __restrict__ values,
     const uint32_t* __restrict__ group_ids,
@@ -134,10 +174,26 @@ extern "C" __global__ void groupby_min(
     if (tid >= num_rows) return;
 
     uint32_t group = group_ids[tid];
-    atomicMin(&mins[group], values[tid]);
+    uint32_t v = values[tid];
+    uint32_t active = __activemask();
+    uint32_t lane = threadIdx.x & 31u;
+    bool is_head = false;
+    uint32_t run_end = 32u;
+    xlog_warp_run_bounds(active, group, is_head, run_end);
+
+#pragma unroll
+    for (uint32_t offset = 1u; offset < 32u; offset <<= 1) {
+        uint32_t other = __shfl_down_sync(active, v, offset);
+        if (lane + offset < run_end && other < v) {
+            v = other;
+        }
+    }
+    if (is_head) {
+        atomicMin(&mins[group], v);
+    }
 }
 
-// Max aggregation per group
+// Max aggregation per group (segmented warp reduction).
 extern "C" __global__ void groupby_max(
     const uint32_t* __restrict__ values,
     const uint32_t* __restrict__ group_ids,
@@ -148,12 +204,26 @@ extern "C" __global__ void groupby_max(
     if (tid >= num_rows) return;
 
     uint32_t group = group_ids[tid];
-    atomicMax(&maxs[group], values[tid]);
+    uint32_t v = values[tid];
+    uint32_t active = __activemask();
+    uint32_t lane = threadIdx.x & 31u;
+    bool is_head = false;
+    uint32_t run_end = 32u;
+    xlog_warp_run_bounds(active, group, is_head, run_end);
+
+#pragma unroll
+    for (uint32_t offset = 1u; offset < 32u; offset <<= 1) {
+        uint32_t other = __shfl_down_sync(active, v, offset);
+        if (lane + offset < run_end && other > v) {
+            v = other;
+        }
+    }
+    if (is_head) {
+        atomicMax(&maxs[group], v);
+    }
 }
 
-// Min aggregation per group over u64 values. The legacy groupby is the
-// unfused baseline for u64-key WCOJ relations whose value columns are U64.
-// Host pre-fills `mins` with u64::MAX.
+// Min aggregation per group over u64 values. Host pre-fills `mins` with u64::MAX.
 extern "C" __global__ void groupby_min_u64(
     const uint64_t* __restrict__ values,
     const uint32_t* __restrict__ group_ids,
@@ -164,7 +234,23 @@ extern "C" __global__ void groupby_min_u64(
     if (tid >= num_rows) return;
 
     uint32_t group = group_ids[tid];
-    atomicMin(&mins[group], (unsigned long long)values[tid]);
+    unsigned long long v = (unsigned long long)values[tid];
+    uint32_t active = __activemask();
+    uint32_t lane = threadIdx.x & 31u;
+    bool is_head = false;
+    uint32_t run_end = 32u;
+    xlog_warp_run_bounds(active, group, is_head, run_end);
+
+#pragma unroll
+    for (uint32_t offset = 1u; offset < 32u; offset <<= 1) {
+        unsigned long long other = __shfl_down_sync(active, v, offset);
+        if (lane + offset < run_end && other < v) {
+            v = other;
+        }
+    }
+    if (is_head) {
+        atomicMin(&mins[group], v);
+    }
 }
 
 // Max aggregation per group over u64 values. Host zeroes `maxs`.
@@ -178,7 +264,23 @@ extern "C" __global__ void groupby_max_u64(
     if (tid >= num_rows) return;
 
     uint32_t group = group_ids[tid];
-    atomicMax(&maxs[group], (unsigned long long)values[tid]);
+    unsigned long long v = (unsigned long long)values[tid];
+    uint32_t active = __activemask();
+    uint32_t lane = threadIdx.x & 31u;
+    bool is_head = false;
+    uint32_t run_end = 32u;
+    xlog_warp_run_bounds(active, group, is_head, run_end);
+
+#pragma unroll
+    for (uint32_t offset = 1u; offset < 32u; offset <<= 1) {
+        unsigned long long other = __shfl_down_sync(active, v, offset);
+        if (lane + offset < run_end && other > v) {
+            v = other;
+        }
+    }
+    if (is_head) {
+        atomicMax(&maxs[group], v);
+    }
 }
 
 // Detect group boundaries in sorted data (single-column version)
@@ -215,7 +317,7 @@ extern "C" __global__ void extract_group_keys(
     }
 }
 
-// LogSumExp Pass 1: Find max value per group
+// LogSumExp Pass 1: Find max value per group (segmented warp reduction).
 extern "C" __global__ void groupby_logsumexp_max(
     const double* __restrict__ values,
     const uint32_t* __restrict__ group_ids,
@@ -227,20 +329,36 @@ extern "C" __global__ void groupby_logsumexp_max(
 
     uint32_t group = group_ids[tid];
     double val = values[tid];
+    uint32_t active = __activemask();
+    uint32_t lane = threadIdx.x & 31u;
+    bool is_head = false;
+    uint32_t run_end = 32u;
+    xlog_warp_run_bounds(active, group, is_head, run_end);
 
-    // Atomic max for doubles using CAS
-    unsigned long long* addr = (unsigned long long*)&maxs[group];
-    unsigned long long old = *addr;
-    unsigned long long assumed;
-    do {
-        assumed = old;
-        double old_val = __longlong_as_double(assumed);
-        if (val <= old_val) break;
-        old = atomicCAS(addr, assumed, __double_as_longlong(val));
-    } while (assumed != old);
+#pragma unroll
+    for (uint32_t offset = 1u; offset < 32u; offset <<= 1) {
+        double other = __shfl_down_sync(active, val, offset);
+        if (lane + offset < run_end && other > val) {
+            val = other;
+        }
+    }
+
+    if (is_head) {
+        // Atomic max for doubles using CAS
+        unsigned long long* addr = (unsigned long long*)&maxs[group];
+        unsigned long long old = *addr;
+        unsigned long long assumed;
+        do {
+            assumed = old;
+            double old_val = __longlong_as_double(assumed);
+            if (val <= old_val) break;
+            old = atomicCAS(addr, assumed, __double_as_longlong(val));
+        } while (assumed != old);
+    }
 }
 
-// LogSumExp Pass 2: Compute sum of exp(x - max) per group
+// LogSumExp Pass 2: Compute sum of exp(x - max) per group (segmented warp reduction
+// + native sm_60+ double atomicAdd).
 extern "C" __global__ void groupby_logsumexp_sumexp(
     const double* __restrict__ values,
     const uint32_t* __restrict__ group_ids,
@@ -256,15 +374,23 @@ extern "C" __global__ void groupby_logsumexp_sumexp(
     double max_val = maxs[group];
     double exp_val = exp(val - max_val);
 
-    // Atomic add for doubles using CAS
-    unsigned long long* addr = (unsigned long long*)&sumexps[group];
-    unsigned long long old = *addr;
-    unsigned long long assumed;
-    do {
-        assumed = old;
-        double sum = __longlong_as_double(assumed) + exp_val;
-        old = atomicCAS(addr, assumed, __double_as_longlong(sum));
-    } while (assumed != old);
+    uint32_t active = __activemask();
+    uint32_t lane = threadIdx.x & 31u;
+    bool is_head = false;
+    uint32_t run_end = 32u;
+    xlog_warp_run_bounds(active, group, is_head, run_end);
+
+#pragma unroll
+    for (uint32_t offset = 1u; offset < 32u; offset <<= 1) {
+        double other = __shfl_down_sync(active, exp_val, offset);
+        if (lane + offset < run_end) {
+            exp_val += other;
+        }
+    }
+
+    if (is_head) {
+        atomicAdd(&sumexps[group], exp_val);
+    }
 }
 
 // LogSumExp Pass 3: Compute final result = max + log(sumexp)

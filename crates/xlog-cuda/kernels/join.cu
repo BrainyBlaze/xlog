@@ -2,6 +2,7 @@
 // Hash join with linked-list collision handling
 
 #include <cstdint>
+#include "warp_primitives.cuh"
 
 /**
  * Multi-Column Join Kernels (v2)
@@ -71,7 +72,7 @@ extern "C" __global__ void hash_join_probe(
     uint32_t current = hash_table[hash * 3 + 2];
     while (current != 0xFFFFFFFF) {
         if (build_keys[current] == key) {
-            uint32_t out_idx = atomicAdd(output_count, 1);
+            uint32_t out_idx = xlog_warp_agg_inc_counter(output_count);
             output_left[out_idx] = probe_payloads[tid];
             output_right[out_idx] = build_payloads[current];
         }
@@ -140,7 +141,7 @@ extern "C" __global__ void hash_join_bucket_count_v2(
     uint64_t hash = hashes[tid];
     uint32_t h32 = (uint32_t)(hash ^ (hash >> 32));
     uint32_t bucket = h32 & bucket_mask;
-    atomicAdd(&bucket_counts[bucket], 1);
+    (void)xlog_warp_agg_bucket_add(bucket_counts, bucket);
 }
 
 extern "C" __global__ void hash_join_scatter_v2(
@@ -158,19 +159,13 @@ extern "C" __global__ void hash_join_scatter_v2(
     uint32_t h32 = (uint32_t)(hash ^ (hash >> 32));
     uint32_t bucket = h32 & bucket_mask;
 
-    uint32_t pos = atomicAdd(&bucket_cursors[bucket], 1);
+    uint32_t pos = xlog_warp_agg_bucket_add(bucket_cursors, bucket);
     bucket_entries[pos] = tid;
     bucket_entry_hashes[pos] = hash;
 }
 
 /**
- * Compare key bytes for two rows.
- * @param probe_keys Packed probe key data (row-major)
- * @param build_keys Packed build key data (row-major)
- * @param probe_idx Probe row index
- * @param build_idx Build row index
- * @param key_bytes Total bytes per key (row stride)
- * @return true if keys are equal byte-for-byte
+ * Compare key bytes for two rows with aligned 8-byte / 4-byte fast paths.
  */
 __device__ __forceinline__ bool keys_equal(
     const uint8_t* __restrict__ probe_keys,
@@ -182,7 +177,27 @@ __device__ __forceinline__ bool keys_equal(
     const uint8_t* probe_row = probe_keys + (uint64_t)probe_idx * key_bytes;
     const uint8_t* build_row = build_keys + (uint64_t)build_idx * key_bytes;
 
-    for (uint32_t i = 0; i < key_bytes; i++) {
+    if (key_bytes == 4u && (((uintptr_t)probe_row | (uintptr_t)build_row) & 3u) == 0u) {
+        return *(const uint32_t*)probe_row == *(const uint32_t*)build_row;
+    }
+    if (key_bytes == 8u && (((uintptr_t)probe_row | (uintptr_t)build_row) & 7u) == 0u) {
+        return *(const uint64_t*)probe_row == *(const uint64_t*)build_row;
+    }
+    uint32_t i = 0u;
+    if ((((uintptr_t)probe_row | (uintptr_t)build_row) & 7u) == 0u) {
+        for (; i + 8u <= key_bytes; i += 8u) {
+            if (*(const uint64_t*)(probe_row + i) != *(const uint64_t*)(build_row + i)) {
+                return false;
+            }
+        }
+    } else if ((((uintptr_t)probe_row | (uintptr_t)build_row) & 3u) == 0u) {
+        for (; i + 4u <= key_bytes; i += 4u) {
+            if (*(const uint32_t*)(probe_row + i) != *(const uint32_t*)(build_row + i)) {
+                return false;
+            }
+        }
+    }
+    for (; i < key_bytes; i++) {
         if (probe_row[i] != build_row[i]) {
             return false;
         }
@@ -241,7 +256,7 @@ extern "C" __global__ void hash_join_probe_v2(
         if (bucket_entry_hashes[pos] == hash) {
             uint32_t build_idx = bucket_entries[pos];
             if (keys_equal(probe_keys, build_keys, tid, build_idx, key_bytes)) {
-                uint32_t out_idx = atomicAdd(output_count, 1);
+                uint32_t out_idx = xlog_warp_agg_inc_counter(output_count);
                 if (out_idx < max_output) {
                     output_left[out_idx] = tid;
                     output_right[out_idx] = build_idx;

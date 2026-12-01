@@ -2238,7 +2238,6 @@ impl super::CudaKernelProvider {
         if row_cap == 0 {
             return Ok(());
         }
-        self.device.synchronize()?;
 
         let device = self.device.inner();
         let block_size = Self::SORT_BLOCK_SIZE;
@@ -2283,6 +2282,9 @@ impl super::CudaKernelProvider {
                 (&*keys_b, &*indices_b, &mut *keys_a, &mut *indices_a)
             };
 
+            // All stages enqueue onto the same FIFO device stream — no
+            // intermediate host synchronization is required between passes.
+
             // Histogram (digit-major): hist[digit * grid_size + block] = count
             // SAFETY: radix_histogram(keys, num_rows_device, row_cap, histograms, shift)
             unsafe {
@@ -2292,7 +2294,6 @@ impl super::CudaKernelProvider {
                 )
             }
             .map_err(|e| XlogError::Kernel(format!("radix_histogram failed: {}", e)))?;
-            self.device.synchronize()?;
 
             // Compute global digit prefix sums.
             // SAFETY: compute_digit_prefix_sums(histograms, grid_size, prefix_sums)
@@ -2302,16 +2303,14 @@ impl super::CudaKernelProvider {
                     .launch(prefix_config, (&*hist, grid_size, &mut *prefix))
             }
             .map_err(|e| XlogError::Kernel(format!("compute_digit_prefix_sums failed: {}", e)))?;
-            self.device.synchronize()?;
 
             // Convert per-block histograms to per-block exclusive offsets (in-place scan per digit).
             for digit in 0..16u32 {
                 let start = (digit * grid_size) as usize;
                 let end = start + (grid_size as usize);
                 let mut digit_slice = hist.slice_mut(start..end);
-                self.multiblock_scan_u32_view_inplace(&mut digit_slice, grid_size)?;
+                self.multiblock_scan_u32_view_inplace_async(&mut digit_slice, grid_size)?;
             }
-            self.device.synchronize()?;
 
             // Compute per-element ranks for stability.
             // SAFETY: compute_ranks(keys, num_rows_device, row_cap, ranks, shift)
@@ -2322,7 +2321,6 @@ impl super::CudaKernelProvider {
                 )
             }
             .map_err(|e| XlogError::Kernel(format!("compute_ranks failed: {}", e)))?;
-            self.device.synchronize()?;
 
             // Stable scatter using digit prefix + per-block offsets + ranks.
             // SAFETY: radix_scatter_stable(keys_in, indices_in, ranks, keys_out, indices_out, prefix_sums, block_offsets, num_rows_device, row_cap, shift)
@@ -2344,10 +2342,10 @@ impl super::CudaKernelProvider {
                 )
             }
             .map_err(|e| XlogError::Kernel(format!("radix_scatter_stable failed: {}", e)))?;
-            self.device.synchronize()?;
 
             in_a = !in_a;
         }
+        self.device.synchronize()?;
 
         // 8 passes (32b/4b) => even number of swaps => sorted data ends in A.
         if !in_a {

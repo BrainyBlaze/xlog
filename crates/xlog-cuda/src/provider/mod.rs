@@ -2160,82 +2160,8 @@ impl CudaKernelProvider {
         if n == 0 {
             return Ok(());
         }
-
-        let device = self.device.inner();
-        let block_size = 256u32;
-
-        if n <= block_size {
-            let phase2_fn = device
-                .get_func(SCAN_MODULE, scan_kernels::MULTIBLOCK_SCAN_PHASE2)
-                .ok_or_else(|| {
-                    XlogError::Kernel("Failed to get multiblock_scan_phase2 kernel".to_string())
-                })?;
-
-            // SAFETY: multiblock_scan_phase2(uint32_t* block_sums, uint32_t num_blocks)
-            unsafe {
-                phase2_fn.clone().launch(
-                    LaunchConfig {
-                        grid_dim: (1, 1, 1),
-                        block_dim: (block_size, 1, 1),
-                        shared_mem_bytes: 0,
-                    },
-                    (&mut *data, n),
-                )
-            }
-            .map_err(|e| XlogError::Kernel(format!("multiblock_scan_phase2 failed: {}", e)))?;
-
-            self.device.synchronize()?;
-            return Ok(());
-        }
-
-        let num_blocks = n.div_ceil(block_size);
-        let mut block_sums = self.memory.alloc::<u32>(num_blocks as usize)?;
-
-        let phase1_u32_fn = device
-            .get_func(SCAN_MODULE, scan_kernels::MULTIBLOCK_SCAN_U32_PHASE1)
-            .ok_or_else(|| {
-                XlogError::Kernel("Failed to get multiblock_scan_u32_phase1 kernel".to_string())
-            })?;
-
-        // SAFETY: multiblock_scan_u32_phase1(uint32_t* data, uint32_t* block_sums, uint32_t n)
-        unsafe {
-            phase1_u32_fn.clone().launch(
-                LaunchConfig {
-                    grid_dim: (num_blocks, 1, 1),
-                    block_dim: (block_size, 1, 1),
-                    shared_mem_bytes: 0,
-                },
-                (&mut *data, &mut block_sums, n),
-            )
-        }
-        .map_err(|e| XlogError::Kernel(format!("multiblock_scan_u32_phase1 failed: {}", e)))?;
-        self.device.synchronize()?;
-
-        if num_blocks > 1 {
-            self.multiblock_scan_u32_inplace(&mut block_sums, num_blocks)?;
-        }
-
-        let phase3_fn = device
-            .get_func(SCAN_MODULE, scan_kernels::MULTIBLOCK_SCAN_PHASE3)
-            .ok_or_else(|| {
-                XlogError::Kernel("Failed to get multiblock_scan_phase3 kernel".to_string())
-            })?;
-
-        // SAFETY: multiblock_scan_phase3(uint32_t* prefix_sum, const uint32_t* block_offsets, uint32_t n)
-        unsafe {
-            phase3_fn.clone().launch(
-                LaunchConfig {
-                    grid_dim: (num_blocks, 1, 1),
-                    block_dim: (block_size, 1, 1),
-                    shared_mem_bytes: 0,
-                },
-                (&mut *data, &block_sums, n),
-            )
-        }
-        .map_err(|e| XlogError::Kernel(format!("multiblock_scan_phase3 failed: {}", e)))?;
-
-        self.device.synchronize()?;
-        Ok(())
+        let mut view = data.slice_mut(0..n as usize);
+        self.multiblock_scan_u32_view_inplace(&mut view, n)
     }
 
     /// Allocate every recursive `block_sums` buffer needed by
@@ -2391,6 +2317,18 @@ impl CudaKernelProvider {
         data: &mut DeviceMemoryView<u32>,
         n: u32,
     ) -> Result<()> {
+        self.multiblock_scan_u32_view_inplace_async(data, n)?;
+        self.device.synchronize()?;
+        Ok(())
+    }
+
+    /// Enqueue an in-place exclusive prefix sum over `data[..n]` on the device
+    /// default stream without inserting redundant intermediate host barriers.
+    fn multiblock_scan_u32_view_inplace_async(
+        &self,
+        data: &mut DeviceMemoryView<u32>,
+        n: u32,
+    ) -> Result<()> {
         if n == 0 {
             return Ok(());
         }
@@ -2417,8 +2355,6 @@ impl CudaKernelProvider {
                 )
             }
             .map_err(|e| XlogError::Kernel(format!("multiblock_scan_phase2 failed: {}", e)))?;
-
-            self.device.synchronize()?;
             return Ok(());
         }
 
@@ -2443,10 +2379,10 @@ impl CudaKernelProvider {
             )
         }
         .map_err(|e| XlogError::Kernel(format!("multiblock_scan_u32_phase1 failed: {}", e)))?;
-        self.device.synchronize()?;
 
         if num_blocks > 1 {
-            self.multiblock_scan_u32_inplace(&mut block_sums, num_blocks)?;
+            let mut block_sums_view = block_sums.slice_mut(0..num_blocks as usize);
+            self.multiblock_scan_u32_view_inplace_async(&mut block_sums_view, num_blocks)?;
         }
 
         let phase3_fn = device
@@ -2468,7 +2404,6 @@ impl CudaKernelProvider {
         }
         .map_err(|e| XlogError::Kernel(format!("multiblock_scan_phase3 failed: {}", e)))?;
 
-        self.device.synchronize()?;
         Ok(())
     }
 
