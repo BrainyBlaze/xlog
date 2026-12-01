@@ -3496,7 +3496,7 @@ impl SemanticTransitionSession {
         if Arc::strong_count(&reader.aliases) != 1 || self.admitted_transition.is_some() {
             return Err(invalid_program());
         }
-        self.require_closed_evaluations()?;
+        self.require_closed_evaluations_for_admitted_segment(admission, parent)?;
         let streams: Vec<_> = self
             .step_consumer_streams(parent.token, streams)?
             .into_iter()
@@ -3528,7 +3528,7 @@ impl SemanticTransitionSession {
         // The canonical retirement retains its exact event edges, Release
         // command and observation before entry. A retry resolves those owners;
         // an inactive value alone cannot prove a successful submission.
-        self.handoff_published_reader(parent, &streams)?;
+        self.retire_original_published_reader(parent, &streams, false, Some(admission))?;
         self.instruction_admission_mut(admission)?.state = InstructionState::Released;
         Ok(())
     }
