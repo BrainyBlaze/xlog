@@ -550,6 +550,13 @@ impl XlogDeviceRuntime {
         self.resource.reap_pending()
     }
 
+    /// Reap pending deallocations and trim unused cached bytes in the device's
+    /// stream-ordered CUDA memory pool down to `min_bytes_to_keep`.
+    pub fn trim_memory_pool(&self, min_bytes_to_keep: usize) -> xlog_core::Result<()> {
+        let _ = self.reap_pending();
+        self.device.trim_memory_pool(min_bytes_to_keep)
+    }
+
     /// Record that work has been (or is being) submitted on
     /// `use_stream` that touches `block`. Forwards to the
     /// underlying resource stack
