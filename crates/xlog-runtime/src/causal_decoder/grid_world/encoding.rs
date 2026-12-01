@@ -35,6 +35,7 @@ pub(super) enum GridEncoding {
     CellNeighborhoods,
     LocalCellReadout,
     LocalNeighborReadout,
+    LocalSupervisedNeighborReadout,
 }
 
 impl GridEncoding {
@@ -42,50 +43,53 @@ impl GridEncoding {
         *self == Self::PackedCells
     }
 
+    pub(super) fn has_local_readout(self) -> bool {
+        matches!(
+            self,
+            Self::LocalCellReadout
+                | Self::LocalNeighborReadout
+                | Self::LocalSupervisedNeighborReadout
+        )
+    }
+
     pub(super) fn width(self) -> usize {
         match self {
             Self::PackedCells => 512,
-            Self::CellNeighborhoods | Self::LocalCellReadout | Self::LocalNeighborReadout => 256,
+            _ => 256,
         }
     }
 
     pub(super) fn history_blocks(self) -> usize {
         match self {
             Self::PackedCells => 6,
-            Self::CellNeighborhoods | Self::LocalCellReadout | Self::LocalNeighborReadout => 4,
+            _ => 4,
         }
     }
 
     pub(super) fn action_width(self) -> usize {
         match self {
             Self::PackedCells => CLICK_COLOR,
-            Self::CellNeighborhoods | Self::LocalCellReadout | Self::LocalNeighborReadout => {
-                ACTION_FEATURES
-            }
+            _ => ACTION_FEATURES,
         }
     }
 
     pub(super) fn frame_width(self) -> usize {
         match self {
             Self::PackedCells => PATCH_CELLS * CELL_COLORS,
-            Self::CellNeighborhoods | Self::LocalCellReadout | Self::LocalNeighborReadout => {
-                HALO_COLORS + PATCH_CELLS * RELATIONS
-            }
+            _ => HALO_COLORS + PATCH_CELLS * RELATIONS,
         }
     }
 
     pub(super) fn projection_shape(self) -> (usize, usize) {
         match self {
             Self::PackedCells => (self.width(), self.frame_width()),
-            Self::CellNeighborhoods | Self::LocalCellReadout | Self::LocalNeighborReadout => {
-                (self.width() / PATCH_CELLS, CELL_FEATURES)
-            }
+            _ => (self.width() / PATCH_CELLS, CELL_FEATURES),
         }
     }
 
     /// Refinement takes the encoded state, action, prior and, for the local readout, current frame.
     pub(super) fn refinement_inputs<T>(self, inputs: &[T; 4]) -> &[T] {
-        if matches!(self, Self::LocalCellReadout | Self::LocalNeighborReadout) {
+        if self.has_local_readout() {
             inputs
         } else {
             &inputs[..3]

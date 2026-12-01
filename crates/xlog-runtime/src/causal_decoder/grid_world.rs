@@ -232,13 +232,39 @@ impl NativeGridWorldModel {
         prior: impl Into<GridWorldPrior>,
         readout: impl Into<GridWorldReadout>,
     ) -> Result<Self> {
+        Self::create_with_local_supervision(
+            device,
+            memory_budget_bytes,
+            seed,
+            loops,
+            prior,
+            readout.into(),
+            false,
+        )
+    }
+
+    /// Optionally train the combined local readout directly before the four global refinements.
+    pub fn create_with_local_supervision(
+        device: usize,
+        memory_budget_bytes: u64,
+        seed: u64,
+        loops: usize,
+        prior: impl Into<GridWorldPrior>,
+        readout: GridWorldReadout,
+        supervised_local: bool,
+    ) -> Result<Self> {
         let prior = prior.into();
-        let readout = readout.into();
-        let encoding = match (readout.local_residual, readout.neighbor_copy) {
-            (false, false) => GridEncoding::CellNeighborhoods,
-            (true, false) => GridEncoding::LocalCellReadout,
-            (true, true) => GridEncoding::LocalNeighborReadout,
-            (false, true) => return Err(invalid("neighbor_copy requires local_residual")),
+        let encoding = match (
+            readout.local_residual,
+            readout.neighbor_copy,
+            supervised_local,
+        ) {
+            (false, false, false) => GridEncoding::CellNeighborhoods,
+            (true, false, false) => GridEncoding::LocalCellReadout,
+            (true, true, false) => GridEncoding::LocalNeighborReadout,
+            (true, true, true) => GridEncoding::LocalSupervisedNeighborReadout,
+            (false, true, _) => return Err(invalid("neighbor_copy requires local_residual")),
+            (_, false, true) => return Err(invalid("supervised_local requires neighbor_copy")),
         };
         let config = Configuration {
             seed,

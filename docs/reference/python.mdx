@@ -139,6 +139,12 @@ score to its own colour logit. Padding contributes zero. Permuting the palette
 therefore permutes the neighbour branch's colour scores and preserves its change
 logit. Both output matrices start at zero.
 
+With both branches enabled, pass `supervised_local=True` to apply the next-frame
+loss directly to the fixed colour prior plus both learned corrections. Training
+weights this local prediction and the four global refinements equally. The local
+stage contributes a fixed zero progress estimate. Only the four refinements learn
+progress. Prediction and reported cell NLL use the final refinement.
+
 The CUDA executor reuses activation, attention and gradient buffers across calls.
 The history frames share the device copy of each distinct column-index vector
 during prediction and backpropagation. Both kinds of storage count toward
@@ -201,7 +207,8 @@ weights, optimizer state and prior in a new snapshot file. Pass that digest to
 memory_budget_bytes=budget)` to continue training or prediction. Snapshots from
 the original width-512 model restore their six history blocks, packed-cell input
 and original prior. Width-256 snapshots restore the global, single-layer local
-or neighbour-copy readout selected at creation together with its optimizer state.
+or neighbour-copy readout selected at creation together with its optimizer state
+and choice of local supervision.
 
 ### Native causal decoder
 
