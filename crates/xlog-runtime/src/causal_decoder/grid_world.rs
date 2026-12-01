@@ -35,12 +35,14 @@ impl From<Option<GridPriorCounts>> for GridWorldPrior {
     }
 }
 
-/// Local corrections applied alongside the global action-conditioned readout.
+/// Cell and patch readouts for action-conditioned predictions.
 pub struct GridWorldReadout {
     /// Learn a direct change and colour correction for each cell.
     pub local_residual: bool,
     /// Add a palette-equivariant neighbour-copy branch to the local readout.
     pub neighbor_copy: bool,
+    /// Read each refined cell slot with shared weights and its local window. Requires local supervision.
+    pub shared_cell_head: bool,
 }
 
 impl From<bool> for GridWorldReadout {
@@ -48,6 +50,7 @@ impl From<bool> for GridWorldReadout {
         Self {
             local_residual,
             neighbor_copy: false,
+            shared_cell_head: false,
         }
     }
 }
@@ -101,7 +104,7 @@ pub struct GridWorldPrediction {
 
 /// One published minibatch update. Missing cell groups have no empirical mean.
 pub struct GridWorldFit {
-    /// Mean of the four supervised objectives including the progress fit.
+    /// Mean loss across the supervised stages, including the progress fit at refinement stages.
     pub total_loss: f32,
     /// Final-depth NLL on changed cells.
     pub changed_nll: Option<f64>,
@@ -254,6 +257,9 @@ impl NativeGridWorldModel {
         supervised_local: bool,
     ) -> Result<Self> {
         let prior = prior.into();
+        if readout.shared_cell_head && !supervised_local {
+            return Err(invalid("shared_cell_head requires supervised_local"));
+        }
         let encoding = match (
             readout.local_residual,
             readout.neighbor_copy,
@@ -262,6 +268,7 @@ impl NativeGridWorldModel {
             (false, false, false) => GridEncoding::CellNeighborhoods,
             (true, false, false) => GridEncoding::LocalCellReadout,
             (true, true, false) => GridEncoding::LocalNeighborReadout,
+            (true, true, true) if readout.shared_cell_head => GridEncoding::SharedCellHead,
             (true, true, true) => GridEncoding::LocalSupervisedNeighborReadout,
             (false, true, _) => return Err(invalid("neighbor_copy requires local_residual")),
             (_, false, true) => return Err(invalid("supervised_local requires neighbor_copy")),

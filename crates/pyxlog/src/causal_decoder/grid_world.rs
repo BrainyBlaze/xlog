@@ -74,7 +74,7 @@ pub(crate) struct PyNativeGridWorldModel {
 impl PyNativeGridWorldModel {
     /// Initialize four independent or tied refinements, optionally with a local cell readout.
     #[staticmethod]
-    #[pyo3(signature = (*, device, seed, loops, prior_counts=None, symmetric_prior=false, local_residual=false, neighbor_copy=false, supervised_local=false, memory_budget_bytes=8_589_934_592))]
+    #[pyo3(signature = (*, device, seed, loops, prior_counts=None, symmetric_prior=false, local_residual=false, neighbor_copy=false, supervised_local=false, shared_cell_head=false, memory_budget_bytes=8_589_934_592))]
     fn create(
         py: Python<'_>,
         device: usize,
@@ -85,6 +85,7 @@ impl PyNativeGridWorldModel {
         local_residual: bool,
         neighbor_copy: bool,
         supervised_local: bool,
+        shared_cell_head: bool,
         memory_budget_bytes: u64,
     ) -> PyResult<Self> {
         py.detach(|| {
@@ -100,6 +101,7 @@ impl PyNativeGridWorldModel {
                 GridWorldReadout {
                     local_residual,
                     neighbor_copy,
+                    shared_cell_head,
                 },
                 supervised_local,
             )

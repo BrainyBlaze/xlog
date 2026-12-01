@@ -2,9 +2,8 @@
 
 use super::super::grid::append;
 use super::encoding::{
-    cell_click_features, cell_features, invariant_cell_features, neighbor_color_columns,
-    ACTION_MENU_WIDTH, CELL_FEATURES, INVARIANT_FEATURES, LOCAL_CLICK_WIDTH, NEIGHBORS,
-    PATCH_CELLS,
+    cell_features, invariant_cell_features, neighbor_color_columns, ACTION_MENU_WIDTH,
+    CELL_FEATURES, INVARIANT_FEATURES, NEIGHBORS, PATCH_CELLS,
 };
 use super::*;
 use xlog_ir::tensor::{TensorOperation as Op, TensorParameter};
@@ -55,6 +54,16 @@ fn gather(body: &mut TensorProgram, input: usize, indices: Vec<usize>) -> usize 
     append(body, Op::GatherColumns { input, indices })
 }
 
+fn layer_norm(body: &mut TensorProgram, input: usize) -> usize {
+    append(
+        body,
+        Op::LayerNorm {
+            input,
+            epsilon: 1.0e-5,
+        },
+    )
+}
+
 /// Shared across cells and refinement depths. Both hidden transformations have biases in the two-layer readout.
 struct CellReadout {
     cell_weight: usize,
@@ -70,6 +79,7 @@ impl CellReadout {
         name: &str,
         menu: usize,
         features: usize,
+        click_width: usize,
         outputs: usize,
         deep: bool,
     ) -> Self {
@@ -77,7 +87,7 @@ impl CellReadout {
             |part, inputs| weight(body, format!("{name}.{part}.weight"), LOCAL_WIDTH, inputs);
         let cell_weight = projection("cell", features);
         let action_weight = projection("action", ACTION_MENU_WIDTH);
-        let click_weight = projection("click", LOCAL_CLICK_WIDTH);
+        let click_weight = projection("click", click_width);
         let output_weight = weight(body, format!("{name}.outcome.weight"), outputs, LOCAL_WIDTH);
         let mut context = linear(body, menu, action_weight);
         let hidden = deep.then(|| {
@@ -104,11 +114,6 @@ impl CellReadout {
             hidden,
             output_weight,
         }
-    }
-
-    fn project_cell(&self, body: &mut TensorProgram, frame: usize, features: Vec<usize>) -> usize {
-        let window = gather(body, frame, features);
-        linear(body, window, self.cell_weight)
     }
 
     fn outcome(&self, body: &mut TensorProgram, cell: usize, flags: usize) -> usize {
@@ -160,12 +165,18 @@ fn neighbor_logits(body: &mut TensorProgram, frame: usize, sub: usize, outcome: 
     )
 }
 
+struct CellInputs {
+    window: usize,
+    click: usize,
+}
+
 fn local_cell_readout(
     body: &mut TensorProgram,
     frame: usize,
     action: usize,
-    neighbor_copy: bool,
-) -> usize {
+    encoding: GridEncoding,
+) -> (usize, [CellInputs; PATCH_CELLS]) {
+    let neighbor_copy = encoding != GridEncoding::LocalCellReadout;
     let action_row = append(
         body,
         Op::Row {
@@ -179,6 +190,7 @@ fn local_cell_readout(
         "grid.local",
         menu,
         CELL_FEATURES,
+        encoding.local_click_width(),
         GRID_COLORS + 1,
         neighbor_copy,
     );
@@ -188,28 +200,97 @@ fn local_cell_readout(
             "grid.neighbor",
             menu,
             INVARIANT_FEATURES,
+            encoding.local_click_width(),
             NEIGHBORS + 1,
             true,
         )
     });
 
     let mut columns = Vec::with_capacity(PATCH_CELLS + 1);
-    for sub in 0..PATCH_CELLS {
-        let cell = direct.project_cell(body, frame, cell_features(sub));
-        let flags = gather(body, action, cell_click_features(sub).into());
-        let mut outcome = direct.outcome(body, cell, flags);
+    let cells = std::array::from_fn(|sub| {
+        let window = gather(body, frame, cell_features(sub));
+        let cell = linear(body, window, direct.cell_weight);
+        let click = gather(body, action, encoding.cell_click_features(sub));
+        let mut outcome = direct.outcome(body, cell, click);
         if let Some(layer) = &neighbor {
-            let cell = layer.project_cell(body, frame, invariant_cell_features(sub));
-            let votes = layer.outcome(body, cell, flags);
+            let invariant = gather(body, frame, invariant_cell_features(sub));
+            let cell = linear(body, invariant, layer.cell_weight);
+            let votes = layer.outcome(body, cell, click);
             let copy = neighbor_logits(body, frame, sub, votes);
             outcome = add(body, outcome, copy);
         }
         columns.push(outcome);
-    }
+        CellInputs { window, click }
+    });
     // Progress is predicted by the global readout.
     let zero = append(body, Op::Zeros { columns: 1 });
     columns.push(append(body, Op::Broadcast { input: zero }));
-    append(body, Op::ConcatColumns { inputs: columns })
+    (append(body, Op::ConcatColumns { inputs: columns }), cells)
+}
+
+/// One local context per cell, reused with its updated patch slot at every refinement.
+struct SharedCellHead {
+    contexts: [usize; PATCH_CELLS],
+    slot_width: usize,
+    slot_weight: usize,
+    progress_weight: usize,
+}
+
+impl SharedCellHead {
+    fn new(
+        body: &mut TensorProgram,
+        cells: [CellInputs; PATCH_CELLS],
+        encoding: GridEncoding,
+    ) -> Self {
+        let (slot_width, _) = encoding.projection_shape();
+        let mut projection = |part, inputs| {
+            weight(
+                body,
+                format!("grid.global_cell.{part}.weight"),
+                LOCAL_WIDTH,
+                inputs,
+            )
+        };
+        let cell_weight = projection("cell", CELL_FEATURES);
+        let click_weight = projection("click", encoding.local_click_width());
+        let slot_weight = projection("slot", slot_width);
+        let bias = weight(body, "grid.global_cell.bias".into(), 1, LOCAL_WIDTH);
+        let progress_weight = weight(
+            body,
+            "grid.progress.outcome.weight".into(),
+            1,
+            encoding.width(),
+        );
+        let bias = append(body, Op::Parameter { weight: bias });
+        let bias = append(body, Op::Broadcast { input: bias });
+        let contexts = cells.map(|cell| {
+            let window = linear(body, cell.window, cell_weight);
+            let click = linear(body, cell.click, click_weight);
+            let context = add(body, window, click);
+            add(body, context, bias)
+        });
+        Self {
+            contexts,
+            slot_width,
+            slot_weight,
+            progress_weight,
+        }
+    }
+
+    fn residual(&self, body: &mut TensorProgram, state: usize, outcome_weight: usize) -> usize {
+        let norm = layer_norm(body, state);
+        let mut columns = Vec::with_capacity(PATCH_CELLS + 1);
+        for (sub, &context) in self.contexts.iter().enumerate() {
+            let start = sub * self.slot_width;
+            let slot = gather(body, norm, (start..start + self.slot_width).collect());
+            let projected = linear(body, slot, self.slot_weight);
+            let input = add(body, projected, context);
+            let hidden = append(body, Op::Tanh { input });
+            columns.push(linear(body, hidden, outcome_weight));
+        }
+        columns.push(linear(body, norm, self.progress_weight));
+        append(body, Op::ConcatColumns { inputs: columns })
+    }
 }
 
 /// A physical parameter ID is reused on every invocation of a tied block.
@@ -245,13 +326,7 @@ impl Block {
         condition: Option<(usize, usize)>,
     ) -> usize {
         let normalize = |body: &mut TensorProgram, input| {
-            let norm = append(
-                body,
-                Op::LayerNorm {
-                    input,
-                    epsilon: 1.0e-5,
-                },
-            );
+            let norm = layer_norm(body, input);
             if let Some((scale_delta, shift)) = condition {
                 let delta = append(
                     body,
@@ -343,7 +418,8 @@ pub(super) fn definitions(loops: usize, encoding: GridEncoding) -> Result<Functi
     encoder.output = state;
 
     let decoder_inputs = [width, action_width, GRID_READOUT, encoding.frame_width()];
-    let supervised_local = encoding == GridEncoding::LocalSupervisedNeighborReadout;
+    let shared_cell = encoding == GridEncoding::SharedCellHead;
+    let supervised_local = shared_cell || encoding == GridEncoding::LocalSupervisedNeighborReadout;
     let stages = DEPTHS + usize::from(supervised_local);
     let mut decoder = spatial(
         encoding.refinement_inputs(&decoder_inputs),
@@ -375,21 +451,23 @@ pub(super) fn definitions(loops: usize, encoding: GridEncoding) -> Result<Functi
         append(&mut decoder, Op::Broadcast { input: row })
     };
     let condition = Some((modulation("scale"), modulation("shift")));
-    let head = weight(&mut decoder, HEAD.into(), GRID_READOUT, width);
+    let (outputs, inputs) = if shared_cell {
+        (GRID_COLORS + 1, LOCAL_WIDTH)
+    } else {
+        (GRID_READOUT, width)
+    };
+    let head = weight(&mut decoder, HEAD.into(), outputs, inputs);
     let blocks: Vec<_> = (0..DEPTHS / loops)
         .map(|layer| Block::new(&mut decoder, &format!("grid.refinement.{layer}"), width))
         .collect();
-    // Register the local weights after the global weights to preserve their seeded initialization.
-    let prior = if encoding.has_local_readout() {
-        let local = local_cell_readout(
-            &mut decoder,
-            3,
-            1,
-            encoding != GridEncoding::LocalCellReadout,
-        );
-        add(&mut decoder, 2, local)
+    // The local weights follow the refinement blocks in existing snapshots.
+    let (prior, shared_head) = if encoding.has_local_readout() {
+        let (local, cells) = local_cell_readout(&mut decoder, 3, 1, encoding);
+        let prior = add(&mut decoder, 2, local);
+        let shared_head = shared_cell.then(|| SharedCellHead::new(&mut decoder, cells, encoding));
+        (prior, shared_head)
     } else {
-        2
+        (2, None)
     };
     let mut outputs = Vec::with_capacity(stages);
     if supervised_local {
@@ -398,7 +476,10 @@ pub(super) fn definitions(loops: usize, encoding: GridEncoding) -> Result<Functi
     for block in blocks {
         for _ in 0..loops {
             state = block.apply(&mut decoder, state, condition);
-            let residual = linear(&mut decoder, state, head);
+            let residual = match &shared_head {
+                Some(shared) => shared.residual(&mut decoder, state, head),
+                None => linear(&mut decoder, state, head),
+            };
             let calibrated = add(&mut decoder, residual, prior);
             outputs.push(append(
                 &mut decoder,
