@@ -2365,6 +2365,8 @@ impl Lowerer {
         self.lower_program_with_owner(program, &mut LoweringAllocations { scope: None })
     }
 
+    /// Lower an entire program to an execution plan while accounting allocations
+    /// against `scope`.
     pub fn lower_program_with_allocation_owner(
         &mut self,
         program: &Program,

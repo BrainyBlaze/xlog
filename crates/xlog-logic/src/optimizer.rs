@@ -342,6 +342,7 @@ impl Optimizer {
             .expect("ordinary optimization has no allocation callback")
     }
 
+    /// Optimize `node` while accounting allocations against `scope`.
     pub fn optimize_with_allocation_owner(
         &self,
         node: RirNode,
@@ -1623,6 +1624,7 @@ pub mod selectivity_pass {
             .expect("ordinary selectivity rewriting has no allocation callback");
     }
 
+    /// Run selectivity-driven join ordering while accounting allocations against `scope`.
     pub fn run_with_allocation_owner(
         plan: &mut ExecutionPlan,
         stats: &StatsManager,
@@ -1949,6 +1951,7 @@ pub mod helper_split_pass {
         .expect("ordinary helper splitting has no allocation callback")
     }
 
+    /// Run helper-relation splitting while accounting allocations against `scope`.
     pub fn run_with_allocation_owner<'pool, F>(
         plan: &mut ExecutionPlan,
         schemas: &HashMap<RelId, Schema>,
@@ -2066,6 +2069,7 @@ pub mod helper_split_pass {
         .expect("ordinary helper splitting has no allocation callback")
     }
 
+    /// Extract k-clique helper specifications while accounting allocations against `scope`.
     pub fn run_kclique_specs_with_allocation_owner<'pool, F>(
         plan: &mut ExecutionPlan,
         schemas: &HashMap<RelId, Schema>,

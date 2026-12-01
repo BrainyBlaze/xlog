@@ -52,8 +52,6 @@
 //! reference parser on the in-repo corpus, adversarial snippets and randomised
 //! statement sequences.
 
-use xlog_core::symbol;
-
 use crate::ast::{Atom, Rule as AstRule, Term};
 
 /// One fact recognised by the fast path, with its byte offset in the original
@@ -391,6 +389,7 @@ pub(crate) fn scan(source: &str) -> FactScan<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xlog_core::symbol;
 
     #[test]
     fn recognises_simple_facts_and_leaves_the_rest() {

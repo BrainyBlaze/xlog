@@ -23,7 +23,10 @@ pub enum FunctionError {
         name: String,
     },
     /// The original compiler allocation owner refused a reached allocation.
-    AllocationRejected { cause: Arc<xlog_core::XlogError> },
+    AllocationRejected {
+        /// Underlying allocation refusal error.
+        cause: Arc<xlog_core::XlogError>,
+    },
     /// Duplicate function definition
     DuplicateDefinition {
         /// Function name that was defined more than once.
