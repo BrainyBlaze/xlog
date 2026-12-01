@@ -14,7 +14,7 @@ use crate::gpu_scan::exclusive_scan_u32_inplace;
 use xlog_ir::circuit_numeric::validate_circuit_log_weight_pair;
 #[cfg(feature = "host-io")]
 use xlog_ir::circuit_numeric::{validate_circuit_gradient_values, validate_circuit_value};
-use xlog_ir::semantic_measure::{Xgcf, XgcfNodeType};
+use xlog_ir::semantic_measure::{SemiringKind, Xgcf, XgcfNodeType};
 
 /// Device-resident circuit buffers produced by the GPU compiler.
 ///
@@ -1882,6 +1882,525 @@ impl GpuXgcf {
         validate_circuit_gradient_values(&host_grad_true, &host_grad_false)?;
 
         Ok((log_z, host_grad_true, host_grad_false))
+    }
+
+    /// Evaluate the circuit under an arbitrary differentiable [`SemiringKind`] and write
+    /// the scalar root value into `out_val` without a host transfer.
+    pub fn eval_semiring_device_inplace(
+        &mut self,
+        provider: &CudaKernelProvider,
+        semiring: SemiringKind,
+        out_val: &mut TrackedCudaSlice<f64>,
+    ) -> Result<()> {
+        semiring.validate()?;
+        if out_val.len() != 1 {
+            return Err(XlogError::Compilation(format!(
+                "GPU device semiring output len {} != 1",
+                out_val.len()
+            )));
+        }
+        let semiring_mode = semiring.kernel_mode();
+        let beta = semiring.kernel_beta();
+
+        let device = provider.device().inner();
+        let func = device
+            .get_func(CIRCUIT_MODULE, circuit_kernels::XGCF_SEMIRING_FORWARD_LEVEL)
+            .ok_or_else(|| {
+                XlogError::Kernel("xgcf_semiring_forward_level kernel not found".to_string())
+            })?;
+
+        let block_size: u32 = 256;
+        let num_levels: usize = self.num_levels as usize;
+        for level in 0..num_levels {
+            let num_level_nodes: usize = match self.level_offsets_host.as_ref() {
+                Some(off) => checked_host_level_width(off, level)?,
+                None => self.level_nodes.len(),
+            };
+            if num_level_nodes == 0 {
+                continue;
+            }
+            let num_blocks = checked_gpu_launch_blocks(
+                "xgcf_semiring_forward_level",
+                num_level_nodes,
+                block_size,
+            )?;
+            let config = LaunchConfig {
+                grid_dim: (num_blocks, 1, 1),
+                block_dim: (block_size, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let level_u32: u32 = level as u32;
+            let mut params: Vec<*mut c_void> = vec![
+                (&self.node_type).as_kernel_param(),
+                (&self.child_offsets).as_kernel_param(),
+                (&self.child_indices).as_kernel_param(),
+                (&self.lit).as_kernel_param(),
+                (&self.decision_var).as_kernel_param(),
+                (&self.decision_child_false).as_kernel_param(),
+                (&self.decision_child_true).as_kernel_param(),
+                (&self.level_nodes).as_kernel_param(),
+                (&self.level_offsets).as_kernel_param(),
+                level_u32.as_kernel_param(),
+                (&self.var_log_true).as_kernel_param(),
+                (&self.var_log_false).as_kernel_param(),
+                semiring_mode.as_kernel_param(),
+                beta.as_kernel_param(),
+                (&self.values).as_kernel_param(),
+            ];
+            // SAFETY: kernel arguments match `xgcf_semiring_forward_level` in `kernels/circuit.cu`.
+            unsafe { func.clone().launch(config, &mut params) }.map_err(|e| {
+                XlogError::Kernel(format!("xgcf_semiring_forward_level failed: {}", e))
+            })?;
+        }
+
+        self.apply_semiring_free_var_correction(provider, semiring, true, false)?;
+
+        let root_idx = self.root as usize;
+        let root_view = self.values.slice(root_idx..(root_idx + 1));
+        device.dtod_copy(&root_view, out_val).map_err(|e| {
+            XlogError::Kernel(format!("Failed to copy device semiring root: {}", e))
+        })?;
+        Ok(())
+    }
+
+    /// Upload variable additive weights and evaluate [`SemiringKind`] into `out_val`.
+    pub fn eval_semiring_device_into(
+        &mut self,
+        provider: &CudaKernelProvider,
+        semiring: SemiringKind,
+        var_weights: &[(f64, f64)],
+        out_val: &mut TrackedCudaSlice<f64>,
+    ) -> Result<()> {
+        semiring.validate()?;
+        self.set_base_weights(provider, var_weights)?;
+        self.eval_semiring_device_inplace(provider, semiring, out_val)
+    }
+
+    fn apply_semiring_free_var_correction(
+        &mut self,
+        provider: &CudaKernelProvider,
+        semiring: SemiringKind,
+        apply_value: bool,
+        apply_grads: bool,
+    ) -> Result<()> {
+        let Some(mask) = self.free_var_mask.as_ref() else {
+            return Ok(());
+        };
+        let n = checked_gpu_u32_len("free-var mask", mask.len())?;
+        if n == 0 {
+            return Ok(());
+        }
+        let semiring_mode = semiring.kernel_mode();
+        let beta = semiring.kernel_beta();
+
+        let device = provider.device().inner();
+        let block_dim = 256u32;
+        let grid_dim = n.div_ceil(block_dim);
+
+        if apply_grads {
+            let apply_grad = device
+                .get_func(
+                    CIRCUIT_MODULE,
+                    circuit_kernels::XGCF_SEMIRING_FREE_VAR_APPLY_GRAD,
+                )
+                .ok_or_else(|| {
+                    XlogError::Kernel(
+                        "xgcf_semiring_free_var_apply_grad kernel not found".to_string(),
+                    )
+                })?;
+            let mut params: Vec<*mut c_void> = vec![
+                mask.as_kernel_param(),
+                (&self.var_log_true).as_kernel_param(),
+                (&self.var_log_false).as_kernel_param(),
+                n.as_kernel_param(),
+                semiring_mode.as_kernel_param(),
+                beta.as_kernel_param(),
+                (&self.grad_true).as_kernel_param(),
+                (&self.grad_false).as_kernel_param(),
+            ];
+            // SAFETY: kernel arguments match `xgcf_semiring_free_var_apply_grad` in `kernels/circuit.cu`.
+            unsafe {
+                apply_grad.clone().launch(
+                    LaunchConfig {
+                        grid_dim: (grid_dim, 1, 1),
+                        block_dim: (block_dim, 1, 1),
+                        shared_mem_bytes: 0,
+                    },
+                    &mut params,
+                )
+            }
+            .map_err(|e| {
+                XlogError::Kernel(format!("xgcf_semiring_free_var_apply_grad failed: {}", e))
+            })?;
+        }
+
+        if apply_value {
+            let reduce_stage = device
+                .get_func(
+                    CIRCUIT_MODULE,
+                    circuit_kernels::XGCF_SEMIRING_FREE_VAR_REDUCE_STAGE,
+                )
+                .ok_or_else(|| {
+                    XlogError::Kernel(
+                        "xgcf_semiring_free_var_reduce_stage kernel not found".to_string(),
+                    )
+                })?;
+            let add_scalar = device
+                .get_func(CIRCUIT_MODULE, circuit_kernels::XGCF_ADD_SCALAR)
+                .ok_or_else(|| XlogError::Kernel("xgcf_add_scalar kernel not found".to_string()))?;
+
+            let memory = provider.memory();
+            let mut buf_a = memory.alloc::<f64>(n as usize)?;
+            let mut buf_b = memory.alloc::<f64>(n as usize)?;
+
+            let mut stage_n = n;
+            let mut stage0 = true;
+            let mut output_is_a = true;
+            loop {
+                let out_len = stage_n.div_ceil(2);
+                let stage_grid = out_len.div_ceil(block_dim);
+                let (in_buf, out_buf): (&TrackedCudaSlice<f64>, &mut TrackedCudaSlice<f64>) =
+                    if output_is_a {
+                        (&buf_b, &mut buf_a)
+                    } else {
+                        (&buf_a, &mut buf_b)
+                    };
+                let mode = if stage0 { 0u32 } else { 1u32 };
+                let mut params: Vec<*mut c_void> = vec![
+                    mask.as_kernel_param(),
+                    (&self.var_log_true).as_kernel_param(),
+                    (&self.var_log_false).as_kernel_param(),
+                    in_buf.as_kernel_param(),
+                    stage_n.as_kernel_param(),
+                    mode.as_kernel_param(),
+                    semiring_mode.as_kernel_param(),
+                    beta.as_kernel_param(),
+                    out_buf.as_kernel_param(),
+                ];
+                // SAFETY: kernel arguments match `xgcf_semiring_free_var_reduce_stage` in `kernels/circuit.cu`.
+                unsafe {
+                    reduce_stage.clone().launch(
+                        LaunchConfig {
+                            grid_dim: (stage_grid, 1, 1),
+                            block_dim: (block_dim, 1, 1),
+                            shared_mem_bytes: 0,
+                        },
+                        &mut params,
+                    )
+                }
+                .map_err(|e| {
+                    XlogError::Kernel(format!("xgcf_semiring_free_var_reduce_stage failed: {}", e))
+                })?;
+
+                if out_len == 1 {
+                    let result_buf = if output_is_a { &buf_a } else { &buf_b };
+                    // SAFETY: kernel arguments match `xgcf_add_scalar` in `kernels/circuit.cu`.
+                    unsafe {
+                        add_scalar.clone().launch(
+                            LaunchConfig {
+                                grid_dim: (1, 1, 1),
+                                block_dim: (1, 1, 1),
+                                shared_mem_bytes: 0,
+                            },
+                            (&mut self.values, self.root, result_buf),
+                        )
+                    }
+                    .map_err(|e| XlogError::Kernel(format!("xgcf_add_scalar failed: {}", e)))?;
+                    break;
+                }
+
+                stage_n = out_len;
+                stage0 = false;
+                output_is_a = !output_is_a;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Evaluate the circuit and reverse-mode gradients (or tropical subgradients) under
+    /// [`SemiringKind`] in place on the device with zero host readbacks.
+    pub fn eval_semiring_grads_inplace(
+        &mut self,
+        provider: &CudaKernelProvider,
+        semiring: SemiringKind,
+    ) -> Result<()> {
+        semiring.validate()?;
+        let semiring_mode = semiring.kernel_mode();
+        let beta = semiring.kernel_beta();
+        let device = provider.device().inner();
+
+        let func = device
+            .get_func(CIRCUIT_MODULE, circuit_kernels::XGCF_SEMIRING_FORWARD_LEVEL)
+            .ok_or_else(|| {
+                XlogError::Kernel("xgcf_semiring_forward_level kernel not found".to_string())
+            })?;
+
+        let block_size: u32 = 256;
+        let num_levels: usize = self.num_levels as usize;
+        for level in 0..num_levels {
+            let num_level_nodes: usize = match self.level_offsets_host.as_ref() {
+                Some(off) => checked_host_level_width(off, level)?,
+                None => self.level_nodes.len(),
+            };
+            if num_level_nodes == 0 {
+                continue;
+            }
+            let num_blocks = checked_gpu_launch_blocks(
+                "xgcf_semiring_forward_level",
+                num_level_nodes,
+                block_size,
+            )?;
+            let config = LaunchConfig {
+                grid_dim: (num_blocks, 1, 1),
+                block_dim: (block_size, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let level_u32: u32 = level as u32;
+            let mut params: Vec<*mut c_void> = vec![
+                (&self.node_type).as_kernel_param(),
+                (&self.child_offsets).as_kernel_param(),
+                (&self.child_indices).as_kernel_param(),
+                (&self.lit).as_kernel_param(),
+                (&self.decision_var).as_kernel_param(),
+                (&self.decision_child_false).as_kernel_param(),
+                (&self.decision_child_true).as_kernel_param(),
+                (&self.level_nodes).as_kernel_param(),
+                (&self.level_offsets).as_kernel_param(),
+                level_u32.as_kernel_param(),
+                (&self.var_log_true).as_kernel_param(),
+                (&self.var_log_false).as_kernel_param(),
+                semiring_mode.as_kernel_param(),
+                beta.as_kernel_param(),
+                (&self.values).as_kernel_param(),
+            ];
+            // SAFETY: kernel arguments match `xgcf_semiring_forward_level` in `kernels/circuit.cu`.
+            unsafe { func.clone().launch(config, &mut params) }.map_err(|e| {
+                XlogError::Kernel(format!("xgcf_semiring_forward_level failed: {}", e))
+            })?;
+        }
+
+        device
+            .memset_zeros(&mut self.adj)
+            .map_err(|e| XlogError::Kernel(format!("Failed to zero adj buffer: {}", e)))?;
+        device
+            .memset_zeros(&mut self.grad_true)
+            .map_err(|e| XlogError::Kernel(format!("Failed to zero grad_true buffer: {}", e)))?;
+        device
+            .memset_zeros(&mut self.grad_false)
+            .map_err(|e| XlogError::Kernel(format!("Failed to zero grad_false buffer: {}", e)))?;
+
+        let root_idx = self.root as usize;
+        let mut root_adj_view = self.adj.slice_mut(root_idx..(root_idx + 1));
+        let fill_const = device
+            .get_func(ARITH_MODULE, arith_kernels::ARITH_FILL_CONST_F64)
+            .ok_or_else(|| {
+                XlogError::Kernel("arith_fill_const_f64 kernel not found".to_string())
+            })?;
+        // SAFETY: kernel arguments match `arith_fill_const_f64`.
+        unsafe {
+            fill_const.clone().launch(
+                LaunchConfig {
+                    grid_dim: (1, 1, 1),
+                    block_dim: (1, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                (1.0_f64, 1u32, &mut root_adj_view),
+            )
+        }
+        .map_err(|e| XlogError::Kernel(format!("arith_fill_const_f64 failed: {}", e)))?;
+
+        let propagate = device
+            .get_func(
+                CIRCUIT_MODULE,
+                circuit_kernels::XGCF_SEMIRING_BACKWARD_LEVEL_PROPAGATE,
+            )
+            .ok_or_else(|| {
+                XlogError::Kernel(
+                    "xgcf_semiring_backward_level_propagate kernel not found".to_string(),
+                )
+            })?;
+        let decision_grad = device
+            .get_func(
+                CIRCUIT_MODULE,
+                circuit_kernels::XGCF_SEMIRING_BACKWARD_LEVEL_DECISION_GRAD,
+            )
+            .ok_or_else(|| {
+                XlogError::Kernel(
+                    "xgcf_semiring_backward_level_decision_grad kernel not found".to_string(),
+                )
+            })?;
+        let lit_grad = device
+            .get_func(
+                CIRCUIT_MODULE,
+                circuit_kernels::XGCF_SEMIRING_BACKWARD_LEVEL_LIT_GRAD,
+            )
+            .ok_or_else(|| {
+                XlogError::Kernel(
+                    "xgcf_semiring_backward_level_lit_grad kernel not found".to_string(),
+                )
+            })?;
+
+        for level in (0..num_levels).rev() {
+            let num_level_nodes: usize = match self.level_offsets_host.as_ref() {
+                Some(off) => checked_host_level_width(off, level)?,
+                None => self.level_nodes.len(),
+            };
+            if num_level_nodes == 0 {
+                continue;
+            }
+            let num_blocks = checked_gpu_launch_blocks(
+                "xgcf_semiring_backward_level",
+                num_level_nodes,
+                block_size,
+            )?;
+            let config = LaunchConfig {
+                grid_dim: (num_blocks, 1, 1),
+                block_dim: (block_size, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let level_u32: u32 = level as u32;
+
+            let mut params: Vec<*mut c_void> = vec![
+                (&self.node_type).as_kernel_param(),
+                (&self.child_offsets).as_kernel_param(),
+                (&self.child_indices).as_kernel_param(),
+                (&self.decision_var).as_kernel_param(),
+                (&self.decision_child_false).as_kernel_param(),
+                (&self.decision_child_true).as_kernel_param(),
+                (&self.level_nodes).as_kernel_param(),
+                (&self.level_offsets).as_kernel_param(),
+                level_u32.as_kernel_param(),
+                (&self.var_log_true).as_kernel_param(),
+                (&self.var_log_false).as_kernel_param(),
+                (&self.values).as_kernel_param(),
+                semiring_mode.as_kernel_param(),
+                beta.as_kernel_param(),
+                (&self.adj).as_kernel_param(),
+            ];
+            // SAFETY: kernel arguments match `xgcf_semiring_backward_level_propagate`.
+            unsafe { propagate.clone().launch(config, &mut params) }.map_err(|e| {
+                XlogError::Kernel(format!(
+                    "xgcf_semiring_backward_level_propagate failed: {}",
+                    e
+                ))
+            })?;
+
+            let mut params: Vec<*mut c_void> = vec![
+                (&self.node_type).as_kernel_param(),
+                (&self.decision_var).as_kernel_param(),
+                (&self.decision_child_false).as_kernel_param(),
+                (&self.decision_child_true).as_kernel_param(),
+                (&self.level_nodes).as_kernel_param(),
+                (&self.level_offsets).as_kernel_param(),
+                level_u32.as_kernel_param(),
+                (&self.var_log_true).as_kernel_param(),
+                (&self.var_log_false).as_kernel_param(),
+                (&self.values).as_kernel_param(),
+                (&self.adj).as_kernel_param(),
+                semiring_mode.as_kernel_param(),
+                beta.as_kernel_param(),
+                (&self.grad_true).as_kernel_param(),
+                (&self.grad_false).as_kernel_param(),
+            ];
+            // SAFETY: kernel arguments match `xgcf_semiring_backward_level_decision_grad`.
+            unsafe { decision_grad.clone().launch(config, &mut params) }.map_err(|e| {
+                XlogError::Kernel(format!(
+                    "xgcf_semiring_backward_level_decision_grad failed: {}",
+                    e
+                ))
+            })?;
+
+            let mut params: Vec<*mut c_void> = vec![
+                (&self.node_type).as_kernel_param(),
+                (&self.lit).as_kernel_param(),
+                (&self.level_nodes).as_kernel_param(),
+                (&self.level_offsets).as_kernel_param(),
+                level_u32.as_kernel_param(),
+                (&self.values).as_kernel_param(),
+                (&self.adj).as_kernel_param(),
+                semiring_mode.as_kernel_param(),
+                beta.as_kernel_param(),
+                (&self.grad_true).as_kernel_param(),
+                (&self.grad_false).as_kernel_param(),
+            ];
+            // SAFETY: kernel arguments match `xgcf_semiring_backward_level_lit_grad`.
+            unsafe { lit_grad.clone().launch(config, &mut params) }.map_err(|e| {
+                XlogError::Kernel(format!(
+                    "xgcf_semiring_backward_level_lit_grad failed: {}",
+                    e
+                ))
+            })?;
+        }
+
+        self.apply_semiring_free_var_correction(provider, semiring, true, true)?;
+        Ok(())
+    }
+
+    #[cfg(feature = "host-io")]
+    /// Evaluate [`SemiringKind`] on GPU and return the host scalar root value.
+    pub fn eval_semiring(
+        &mut self,
+        provider: &CudaKernelProvider,
+        semiring: SemiringKind,
+        var_weights: &[(f64, f64)],
+    ) -> Result<f64> {
+        let device = provider.device().inner();
+        let mut out_val = provider.memory().alloc::<f64>(1)?;
+        self.eval_semiring_device_into(provider, semiring, var_weights, &mut out_val)?;
+
+        let mut host = [0.0_f64];
+        device
+            .dtoh_sync_copy_into(&out_val, &mut host)
+            .map_err(|e| {
+                XlogError::Kernel(format!("Failed to read semiring circuit root value: {}", e))
+            })?;
+        validate_circuit_value(host[0])
+    }
+
+    #[cfg(feature = "host-io")]
+    /// Evaluate [`SemiringKind`] on GPU and return host root value plus variable gradients.
+    pub fn eval_semiring_and_grads(
+        &mut self,
+        provider: &CudaKernelProvider,
+        semiring: SemiringKind,
+        var_weights: &[(f64, f64)],
+    ) -> Result<(f64, Vec<f64>, Vec<f64>)> {
+        semiring.validate()?;
+        let weights_len = (self.max_var as usize) + 1;
+        if var_weights.len() < weights_len {
+            return Err(XlogError::Compilation(format!(
+                "GPU XGCF weights init expects weight table len >= {}, got {}",
+                weights_len,
+                var_weights.len()
+            )));
+        }
+        self.set_base_weights(provider, var_weights)?;
+        self.eval_semiring_grads_inplace(provider, semiring)?;
+
+        let device = provider.device().inner();
+        let mut host_grad_true: Vec<f64> = vec![0.0; weights_len];
+        let mut host_grad_false: Vec<f64> = vec![0.0; weights_len];
+
+        let root_idx = self.root as usize;
+        let root_view = self.values.slice(root_idx..(root_idx + 1));
+        let mut root_val = [0.0_f64];
+        device
+            .dtoh_sync_copy_into(&root_view, &mut root_val)
+            .map_err(|e| {
+                XlogError::Kernel(format!("Failed to read semiring circuit root value: {}", e))
+            })?;
+        let root_val = validate_circuit_value(root_val[0])?;
+
+        device
+            .dtoh_sync_copy_into(&self.grad_true, &mut host_grad_true)
+            .map_err(|e| XlogError::Kernel(format!("Failed to download grad_true: {}", e)))?;
+        device
+            .dtoh_sync_copy_into(&self.grad_false, &mut host_grad_false)
+            .map_err(|e| XlogError::Kernel(format!("Failed to download grad_false: {}", e)))?;
+        validate_circuit_gradient_values(&host_grad_true, &host_grad_false)?;
+
+        Ok((root_val, host_grad_true, host_grad_false))
     }
 }
 

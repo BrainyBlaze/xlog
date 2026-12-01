@@ -37,6 +37,7 @@ use xlog_cuda::provider::{
 use xlog_cuda::{CudaBuffer, CudaKernelProvider};
 #[cfg(feature = "host-io")]
 use xlog_ir::circuit_numeric::{validate_circuit_gradient_values, validate_circuit_value};
+use xlog_ir::SemiringKind;
 
 #[derive(Debug, Clone)]
 /// Exact probability reported for one ground query.
@@ -80,6 +81,54 @@ pub struct ExactResultWithGrads {
     pub log_z_e: f64,
     /// Query probabilities and their literal-log-weight gradients.
     pub query_grads: Vec<QueryGradients>,
+}
+
+#[derive(Debug, Clone)]
+/// Semiring value reported for one ground query.
+pub struct QuerySemiringValue {
+    /// Ground query atom.
+    pub atom: GroundAtom,
+    /// Joint semiring value of evidence conjoined with the query (`V(E ∧ Q)`).
+    pub joint_value: f64,
+    /// Conditional semiring score `V(E ∧ Q) - V(E)`.
+    pub conditional_value: f64,
+}
+
+#[derive(Debug, Clone)]
+/// Result of evaluating compiled queries under a differentiable [`SemiringKind`].
+pub struct ExactSemiringResult {
+    /// Semiring used for evaluation.
+    pub semiring: SemiringKind,
+    /// Semiring value of the compiled evidence (`V(E)`).
+    pub evidence_value: f64,
+    /// Per-query semiring values.
+    pub query_values: Vec<QuerySemiringValue>,
+}
+
+#[derive(Debug, Clone)]
+/// Semiring value and literal-weight gradients (or tropical subgradients) for one query.
+pub struct QuerySemiringGradients {
+    /// Ground query atom.
+    pub atom: GroundAtom,
+    /// Joint semiring value of evidence conjoined with the query (`V(E ∧ Q)`).
+    pub joint_value: f64,
+    /// Conditional semiring score `V(E ∧ Q) - V(E)`.
+    pub conditional_value: f64,
+    /// Derivative of `conditional_value` with respect to each true literal log weight.
+    pub grad_true: Vec<f64>,
+    /// Derivative of `conditional_value` with respect to each false literal log weight.
+    pub grad_false: Vec<f64>,
+}
+
+#[derive(Debug, Clone)]
+/// Result of evaluating compiled queries and gradients under a differentiable [`SemiringKind`].
+pub struct ExactSemiringResultWithGrads {
+    /// Semiring used for evaluation.
+    pub semiring: SemiringKind,
+    /// Semiring value of the compiled evidence (`V(E)`).
+    pub evidence_value: f64,
+    /// Per-query semiring values and gradients.
+    pub query_grads: Vec<QuerySemiringGradients>,
 }
 
 #[derive(Debug, Clone)]
@@ -2393,6 +2442,313 @@ impl ExactDdnnfProgram {
         validate_circuit_gradient_values(&host_grad_true, &host_grad_false)?;
 
         Ok((log_z, host_grad_true, host_grad_false))
+    }
+
+    #[cfg(feature = "host-io")]
+    fn validate_exact_program_semiring(semiring: SemiringKind) -> Result<()> {
+        semiring.validate()?;
+        match semiring {
+            SemiringKind::LogProb
+            | SemiringKind::TropicalMaxPlus
+            | SemiringKind::SmoothMax { .. } => Ok(()),
+            SemiringKind::TropicalMinPlus | SemiringKind::SmoothMin { .. } => {
+                Err(XlogError::Compilation(
+                    "ExactDdnnfProgram stores log-probability weights (additive zero = -inf); \
+                     use LogProb, TropicalMaxPlus (MPE/Viterbi), or SmoothMax on ExactDdnnfProgram, \
+                     or evaluate TropicalMinPlus/SmoothMin directly on Xgcf/GpuXgcf/GpuCircuitCache \
+                     with additive cost weights"
+                        .to_string(),
+                ))
+            }
+        }
+    }
+
+    #[cfg(feature = "host-io")]
+    /// Evaluates all compiled queries under a log-probability-compatible [`SemiringKind`]
+    /// (`LogProb`, `TropicalMaxPlus` for MPE/Viterbi, or `SmoothMax { beta }` for annealed MPE).
+    pub fn evaluate_semiring(&self, semiring: SemiringKind) -> Result<ExactSemiringResult> {
+        Self::validate_exact_program_semiring(semiring)?;
+        if self.gpu.is_none() {
+            if self.count_lift_gpu.is_some() {
+                return Err(XlogError::UnsupportedEpistemicConstruct {
+                    construct: "GPU semiring evaluation".to_string(),
+                    context: "GPU count-lift exact backend does not expose generalized semiring \
+                              evaluation; use a compiled GPU-native Decision-DNNF exact backend"
+                        .to_string(),
+                });
+            }
+            let query_values = self
+                .queries
+                .iter()
+                .map(|query| QuerySemiringValue {
+                    atom: query.atom.clone(),
+                    joint_value: semiring.zero(),
+                    conditional_value: semiring.zero(),
+                })
+                .collect();
+            return Ok(ExactSemiringResult {
+                semiring,
+                evidence_value: semiring.one(),
+                query_values,
+            });
+        }
+
+        let evidence_value = self.eval_semiring_gpu(semiring, None)?;
+        if semiring.is_zero(evidence_value) {
+            return Err(XlogError::Execution(
+                "Exact semiring inference error: evidence is inconsistent (V(E)=0)".to_string(),
+            ));
+        }
+
+        let mut query_values = Vec::with_capacity(self.queries.len());
+        for query in &self.queries {
+            let (joint_value, conditional_value) = match query.var {
+                None => (semiring.zero(), semiring.zero()),
+                Some(var) => {
+                    let v_eq = self.eval_semiring_gpu(semiring, Some(var))?;
+                    let cond = if semiring.is_zero(v_eq) {
+                        semiring.zero()
+                    } else {
+                        v_eq - evidence_value
+                    };
+                    (v_eq, cond)
+                }
+            };
+            query_values.push(QuerySemiringValue {
+                atom: query.atom.clone(),
+                joint_value,
+                conditional_value,
+            });
+        }
+
+        Ok(ExactSemiringResult {
+            semiring,
+            evidence_value,
+            query_values,
+        })
+    }
+
+    #[cfg(feature = "host-io")]
+    /// Evaluates all compiled queries and literal-weight gradients (or tropical subgradients)
+    /// under a log-probability-compatible [`SemiringKind`].
+    pub fn evaluate_semiring_with_grads(
+        &self,
+        semiring: SemiringKind,
+    ) -> Result<ExactSemiringResultWithGrads> {
+        Self::validate_exact_program_semiring(semiring)?;
+        if self.gpu.is_none() {
+            if self.count_lift_gpu.is_some() {
+                return Err(XlogError::UnsupportedEpistemicConstruct {
+                    construct: "GPU semiring gradient evaluation".to_string(),
+                    context: "GPU count-lift exact backend does not expose generalized semiring \
+                              gradient evaluation; use a compiled GPU-native Decision-DNNF exact backend"
+                        .to_string(),
+                });
+            }
+            return Ok(ExactSemiringResultWithGrads {
+                semiring,
+                evidence_value: semiring.one(),
+                query_grads: Vec::new(),
+            });
+        }
+        self.ensure_usable()?;
+
+        let weights_len = if self.max_var == 0 {
+            0
+        } else {
+            (self.max_var as usize) + 1
+        };
+
+        let (evidence_value, grad_true_e, grad_false_e) =
+            self.eval_semiring_and_grads_gpu_cached(semiring, None)?;
+        if semiring.is_zero(evidence_value) {
+            return Err(XlogError::Execution(
+                "Exact semiring inference error: evidence is inconsistent (V(E)=0)".to_string(),
+            ));
+        }
+
+        let mut query_grads = Vec::with_capacity(self.queries.len());
+        for query in &self.queries {
+            let Some(var) = query.var else {
+                query_grads.push(QuerySemiringGradients {
+                    atom: query.atom.clone(),
+                    joint_value: semiring.zero(),
+                    conditional_value: semiring.zero(),
+                    grad_true: vec![0.0; weights_len],
+                    grad_false: vec![0.0; weights_len],
+                });
+                continue;
+            };
+
+            let (joint_value, mut grad_true, mut grad_false) =
+                self.eval_semiring_and_grads_gpu_cached(semiring, Some(var))?;
+            let conditional_value = if semiring.is_zero(joint_value) {
+                semiring.zero()
+            } else {
+                joint_value - evidence_value
+            };
+
+            if grad_true.len() != grad_true_e.len() || grad_false.len() != grad_false_e.len() {
+                return Err(XlogError::Execution(
+                    "Exact semiring inference error: gradient length mismatch".to_string(),
+                ));
+            }
+            for i in 0..grad_true.len() {
+                grad_true[i] -= grad_true_e[i];
+                grad_false[i] -= grad_false_e[i];
+            }
+
+            query_grads.push(QuerySemiringGradients {
+                atom: query.atom.clone(),
+                joint_value,
+                conditional_value,
+                grad_true,
+                grad_false,
+            });
+        }
+
+        Ok(ExactSemiringResultWithGrads {
+            semiring,
+            evidence_value,
+            query_grads,
+        })
+    }
+
+    #[cfg(feature = "host-io")]
+    fn eval_semiring_gpu(&self, semiring: SemiringKind, query_true: Option<u32>) -> Result<f64> {
+        let state = self.gpu_state()?;
+        state.ensure_usable()?;
+        let mut cache = state
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        if let Some(var) = query_true {
+            if var == 0 || var > self.max_var {
+                return Err(XlogError::Compilation(format!(
+                    "Exact semiring inference error: query var {} out of bounds (max_var={})",
+                    var, self.max_var
+                )));
+            }
+        }
+
+        let mut restore = None;
+        if let Some(var) = query_true {
+            let mut buf = state.provider.memory().alloc::<f64>(1)?;
+            {
+                let (_, var_log_false) = cache.var_log_weights_mut();
+                force_query_var_false(state.provider(), var_log_false, var, &mut buf)?;
+            }
+            restore = Some((var, buf));
+        }
+
+        let mut out_val = state.provider.memory().alloc::<f64>(1)?;
+        let eval_result = cache.eval_semiring_device_only(state.handle(), semiring, &mut out_val);
+
+        if let Some((var, buf)) = restore {
+            let (_, var_log_false) = cache.var_log_weights_mut();
+            let restore_result =
+                restore_query_var_false(state.provider(), var_log_false, var, &buf);
+            if let Err(err) = eval_result {
+                restore_result?;
+                return Err(err);
+            }
+            restore_result?;
+        } else {
+            eval_result?;
+        }
+
+        let mut host = [0.0f64];
+        state
+            .provider
+            .device()
+            .inner()
+            .dtoh_sync_copy_into(&out_val, &mut host)
+            .map_err(|e| XlogError::Kernel(format!("Failed to read semiring root: {}", e)))?;
+        validate_circuit_value(host[0])
+    }
+
+    #[cfg(feature = "host-io")]
+    fn eval_semiring_and_grads_gpu_cached(
+        &self,
+        semiring: SemiringKind,
+        query_true: Option<u32>,
+    ) -> Result<(f64, Vec<f64>, Vec<f64>)> {
+        let state = self.gpu_state()?;
+        state.ensure_usable()?;
+        let mut cache = state
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        if let Some(var) = query_true {
+            if var == 0 || var > self.max_var {
+                return Err(XlogError::Compilation(format!(
+                    "Exact semiring inference error: query var {} out of bounds (max_var={})",
+                    var, self.max_var
+                )));
+            }
+        }
+
+        let mut restore = None;
+        if let Some(var) = query_true {
+            let mut buf = state.provider.memory().alloc::<f64>(1)?;
+            {
+                let (_, var_log_false) = cache.var_log_weights_mut();
+                force_query_var_false(state.provider(), var_log_false, var, &mut buf)?;
+            }
+            restore = Some((var, buf));
+        }
+
+        let eval_result = cache.eval_semiring_grads_inplace_fused(state.handle(), semiring);
+
+        if let Some((var, buf)) = restore {
+            let (_, var_log_false) = cache.var_log_weights_mut();
+            let restore_result =
+                restore_query_var_false(state.provider(), var_log_false, var, &buf);
+            if let Err(err) = eval_result {
+                restore_result?;
+                return Err(err);
+            }
+            restore_result?;
+        } else {
+            eval_result?;
+        }
+
+        let weights_len = if self.max_var == 0 {
+            0
+        } else {
+            (self.max_var as usize) + 1
+        };
+
+        let device = state.provider.device().inner();
+        let mut host_grad_true: Vec<f64> = vec![0.0; weights_len];
+        let mut host_grad_false: Vec<f64> = vec![0.0; weights_len];
+
+        let slot = state.handle().slot_index() as usize;
+        let node_stride = cache.node_stride() as usize;
+        let root_idx = slot * node_stride + (state.handle().root() as usize);
+        let root_view = cache.values().slice(root_idx..(root_idx + 1));
+        let mut root_val = [0.0_f64];
+        device
+            .dtoh_sync_copy_into(&root_view, &mut root_val)
+            .map_err(|e| XlogError::Kernel(format!("Failed to read semiring root: {}", e)))?;
+        let root_val = validate_circuit_value(root_val[0])?;
+
+        let var_stride = cache.var_stride()? as usize;
+        let grad_start = slot * var_stride;
+        let grad_end = grad_start + weights_len;
+        let grad_true_slot = cache.grad_true().slice(grad_start..grad_end);
+        let grad_false_slot = cache.grad_false().slice(grad_start..grad_end);
+        device
+            .dtoh_sync_copy_into(&grad_true_slot, &mut host_grad_true)
+            .map_err(|e| XlogError::Kernel(format!("Failed to download grad_true: {}", e)))?;
+        device
+            .dtoh_sync_copy_into(&grad_false_slot, &mut host_grad_false)
+            .map_err(|e| XlogError::Kernel(format!("Failed to download grad_false: {}", e)))?;
+        validate_circuit_gradient_values(&host_grad_true, &host_grad_false)?;
+
+        Ok((root_val, host_grad_true, host_grad_false))
     }
 }
 

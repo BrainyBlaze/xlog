@@ -7,6 +7,7 @@ use xlog_core::{Result, XlogError};
 use xlog_cuda::memory::TrackedCudaSlice;
 use xlog_cuda::provider::{cache_kernels, CACHE_MODULE};
 use xlog_cuda::{AsKernelParam, CudaKernelProvider, LaunchAsync};
+use xlog_ir::SemiringKind;
 use xlog_solve::GpuCnf;
 
 use super::disk_cache;
@@ -3159,6 +3160,654 @@ impl GpuCircuitCache {
                 if out_len == 1 {
                     let result_buf = if output_is_a { &buf_a } else { &buf_b };
                     // SAFETY: kernel arguments match the PTX signature; device buffers were allocated with sufficient size
+                    unsafe {
+                        add_scalar.clone().launch(
+                            LaunchConfig {
+                                grid_dim: (1, 1, 1),
+                                block_dim: (1, 1, 1),
+                                shared_mem_bytes: 0,
+                            },
+                            (
+                                handle.slot_device(),
+                                self.node_cap,
+                                &mut self.values,
+                                &self.meta_root,
+                                result_buf,
+                            ),
+                        )
+                    }
+                    .map_err(|e| {
+                        XlogError::Kernel(format!("xgcf_add_scalar_cached failed: {}", e))
+                    })?;
+                    break;
+                }
+
+                stage_n = out_len;
+                stage0 = false;
+                output_is_a = !output_is_a;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Evaluates a cached circuit under an arbitrary differentiable [`SemiringKind`]
+    /// and writes the scalar root value into `out_value` without a host transfer.
+    pub fn eval_semiring_device_only(
+        &mut self,
+        handle: &GpuCircuitCacheHandle,
+        semiring: SemiringKind,
+        out_value: &mut TrackedCudaSlice<f64>,
+    ) -> Result<()> {
+        semiring.validate()?;
+        if out_value.len() != 1 {
+            return Err(XlogError::Compilation(format!(
+                "GPU cache semiring output len {} != 1",
+                out_value.len()
+            )));
+        }
+        let semiring_mode = semiring.kernel_mode();
+        let beta = semiring.kernel_beta();
+
+        {
+            let device = self.provider.device().inner();
+            let eval_all = device
+                .get_func(
+                    xlog_cuda::CIRCUIT_MODULE,
+                    xlog_cuda::circuit_kernels::XGCF_SEMIRING_EVAL_ALL_LEVELS_CACHED,
+                )
+                .ok_or_else(|| {
+                    XlogError::Kernel(
+                        "xgcf_semiring_eval_all_levels_cached kernel not found".to_string(),
+                    )
+                })?;
+
+            let block_size: u32 = 256;
+            let mut params: Vec<*mut std::ffi::c_void> = vec![
+                handle.slot_device().as_kernel_param(),
+                self.node_cap.as_kernel_param(),
+                self.edge_cap.as_kernel_param(),
+                self.level_cap.as_kernel_param(),
+                self.var_cap.as_kernel_param(),
+                (&self.node_type).as_kernel_param(),
+                (&self.child_offsets).as_kernel_param(),
+                (&self.child_indices).as_kernel_param(),
+                (&self.lit).as_kernel_param(),
+                (&self.decision_var).as_kernel_param(),
+                (&self.decision_child_false).as_kernel_param(),
+                (&self.decision_child_true).as_kernel_param(),
+                (&self.level_nodes).as_kernel_param(),
+                (&self.level_offsets).as_kernel_param(),
+                (&self.var_log_true).as_kernel_param(),
+                (&self.var_log_false).as_kernel_param(),
+                (&self.values).as_kernel_param(),
+                (&self.meta_num_levels).as_kernel_param(),
+                semiring_mode.as_kernel_param(),
+                beta.as_kernel_param(),
+            ];
+            // SAFETY: kernel arguments match `xgcf_semiring_eval_all_levels_cached`.
+            unsafe {
+                eval_all.clone().launch(
+                    LaunchConfig {
+                        grid_dim: (1, 1, 1),
+                        block_dim: (block_size, 1, 1),
+                        shared_mem_bytes: 0,
+                    },
+                    &mut params,
+                )
+            }
+            .map_err(|e| {
+                XlogError::Kernel(format!(
+                    "xgcf_semiring_eval_all_levels_cached failed: {}",
+                    e
+                ))
+            })?;
+        }
+
+        self.apply_semiring_free_var_correction_cached(handle, semiring, true, false)?;
+
+        let device = self.provider.device().inner();
+        let copy_root = device
+            .get_func(
+                xlog_cuda::CIRCUIT_MODULE,
+                xlog_cuda::circuit_kernels::XGCF_COPY_ROOT_CACHED_META,
+            )
+            .ok_or_else(|| {
+                XlogError::Kernel("xgcf_copy_root_cached_meta kernel not found".to_string())
+            })?;
+        // SAFETY: kernel arguments match `xgcf_copy_root_cached_meta`.
+        unsafe {
+            copy_root.clone().launch(
+                LaunchConfig {
+                    grid_dim: (1, 1, 1),
+                    block_dim: (1, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                (
+                    handle.slot_device(),
+                    self.node_cap,
+                    &self.values,
+                    &self.meta_root,
+                    out_value,
+                ),
+            )
+        }
+        .map_err(|e| XlogError::Kernel(format!("xgcf_copy_root_cached_meta failed: {}", e)))?;
+
+        Ok(())
+    }
+
+    /// Evaluates a cached circuit and computes reverse-mode gradients (or tropical
+    /// subgradients) under [`SemiringKind`] in a fused forward + backward pass.
+    pub fn eval_semiring_grads_inplace_fused(
+        &mut self,
+        handle: &GpuCircuitCacheHandle,
+        semiring: SemiringKind,
+    ) -> Result<()> {
+        semiring.validate()?;
+        let semiring_mode = semiring.kernel_mode();
+        let beta = semiring.kernel_beta();
+        let device = self.provider.device().inner();
+        let block_size: u32 = 256;
+
+        let eval_all = device
+            .get_func(
+                xlog_cuda::CIRCUIT_MODULE,
+                xlog_cuda::circuit_kernels::XGCF_SEMIRING_EVAL_ALL_LEVELS_CACHED,
+            )
+            .ok_or_else(|| {
+                XlogError::Kernel(
+                    "xgcf_semiring_eval_all_levels_cached kernel not found".to_string(),
+                )
+            })?;
+        let mut fwd_params: Vec<*mut std::ffi::c_void> = vec![
+            handle.slot_device().as_kernel_param(),
+            self.node_cap.as_kernel_param(),
+            self.edge_cap.as_kernel_param(),
+            self.level_cap.as_kernel_param(),
+            self.var_cap.as_kernel_param(),
+            (&self.node_type).as_kernel_param(),
+            (&self.child_offsets).as_kernel_param(),
+            (&self.child_indices).as_kernel_param(),
+            (&self.lit).as_kernel_param(),
+            (&self.decision_var).as_kernel_param(),
+            (&self.decision_child_false).as_kernel_param(),
+            (&self.decision_child_true).as_kernel_param(),
+            (&self.level_nodes).as_kernel_param(),
+            (&self.level_offsets).as_kernel_param(),
+            (&self.var_log_true).as_kernel_param(),
+            (&self.var_log_false).as_kernel_param(),
+            (&self.values).as_kernel_param(),
+            (&self.meta_num_levels).as_kernel_param(),
+            semiring_mode.as_kernel_param(),
+            beta.as_kernel_param(),
+        ];
+        // SAFETY: kernel arguments match `xgcf_semiring_eval_all_levels_cached`.
+        unsafe {
+            eval_all.clone().launch(
+                LaunchConfig {
+                    grid_dim: (1, 1, 1),
+                    block_dim: (block_size, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                &mut fwd_params,
+            )
+        }
+        .map_err(|e| {
+            XlogError::Kernel(format!(
+                "xgcf_semiring_eval_all_levels_cached failed: {}",
+                e
+            ))
+        })?;
+
+        device
+            .memset_zeros(&mut self.adj)
+            .map_err(|e| XlogError::Kernel(format!("Failed to zero cache adj: {}", e)))?;
+        device
+            .memset_zeros(&mut self.grad_true)
+            .map_err(|e| XlogError::Kernel(format!("Failed to zero cache grad_true: {}", e)))?;
+        device
+            .memset_zeros(&mut self.grad_false)
+            .map_err(|e| XlogError::Kernel(format!("Failed to zero cache grad_false: {}", e)))?;
+
+        let add_scalar = device
+            .get_func(
+                xlog_cuda::CIRCUIT_MODULE,
+                xlog_cuda::circuit_kernels::XGCF_ADD_SCALAR_CACHED,
+            )
+            .ok_or_else(|| {
+                XlogError::Kernel("xgcf_add_scalar_cached kernel not found".to_string())
+            })?;
+        // SAFETY: kernel arguments match `xgcf_add_scalar_cached`.
+        unsafe {
+            add_scalar.clone().launch(
+                LaunchConfig {
+                    grid_dim: (1, 1, 1),
+                    block_dim: (1, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                (
+                    handle.slot_device(),
+                    self.node_cap,
+                    &mut self.adj,
+                    &self.meta_root,
+                    &self.one_f64,
+                ),
+            )
+        }
+        .map_err(|e| XlogError::Kernel(format!("xgcf_add_scalar_cached (adj) failed: {}", e)))?;
+
+        let backward_all = device
+            .get_func(
+                xlog_cuda::CIRCUIT_MODULE,
+                xlog_cuda::circuit_kernels::XGCF_SEMIRING_BACKWARD_ALL_LEVELS_CACHED,
+            )
+            .ok_or_else(|| {
+                XlogError::Kernel(
+                    "xgcf_semiring_backward_all_levels_cached kernel not found".to_string(),
+                )
+            })?;
+        let mut bwd_params: Vec<*mut std::ffi::c_void> = vec![
+            handle.slot_device().as_kernel_param(),
+            self.node_cap.as_kernel_param(),
+            self.edge_cap.as_kernel_param(),
+            self.level_cap.as_kernel_param(),
+            self.var_cap.as_kernel_param(),
+            (&self.node_type).as_kernel_param(),
+            (&self.child_offsets).as_kernel_param(),
+            (&self.child_indices).as_kernel_param(),
+            (&self.decision_var).as_kernel_param(),
+            (&self.decision_child_false).as_kernel_param(),
+            (&self.decision_child_true).as_kernel_param(),
+            (&self.lit).as_kernel_param(),
+            (&self.level_nodes).as_kernel_param(),
+            (&self.level_offsets).as_kernel_param(),
+            (&self.var_log_true).as_kernel_param(),
+            (&self.var_log_false).as_kernel_param(),
+            (&self.values).as_kernel_param(),
+            (&self.adj).as_kernel_param(),
+            (&self.grad_true).as_kernel_param(),
+            (&self.grad_false).as_kernel_param(),
+            (&self.meta_num_levels).as_kernel_param(),
+            semiring_mode.as_kernel_param(),
+            beta.as_kernel_param(),
+        ];
+        // SAFETY: kernel arguments match `xgcf_semiring_backward_all_levels_cached`.
+        unsafe {
+            backward_all.clone().launch(
+                LaunchConfig {
+                    grid_dim: (1, 1, 1),
+                    block_dim: (block_size, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                &mut bwd_params,
+            )
+        }
+        .map_err(|e| {
+            XlogError::Kernel(format!(
+                "xgcf_semiring_backward_all_levels_cached failed: {}",
+                e
+            ))
+        })?;
+
+        self.apply_semiring_free_var_correction_cached(handle, semiring, true, true)?;
+        Ok(())
+    }
+
+    /// Evaluates a batch of weight tables against the same cached circuit slot under
+    /// [`SemiringKind`] in fused forward + backward passes (`1` CUDA block per batch row).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "batched semiring evaluation keeps the handle, semiring, weight tables, workspaces, and batch size explicit"
+    )]
+    pub fn eval_semiring_grads_inplace_fused_batched(
+        &mut self,
+        handle: &GpuCircuitCacheHandle,
+        semiring: SemiringKind,
+        var_log_true_batch: &TrackedCudaSlice<f64>,
+        var_log_false_batch: &TrackedCudaSlice<f64>,
+        values_batch: &mut TrackedCudaSlice<f64>,
+        adj_batch: &mut TrackedCudaSlice<f64>,
+        grad_true_batch: &mut TrackedCudaSlice<f64>,
+        grad_false_batch: &mut TrackedCudaSlice<f64>,
+        batch_size: u32,
+    ) -> Result<()> {
+        semiring.validate()?;
+        if batch_size == 0 {
+            return Ok(());
+        }
+        if self.has_free_var_mask_for_slot(handle.slot_index()) {
+            return Err(XlogError::Execution(
+                "Batched fused semiring eval currently does not support free-var correction"
+                    .to_string(),
+            ));
+        }
+        let semiring_mode = semiring.kernel_mode();
+        let beta = semiring.kernel_beta();
+
+        let var_stride = self.var_stride()?;
+        let node_stride = self.node_stride();
+        let expected_var = (batch_size as usize)
+            .checked_mul(var_stride as usize)
+            .ok_or_else(|| {
+                XlogError::Compilation("GpuCircuitCache batched var buffer overflow".to_string())
+            })?;
+        let expected_node = (batch_size as usize)
+            .checked_mul(node_stride as usize)
+            .ok_or_else(|| {
+                XlogError::Compilation("GpuCircuitCache batched node buffer overflow".to_string())
+            })?;
+
+        if var_log_true_batch.len() != expected_var
+            || var_log_false_batch.len() != expected_var
+            || grad_true_batch.len() != expected_var
+            || grad_false_batch.len() != expected_var
+        {
+            return Err(XlogError::Compilation(format!(
+                "GpuCircuitCache batched var buffers must have len {}",
+                expected_var
+            )));
+        }
+        if values_batch.len() != expected_node || adj_batch.len() != expected_node {
+            return Err(XlogError::Compilation(format!(
+                "GpuCircuitCache batched node buffers must have len {}",
+                expected_node
+            )));
+        }
+
+        let device = self.provider.device().inner();
+        device
+            .memset_zeros(adj_batch)
+            .map_err(|e| XlogError::Kernel(format!("Failed to zero batched adj: {}", e)))?;
+        device
+            .memset_zeros(grad_true_batch)
+            .map_err(|e| XlogError::Kernel(format!("Failed to zero batched grad_true: {}", e)))?;
+        device
+            .memset_zeros(grad_false_batch)
+            .map_err(|e| XlogError::Kernel(format!("Failed to zero batched grad_false: {}", e)))?;
+
+        let eval_all = device
+            .get_func(
+                xlog_cuda::CIRCUIT_MODULE,
+                xlog_cuda::circuit_kernels::XGCF_SEMIRING_EVAL_ALL_LEVELS_CACHED_BATCHED,
+            )
+            .ok_or_else(|| {
+                XlogError::Kernel(
+                    "xgcf_semiring_eval_all_levels_cached_batched not found".to_string(),
+                )
+            })?;
+        let set_root_adj = device
+            .get_func(
+                xlog_cuda::CIRCUIT_MODULE,
+                xlog_cuda::circuit_kernels::XGCF_SET_ROOT_ADJ_CACHED_BATCHED,
+            )
+            .ok_or_else(|| {
+                XlogError::Kernel("xgcf_set_root_adj_cached_batched not found".to_string())
+            })?;
+        let backward_all = device
+            .get_func(
+                xlog_cuda::CIRCUIT_MODULE,
+                xlog_cuda::circuit_kernels::XGCF_SEMIRING_BACKWARD_ALL_LEVELS_CACHED_BATCHED,
+            )
+            .ok_or_else(|| {
+                XlogError::Kernel(
+                    "xgcf_semiring_backward_all_levels_cached_batched not found".to_string(),
+                )
+            })?;
+
+        let block_size = 256u32;
+        let mut eval_params: Vec<*mut std::ffi::c_void> = vec![
+            handle.slot_device().as_kernel_param(),
+            self.node_cap.as_kernel_param(),
+            self.edge_cap.as_kernel_param(),
+            self.level_cap.as_kernel_param(),
+            self.var_cap.as_kernel_param(),
+            (&self.node_type).as_kernel_param(),
+            (&self.child_offsets).as_kernel_param(),
+            (&self.child_indices).as_kernel_param(),
+            (&self.lit).as_kernel_param(),
+            (&self.decision_var).as_kernel_param(),
+            (&self.decision_child_false).as_kernel_param(),
+            (&self.decision_child_true).as_kernel_param(),
+            (&self.level_nodes).as_kernel_param(),
+            (&self.level_offsets).as_kernel_param(),
+            (&self.meta_num_levels).as_kernel_param(),
+            var_log_true_batch.as_kernel_param(),
+            var_log_false_batch.as_kernel_param(),
+            var_stride.as_kernel_param(),
+            values_batch.as_kernel_param(),
+            node_stride.as_kernel_param(),
+            batch_size.as_kernel_param(),
+            semiring_mode.as_kernel_param(),
+            beta.as_kernel_param(),
+        ];
+        // SAFETY: kernel arguments match `xgcf_semiring_eval_all_levels_cached_batched`.
+        unsafe {
+            eval_all.clone().launch(
+                LaunchConfig {
+                    grid_dim: (batch_size, 1, 1),
+                    block_dim: (block_size, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                &mut eval_params,
+            )
+        }
+        .map_err(|e| {
+            XlogError::Kernel(format!(
+                "xgcf_semiring_eval_all_levels_cached_batched failed: {}",
+                e
+            ))
+        })?;
+
+        // SAFETY: kernel arguments match `xgcf_set_root_adj_cached_batched`.
+        unsafe {
+            set_root_adj.clone().launch(
+                LaunchConfig {
+                    grid_dim: (batch_size, 1, 1),
+                    block_dim: (1, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                (
+                    handle.slot_device(),
+                    self.node_cap,
+                    &self.meta_root,
+                    &mut *adj_batch,
+                    node_stride,
+                    batch_size,
+                ),
+            )
+        }
+        .map_err(|e| {
+            XlogError::Kernel(format!("xgcf_set_root_adj_cached_batched failed: {}", e))
+        })?;
+
+        let mut backward_params: Vec<*mut std::ffi::c_void> = vec![
+            handle.slot_device().as_kernel_param(),
+            self.node_cap.as_kernel_param(),
+            self.edge_cap.as_kernel_param(),
+            self.level_cap.as_kernel_param(),
+            self.var_cap.as_kernel_param(),
+            (&self.node_type).as_kernel_param(),
+            (&self.child_offsets).as_kernel_param(),
+            (&self.child_indices).as_kernel_param(),
+            (&self.decision_var).as_kernel_param(),
+            (&self.decision_child_false).as_kernel_param(),
+            (&self.decision_child_true).as_kernel_param(),
+            (&self.lit).as_kernel_param(),
+            (&self.level_nodes).as_kernel_param(),
+            (&self.level_offsets).as_kernel_param(),
+            (&self.meta_num_levels).as_kernel_param(),
+            var_log_true_batch.as_kernel_param(),
+            var_log_false_batch.as_kernel_param(),
+            var_stride.as_kernel_param(),
+            values_batch.as_kernel_param(),
+            node_stride.as_kernel_param(),
+            adj_batch.as_kernel_param(),
+            node_stride.as_kernel_param(),
+            grad_true_batch.as_kernel_param(),
+            grad_false_batch.as_kernel_param(),
+            var_stride.as_kernel_param(),
+            batch_size.as_kernel_param(),
+            semiring_mode.as_kernel_param(),
+            beta.as_kernel_param(),
+        ];
+        // SAFETY: kernel arguments match `xgcf_semiring_backward_all_levels_cached_batched`.
+        unsafe {
+            backward_all.clone().launch(
+                LaunchConfig {
+                    grid_dim: (batch_size, 1, 1),
+                    block_dim: (block_size, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                &mut backward_params,
+            )
+        }
+        .map_err(|e| {
+            XlogError::Kernel(format!(
+                "xgcf_semiring_backward_all_levels_cached_batched failed: {}",
+                e
+            ))
+        })?;
+
+        Ok(())
+    }
+
+    fn apply_semiring_free_var_correction_cached(
+        &mut self,
+        handle: &GpuCircuitCacheHandle,
+        semiring: SemiringKind,
+        apply_value: bool,
+        apply_grads: bool,
+    ) -> Result<()> {
+        if !self.has_free_var_mask_for_slot(handle.slot_index()) {
+            return Ok(());
+        }
+        let n = self
+            .var_cap
+            .checked_add(1)
+            .ok_or_else(|| XlogError::Compilation("GPU cache free-var overflow".to_string()))?;
+        if n == 0 {
+            return Ok(());
+        }
+        let semiring_mode = semiring.kernel_mode();
+        let beta = semiring.kernel_beta();
+        let device = self.provider.device().inner();
+        let block_dim = 256u32;
+        let grid_dim = n.div_ceil(block_dim);
+
+        if apply_grads {
+            let apply_grad = device
+                .get_func(
+                    xlog_cuda::CIRCUIT_MODULE,
+                    xlog_cuda::circuit_kernels::XGCF_SEMIRING_FREE_VAR_APPLY_GRAD_CACHED,
+                )
+                .ok_or_else(|| {
+                    XlogError::Kernel(
+                        "xgcf_semiring_free_var_apply_grad_cached kernel not found".to_string(),
+                    )
+                })?;
+            let mut params: Vec<*mut std::ffi::c_void> = vec![
+                handle.slot_device().as_kernel_param(),
+                self.var_cap.as_kernel_param(),
+                (&self.free_var_mask).as_kernel_param(),
+                (&self.var_log_true).as_kernel_param(),
+                (&self.var_log_false).as_kernel_param(),
+                n.as_kernel_param(),
+                semiring_mode.as_kernel_param(),
+                beta.as_kernel_param(),
+                (&self.grad_true).as_kernel_param(),
+                (&self.grad_false).as_kernel_param(),
+            ];
+            // SAFETY: kernel arguments match `xgcf_semiring_free_var_apply_grad_cached`.
+            unsafe {
+                apply_grad.clone().launch(
+                    LaunchConfig {
+                        grid_dim: (grid_dim, 1, 1),
+                        block_dim: (block_dim, 1, 1),
+                        shared_mem_bytes: 0,
+                    },
+                    &mut params,
+                )
+            }
+            .map_err(|e| {
+                XlogError::Kernel(format!(
+                    "xgcf_semiring_free_var_apply_grad_cached failed: {}",
+                    e
+                ))
+            })?;
+        }
+
+        if apply_value {
+            let reduce_stage = device
+                .get_func(
+                    xlog_cuda::CIRCUIT_MODULE,
+                    xlog_cuda::circuit_kernels::XGCF_SEMIRING_FREE_VAR_REDUCE_STAGE_CACHED,
+                )
+                .ok_or_else(|| {
+                    XlogError::Kernel(
+                        "xgcf_semiring_free_var_reduce_stage_cached kernel not found".to_string(),
+                    )
+                })?;
+            let add_scalar = device
+                .get_func(
+                    xlog_cuda::CIRCUIT_MODULE,
+                    xlog_cuda::circuit_kernels::XGCF_ADD_SCALAR_CACHED,
+                )
+                .ok_or_else(|| {
+                    XlogError::Kernel("xgcf_add_scalar_cached kernel not found".to_string())
+                })?;
+
+            let memory = self.provider.memory();
+            let mut buf_a = memory.alloc::<f64>(n as usize)?;
+            let mut buf_b = memory.alloc::<f64>(n as usize)?;
+
+            let mut stage_n = n;
+            let mut stage0 = true;
+            let mut output_is_a = true;
+            loop {
+                let out_len = stage_n.div_ceil(2);
+                let stage_grid = out_len.div_ceil(block_dim);
+                let (in_buf, out_buf): (&TrackedCudaSlice<f64>, &mut TrackedCudaSlice<f64>) =
+                    if output_is_a {
+                        (&buf_b, &mut buf_a)
+                    } else {
+                        (&buf_a, &mut buf_b)
+                    };
+                let mode = if stage0 { 0u32 } else { 1u32 };
+                let mut params: Vec<*mut std::ffi::c_void> = vec![
+                    handle.slot_device().as_kernel_param(),
+                    self.var_cap.as_kernel_param(),
+                    (&self.free_var_mask).as_kernel_param(),
+                    (&self.var_log_true).as_kernel_param(),
+                    (&self.var_log_false).as_kernel_param(),
+                    in_buf.as_kernel_param(),
+                    stage_n.as_kernel_param(),
+                    mode.as_kernel_param(),
+                    semiring_mode.as_kernel_param(),
+                    beta.as_kernel_param(),
+                    out_buf.as_kernel_param(),
+                ];
+                // SAFETY: kernel arguments match `xgcf_semiring_free_var_reduce_stage_cached`.
+                unsafe {
+                    reduce_stage.clone().launch(
+                        LaunchConfig {
+                            grid_dim: (stage_grid, 1, 1),
+                            block_dim: (block_dim, 1, 1),
+                            shared_mem_bytes: 0,
+                        },
+                        &mut params,
+                    )
+                }
+                .map_err(|e| {
+                    XlogError::Kernel(format!(
+                        "xgcf_semiring_free_var_reduce_stage_cached failed: {}",
+                        e
+                    ))
+                })?;
+
+                if out_len == 1 {
+                    let result_buf = if output_is_a { &buf_a } else { &buf_b };
+                    // SAFETY: kernel arguments match `xgcf_add_scalar_cached`.
                     unsafe {
                         add_scalar.clone().launch(
                             LaunchConfig {
