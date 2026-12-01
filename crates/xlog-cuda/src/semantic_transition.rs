@@ -25893,6 +25893,14 @@ impl SemanticTransitionSession {
             PreparedSegmentSource::AdmittedPublication => {
                 let (_, parent) = admission.ok_or(SemanticTransitionError::NotBound)?;
                 let header = parent.model_context_header()?;
+                if let Some(allowance) = self.graph.cold_work_allowance() {
+                    allowance
+                        .lock()
+                        .map_err(|_| {
+                            publication_input_error("original cold native allowance is poisoned")
+                        })?
+                        .claim_admitted_structure_control_read()?;
+                }
                 let control = self.publication_read(storage.control.view())?[0];
                 if control.abi != 1
                     || control.instance != parent.identity.instance

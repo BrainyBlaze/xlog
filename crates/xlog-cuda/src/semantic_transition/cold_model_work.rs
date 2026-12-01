@@ -7114,6 +7114,11 @@ impl SemanticTransitionSession {
                 .map_err(|error| runtime_error("cold model work metadata staging", error))?,
             )
         };
+        storage
+            .allowance
+            .lock()
+            .map_err(|_| publication_input_error("original cold native allowance is poisoned"))?
+            .claim_cold_report_read_dma()?;
         let completion = ColdReportCompletion {
             metadata,
             metadata_counted: false,

@@ -3501,6 +3501,12 @@ impl SemanticTransitionSession {
             .step_consumer_streams(parent.token, streams)?
             .into_iter()
             .collect();
+        if let Some(allowance) = self.graph.cold_work_allowance() {
+            allowance
+                .lock()
+                .map_err(|_| publication_input_error("original cold native allowance is poisoned"))?
+                .claim_admitted_parent_handoff_read()?;
+        }
         self.instruction_admission_mut(admission)?.handoff_streams = Some(streams);
         self.instruction_admission_mut(admission)?.state = InstructionState::HandoffEntered;
         self.resolve_admitted_segment_parent(admission, parent)
