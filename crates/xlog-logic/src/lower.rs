@@ -2241,11 +2241,24 @@ impl Lowerer {
         Ok(())
     }
 
-    fn prepare_program_for_lowering(&mut self, program: &Program) -> Result<()> {
+    pub(crate) fn prepare_program_for_lowering(&mut self, program: &Program) -> Result<()> {
         self.prepare_program_for_lowering_with_owner(
             program,
             &mut LoweringAllocations { scope: None },
         )
+    }
+
+    pub(crate) fn prepare_program_for_lowering_with_allocation_owner(
+        &mut self,
+        program: &Program,
+        scope: &mut crate::compile::CompilationAllocationScope<'_>,
+    ) -> Result<()> {
+        let result = self.prepare_program_for_lowering_with_owner(
+            program,
+            &mut LoweringAllocations { scope: Some(scope) },
+        );
+        self.allocation_owners.finish_attempt();
+        result
     }
 
     fn prepare_program_for_lowering_with_owner(

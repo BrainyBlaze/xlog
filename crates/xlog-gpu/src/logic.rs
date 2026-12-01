@@ -17,10 +17,10 @@ use xlog_logic::epistemic::{
     compile_epistemic_gpu_execution, compile_epistemic_gpu_split_execution,
     epistemic_extensional_multi_arity_predicates, prepare_epistemic_program,
     reduce_epistemic_program_to_ordinary,
-    reduce_epistemic_program_to_ordinary_for_stratified_schema,
+    reduce_epistemic_program_to_ordinary_for_stratified_schema_from_plan,
     try_plan_stratified_epistemic_program, try_prepare_g91_compatibility_reduction,
-    try_reduce_case_a_recursive_epistemic_program, try_reduce_prepared_recursive_epistemic_program,
-    EpistemicSplitExecutablePlan, G91CompatibilityReduction,
+    try_reduce_prepared_recursive_epistemic_program, EpistemicSplitExecutablePlan,
+    G91CompatibilityReduction,
 };
 use xlog_logic::ground_term_encoding::append_ground_term_bytes;
 use xlog_logic::{
@@ -2204,11 +2204,101 @@ impl LogicArgumentSchema {
     }
 }
 
+/// Kill switch disabling the in-process [`LogicProgram::compile`] cache.
+pub const ENV_DISABLE_COMPILE_CACHE: &str = "XLOG_DISABLE_COMPILE_CACHE";
+
+/// Maximum number of compiled [`LogicProgram`] templates retained in the
+/// in-process LRU compilation cache (default 16; `0` disables caching).
+pub const ENV_COMPILE_CACHE_CAPACITY: &str = "XLOG_COMPILE_CACHE_CAPACITY";
+
+/// Default capacity of the in-process compilation cache.
+pub const DEFAULT_COMPILE_CACHE_CAPACITY: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CompileCacheKey {
+    source: String,
+    buried_skew_threshold: Option<String>,
+}
+
+struct CompileCache {
+    entries: std::collections::VecDeque<(CompileCacheKey, LogicProgram)>,
+}
+
+impl CompileCache {
+    fn new() -> Self {
+        Self {
+            entries: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn get(&mut self, key: &CompileCacheKey) -> Option<LogicProgram> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        let (k, template) = self.entries.remove(pos)?;
+        let mut cloned = template.clone();
+        // Always mint a fresh execution identity so distinct `LogicProgram::compile`
+        // callers never share mutable resident-graph state or materialized-store identity.
+        cloned.reusable_state_identity = Arc::new(LogicProgramIdentity::new());
+        self.entries.push_back((k, template));
+        Some(cloned)
+    }
+
+    fn insert(&mut self, key: CompileCacheKey, mut compiled: LogicProgram, capacity: usize) {
+        if capacity == 0 {
+            return;
+        }
+        // Keep the cached template's identity clean (no runtime GPU handles attached).
+        compiled.reusable_state_identity = Arc::new(LogicProgramIdentity::new());
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
+            self.entries.remove(pos);
+        }
+        while self.entries.len() >= capacity {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, compiled));
+    }
+}
+
+fn compile_cache() -> &'static Mutex<CompileCache> {
+    static CACHE: OnceLock<Mutex<CompileCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(CompileCache::new()))
+}
+
+fn compile_cache_capacity() -> usize {
+    if resolve_bool(None, ENV_DISABLE_COMPILE_CACHE, false).unwrap_or(false) {
+        return 0;
+    }
+    std::env::var(ENV_COMPILE_CACHE_CAPACITY)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_COMPILE_CACHE_CAPACITY)
+}
+
 impl LogicProgram {
     /// Compile a Datalog source string into a GPU-executable program.
     pub fn compile(source: &str) -> Result<Self> {
+        let capacity = compile_cache_capacity();
+        let cache_key = if capacity > 0 {
+            let key = CompileCacheKey {
+                source: source.to_owned(),
+                buried_skew_threshold: std::env::var("XLOG_BURIED_SKEW_THRESHOLD").ok(),
+            };
+            if let Ok(mut cache) = compile_cache().lock() {
+                if let Some(hit) = cache.get(&key) {
+                    return Ok(hit);
+                }
+            }
+            Some(key)
+        } else {
+            None
+        };
         let program = xlog_logic::parse_program(source)?;
-        Self::compile_program(program)
+        let compiled = Self::compile_program(program)?;
+        if let Some(key) = cache_key {
+            if let Ok(mut cache) = compile_cache().lock() {
+                cache.insert(key, compiled.clone(), capacity);
+            }
+        }
+        Ok(compiled)
     }
 
     /// Compile an entry file and its complete transitive module closure.
@@ -2554,13 +2644,21 @@ impl LogicProgram {
             // candidate at runtime.
             let reduced = compile_temporary(scope, |scope| {
                 Ok(match scope.as_deref_mut() {
-                Some(scope) => xlog_logic::epistemic::reduce_epistemic_program_to_ordinary_for_stratified_schema_with_allocation_owner(active_program, scope)?,
-                None => reduce_epistemic_program_to_ordinary_for_stratified_schema(active_program)?,
+                Some(scope) => xlog_logic::epistemic::reduce_epistemic_program_to_ordinary_for_stratified_schema_from_plan_with_allocation_owner(active_program, stratified, scope)?,
+                None => reduce_epistemic_program_to_ordinary_for_stratified_schema_from_plan(active_program, stratified)?,
             })
             })?;
             let schema_compiler = compile_temporary(scope, |scope| {
                 let mut compiler = Compiler::new();
-                compile_prepared_with_scope(&mut compiler, &reduced.value, scope)?;
+                match scope.as_deref_mut() {
+                    Some(scope) => {
+                        compiler
+                            .infer_schemas_prepared_with_allocation_owner(&reduced.value, scope)?;
+                    }
+                    None => {
+                        compiler.infer_schemas_prepared(&reduced.value)?;
+                    }
+                }
                 Ok(compiler)
             })?;
             let mut schemas = clone_compilation_schemas(schema_compiler.value.schemas(), scope)?;
@@ -2572,7 +2670,11 @@ impl LogicProgram {
             let mut strata = Vec::with_capacity(stratified.strata.len());
             for stratum in &stratified.strata {
                 strata.push(StratumExecutable {
-                    plan: Self::compile_stratum_plan_core(&stratum.program, scope)?,
+                    plan: Self::compile_stratum_plan_core(
+                        &stratum.program,
+                        stratum.recursive_reduced.as_ref(),
+                        scope,
+                    )?,
                 });
             }
             let ordinary_post =
@@ -2745,35 +2847,15 @@ impl LogicProgram {
     /// higher stratum (`reach :- reach, know a`, `a` materialized base) routes
     /// through the ordinary semi-naive engine.
     fn compile_stratum_plan(stratum_program: &Program) -> Result<StratumPlanKind> {
-        Self::compile_stratum_plan_core(stratum_program, &mut None)
+        Self::compile_stratum_plan_core(stratum_program, None, &mut None)
     }
 
     fn compile_stratum_plan_core(
         stratum_program: &Program,
+        precomputed_recursive_reduced: Option<&Program>,
         scope: &mut Option<&mut CompilationAllocationScope<'_>>,
     ) -> Result<StratumPlanKind> {
-        let recursive_checkpoint = scope
-            .as_deref()
-            .map(CompilationAllocationScope::receipt_checkpoint);
-        let case_a_reduced = compile_temporary(scope, |scope| {
-            Ok(match scope.as_deref_mut() {
-                Some(scope) => {
-                    let prepared = compile_temporary(&mut Some(&mut *scope), |scope| {
-                        Ok(match scope.as_deref_mut() {
-                        Some(scope) =>
-                    xlog_logic::epistemic::prepare_epistemic_program_with_allocation_owner(
-                        stratum_program,
-                        scope,
-                    )?,
-                        None => prepare_epistemic_program(stratum_program)?,
-                    })
-                    })?;
-                    xlog_logic::epistemic::try_reduce_prepared_recursive_epistemic_program_with_allocation_owner(&prepared.value, scope)?
-                }
-                None => try_reduce_case_a_recursive_epistemic_program(stratum_program)?,
-            })
-        })?;
-        if let Some(case_a_reduced) = case_a_reduced.value.as_ref() {
+        if let Some(case_a_reduced) = precomputed_recursive_reduced {
             let mut compiler = Compiler::new();
             let plan = compile_prepared_with_scope(&mut compiler, case_a_reduced, scope)?;
             acquire_compilation(scope, std::mem::size_of::<ExecutionPlan>() as u64)?;
@@ -2782,10 +2864,6 @@ impl LogicProgram {
                 plan: Box::new(plan),
                 head_predicates,
             });
-        }
-        drop(case_a_reduced);
-        if let (Some(scope), Some(checkpoint)) = (scope.as_deref_mut(), recursive_checkpoint) {
-            scope.retire_since(checkpoint)?;
         }
         if epistemic_output_head_predicate_count_core(stratum_program, scope)? > 1 {
             acquire_compilation(
