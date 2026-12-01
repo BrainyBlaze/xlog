@@ -117,6 +117,28 @@ fn native_tally_initialization_ceiling() -> [u64; 9] {
     [1, 0, 0, 0, 0, 0, 0, 0, 11 * size_of::<u64>() as u64]
 }
 
+fn admitted_structure_control_dma_ceiling() -> [u64; 9] {
+    [
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        size_of::<PublicationControl>() as u64,
+    ]
+}
+
+fn admitted_parent_handoff_dma_ceiling() -> [u64; 9] {
+    [1, 0, 0, 0, 0, 0, 0, 0, size_of::<PublicationLease>() as u64]
+}
+
+fn cold_report_read_dma_ceiling() -> [u64; 9] {
+    [1, 0, 0, 0, 0, 0, 0, 0, 15 * size_of::<u64>() as u64]
+}
+
 /// Each admitted row can be reset once and can contain one invocation marker.
 /// Initialization also clears all three words of the authentic original rows.
 /// These are finite entitlements, not reached-work charges.
@@ -309,6 +331,10 @@ pub(crate) struct ColdNativeAllowance {
     submitted_dma_ceiling: [u64; 9],
     original_cohort_dma: Option<(Identity256, [u64; 9])>,
     native_initialization_claimed: bool,
+    admitted_structure_read_claimed: bool,
+    admitted_parent_handoff_claimed: bool,
+    report_read_dma_covered: bool,
+    cold_report_read_dma: Option<[u64; 9]>,
     model_input_generations:
         Option<std::sync::Weak<prepared_source_content::OriginalModelInputGenerations>>,
     model_scratch_ceiling: Option<[u64; 9]>,
@@ -759,6 +785,10 @@ impl ColdNativeAllowance {
             submitted_dma_ceiling: [0; 9],
             original_cohort_dma: None,
             native_initialization_claimed: false,
+            admitted_structure_read_claimed: false,
+            admitted_parent_handoff_claimed: false,
+            report_read_dma_covered: false,
+            cold_report_read_dma: None,
             model_input_generations: None,
             model_scratch_ceiling: None,
             prepared_scratch_initialization: [0; 9],
@@ -811,7 +841,10 @@ impl ColdNativeAllowance {
         &mut self,
         events: usize,
     ) -> Result<(), SemanticTransitionError> {
-        if !self.is_model_context_report() || self.model_scratch_ceiling.is_some() {
+        if !self.is_model_context_report()
+            || self.model_scratch_ceiling.is_some()
+            || self.report_read_dma_covered
+        {
             return Err(SemanticTransitionError::ObservationMismatch);
         }
         let bytes = events
@@ -837,6 +870,7 @@ impl ColdNativeAllowance {
         }
         add_native_work_ceiling(&mut self.submitted_dma_ceiling, dma)?;
         self.model_context_ceiling = Some(ceiling);
+        self.report_read_dma_covered = true;
         Ok(())
     }
 
@@ -1371,6 +1405,15 @@ impl ColdNativeAllowance {
         if let Some((_, dma)) = self.original_cohort_dma {
             add_native_work_ceiling(&mut ceiling, dma)?;
         }
+        if self.admitted_structure_read_claimed {
+            add_native_work_ceiling(&mut ceiling, admitted_structure_control_dma_ceiling())?;
+        }
+        if self.admitted_parent_handoff_claimed {
+            add_native_work_ceiling(&mut ceiling, admitted_parent_handoff_dma_ceiling())?;
+        }
+        if let Some(dma) = self.cold_report_read_dma {
+            add_native_work_ceiling(&mut ceiling, dma)?;
+        }
         native_work_ceiling_units(ceiling)?;
         Ok(ceiling)
     }
@@ -1386,6 +1429,53 @@ impl ColdNativeAllowance {
             native_tally_initialization_ceiling(),
         )?;
         self.native_initialization_claimed = true;
+        Ok(())
+    }
+
+    pub(super) fn claim_admitted_structure_control_read(
+        &mut self,
+    ) -> Result<(), SemanticTransitionError> {
+        if self.purpose != SemanticColdModelWorkPurpose::PrivatePrefix
+            || self.admitted_structure_read_claimed
+        {
+            return Err(publication_input_error(
+                "admitted structure control read requires its sole original Prefix allowance",
+            ));
+        }
+        add_native_work_ceiling(
+            &mut self.submitted_dma_ceiling,
+            admitted_structure_control_dma_ceiling(),
+        )?;
+        self.admitted_structure_read_claimed = true;
+        Ok(())
+    }
+
+    pub(super) fn claim_admitted_parent_handoff_read(
+        &mut self,
+    ) -> Result<(), SemanticTransitionError> {
+        if self.purpose != SemanticColdModelWorkPurpose::PrivatePrefix
+            || self.admitted_parent_handoff_claimed
+        {
+            return Err(publication_input_error(
+                "admitted parent handoff read requires its sole original Prefix allowance",
+            ));
+        }
+        add_native_work_ceiling(
+            &mut self.submitted_dma_ceiling,
+            admitted_parent_handoff_dma_ceiling(),
+        )?;
+        self.admitted_parent_handoff_claimed = true;
+        Ok(())
+    }
+
+    pub(super) fn claim_cold_report_read_dma(&mut self) -> Result<(), SemanticTransitionError> {
+        if self.report_read_dma_covered {
+            return Ok(());
+        }
+        let dma = cold_report_read_dma_ceiling();
+        add_native_work_ceiling(&mut self.submitted_dma_ceiling, dma)?;
+        self.cold_report_read_dma = Some(dma);
+        self.report_read_dma_covered = true;
         Ok(())
     }
 
