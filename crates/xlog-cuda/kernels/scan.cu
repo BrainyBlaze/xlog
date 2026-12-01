@@ -1,59 +1,30 @@
 // kernels/scan.cu
 #include <cstdint>
+#include "warp_primitives.cuh"
 
 #define BLOCK_SIZE 256
 
-// Shared memory block-level inclusive scan (Blelloch)
+// Warp-cooperative block-level inclusive scan (2 __syncthreads() barriers).
 extern "C" __global__ void block_inclusive_scan(
     const uint32_t* __restrict__ input,
     uint32_t* __restrict__ output,
     uint32_t* __restrict__ block_sums,
     uint32_t n
 ) {
-    __shared__ uint32_t temp[BLOCK_SIZE * 2];
-
     uint32_t tid = threadIdx.x;
-    uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t gid = blockIdx.x * blockDim.x + tid;
+    uint32_t val = (gid < n) ? input[gid] : 0u;
 
-    // Load input into shared memory
-    temp[tid] = (gid < n) ? input[gid] : 0;
-    __syncthreads();
+    uint32_t exclusive = 0u;
+    uint32_t inclusive = 0u;
+    uint32_t block_total = 0u;
+    xlog_block_scan_u32(val, exclusive, inclusive, block_total);
 
-    // Up-sweep (reduce)
-    for (uint32_t stride = 1; stride < blockDim.x; stride *= 2) {
-        uint32_t index = (tid + 1) * stride * 2 - 1;
-        if (index < blockDim.x) {
-            temp[index] += temp[index - stride];
-        }
-        __syncthreads();
+    if (tid == blockDim.x - 1u && block_sums != nullptr) {
+        block_sums[blockIdx.x] = block_total;
     }
-
-    // Store block sum before down-sweep
-    if (tid == blockDim.x - 1) {
-        if (block_sums != nullptr) {
-            block_sums[blockIdx.x] = temp[tid];
-        }
-    }
-
-    // Down-sweep for exclusive scan, then shift for inclusive
-    if (tid == blockDim.x - 1) {
-        temp[tid] = 0;
-    }
-    __syncthreads();
-
-    for (uint32_t stride = blockDim.x / 2; stride > 0; stride /= 2) {
-        uint32_t index = (tid + 1) * stride * 2 - 1;
-        if (index < blockDim.x) {
-            uint32_t t = temp[index - stride];
-            temp[index - stride] = temp[index];
-            temp[index] += t;
-        }
-        __syncthreads();
-    }
-
-    // Write output (shift by one for inclusive scan)
     if (gid < n) {
-        output[gid] = temp[tid] + input[gid];
+        output[gid] = inclusive;
     }
 }
 
@@ -69,107 +40,85 @@ extern "C" __global__ void add_block_offsets(
     }
 }
 
-// Exclusive prefix sum of u8 mask (for stream compaction)
+// Exclusive prefix sum of u8 mask (for stream compaction) using __ballot_sync.
 extern "C" __global__ void exclusive_scan_mask(
     const uint8_t* __restrict__ mask,
     uint32_t* __restrict__ prefix_sum,
     uint32_t n
 ) {
-    __shared__ uint32_t temp[BLOCK_SIZE];
-
-    uint32_t tid = threadIdx.x;
     uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+    bool pred = (gid < n) && (mask[gid] != 0u);
 
-    // Load mask as u32
-    temp[tid] = (gid < n) ? (uint32_t)mask[gid] : 0;
-    __syncthreads();
+    uint32_t exclusive = 0u;
+    uint32_t inclusive = 0u;
+    uint32_t block_total = 0u;
+    xlog_block_scan_bit(pred, exclusive, inclusive, block_total);
 
-    // Exclusive scan within block
-    for (uint32_t stride = 1; stride < blockDim.x; stride *= 2) {
-        uint32_t val = 0;
-        if (tid >= stride) {
-            val = temp[tid - stride];
-        }
-        __syncthreads();
-        temp[tid] += val;
-        __syncthreads();
-    }
-
-    // Write exclusive scan (shift by 1)
     if (gid < n) {
-        prefix_sum[gid] = (tid == 0) ? 0 : temp[tid - 1];
+        prefix_sum[gid] = exclusive;
     }
 }
 
-// Count total 1s in mask
+// Count total non-zero entries in mask using warp ballot popcount (zero shared atomics).
 extern "C" __global__ void count_mask(
     const uint8_t* __restrict__ mask,
     uint32_t n,
     uint32_t* __restrict__ count
 ) {
-    __shared__ uint32_t block_count;
-    if (threadIdx.x == 0) block_count = 0;
-    __syncthreads();
+    __shared__ uint32_t warp_counts[32];
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp_id = tid >> 5;
+    const uint32_t num_warps = (blockDim.x + 31u) >> 5;
+    const uint32_t active = __activemask();
+    const uint32_t gid = blockIdx.x * blockDim.x + tid;
 
-    uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (gid < n && mask[gid]) {
-        atomicAdd(&block_count, 1);
+    bool pred = (gid < n) && (mask[gid] != 0u);
+    uint32_t warp_sum = (uint32_t)__popc(__ballot_sync(active, pred));
+    if (lane == 0u) {
+        warp_counts[warp_id] = warp_sum;
     }
     __syncthreads();
 
-    if (threadIdx.x == 0) {
-        atomicAdd(count, block_count);
+    if (warp_id == 0u) {
+        uint32_t val = (lane < num_warps) ? warp_counts[lane] : 0u;
+#pragma unroll
+        for (uint32_t offset = 16u; offset > 0u; offset >>= 1) {
+            val += __shfl_down_sync(active, val, offset);
+        }
+        if (lane == 0u && val != 0u) {
+            atomicAdd(count, val);
+        }
     }
 }
 
 // ============== Multi-Block Scan Kernels ==============
 // Three-phase algorithm for arbitrary-length prefix sums:
 // Phase 1: Each block computes local exclusive scan, outputs block total
-// Phase 2: Scan the block totals array (sequential on CPU for small arrays)
+// Phase 2: Scan the block totals array
 // Phase 3: Add block offsets to each element
 
-// Phase 1: Block-level exclusive scan of mask, output block totals
-// Each block processes BLOCK_SIZE elements, outputs its total sum to block_sums
+// Phase 1: Block-level exclusive scan of u8 mask, output block totals.
 extern "C" __global__ void multiblock_scan_phase1(
     const uint8_t* __restrict__ mask,
     uint32_t* __restrict__ prefix_sum,
     uint32_t* __restrict__ block_sums,
     uint32_t n
 ) {
-    __shared__ uint32_t temp[BLOCK_SIZE];
-
     uint32_t tid = threadIdx.x;
-    uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t gid = blockIdx.x * blockDim.x + tid;
+    bool pred = (gid < n) && (mask[gid] != 0u);
 
-    // Load mask as u32 into shared memory
-    uint32_t val = (gid < n) ? (uint32_t)mask[gid] : 0;
-    temp[tid] = val;
-    __syncthreads();
+    uint32_t exclusive = 0u;
+    uint32_t inclusive = 0u;
+    uint32_t block_total = 0u;
+    xlog_block_scan_bit(pred, exclusive, inclusive, block_total);
 
-    // Inclusive scan within block (Hillis-Steele style)
-    for (uint32_t stride = 1; stride < BLOCK_SIZE; stride *= 2) {
-        uint32_t left_val = 0;
-        if (tid >= stride) {
-            left_val = temp[tid - stride];
-        }
-        __syncthreads();
-        temp[tid] += left_val;
-        __syncthreads();
-    }
-
-    // Now temp[tid] contains inclusive scan
-    // For exclusive scan, shift by 1
-    uint32_t inclusive = temp[tid];
-    uint32_t exclusive = (tid == 0) ? 0 : temp[tid - 1];
-
-    // Write exclusive scan result
     if (gid < n) {
         prefix_sum[gid] = exclusive;
     }
-
-    // Last thread of each block writes block total (inclusive scan of last element)
-    if (tid == BLOCK_SIZE - 1) {
-        block_sums[blockIdx.x] = inclusive;
+    if (tid == blockDim.x - 1u) {
+        block_sums[blockIdx.x] = block_total;
     }
 }
 
@@ -179,78 +128,38 @@ extern "C" __global__ void multiblock_scan_u32_phase1(
     uint32_t* __restrict__ block_sums,
     uint32_t n
 ) {
-    __shared__ uint32_t temp[BLOCK_SIZE];
-
     uint32_t tid = threadIdx.x;
-    uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t gid = blockIdx.x * blockDim.x + tid;
+    uint32_t val = (gid < n) ? data[gid] : 0u;
 
-    uint32_t val = (gid < n) ? data[gid] : 0;
-    temp[tid] = val;
-    __syncthreads();
-
-    // Inclusive scan within block (Hillis-Steele style)
-    for (uint32_t stride = 1; stride < BLOCK_SIZE; stride *= 2) {
-        uint32_t left_val = 0;
-        if (tid >= stride) {
-            left_val = temp[tid - stride];
-        }
-        __syncthreads();
-        temp[tid] += left_val;
-        __syncthreads();
-    }
-
-    uint32_t inclusive = temp[tid];
-    uint32_t exclusive = (tid == 0) ? 0 : temp[tid - 1];
+    uint32_t exclusive = 0u;
+    uint32_t inclusive = 0u;
+    uint32_t block_total = 0u;
+    xlog_block_scan_u32(val, exclusive, inclusive, block_total);
 
     if (gid < n) {
         data[gid] = exclusive;
     }
-
-    if (tid == BLOCK_SIZE - 1) {
-        block_sums[blockIdx.x] = inclusive;
+    if (tid == blockDim.x - 1u) {
+        block_sums[blockIdx.x] = block_total;
     }
 }
 
-// Phase 2: Scan the block sums array (exclusive scan)
-// This kernel is designed for small arrays (num_blocks typically < 1024)
-// Uses a single block to process all block sums
+// Phase 2: Single-block exclusive scan of up to blockDim.x block sums.
 extern "C" __global__ void multiblock_scan_phase2(
     uint32_t* __restrict__ block_sums,
     uint32_t num_blocks
 ) {
-    __shared__ uint32_t temp[BLOCK_SIZE];
-
     uint32_t tid = threadIdx.x;
+    uint32_t val = (tid < num_blocks) ? block_sums[tid] : 0u;
 
-    // Load block sums (handle case where num_blocks > BLOCK_SIZE with loop)
-    // For simplicity, assume num_blocks <= BLOCK_SIZE * BLOCK_SIZE
-    // We'll process in chunks if needed
-
-    // Single-block approach for up to BLOCK_SIZE blocks
-    // For larger arrays, we'd need recursive scan, but 256 blocks * 256 elements = 65536
-    // which handles up to 65536 elements with this simple approach
+    uint32_t exclusive = 0u;
+    uint32_t inclusive = 0u;
+    uint32_t block_total = 0u;
+    xlog_block_scan_u32(val, exclusive, inclusive, block_total);
 
     if (tid < num_blocks) {
-        temp[tid] = block_sums[tid];
-    } else {
-        temp[tid] = 0;
-    }
-    __syncthreads();
-
-    // Inclusive scan
-    for (uint32_t stride = 1; stride < BLOCK_SIZE; stride *= 2) {
-        uint32_t left_val = 0;
-        if (tid >= stride) {
-            left_val = temp[tid - stride];
-        }
-        __syncthreads();
-        temp[tid] += left_val;
-        __syncthreads();
-    }
-
-    // Convert to exclusive scan and write back
-    if (tid < num_blocks) {
-        block_sums[tid] = (tid == 0) ? 0 : temp[tid - 1];
+        block_sums[tid] = exclusive;
     }
 }
 
