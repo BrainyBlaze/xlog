@@ -2,7 +2,8 @@
 
 use super::super::grid::append;
 use super::encoding::{
-    cell_click_features, cell_features, ACTION_MENU_WIDTH, CELL_FEATURES, LOCAL_CLICK_WIDTH,
+    cell_click_features, cell_features, invariant_cell_features, neighbor_color_columns,
+    ACTION_MENU_WIDTH, CELL_FEATURES, INVARIANT_FEATURES, LOCAL_CLICK_WIDTH, NEIGHBORS,
     PATCH_CELLS,
 };
 use super::*;
@@ -11,8 +12,7 @@ use xlog_ir::tensor::{TensorOperation as Op, TensorParameter};
 pub(super) const ENCODE: &str = "encode_grid_history";
 pub(super) const REFINE: &str = "predict_grid_transition";
 pub(super) const WORLD: &str = "grid_world";
-pub(super) const HEAD: &str = "grid.outcome.weight";
-pub(super) const LOCAL_HEAD: &str = "grid.local.outcome.weight";
+const HEAD: &str = "grid.outcome.weight";
 pub(super) const DEPTHS: usize = 4;
 const HEAD_DIM: usize = 64;
 const LOCAL_WIDTH: usize = 64;
@@ -55,21 +55,117 @@ fn gather(body: &mut TensorProgram, input: usize, indices: Vec<usize>) -> usize 
     append(body, Op::GatherColumns { input, indices })
 }
 
-/// One shared change-and-colour predictor for every board cell, conditioned on the candidate action.
-fn local_cell_readout(body: &mut TensorProgram, frame: usize, action: usize) -> usize {
-    let mut projection = |name, width| {
-        weight(
-            body,
-            format!("grid.local.{name}.weight"),
-            LOCAL_WIDTH,
-            width,
-        )
-    };
-    let cell_weight = projection("cell", CELL_FEATURES);
-    let action_weight = projection("action", ACTION_MENU_WIDTH);
-    let click_weight = projection("click", LOCAL_CLICK_WIDTH);
-    let output_weight = weight(body, LOCAL_HEAD.into(), GRID_COLORS + 1, LOCAL_WIDTH);
+/// Shared across cells and refinement depths. Both hidden transformations have biases in the two-layer readout.
+struct CellReadout {
+    cell_weight: usize,
+    click_weight: usize,
+    action_context: usize,
+    hidden: Option<(usize, usize)>,
+    output_weight: usize,
+}
 
+impl CellReadout {
+    fn new(
+        body: &mut TensorProgram,
+        name: &str,
+        menu: usize,
+        features: usize,
+        outputs: usize,
+        deep: bool,
+    ) -> Self {
+        let mut projection =
+            |part, inputs| weight(body, format!("{name}.{part}.weight"), LOCAL_WIDTH, inputs);
+        let cell_weight = projection("cell", features);
+        let action_weight = projection("action", ACTION_MENU_WIDTH);
+        let click_weight = projection("click", LOCAL_CLICK_WIDTH);
+        let output_weight = weight(body, format!("{name}.outcome.weight"), outputs, LOCAL_WIDTH);
+        let mut context = linear(body, menu, action_weight);
+        let hidden = deep.then(|| {
+            let bias = |body: &mut TensorProgram, layer| {
+                let weight = weight(body, format!("{name}.{layer}.bias"), 1, LOCAL_WIDTH);
+                append(body, Op::Parameter { weight })
+            };
+            let input_bias = bias(body, "input");
+            context = add(body, context, input_bias);
+            let matrix = weight(
+                body,
+                format!("{name}.hidden.weight"),
+                LOCAL_WIDTH,
+                LOCAL_WIDTH,
+            );
+            let row = bias(body, "hidden");
+            (matrix, append(body, Op::Broadcast { input: row }))
+        });
+        let action_context = append(body, Op::Broadcast { input: context });
+        Self {
+            cell_weight,
+            click_weight,
+            action_context,
+            hidden,
+            output_weight,
+        }
+    }
+
+    fn project_cell(&self, body: &mut TensorProgram, frame: usize, features: Vec<usize>) -> usize {
+        let window = gather(body, frame, features);
+        linear(body, window, self.cell_weight)
+    }
+
+    fn outcome(&self, body: &mut TensorProgram, cell: usize, flags: usize) -> usize {
+        let click = linear(body, flags, self.click_weight);
+        let conditioned = add(body, cell, self.action_context);
+        let input = add(body, conditioned, click);
+        let mut hidden = append(body, Op::Tanh { input });
+        if let Some((matrix, bias)) = self.hidden {
+            let projected = linear(body, hidden, matrix);
+            let input = add(body, projected, bias);
+            hidden = append(body, Op::Tanh { input });
+        }
+        linear(body, hidden, self.output_weight)
+    }
+}
+
+/// Keep the invariant change logit and route each directional vote to its neighbour's observed colour.
+fn neighbor_logits(body: &mut TensorProgram, frame: usize, sub: usize, outcome: usize) -> usize {
+    let change = gather(body, outcome, vec![0]);
+    let gates = gather(
+        body,
+        outcome,
+        (1..=NEIGHBORS)
+            .flat_map(|i| std::iter::repeat_n(i, GRID_COLORS))
+            .collect(),
+    );
+    let colors = gather(body, frame, neighbor_color_columns(sub));
+    let mut scores = append(
+        body,
+        Op::Multiply {
+            left: gates,
+            right: colors,
+        },
+    );
+    // Sum the eight directional votes in pairs, preserving their colour coordinates.
+    let mut width = NEIGHBORS * GRID_COLORS;
+    while width > GRID_COLORS {
+        let half = width / 2;
+        let left = gather(body, scores, (0..half).collect());
+        let right = gather(body, scores, (half..width).collect());
+        scores = add(body, left, right);
+        width = half;
+    }
+    append(
+        body,
+        Op::ConcatColumns {
+            inputs: vec![change, scores],
+        },
+    )
+}
+
+fn local_cell_readout(
+    body: &mut TensorProgram,
+    frame: usize,
+    action: usize,
+    neighbor_copy: bool,
+) -> usize {
     let action_row = append(
         body,
         Op::Row {
@@ -78,18 +174,37 @@ fn local_cell_readout(body: &mut TensorProgram, frame: usize, action: usize) -> 
         },
     );
     let menu = gather(body, action_row, (0..ACTION_MENU_WIDTH).collect());
-    let projected = linear(body, menu, action_weight);
-    let action_context = append(body, Op::Broadcast { input: projected });
+    let direct = CellReadout::new(
+        body,
+        "grid.local",
+        menu,
+        CELL_FEATURES,
+        GRID_COLORS + 1,
+        neighbor_copy,
+    );
+    let neighbor = neighbor_copy.then(|| {
+        CellReadout::new(
+            body,
+            "grid.neighbor",
+            menu,
+            INVARIANT_FEATURES,
+            NEIGHBORS + 1,
+            true,
+        )
+    });
+
     let mut columns = Vec::with_capacity(PATCH_CELLS + 1);
     for sub in 0..PATCH_CELLS {
-        let window = gather(body, frame, cell_features(sub));
-        let cell = linear(body, window, cell_weight);
+        let cell = direct.project_cell(body, frame, cell_features(sub));
         let flags = gather(body, action, cell_click_features(sub).into());
-        let click = linear(body, flags, click_weight);
-        let conditioned = add(body, cell, action_context);
-        let input = add(body, conditioned, click);
-        let hidden = append(body, Op::Tanh { input });
-        columns.push(linear(body, hidden, output_weight));
+        let mut outcome = direct.outcome(body, cell, flags);
+        if let Some(layer) = &neighbor {
+            let cell = layer.project_cell(body, frame, invariant_cell_features(sub));
+            let votes = layer.outcome(body, cell, flags);
+            let copy = neighbor_logits(body, frame, sub, votes);
+            outcome = add(body, outcome, copy);
+        }
+        columns.push(outcome);
     }
     // Progress is predicted by the global readout.
     let zero = append(body, Op::Zeros { columns: 1 });
@@ -196,13 +311,17 @@ pub(super) fn definitions(loops: usize, encoding: GridEncoding) -> Result<Functi
     let (outputs, inputs) = encoding.projection_shape();
     let name = match encoding {
         GridEncoding::PackedCells => "grid.patch.weight",
-        GridEncoding::CellNeighborhoods | GridEncoding::LocalCellReadout => "grid.cell.weight",
+        GridEncoding::CellNeighborhoods
+        | GridEncoding::LocalCellReadout
+        | GridEncoding::LocalNeighborReadout => "grid.cell.weight",
     };
     let projection = weight(&mut encoder, name.into(), outputs, inputs);
     let recurrent = weight(&mut encoder, "grid.history.weight".into(), width, width);
     let project_frame = |body: &mut TensorProgram, frame| match encoding {
         GridEncoding::PackedCells => linear(body, frame, projection),
-        GridEncoding::CellNeighborhoods | GridEncoding::LocalCellReadout => {
+        GridEncoding::CellNeighborhoods
+        | GridEncoding::LocalCellReadout
+        | GridEncoding::LocalNeighborReadout => {
             let cells = (0..PATCH_CELLS)
                 .map(|sub| {
                     let input = gather(body, frame, cell_features(sub));
@@ -263,11 +382,17 @@ pub(super) fn definitions(loops: usize, encoding: GridEncoding) -> Result<Functi
         .map(|layer| Block::new(&mut decoder, &format!("grid.refinement.{layer}"), width))
         .collect();
     // Register the local weights after the global weights to preserve their seeded initialization.
-    let prior = if encoding == GridEncoding::LocalCellReadout {
-        let local = local_cell_readout(&mut decoder, 3, 1);
-        add(&mut decoder, 2, local)
-    } else {
-        2
+    let prior = match encoding {
+        GridEncoding::LocalCellReadout | GridEncoding::LocalNeighborReadout => {
+            let local = local_cell_readout(
+                &mut decoder,
+                3,
+                1,
+                encoding == GridEncoding::LocalNeighborReadout,
+            );
+            add(&mut decoder, 2, local)
+        }
+        GridEncoding::PackedCells | GridEncoding::CellNeighborhoods => 2,
     };
     let mut outputs = Vec::with_capacity(DEPTHS);
     for block in blocks {

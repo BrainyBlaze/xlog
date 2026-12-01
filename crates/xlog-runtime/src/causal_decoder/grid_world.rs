@@ -11,7 +11,7 @@ use xlog_cuda::tensor::{
 mod encoding;
 mod graph;
 use encoding::{patch_coordinate, ActionFeatures, GridEncoding};
-use graph::{DEPTHS, ENCODE, HEAD, LOCAL_HEAD, REFINE, WORLD};
+use graph::{DEPTHS, ENCODE, REFINE, WORLD};
 
 /// Last public frame of one observation, in raster order; 16 is padding.
 pub type GridWorldFrame = [u8; GRID_CELLS];
@@ -31,6 +31,40 @@ impl From<Option<GridPriorCounts>> for GridWorldPrior {
         Self {
             counts,
             symmetric: false,
+        }
+    }
+}
+
+/// Local corrections applied alongside the global action-conditioned readout.
+pub struct GridWorldReadout {
+    /// Learn a direct change and colour correction for each cell.
+    pub local_residual: bool,
+    /// Add a palette-equivariant neighbour-copy branch to the local readout.
+    pub neighbor_copy: bool,
+}
+
+impl From<bool> for GridWorldReadout {
+    fn from(local_residual: bool) -> Self {
+        Self {
+            local_residual,
+            neighbor_copy: false,
+        }
+    }
+}
+
+/// Per-update weighting for the fact of change and its conditional colour.
+pub struct GridWorldCellLoss {
+    /// Optional fixed fraction of the loss assigned to all changed cells in the batch.
+    pub changed_weight: Option<f32>,
+    /// Positive calibrated multiplier on the binary change loss under per-cell weighting.
+    pub change_loss_scale: f32,
+}
+
+impl<T: Into<Option<f32>>> From<T> for GridWorldCellLoss {
+    fn from(changed_weight: T) -> Self {
+        Self {
+            changed_weight: changed_weight.into(),
+            change_loss_scale: 1.0,
         }
     }
 }
@@ -196,18 +230,21 @@ impl NativeGridWorldModel {
         seed: u64,
         loops: usize,
         prior: impl Into<GridWorldPrior>,
-        local_residual: bool,
+        readout: impl Into<GridWorldReadout>,
     ) -> Result<Self> {
         let prior = prior.into();
+        let readout = readout.into();
+        let encoding = match (readout.local_residual, readout.neighbor_copy) {
+            (false, false) => GridEncoding::CellNeighborhoods,
+            (true, false) => GridEncoding::LocalCellReadout,
+            (true, true) => GridEncoding::LocalNeighborReadout,
+            (false, true) => return Err(invalid("neighbor_copy requires local_residual")),
+        };
         let config = Configuration {
             seed,
             loops,
             prior_counts: prior.counts,
-            encoding: if local_residual {
-                GridEncoding::LocalCellReadout
-            } else {
-                GridEncoding::CellNeighborhoods
-            },
+            encoding,
             symmetric_prior: prior.symmetric,
         };
         let functions = Arc::new(graph::definitions(loops, config.encoding)?);
@@ -221,8 +258,8 @@ impl NativeGridWorldModel {
         let mut parameters = Vec::with_capacity(program.parameters.len());
         let mut optimizers = BTreeMap::new();
         for (id, p) in program.parameters.iter().enumerate() {
-            let zero_readout = matches!(p.name.as_str(), HEAD | LOCAL_HEAD);
-            let tensor = initialize_matrix(&executor, p, (!zero_readout).then_some(&mut random))?;
+            let zero = p.name.ends_with(".outcome.weight") || p.name.ends_with(".bias");
+            let tensor = initialize_matrix(&executor, p, (!zero).then_some(&mut random))?;
             optimizers.insert(id, executor.optimizer(id, &tensor)?);
             parameters.push(tensor);
         }
@@ -462,13 +499,13 @@ impl NativeGridWorldModel {
         &mut self,
         example: &GridWorldExample,
         learning_rate: f32,
-        changed_weight: impl Into<Option<f32>>,
+        cell_loss: impl Into<GridWorldCellLoss>,
         weight_decay: f32,
     ) -> Result<GridWorldFit> {
         self.fit_batch(
             std::slice::from_ref(example),
             learning_rate,
-            changed_weight,
+            cell_loss,
             weight_decay,
         )
     }
@@ -479,10 +516,21 @@ impl NativeGridWorldModel {
         &mut self,
         examples: &[GridWorldExample],
         learning_rate: f32,
-        changed_weight: impl Into<Option<f32>>,
+        cell_loss: impl Into<GridWorldCellLoss>,
         weight_decay: f32,
     ) -> Result<GridWorldFit> {
-        let changed_weight = changed_weight.into();
+        let GridWorldCellLoss {
+            changed_weight,
+            change_loss_scale,
+        } = cell_loss.into();
+        if !change_loss_scale.is_finite() || change_loss_scale <= 0.0 {
+            return Err(invalid("change_loss_scale must be finite and positive"));
+        }
+        if changed_weight.is_some() && change_loss_scale != 1.0 {
+            return Err(invalid(
+                "an explicit changed_weight requires change_loss_scale=1",
+            ));
+        }
         if examples.is_empty() || changed_weight.is_some_and(|w| !(0.0..=1.0).contains(&w)) {
             return Err(invalid(
                 "training requires a nonempty batch and any explicit changed weight in [0,1]",
@@ -575,6 +623,7 @@ impl NativeGridWorldModel {
                         .map_or(0.0, |_| 0.05 * batch_size as f32 / progress_count as f32),
                     changed_weight: weights[0],
                     kept_weight: weights[1],
+                    change_loss_scale,
                 });
                 (
                     self.training.as_ref(),

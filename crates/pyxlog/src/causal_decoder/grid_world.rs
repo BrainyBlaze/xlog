@@ -4,8 +4,8 @@ use super::grid::{action as parse_action, Action};
 use super::*;
 use std::collections::BTreeMap;
 use xlog_runtime::causal_decoder::grid_world::{
-    GridPriorCounts, GridWorldExample, GridWorldFit, GridWorldFrame, GridWorldPrediction,
-    GridWorldPrior, NativeGridWorldModel,
+    GridPriorCounts, GridWorldCellLoss, GridWorldExample, GridWorldFit, GridWorldFrame,
+    GridWorldPrediction, GridWorldPrior, GridWorldReadout, NativeGridWorldModel,
 };
 
 type FitMetrics = (f32, Option<f64>, Option<f64>, f32, u64);
@@ -74,7 +74,7 @@ pub(crate) struct PyNativeGridWorldModel {
 impl PyNativeGridWorldModel {
     /// Initialize four independent or tied refinements, optionally with a local cell readout.
     #[staticmethod]
-    #[pyo3(signature = (*, device, seed, loops, prior_counts=None, symmetric_prior=false, local_residual=false, memory_budget_bytes=8_589_934_592))]
+    #[pyo3(signature = (*, device, seed, loops, prior_counts=None, symmetric_prior=false, local_residual=false, neighbor_copy=false, memory_budget_bytes=8_589_934_592))]
     fn create(
         py: Python<'_>,
         device: usize,
@@ -83,6 +83,7 @@ impl PyNativeGridWorldModel {
         prior_counts: Option<GridPriorCounts>,
         symmetric_prior: bool,
         local_residual: bool,
+        neighbor_copy: bool,
         memory_budget_bytes: u64,
     ) -> PyResult<Self> {
         py.detach(|| {
@@ -95,7 +96,10 @@ impl PyNativeGridWorldModel {
                     counts: prior_counts,
                     symmetric: symmetric_prior,
                 },
-                local_residual,
+                GridWorldReadout {
+                    local_residual,
+                    neighbor_copy,
+                },
             )
         })
         .map(|inner| Self { inner })
@@ -159,13 +163,14 @@ impl PyNativeGridWorldModel {
     }
 
     /// Fit played transitions with one AdamW update. NLL is absent for unobserved cell groups.
-    #[pyo3(signature = (examples, *, learning_rate, changed_weight=None, weight_decay=0.01))]
+    #[pyo3(signature = (examples, *, learning_rate, changed_weight=None, change_loss_scale=1.0, weight_decay=0.01))]
     fn fit_batch(
         &mut self,
         py: Python<'_>,
         examples: Vec<Example>,
         learning_rate: f32,
         changed_weight: Option<f32>,
+        change_loss_scale: f32,
         weight_decay: f32,
     ) -> PyResult<FitMetrics> {
         let examples = examples
@@ -173,15 +178,22 @@ impl PyNativeGridWorldModel {
             .map(Example::into_example)
             .collect::<PyResult<Vec<_>>>()?;
         py.detach(|| {
-            self.inner
-                .fit_batch(&examples, learning_rate, changed_weight, weight_decay)
+            self.inner.fit_batch(
+                &examples,
+                learning_rate,
+                GridWorldCellLoss {
+                    changed_weight,
+                    change_loss_scale,
+                },
+                weight_decay,
+            )
         })
         .map(fit_metrics)
         .map_err(xlog_err)
     }
 
     /// Fit one played action through the same whole-frame minibatch objective.
-    #[pyo3(signature = (frames, available_actions, action, next_frame, progress, *, learning_rate, role_features=None, changed_weight=None, weight_decay=0.01))]
+    #[pyo3(signature = (frames, available_actions, action, next_frame, progress, *, learning_rate, role_features=None, changed_weight=None, change_loss_scale=1.0, weight_decay=0.01))]
     fn fit(
         &mut self,
         py: Python<'_>,
@@ -193,6 +205,7 @@ impl PyNativeGridWorldModel {
         learning_rate: f32,
         role_features: Option<Vec<Vec<f32>>>,
         changed_weight: Option<f32>,
+        change_loss_scale: f32,
         weight_decay: f32,
     ) -> PyResult<FitMetrics> {
         let example = Example {
@@ -205,8 +218,15 @@ impl PyNativeGridWorldModel {
         }
         .into_example()?;
         py.detach(|| {
-            self.inner
-                .fit(&example, learning_rate, changed_weight, weight_decay)
+            self.inner.fit(
+                &example,
+                learning_rate,
+                GridWorldCellLoss {
+                    changed_weight,
+                    change_loss_scale,
+                },
+                weight_decay,
+            )
         })
         .map(fit_metrics)
         .map_err(xlog_err)

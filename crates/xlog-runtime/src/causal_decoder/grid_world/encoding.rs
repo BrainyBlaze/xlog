@@ -8,10 +8,11 @@ pub(super) const PATCH_CELLS: usize = PATCH_SIDE * PATCH_SIDE;
 const PATCHES_PER_SIDE: usize = GRID_SIDE / PATCH_SIDE;
 const WINDOW_SIDE: usize = 3;
 const HALO_SIDE: usize = PATCH_SIDE + WINDOW_SIDE - 1;
-const NEIGHBORS: usize = WINDOW_SIDE * WINDOW_SIDE - 1;
+pub(super) const NEIGHBORS: usize = WINDOW_SIDE * WINDOW_SIDE - 1;
 const RELATIONS: usize = NEIGHBORS + 2;
 const HALO_COLORS: usize = HALO_SIDE * HALO_SIDE * CELL_COLORS;
 pub(super) const CELL_FEATURES: usize = WINDOW_SIDE * WINDOW_SIDE * CELL_COLORS + RELATIONS;
+pub(super) const INVARIANT_FEATURES: usize = NEIGHBORS + WINDOW_SIDE * WINDOW_SIDE + 2;
 
 const ACTION_TYPES: usize = ACTIONS - 1;
 pub(super) const ACTION_MENU_WIDTH: usize = 2 * ACTION_TYPES;
@@ -33,6 +34,7 @@ pub(super) enum GridEncoding {
     PackedCells,
     CellNeighborhoods,
     LocalCellReadout,
+    LocalNeighborReadout,
 }
 
 impl GridEncoding {
@@ -43,28 +45,30 @@ impl GridEncoding {
     pub(super) fn width(self) -> usize {
         match self {
             Self::PackedCells => 512,
-            Self::CellNeighborhoods | Self::LocalCellReadout => 256,
+            Self::CellNeighborhoods | Self::LocalCellReadout | Self::LocalNeighborReadout => 256,
         }
     }
 
     pub(super) fn history_blocks(self) -> usize {
         match self {
             Self::PackedCells => 6,
-            Self::CellNeighborhoods | Self::LocalCellReadout => 4,
+            Self::CellNeighborhoods | Self::LocalCellReadout | Self::LocalNeighborReadout => 4,
         }
     }
 
     pub(super) fn action_width(self) -> usize {
         match self {
             Self::PackedCells => CLICK_COLOR,
-            Self::CellNeighborhoods | Self::LocalCellReadout => ACTION_FEATURES,
+            Self::CellNeighborhoods | Self::LocalCellReadout | Self::LocalNeighborReadout => {
+                ACTION_FEATURES
+            }
         }
     }
 
     pub(super) fn frame_width(self) -> usize {
         match self {
             Self::PackedCells => PATCH_CELLS * CELL_COLORS,
-            Self::CellNeighborhoods | Self::LocalCellReadout => {
+            Self::CellNeighborhoods | Self::LocalCellReadout | Self::LocalNeighborReadout => {
                 HALO_COLORS + PATCH_CELLS * RELATIONS
             }
         }
@@ -73,7 +77,7 @@ impl GridEncoding {
     pub(super) fn projection_shape(self) -> (usize, usize) {
         match self {
             Self::PackedCells => (self.width(), self.frame_width()),
-            Self::CellNeighborhoods | Self::LocalCellReadout => {
+            Self::CellNeighborhoods | Self::LocalCellReadout | Self::LocalNeighborReadout => {
                 (self.width() / PATCH_CELLS, CELL_FEATURES)
             }
         }
@@ -81,7 +85,7 @@ impl GridEncoding {
 
     /// Refinement takes the encoded state, action, prior and, for the local readout, current frame.
     pub(super) fn refinement_inputs<T>(self, inputs: &[T; 4]) -> &[T] {
-        if self == Self::LocalCellReadout {
+        if matches!(self, Self::LocalCellReadout | Self::LocalNeighborReadout) {
             inputs
         } else {
             &inputs[..3]
@@ -123,12 +127,8 @@ impl GridEncoding {
                     if center as usize == GRID_COLORS {
                         continue;
                     }
-                    let neighbors = window(sub)
-                        .enumerate()
-                        .filter(|(i, _)| *i != NEIGHBORS / 2)
-                        .map(|(_, i)| colors[i]);
-                    for (bit, color) in relations[..NEIGHBORS].iter_mut().zip(neighbors) {
-                        *bit = f32::from(color == center);
+                    for (bit, i) in relations[..NEIGHBORS].iter_mut().zip(neighbors(sub)) {
+                        *bit = f32::from(colors[i] == center);
                     }
                     if time >= 1 {
                         let previous = frames[time - 1][cell];
@@ -152,11 +152,32 @@ fn window(sub: usize) -> impl Iterator<Item = usize> {
         .map(move |i| start + i / WINDOW_SIDE * HALO_SIDE + i % WINDOW_SIDE)
 }
 
+fn neighbors(sub: usize) -> impl Iterator<Item = usize> {
+    window(sub)
+        .enumerate()
+        .filter_map(|(i, position)| (i != NEIGHBORS / 2).then_some(position))
+}
+
+/// Eight one-hot palette rows in the same order as the equality bits. Padding contributes zero.
+pub(super) fn neighbor_color_columns(sub: usize) -> Vec<usize> {
+    neighbors(sub)
+        .flat_map(|i| i * CELL_COLORS..i * CELL_COLORS + GRID_COLORS)
+        .collect()
+}
+
 pub(super) fn cell_features(sub: usize) -> Vec<usize> {
     let relations = HALO_COLORS + sub * RELATIONS;
     window(sub)
         .flat_map(|i| i * CELL_COLORS..(i + 1) * CELL_COLORS)
         .chain(relations..relations + RELATIONS)
+        .collect()
+}
+
+pub(super) fn invariant_cell_features(sub: usize) -> Vec<usize> {
+    let relations = HALO_COLORS + sub * RELATIONS;
+    (relations..relations + NEIGHBORS)
+        .chain(window(sub).map(|i| i * CELL_COLORS + GRID_COLORS))
+        .chain(relations + NEIGHBORS..relations + RELATIONS)
         .collect()
 }
 
