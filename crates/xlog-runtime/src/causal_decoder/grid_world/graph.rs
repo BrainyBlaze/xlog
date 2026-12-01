@@ -416,6 +416,16 @@ pub(super) fn definitions(
     encoding: GridEncoding,
     role_width: Option<usize>,
 ) -> Result<FunctionRegistry> {
+    definitions_with_insertions(loops, encoding, role_width, &[], &[])
+}
+
+pub(super) fn definitions_with_insertions(
+    loops: usize,
+    encoding: GridEncoding,
+    role_width: Option<usize>,
+    insertions: &[super::edits::SpatialInsertion],
+    extra_parameters: &[TensorParameter],
+) -> Result<FunctionRegistry> {
     if !matches!(loops, 1 | DEPTHS) {
         return Err(invalid("grid refinement loops must be one or four"));
     }
@@ -530,18 +540,53 @@ pub(super) fn definitions(
     } else {
         (2, None)
     };
+    let mut context = embedding;
     if let Some(columns) = role_width {
         let projection = weight(&mut decoder, ACTION_ROLE_WEIGHT.into(), width, columns);
         let roles = linear(&mut decoder, role_input, projection);
         state = add(&mut decoder, state, roles);
+        if !insertions.is_empty() {
+            context = add(&mut decoder, embedding, roles);
+        }
     }
+    decoder.parameters.extend_from_slice(extra_parameters);
+    let enc_param_len = encoder.parameters.len();
     let mut outputs = Vec::with_capacity(stages);
     if supervised_local {
         outputs.push(prior);
     }
+    let mut step_idx = 0usize;
     for block in blocks {
         for _ in 0..loops {
             state = block.apply(&mut decoder, state, condition);
+            step_idx += 1;
+            if step_idx == DEPTHS && !insertions.is_empty() {
+                let base_state = state;
+                for insertion in insertions {
+                    let proj_local = insertion
+                        .projection_param
+                        .checked_sub(enc_param_len)
+                        .ok_or_else(|| {
+                            invalid("spatial insertion projection precedes decoder parameters")
+                        })?;
+                    if decoder.parameters.get(proj_local).map(|p| p.name.as_str())
+                        != Some(insertion.projection_name.as_str())
+                    {
+                        return Err(invalid(
+                            "spatial insertion projection differs from parameter layout",
+                        ));
+                    }
+                    let feature = append(
+                        &mut decoder,
+                        Op::Call {
+                            function: insertion.function.clone(),
+                            arguments: vec![base_state, context],
+                        },
+                    );
+                    let delta = linear(&mut decoder, feature, proj_local);
+                    state = add(&mut decoder, state, delta);
+                }
+            }
             let residual = match &shared_head {
                 Some(shared) => shared.residual(&mut decoder, state, head),
                 None => linear(&mut decoder, state, head),

@@ -91,10 +91,11 @@ class _GridWorldExample(_GridWorldExampleRequired, total=False):
     prior_log_probs: Optional[bytes]
     action_role_features: Optional[bytes]
 
-class _GridWorldPrediction(TypedDict):
+class _GridWorldPrediction(TypedDict, total=False):
     p_changed: list[float]
     color_log_probs: list[list[float]]
     expected_progress: float
+    disabled_calls: int
 
 _GridWorldFit = tuple[float, Optional[float], Optional[float], float, int]
 
@@ -111,25 +112,54 @@ class NativeGridWorldModel:
         *, role_features: Optional[Sequence[Sequence[float]]] = None,
         prior_log_probs: Optional[Sequence[Optional[bytes]]] = None,
         action_role_features: Optional[Sequence[Optional[bytes]]] = None, enable_role_features: bool = True,
+        disabled_definition: Optional[str] = None,
     ) -> list[_GridWorldPrediction]: ...
     def predict(
         self, frames: Sequence[bytes], available_actions: Sequence[int], action: dict[str, int],
         *, role_features: Optional[Sequence[Sequence[float]]] = None,
         prior_log_probs: Optional[bytes] = None, action_role_features: Optional[bytes] = None,
-        enable_role_features: bool = True,
+        enable_role_features: bool = True, disabled_definition: Optional[str] = None,
     ) -> _GridWorldPrediction: ...
     def fit_batch(
         self, examples: Sequence[_GridWorldExample], *, learning_rate: float,
         changed_weight: Optional[float] = None, change_loss_scale: float = 1.0, weight_decay: float = 0.01,
-        enable_role_features: bool = True,
+        enable_role_features: bool = True, trainable_only: bool = False,
     ) -> _GridWorldFit: ...
     def fit(
         self, frames: Sequence[bytes], available_actions: Sequence[int], action: dict[str, int],
         next_frame: bytes, progress: Optional[float], *, learning_rate: float, role_features: Optional[Sequence[Sequence[float]]] = None,
         changed_weight: Optional[float] = None, change_loss_scale: float = 1.0, weight_decay: float = 0.01,
         prior_log_probs: Optional[bytes] = None, action_role_features: Optional[bytes] = None,
-        enable_role_features: bool = True,
+        enable_role_features: bool = True, trainable_only: bool = False,
     ) -> _GridWorldFit: ...
+    @property
+    def program_id(self) -> str: ...
+    @property
+    def language_version(self) -> dict[str, Any]: ...
+    @property
+    def spatial_definitions(self) -> list[str]: ...
+    @property
+    def acquisition_rules(self) -> list[str]: ...
+    @property
+    def initial_rule_id(self) -> str: ...
+    def install_spatial_editor(self, *, seed: int) -> NativeGridWorldModel: ...
+    def revise_language(self, constraint: dict[str, Any]) -> NativeGridWorldModel: ...
+    def check_spatial_edit_admissible(self, edit: dict[str, Any]) -> tuple[bool, Optional[str]]: ...
+    def enumerate_spatial_edits(
+        self, *, target: Optional[str] = None, limit: int = 16, seed: int, shared_seed: bool = False,
+    ) -> list[dict[str, Any]]: ...
+    def apply_spatial_edit(self, edit: dict[str, Any], *, seed: int) -> tuple[NativeGridWorldModel, str]: ...
+    def apply_spatial_edit_control(self, edit: dict[str, Any], *, seed: int) -> tuple[NativeGridWorldModel, str]: ...
+    def summarize_history(
+        self, frames: Sequence[bytes], *, role_features: Optional[Sequence[Sequence[float]]] = None,
+    ) -> bytes: ...
+    def score_spatial_edits(
+        self, history_summary: bytes, edits: Sequence[dict[str, Any]], *, rule: str,
+    ) -> list[dict[str, Any]]: ...
+    def fit_spatial_edit_preference(
+        self, history_summary: bytes, left: dict[str, Any], right: dict[str, Any],
+        left_loss: float, right_loss: float, *, rule: str, learning_rate: float = 1.0e-3,
+    ) -> Optional[dict[str, Any]]: ...
     @property
     def last_gradient_norms(self) -> dict[str, float]: ...
     def fork(self, *, reset_optimizer: bool = False) -> NativeGridWorldModel: ...

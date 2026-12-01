@@ -8,10 +8,16 @@ use xlog_cuda::tensor::{
     DenseGridTarget, GRID_CELLS, GRID_COLORS, GRID_READOUT, GRID_SIDE, GRID_TOKENS,
 };
 
+mod edits;
 mod encoding;
 mod graph;
+pub use edits::{
+    LanguageConstraint, LanguageVersion, SpatialEdit, SpatialEditOperand, SpatialEditOperation,
+    SpatialEditScore, SpatialEditorConfig, SpatialInsertion, SpatialPreferenceFit,
+};
 use encoding::{patch_coordinate, ActionFeatures, GridEncoding};
 use graph::{DEPTHS, ENCODE, REFINE, WORLD};
+use xlog_ir::tensor::TensorParameter;
 
 /// Last public frame of one observation, in raster order; 16 is padding.
 pub type GridWorldFrame = [u8; GRID_CELLS];
@@ -116,6 +122,8 @@ pub struct GridWorldPrediction {
     pub color_log_probs: Vec<[f32; GRID_COLORS]>,
     /// Nonnegative prediction read from the global action token.
     pub expected_progress: f32,
+    /// Number of calls replaced by typed zeros when `disabled_definition` was requested.
+    pub disabled_calls: usize,
 }
 
 /// One published minibatch update. Missing cell groups have no empirical mean.
@@ -144,6 +152,16 @@ struct Configuration {
     symmetric_prior: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     action_role_width: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    spatial_insertions: Vec<SpatialInsertion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    spatial_editor: Option<SpatialEditorConfig>,
+    #[serde(default, skip_serializing_if = "LanguageVersion::is_default")]
+    language_version: LanguageVersion,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    extra_parameters: Vec<TensorParameter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_trainable: Option<Vec<usize>>,
 }
 
 impl Configuration {
@@ -300,6 +318,11 @@ impl NativeGridWorldModel {
             symmetric_prior: prior.symmetric,
             action_role_width: (readout.action_role_width != 0)
                 .then_some(readout.action_role_width),
+            spatial_insertions: Vec::new(),
+            spatial_editor: None,
+            language_version: LanguageVersion::default(),
+            extra_parameters: Vec::new(),
+            active_trainable: None,
         };
         let functions = Arc::new(graph::definitions(
             loops,
@@ -346,6 +369,37 @@ impl NativeGridWorldModel {
     fn from_model(model: NativeCausalModel, config: Configuration) -> Result<Self> {
         if model.entrypoint != WORLD || !matches!(config.loops, 1 | DEPTHS) {
             return Err(invalid("snapshot is not a supported spatial grid model"));
+        }
+        let feature_abi = TensorSignature::Spatial {
+            input_widths: vec![config.encoding.width(), config.encoding.width()],
+            output_width: edits::SPATIAL_EDIT_WIDTH,
+        };
+        for insertion in &config.spatial_insertions {
+            let body = model.functions.numerical(&insertion.function)?;
+            if body.signature != feature_abi {
+                return Err(invalid(
+                    "stored spatial insertion disagrees with its calling convention",
+                ));
+            }
+        }
+        if let Some(editor) = &config.spatial_editor {
+            let rule_abi = TensorSignature::Pure {
+                input_widths: vec![config.encoding.width(), edits::SPATIAL_DESCRIPTOR],
+                output_width: 1,
+            };
+            if model
+                .functions
+                .numerical(edits::SPATIAL_EDITOR_BASE)?
+                .signature
+                != rule_abi
+            {
+                return Err(invalid("stored spatial editor has unexpected signature"));
+            }
+            for rule in editor.rules.keys() {
+                if model.functions.numerical(rule)?.signature != rule_abi {
+                    return Err(invalid("stored spatial rule has unexpected signature"));
+                }
+            }
         }
         let compile = |name| {
             model
@@ -420,7 +474,13 @@ impl NativeGridWorldModel {
         let (model, bytes) =
             NativeCausalModel::from_snapshot(path, snapshot_identity, device, memory_budget_bytes)?;
         let config: Configuration = serde_json::from_slice(&bytes).map_err(invalid)?;
-        let expected = graph::definitions(config.loops, config.encoding, config.action_role_width)?;
+        let expected = graph::definitions_with_insertions(
+            config.loops,
+            config.encoding,
+            config.action_role_width,
+            &config.spatial_insertions,
+            &config.extra_parameters,
+        )?;
         for name in [WORLD, ENCODE, REFINE] {
             if model.functions.numerical(name)? != expected.numerical(name)? {
                 return Err(invalid(
@@ -549,6 +609,27 @@ impl NativeGridWorldModel {
         roles: Option<&[Vec<f32>]>,
         action_inputs: Option<&[GridWorldActionInputs]>,
     ) -> Result<Vec<GridWorldPrediction>> {
+        self.predict_conditioned_batch_with_intervention(
+            frames,
+            available,
+            actions,
+            roles,
+            action_inputs,
+            None,
+        )
+    }
+
+    /// Refine menu actions with an optional causal ablation replacing every call to one
+    /// acquired spatial definition with typed zeros.
+    pub fn predict_conditioned_batch_with_intervention(
+        &self,
+        frames: [&GridWorldFrame; 3],
+        available: &[usize],
+        actions: &[GridAction],
+        roles: Option<&[Vec<f32>]>,
+        action_inputs: Option<&[GridWorldActionInputs]>,
+        disabled_definition: Option<&str>,
+    ) -> Result<Vec<GridWorldPrediction>> {
         if action_inputs.is_some_and(|rows| rows.len() != actions.len()) {
             return Err(invalid(
                 "action inputs must be aligned with the proposed menu",
@@ -557,6 +638,19 @@ impl NativeGridWorldModel {
         if actions.is_empty() {
             return Ok(Vec::new());
         }
+        let (decoder_program, disabled_calls): (Arc<TensorProgram>, usize) =
+            if let Some(disabled) = disabled_definition {
+                let (compiled, calls) = self.model.functions.compile_numerical_with_intervention(
+                    REFINE,
+                    GRID_TOKENS,
+                    0,
+                    None,
+                    Some(disabled),
+                )?;
+                (Arc::new(compiled), calls)
+            } else {
+                (Arc::clone(&self.decoder), 0)
+            };
         let current = frames[2];
         let actions = actions
             .iter()
@@ -599,7 +693,7 @@ impl NativeGridWorldModel {
                 inputs.extend(component);
                 inputs.extend(roles);
                 let (logits, _) = self.model.executor.execute_inputs(
-                    &self.decoder,
+                    &decoder_program,
                     dec_weights,
                     TensorInputs::Observations(&inputs),
                     0,
@@ -618,6 +712,7 @@ impl NativeGridWorldModel {
                     p_changed,
                     color_log_probs,
                     expected_progress: cells.remainder()[0],
+                    disabled_calls,
                 })
             })
             .collect()
@@ -661,6 +756,19 @@ impl NativeGridWorldModel {
         learning_rate: f32,
         cell_loss: impl Into<GridWorldCellLoss>,
         weight_decay: f32,
+    ) -> Result<GridWorldFit> {
+        self.fit_batch_with_scope(examples, learning_rate, cell_loss, weight_decay, false)
+    }
+
+    /// Fit all world parameters (`trainable_only = false`) or only the active newly inserted
+    /// spatial definition (`trainable_only = true`), freezing base weights and predecessors.
+    pub fn fit_batch_with_scope(
+        &mut self,
+        examples: &[GridWorldExample],
+        learning_rate: f32,
+        cell_loss: impl Into<GridWorldCellLoss>,
+        weight_decay: f32,
+        trainable_only: bool,
     ) -> Result<GridWorldFit> {
         let GridWorldCellLoss {
             changed_weight,
@@ -779,12 +887,31 @@ impl NativeGridWorldModel {
                 )
             })
             .collect::<Vec<_>>();
-        let states = self
-            .model
-            .optimizers
-            .values()
-            .map(|state| (state, learning_rate))
-            .collect::<Vec<_>>();
+        let states: Vec<_> = if trainable_only {
+            let active = self.config.active_trainable.as_ref().ok_or_else(|| {
+                invalid("trainable_only requires an installed spatial definition")
+            })?;
+            active
+                .iter()
+                .map(|id| {
+                    self.model
+                        .optimizers
+                        .get(id)
+                        .map(|state| (state, learning_rate))
+                        .ok_or_else(|| {
+                            invalid("missing optimizer state for active spatial definition")
+                        })
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            let editor_ids = self.editor_parameter_ids();
+            self.model
+                .optimizers
+                .iter()
+                .filter(|(id, _)| !editor_ids.contains(id))
+                .map(|(_, state)| (state, learning_rate))
+                .collect()
+        };
         let next = self
             .model
             .adaptation

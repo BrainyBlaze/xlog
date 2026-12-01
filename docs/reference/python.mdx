@@ -233,11 +233,36 @@ on that fork returns step 1. Fitting either model publishes new weights and
 moments only to that model. `save(path)` returns the SHA-256 digest of the registered definitions,
 weights, optimizer state and prior in a new snapshot file. Pass that digest to
 `NativeGridWorldModel.restore(path, snapshot_identity=digest, device=0,
-memory_budget_bytes=budget)` to continue training or prediction. Snapshots from
-the original width-512 model restore their six history blocks, packed-cell input
+memory_budget_bytes=budget)` to continue training or prediction. Snapshots from the original width-512 model restore their six history blocks, packed-cell input
 and original prior. Width-256 snapshots restore the global, single-layer local
-or neighbour-copy readout selected at creation together with its optimizer state
-and choice of local supervision.
+or neighbour-copy readout selected at creation together with its optimizer state,
+choice of local supervision, acquired spatial definitions, language version and
+acquisition rules.
+
+`NativeGridWorldModel` supports typed spatial self-modification (`T2`/`T3`/`T4`)
+through the same `FunctionRegistry` and snapshot path:
+- `install_spatial_editor(seed=...)` installs `grid::edit_features`, `grid::edit_score`,
+  and the zero-valued initial acquisition rule `grid::initial_rule`.
+- `enumerate_spatial_edits(target=None, limit=16, seed=..., shared_seed=False)` samples
+  typed `SpatialEdit` dictionaries for new spatial residual definitions (`target=None`),
+  extensions of retained definitions (`target=def_name`), or versioned acquisition rules
+  (`target=rule_name`) while enforcing the active `language_version`.
+- `apply_spatial_edit(edit, seed=...)` inserts an executable `FuncDef` (`feature::...`
+  with a zero-initialized residual projection, or `rule::...` with a zero-initialized
+  rule delta) on an isolated fork, preserving all predecessors. `apply_spatial_edit_control`
+  builds a capacity-matched seeded linear feature control with identical parameter budget.
+- `fit_batch(..., trainable_only=True)` updates only the active newly inserted spatial
+  definition while keeping base weights and predecessors frozen; `predict_batch(...,
+  disabled_definition=name)` replaces every call to `name` (including nested calls inside
+  composing definitions) with typed zeros and reports `disabled_calls`.
+- `revise_language(constraint)` forks an immutable language version (`L1::...`) with an
+  executable usage constraint (`require_state_context_coupling`,
+  `require_definition_reference`, or `forbid_uncoupled_state_band`) while keeping older
+  programs executable; `check_spatial_edit_admissible(edit)` tests admissibility under the
+  active version.
+- `summarize_history(frames)`, `score_spatial_edits(summary, edits, rule=...)`, and
+  `fit_spatial_edit_preference(summary, left, right, left_loss, right_loss, rule=...)`
+  score and train versioned acquisition rules (`A0 -> A1 -> A2`) on GPU.
 
 ### Native causal decoder
 
