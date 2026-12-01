@@ -46,7 +46,7 @@ impl TensorExecutor {
         if cells.iter().any(|&c| c as usize > GRID_COLORS) {
             return Err(failure("grid contains an unknown colour or pad code"));
         }
-        let mut buffer = self.provider.memory().alloc::<u8>(GRID_CELLS)?;
+        let mut buffer = self.workspace_buffer::<u8>(GRID_CELLS)?;
         self.provider
             .htod_sync_copy_into_tracked(cells, &mut buffer)?;
         Ok(buffer)
@@ -61,7 +61,7 @@ impl TensorExecutor {
         let stages = self.grid_stages(logits)?;
         let current = self.upload_grid(current)?;
         let size = GRID_CELLS * (GRID_COLORS + 1) + 1;
-        let output = self.provider.memory().alloc::<f32>(size)?;
+        let output = self.workspace_buffer::<f32>(size)?;
         let mut recorder = LaunchRecorder::new_strict(self.stream);
         recorder
             .read(logits.storage.as_ref())
@@ -110,7 +110,7 @@ impl TensorExecutor {
         let next = self.upload_grid(target.next)?;
         let seed = self.zeros(logits.shape)?;
         let count = GRID_CELLS + 1;
-        let partials = self.provider.memory().alloc::<f32>(3 * count)?;
+        let partials = self.workspace_buffer::<f32>(3 * count)?;
         let mut recorder = LaunchRecorder::new_strict(self.stream);
         recorder
             .read(logits.storage.as_ref())

@@ -4,7 +4,7 @@ use super::*;
 
 impl TensorExecutor {
     fn indices(&self, indices: &[u32]) -> Result<TrackedCudaSlice<u32>> {
-        let mut result = self.provider.memory().alloc::<u32>(indices.len())?;
+        let mut result = self.workspace_buffer::<u32>(indices.len())?;
         self.provider
             .htod_sync_copy_into_tracked(indices, &mut result)?;
         Ok(result)
@@ -205,11 +205,7 @@ impl TensorExecutor {
                 indices,
             } => {
                 let source = input(*source)?;
-                let ids = indices
-                    .iter()
-                    .map(|&id| u32::try_from(id).map_err(failure))
-                    .collect::<Result<Vec<_>>>()?;
-                let ids = self.indices(&ids)?;
+                let ids = self.gather_indices(indices)?;
                 let mut recorder = self.recorder(&[source], output);
                 recorder.read(&ids);
                 self.launch(
@@ -492,11 +488,7 @@ impl TensorExecutor {
                 indices,
             } => {
                 let dx = self.zeros(input(*source)?.shape)?;
-                let ids = indices
-                    .iter()
-                    .map(|&id| u32::try_from(id).map_err(failure))
-                    .collect::<Result<Vec<_>>>()?;
-                let ids = self.indices(&ids)?;
+                let ids = self.gather_indices(indices)?;
                 let mut recorder = LaunchRecorder::new_strict(self.stream);
                 recorder
                     .read(dy.storage.as_ref())

@@ -2696,6 +2696,12 @@ impl<T: cudarc::driver::DeviceRepr> DeviceSlice<T> for TrackedCudaSlice<T> {
 }
 
 impl<T: cudarc::driver::DeviceRepr> TrackedCudaSlice<T> {
+    /// Includes other typed views and the passive access manifests retained by captured graphs.
+    /// Subsequent GPU writes still require ordinary recorded access to this allocation.
+    pub(crate) fn is_sole_storage_view(&self) -> bool {
+        Arc::strong_count(&self.storage) == 1
+    }
+
     /// Retain the exact tracked range and its single allocation/budget owner.
     /// This performs no allocation or access; operation admission still governs
     /// every read and write to the shared physical range.

@@ -192,7 +192,7 @@ impl TensorExecutor {
     }
 
     fn adam_error_flag(&self) -> Result<TrackedCudaSlice<u32>> {
-        let mut flag = self.provider.memory().alloc::<u32>(1)?;
+        let mut flag = self.workspace_buffer::<u32>(1)?;
         self.provider
             .htod_sync_copy_into_tracked(&[u32::MAX], &mut flag)?;
         Ok(flag)
@@ -848,7 +848,7 @@ impl TensorExecutor {
         let slots = loss_slots
             .checked_add(ids.len())
             .ok_or_else(|| failure("minibatch scalar count overflow"))?;
-        let scalars = self.provider.memory().alloc::<f32>(slots)?;
+        let scalars = self.workspace_buffer::<f32>(slots)?;
         let mut clear = LaunchRecorder::new_strict(self.stream);
         clear.write(&scalars);
         self.launch(

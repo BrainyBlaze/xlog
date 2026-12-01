@@ -119,6 +119,11 @@ comparison requires both cells to be visible. The window uses padding at the
 board edge. Four projected cells form each 2-by-2 patch. The three frames share
 the projection and feed a recurrent update followed by global attention.
 
+The CUDA executor reuses activation, attention and gradient buffers across calls.
+The history frames share the device copy of each distinct column-index vector
+during prediction and backpropagation. Both kinds of storage count toward
+`memory_budget_bytes`. The executor can release idle entries when it needs space.
+
 `predict_batch(frames, available_actions, actions)` encodes the history once.
 Each action is a dictionary with a legal `id`. Action 6 also requires integer
 `x` and `y` coordinates in the observed board. The global action token includes
