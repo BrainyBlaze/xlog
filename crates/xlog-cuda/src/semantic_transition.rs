@@ -34130,37 +34130,60 @@ impl SemanticTransitionSession {
         if let Ok(_predecessor) = &result {
             #[cfg(feature = "semantic-policy")]
             let predecessor = *_predecessor;
-            // Publication joins the original model and output snapshots. Only
-            // their one-use stage closes: the actual model and output owners remain
-            // retained by this Session until stream-safe release.
-            self.retained_initial_prefill =
-                self.initial_prefill
-                    .take()
-                    .map(|mut stage| RetainedInitialPrefillContent {
-                        scope: stage.scope,
-                        task_identity: stage.task_identity,
+            // `initialize_publication` already synchronized `self.stream`, copied
+            // every model backing into native PublicationStorage, and cleared
+            // `self.publication_uploads`. Release duplicate cold producer model
+            // DLPack owners immediately once joined so external CUDA allocators
+            // can reclaim the cold model before segment physical memory admission,
+            // while retaining scope/record/output metadata until segment retirement.
+            if let Some(initial) = &mut self.initial_model {
+                initial.model = None;
+            }
+            self.retained_initial_prefill = self.initial_prefill.take().map(|mut stage| {
+                let model = {
+                    let retained_model =
+                        stage.model_content.take().expect("verified model content");
+                    #[cfg(feature = "semantic-policy")]
+                    let joined = stage
+                        .external_memory
+                        .as_ref()
+                        .is_some_and(|memory| memory.is_joined());
+                    #[cfg(not(feature = "semantic-policy"))]
+                    let joined = false;
+                    if joined {
+                        InitialPrefillTensorOwners {
+                            tensors: Vec::new(),
+                        }
+                    } else {
+                        retained_model
+                    }
+                };
+                RetainedInitialPrefillContent {
+                    scope: stage.scope,
+                    task_identity: stage.task_identity,
+                    task_epoch: stage.task_epoch,
+                    model_generation: stage.model_generation,
+                    model,
+                    #[cfg(feature = "semantic-policy")]
+                    output: stage
+                        .output_content
+                        .take()
+                        .expect("verified output content"),
+                    #[cfg(feature = "semantic-policy")]
+                    _external_slab: stage.external_memory.and_then(|memory| memory.slab),
+                    #[cfg(feature = "semantic-policy")]
+                    record: InitialPrefillRecord {
+                        predecessor,
+                        semantic_root: header.semantic_digest,
+                        task_identity,
                         task_epoch: stage.task_epoch,
+                        task_content,
                         model_generation: stage.model_generation,
-                        model: stage.model_content.take().expect("verified model content"),
-                        #[cfg(feature = "semantic-policy")]
-                        output: stage
-                            .output_content
-                            .take()
-                            .expect("verified output content"),
-                        #[cfg(feature = "semantic-policy")]
-                        _external_slab: stage.external_memory.and_then(|memory| memory.slab),
-                        #[cfg(feature = "semantic-policy")]
-                        record: InitialPrefillRecord {
-                            predecessor,
-                            semantic_root: header.semantic_digest,
-                            task_identity,
-                            task_epoch: stage.task_epoch,
-                            task_content,
-                            model_generation: stage.model_generation,
-                            tokens: stage.layout.prefill_tokens,
-                            mapping: stage.layout.prefill_mapping,
-                        },
-                    });
+                        tokens: stage.layout.prefill_tokens,
+                        mapping: stage.layout.prefill_mapping,
+                    },
+                }
+            });
         } else {
             self.poisoned = true;
         }
