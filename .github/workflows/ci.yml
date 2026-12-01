@@ -24,7 +24,7 @@ jobs:
   production-build:
     name: production-build
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
+    timeout-minutes: 20
     defaults:
       run:
         shell: bash
@@ -87,11 +87,20 @@ jobs:
             exit 1
           fi
 
-      # Keep the required status name stable; this is source acceptance only.
-      # These libraries' default dependency closure contains no xlog-cuda.
-      # GPU builds (including PTX-only builds) are manual and local, never CI.
-      - name: Compile CUDA-independent production libraries
+      # Keep the required status name stable; this verifies 100% of host Rust
+      # production code and pure-CPU tests without building GPU/PTX artifacts.
+      # CUDA kernel/wheel builds and runtime tests run on NVIDIA GPU hosts.
+      - name: Check full Rust workspace (host-only, no CUDA build)
+        env:
+          XLOG_NO_CUDA_CHECK: "1"
         run: |
           set -euo pipefail
-          cargo check --locked --lib \
+          cargo check --locked --workspace --lib --bins --exclude pyxlog
+          cargo check --locked -p pyxlog --lib --features extension-module
+          cargo check --locked -p xlog-runtime --lib --tests
+
+      - name: Run pure-CPU crate tests
+        run: |
+          set -euo pipefail
+          cargo test --locked \
             -p xlog-core -p xlog-ir -p xlog-stats -p xlog-logic -p xlog-neural

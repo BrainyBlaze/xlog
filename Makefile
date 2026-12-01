@@ -3,7 +3,7 @@ SHELLCHECK ?= shellcheck
 PACKAGE_OUTPUT ?= dist
 PYTHON ?= python3
 
-.PHONY: doctor build build-host-io check test check-warnings install-pyxlog package validate-release-local lint-workflows lint-shell check-tracked-ignored docs docs-validate
+.PHONY: doctor build build-host-io check test-cpu test check-warnings install-pyxlog package validate-release-local lint-workflows lint-shell check-tracked-ignored docs docs-validate
 
 doctor:
 	python scripts/xlog_doctor.py
@@ -60,10 +60,14 @@ build-host-io:
 	cargo build --release -p xlog-cli --features host-io
 
 check:
-	cargo check --locked --lib \
-		-p xlog-core -p xlog-ir -p xlog-stats -p xlog-logic -p xlog-neural
+	XLOG_NO_CUDA_CHECK=1 cargo check --locked --workspace --lib --bins --exclude pyxlog
+	XLOG_NO_CUDA_CHECK=1 cargo check --locked -p pyxlog --lib --features extension-module
+	XLOG_NO_CUDA_CHECK=1 cargo check --locked -p xlog-runtime --lib --tests
 
-# Heavy native tests and certification require separate runtime/resource authority.
+test-cpu:
+	cargo test --locked -p xlog-core -p xlog-ir -p xlog-stats -p xlog-logic -p xlog-neural
+
+# Heavy GPU/CUDA native tests and certification require NVIDIA GPU hardware.
 test:
 	cargo test --workspace --all-targets --exclude pyxlog
 

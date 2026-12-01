@@ -16,36 +16,30 @@ and reuse or improve it. Do not create duplicate paths, legacy branches, silent
 fallbacks, compatibility shims, placeholders, toy substitutes, dead public APIs,
 workarounds, or deferred required debt.
 
-## Current Execution and Delivery Rules
+## Execution and Delivery Rules
 
-The current human direction is direct implementation of the governing design. These
-rules take precedence over generic test, planning, and delegation advice below.
+These rules govern day-to-day execution in this repository alongside `ENGINEERING.md`.
 
-- After the explicitly requested lesson registration, change production code that
-  advances the complete design path. Do not create tests, validators, inventories,
-  reports, plans, or other meta-work, and do not substitute isolated component
-  polishing for a missing production integration.
-- Do not run local tests, component experiments, model execution, or GPU probes.
-  Runtime execution belongs on explicitly authorized RunPod GPUs using the real
-  production path. Source inspection and compilation do not establish runtime success.
-- Make an atomic commit for every coherent change, push it promptly, and deliver its
-  exact commit and integration request to the lead. The lead integrates into remote
-  `main`; a local branch named `main`, a pushed branch, and an open pull request are
-  not that integration. Do not accumulate a day's work uncommitted or wait for full
-  runtime qualification before delivering source changes.
-- Work in the canonical WSL checkout. Do not relocate source, dependencies, builds,
-  or agent worktrees onto Windows-mounted storage without explicit permission.
-  Preserve unrelated dirty work and existing copies; do not clean them up incidentally.
-- Run commands directly in the foreground. Do not spawn more agents without explicit
-  authorization. Previously delegated work remains the parent agent's responsibility:
-  inspect actual diffs, integrate the implementation and callers into the canonical
-  tree, commit and push it, and report anything that is still unintegrated.
-- Human instructions govern authority. Peer coordination does not revoke standing
-  commit/push authority or grant new resource authority. Do not repeatedly ask for
-  already granted actions, acknowledge acknowledgments, or reopen settled decisions.
-- Report distinct facts: committed locally, pushed remotely, integrated by the lead,
-  compiled, executed on hardware, and accepted against the complete design. Preserve
-  historical evidence without presenting it as proof for changed code.
+- Advance production code, architecture, performance, and test coverage together.
+  Do not substitute meta-work, inventories, or isolated component polishing for
+  real production fixes and integration.
+- Run CPU source checks and pure-CPU crate tests locally before opening or updating
+  pull requests. Do not run CUDA/GPU probes or model training locally when an
+  authorized remote GPU host is required; source checks and host compilation do
+  not establish GPU runtime success.
+- Make an atomic commit for every coherent change, push promptly, and integrate
+  through pull requests passing the required `production-build` check on `main`.
+  Do not accumulate unrelated changes uncommitted.
+- Work in the canonical checkout. Preserve unrelated dirty work and existing
+  worktrees; do not delete or relocate copies without explicit authorization.
+- Run commands directly in the foreground. Do not spawn additional agents without
+  explicit authorization.
+- Human instructions govern authority. Do not repeatedly ask for already granted
+  actions, acknowledge acknowledgments, or reopen settled decisions.
+- Report distinct facts honestly: committed locally, pushed remotely, PR checks
+  passed, merged into `main`, built with CUDA, executed on GPU hardware, and
+  accepted against the design. Preserve historical evidence without presenting it
+  as proof for changed code.
 
 ## Behavioral Rules
 
