@@ -2686,11 +2686,29 @@ impl SemanticTransitionSession {
             .transpose()
             .map_err(|_| SemanticTransitionError::GenerationExhausted)?
             .unwrap_or(maximum_upload);
+        let mut fully_overwritten = BTreeSet::new();
+        for (slot, payload) in &self.publication_uploads {
+            if let PublicationPayload::Tensor(tensor) = payload {
+                if tensor.source.is_some() {
+                    let destination_len = storage.allocations[*slot].len();
+                    let layout = if tensor.layout.role == 0 {
+                        &tensor.layout
+                    } else {
+                        &storage.layouts[&(tensor.layout.role, tensor.layout.index)]
+                    };
+                    let plan = tensor_copy_plan(&tensor.layout, layout)?;
+                    if plan.len() == 1 && plan[0].1 == 0 && plan[0].2 == destination_len {
+                        fully_overwritten.insert(*slot);
+                    }
+                }
+            }
+        }
         let mut memory = Vec::with_capacity(memory_count);
-        for allocation in &storage.allocations {
+        for (slot, allocation) in storage.allocations.iter().enumerate() {
             if allocation.is_empty()
                 || !allocation.initializing()
                 || (retain_current_models && allocation.immutable())
+                || fully_overwritten.contains(&slot)
             {
                 continue;
             }
@@ -2986,52 +3004,92 @@ impl SemanticTransitionSession {
         let dma_allowance = dma_allowance.or(context_dma_allowance.as_ref());
         while original.memory_next < original.memory.len() {
             let may_submit = self.original_restoration_may_submit(restoration, Some(&owner));
-            let index = original.memory_next;
-            let PublicationPreparation {
-                memory,
-                memory_dma_recorded,
-                ..
-            } = &mut *original;
-            let command = &mut memory[index];
             #[cfg(feature = "semantic-policy")]
-            if let Some(allowance) = dma_allowance {
-                allowance
-                    .lock()
-                    .map_err(|_| SemanticTransitionError::Poisoned)?
-                    .require_submitted_dma(command.destination().len(), *memory_dma_recorded)?;
-            }
-            let mut submission = Ok(());
-            if !command.entered() {
-                if !may_submit {
-                    return Err(SemanticTransitionError::Poisoned);
-                }
-                let mut recorder = self.domain.new_strict_recorder();
-                recorder.write(command.destination());
-                if let Some(source) = command.source() {
-                    recorder.read(source);
-                }
-                let mut poisoned = false;
-                submission = enqueue_recorded(&self.domain, &mut poisoned, recorder, |enqueue| {
-                    command.enqueue_admitted(enqueue)
-                });
-            }
-            #[cfg(feature = "semantic-policy")]
-            if command.submitted() && !*memory_dma_recorded {
+            let batch_len = if dma_allowance.is_some() {
+                1
+            } else {
+                (original.memory.len() - original.memory_next).min(256)
+            };
+            #[cfg(not(feature = "semantic-policy"))]
+            let batch_len = (original.memory.len() - original.memory_next).min(256);
+            let start = original.memory_next;
+            let end = start + batch_len;
+            if batch_len == 1 {
+                let PublicationPreparation {
+                    memory,
+                    memory_dma_recorded,
+                    ..
+                } = &mut *original;
+                let command = &mut memory[start];
+                #[cfg(feature = "semantic-policy")]
                 if let Some(allowance) = dma_allowance {
                     allowance
                         .lock()
                         .map_err(|_| SemanticTransitionError::Poisoned)?
-                        .record_submitted_dma(command.destination().len(), memory_dma_recorded)?;
-                } else {
-                    *memory_dma_recorded = true;
+                        .require_submitted_dma(command.destination().len(), *memory_dma_recorded)?;
+                }
+                let mut submission = Ok(());
+                if !command.entered() {
+                    if !may_submit {
+                        return Err(SemanticTransitionError::Poisoned);
+                    }
+                    let mut recorder = self.domain.new_strict_recorder();
+                    recorder.write(command.destination());
+                    if let Some(source) = command.source() {
+                        recorder.read(source);
+                    }
+                    let mut poisoned = false;
+                    submission =
+                        enqueue_recorded(&self.domain, &mut poisoned, recorder, |enqueue| {
+                            command.enqueue_admitted(enqueue)
+                        });
+                }
+                #[cfg(feature = "semantic-policy")]
+                if command.submitted() && !*memory_dma_recorded {
+                    if let Some(allowance) = dma_allowance {
+                        allowance
+                            .lock()
+                            .map_err(|_| SemanticTransitionError::Poisoned)?
+                            .record_submitted_dma(
+                                command.destination().len(),
+                                memory_dma_recorded,
+                            )?;
+                    } else {
+                        *memory_dma_recorded = true;
+                    }
+                }
+                submission?;
+                command.resolve().map_err(|error| {
+                    runtime_error("original publication memory completion", error)
+                })?;
+                original.memory_next += 1;
+                original.memory_dma_recorded = false;
+            } else {
+                for index in start..end {
+                    let command = &mut original.memory[index];
+                    if !command.entered() {
+                        if !may_submit {
+                            return Err(SemanticTransitionError::Poisoned);
+                        }
+                        let mut recorder = self.domain.new_strict_recorder();
+                        recorder.write(command.destination());
+                        if let Some(source) = command.source() {
+                            recorder.read(source);
+                        }
+                        let mut poisoned = false;
+                        enqueue_recorded(&self.domain, &mut poisoned, recorder, |enqueue| {
+                            command.enqueue_admitted(enqueue)
+                        })?;
+                    }
+                }
+                for index in start..end {
+                    original.memory[index].resolve().map_err(|error| {
+                        runtime_error("original publication memory completion", error)
+                    })?;
+                    original.memory_next = index + 1;
+                    original.memory_dma_recorded = false;
                 }
             }
-            submission?;
-            command
-                .resolve()
-                .map_err(|error| runtime_error("original publication memory completion", error))?;
-            original.memory_next += 1;
-            original.memory_dma_recorded = false;
         }
         while original.upload_next < original.uploads.len() {
             let may_submit = self.original_restoration_may_submit(restoration, Some(&owner));

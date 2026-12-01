@@ -703,32 +703,14 @@ impl SemanticTransitionSession {
 
         let mut allocations = Vec::with_capacity(storage.model_slots.len());
         let mut exports = Vec::with_capacity(storage.model_slots.len());
-        for (allocation_index, (&bytes, slots)) in storage
+        let selected_slots = storage
+            .selected_model_slots(&lease.directory, (lease.identity.word & 1) as usize)?;
+        for (&bytes, slot) in storage
             .model_memory
             .allocation_bytes
             .iter()
-            .zip(&storage.model_slots)
-            .enumerate()
+            .zip(selected_slots)
         {
-            let mut selected_slot = None;
-            for range in lease
-                .directory
-                .iter()
-                .filter(|range| matches!(range.role, 18..=25))
-            {
-                let (owner, _) = storage.model_memory.location(range.role, range.index)?;
-                if owner == allocation_index
-                    && selected_slot
-                        .replace(range.storage_slot as usize)
-                        .is_some_and(|prior| prior != range.storage_slot as usize)
-                {
-                    return Err(SemanticTransitionError::ObservationMismatch);
-                }
-            }
-            let slot = selected_slot.unwrap_or(slots[(lease.identity.word & 1) as usize]);
-            if !storage.model_generations[allocation_index].contains(&slot) {
-                return Err(SemanticTransitionError::ObservationMismatch);
-            }
             let allocation = storage
                 .allocations
                 .get(slot)

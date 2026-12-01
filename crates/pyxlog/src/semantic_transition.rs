@@ -1744,7 +1744,27 @@ trait CheckpointManifestReader {
         Ok(bytes)
     }
 
-    fn write_encoded(&self, mut write: impl FnMut(&[u8]) -> PyResult<()>) -> PyResult<()> {
+    fn prefix_section_digests(&self) -> [[u8; 32]; 6] {
+        let manifest = self.borrowed();
+        [
+            Sha256::digest(manifest.native).into(),
+            Sha256::digest(manifest.model).into(),
+            Sha256::digest(manifest.task).into(),
+            Sha256::digest(manifest.session).into(),
+            Sha256::digest(manifest.initial_prefill).into(),
+            Sha256::digest(manifest.model_context).into(),
+        ]
+    }
+
+    fn write_encoded(&self, write: impl FnMut(&[u8]) -> PyResult<()>) -> PyResult<()> {
+        self.write_encoded_with_digests(None, write)
+    }
+
+    fn write_encoded_with_digests(
+        &self,
+        prefix_digests: Option<&[[u8; 32]; 6]>,
+        mut write: impl FnMut(&[u8]) -> PyResult<()>,
+    ) -> PyResult<()> {
         let manifest = self.borrowed();
         let sections = [
             manifest.native,
@@ -1764,10 +1784,13 @@ trait CheckpointManifestReader {
         root.update(b"xlog.semantic.checkpoint.root.v1\0");
         root.update((SemanticCheckpointManifest::SECTION_COUNT as u32).to_le_bytes());
         write(&(SemanticCheckpointManifest::SECTION_COUNT as u32).to_le_bytes())?;
-        for section in &sections {
+        for (index, section) in sections.iter().enumerate() {
             let length = u64::try_from(section.len())
                 .map_err(|_| invalid("checkpoint section exceeds u64"))?;
-            let digest = Sha256::digest(section);
+            let digest: [u8; 32] = match prefix_digests {
+                Some(cached) if index < cached.len() => cached[index],
+                _ => Sha256::digest(section).into(),
+            };
             write(&length.to_le_bytes())?;
             write(&digest)?;
             root.update(length.to_le_bytes());
@@ -1776,24 +1799,35 @@ trait CheckpointManifestReader {
         write(&root.finalize())
     }
 
-    fn unsigned_phase_root(&self) -> [u8; 32] {
+    fn unsigned_phase_root_with_digests(&self, prefix_digests: Option<&[[u8; 32]; 6]>) -> [u8; 32] {
         let manifest = self.borrowed();
         let mut root = Sha256::new();
         root.update(b"xlog.semantic.checkpoint.phase-root.v1\0");
         root.update(SemanticCheckpointManifest::MAGIC);
         root.update(SemanticCheckpointManifest::VERSION.to_le_bytes());
-        for section in [
+        for (index, section) in [
             manifest.native,
             manifest.model,
             manifest.task,
             manifest.session,
             manifest.initial_prefill,
             manifest.model_context,
-        ] {
+        ]
+        .iter()
+        .enumerate()
+        {
             root.update((section.len() as u64).to_le_bytes());
-            root.update(Sha256::digest(section));
+            let digest: [u8; 32] = match prefix_digests {
+                Some(cached) => cached[index],
+                None => Sha256::digest(section).into(),
+            };
+            root.update(digest);
         }
         root.finalize().into()
+    }
+
+    fn unsigned_phase_root(&self) -> [u8; 32] {
+        self.unsigned_phase_root_with_digests(None)
     }
 }
 
@@ -2077,16 +2111,37 @@ impl CheckpointReferent {
         Self::from_checkpoint_metadata(bytes, Some(source), Some(native))
     }
 
+    fn from_checkpoint_bound_native_decoded(
+        bytes: &[u8],
+        manifest: BorrowedSemanticCheckpointManifest<'_>,
+        source: &Arc<material_source::MaterialSourceRegistry>,
+        native: &mut xlog_cuda::SemanticReplayLoadedMaterial,
+    ) -> PyResult<Self> {
+        Self::from_checkpoint_metadata_decoded(bytes, manifest, Some(source), Some(native))
+    }
+
     fn from_checkpoint_metadata(
         bytes: &[u8],
         material_sources: Option<&Arc<material_source::MaterialSourceRegistry>>,
-        mut loaded: Option<&mut xlog_cuda::SemanticReplayLoadedMaterial>,
+        loaded: Option<&mut xlog_cuda::SemanticReplayLoadedMaterial>,
     ) -> PyResult<Self> {
         let manifest = SemanticCheckpointManifest::decode_borrowed(bytes)?;
+        Self::from_checkpoint_metadata_decoded(bytes, manifest, material_sources, loaded)
+    }
+
+    fn from_checkpoint_metadata_decoded(
+        bytes: &[u8],
+        manifest: BorrowedSemanticCheckpointManifest<'_>,
+        material_sources: Option<&Arc<material_source::MaterialSourceRegistry>>,
+        mut loaded: Option<&mut xlog_cuda::SemanticReplayLoadedMaterial>,
+    ) -> PyResult<Self> {
         if material_sources.is_some() != loaded.is_some()
-            || loaded
-                .as_ref()
-                .is_some_and(|native| native.as_bytes() != manifest.native)
+            || loaded.as_ref().is_some_and(|native| {
+                let actual = native.as_bytes();
+                !(std::ptr::eq(actual.as_ptr(), manifest.native.as_ptr())
+                    && actual.len() == manifest.native.len())
+                    && actual != manifest.native
+            })
         {
             return Err(invalid(
                 "checkpoint metadata requires its same original bounded native material",
@@ -3116,7 +3171,12 @@ impl PySemanticTransitionSession {
             .original_loaded(&budget)?
             .slice_payload(checkpoint_section_range(raw, manifest.native)?)
             .map_err(xlog_err)?;
-        let record = CheckpointReferent::from_checkpoint_bound_native(raw, &original, &mut native)?;
+        let record = CheckpointReferent::from_checkpoint_bound_native_decoded(
+            raw,
+            manifest,
+            &original,
+            &mut native,
+        )?;
         let _encoding = budget
             .reserve_auxiliary(CheckpointReferent::BYTES as u64)
             .map_err(xlog_err)?;
@@ -3898,6 +3958,7 @@ impl PySemanticTransitionSession {
                 .as_ref()
                 .ok_or_else(|| invalid("checkpoint sealing lacks its original writer"))?
                 .clone_ref(py);
+            let mut cached_digests: Option<[[u8; 32]; 6]> = None;
             if original.phase_seal.is_none() {
                 let retained = self.checkpoint_custody()?;
                 let custody = retained
@@ -3930,7 +3991,13 @@ impl PySemanticTransitionSession {
                         .map_or(&[][..], |material| material.as_bytes()),
                     phase_seal: &[],
                 };
-                let seal = custody.seal(&manifest, self.owner()?.learning_phase_history())?;
+                let digests = manifest.prefix_section_digests();
+                let seal = custody.seal_with_digests(
+                    &manifest,
+                    self.owner()?.learning_phase_history(),
+                    Some(&digests),
+                )?;
+                cached_digests = Some(digests);
                 drop(model);
                 original.metadata.push(receipt);
                 original.phase_seal = Some(seal);
@@ -3977,7 +4044,7 @@ impl PySemanticTransitionSession {
                     .declare_frame_suffix(suffix_extent)
                     .map_err(xlog_err)?;
                 let mut offset = 0usize;
-                manifest.write_encoded(|part| {
+                manifest.write_encoded_with_digests(cached_digests.as_ref(), |part| {
                     let end = offset
                         .checked_add(part.len())
                         .ok_or_else(|| invalid("checkpoint framing extent overflow"))?;
@@ -23402,6 +23469,15 @@ impl PySemanticTransitionController {
                     }
                     Ok(())
                 })?;
+            }
+            for child in &actor_refreshes {
+                child.initialize_prepared_model_work_resets(py)?;
+            }
+            if instruction.is_some() || private.is_some() {
+                session
+                    .owner()?
+                    .initialize_prepared_model_work_resets()
+                    .map_err(xlog_err)?;
             }
             self.finish_original_segment_preparation(
                 py,

@@ -464,26 +464,9 @@ impl SemanticTransitionSession {
         {
             return Err(SemanticTransitionError::ObservationMismatch);
         }
-        for (index, slots) in storage.model_slots.iter().enumerate() {
-            let mut selected = None;
-            for range in lease
-                .directory
-                .iter()
-                .filter(|range| matches!(range.role, 18..=25))
-            {
-                let (allocation, _) = storage.model_memory.location(range.role, range.index)?;
-                if allocation == index
-                    && selected
-                        .replace(range.storage_slot as usize)
-                        .is_some_and(|prior| prior != range.storage_slot as usize)
-                {
-                    return Err(SemanticTransitionError::ObservationMismatch);
-                }
-            }
-            let slot = selected.unwrap_or(slots[(lease.identity.word & 1) as usize]);
-            if !storage.model_generations[index].contains(&slot) {
-                return Err(SemanticTransitionError::ObservationMismatch);
-            }
+        let selected_slots = storage
+            .selected_model_slots(&lease.directory, (lease.identity.word & 1) as usize)?;
+        for (index, slot) in selected_slots.into_iter().enumerate() {
             let allocation = storage
                 .allocations
                 .get(slot)

@@ -3584,14 +3584,10 @@ struct ModelMemoryGeometry {
 }
 
 impl ModelMemoryGeometry {
-    fn location(&self, role: u64, index: u64) -> Result<(usize, usize), SemanticTransitionError> {
-        let view = self
-            .views
-            .iter()
-            .find(|view| (view.role, view.index) == (role, index))
-            .ok_or_else(|| {
-                publication_input_error("model tensor lacks its producer storage view")
-            })?;
+    fn location_of_view(
+        &self,
+        view: &SemanticModelView,
+    ) -> Result<(usize, usize), SemanticTransitionError> {
         let storage = usize::try_from(view.storage)
             .ok()
             .and_then(|index| self.storages.get(index))
@@ -3608,6 +3604,23 @@ impl ModelMemoryGeometry {
             .and_then(|offset| usize::try_from(offset).ok())
             .ok_or_else(|| publication_input_error("model storage view offset overflows"))?;
         Ok((allocation, offset))
+    }
+
+    fn location(&self, role: u64, index: u64) -> Result<(usize, usize), SemanticTransitionError> {
+        let view = self
+            .views
+            .binary_search_by_key(&(role, index), |view| (view.role, view.index))
+            .ok()
+            .map(|found| &self.views[found])
+            .or_else(|| {
+                self.views
+                    .iter()
+                    .find(|view| (view.role, view.index) == (role, index))
+            })
+            .ok_or_else(|| {
+                publication_input_error("model tensor lacks its producer storage view")
+            })?;
+        self.location_of_view(view)
     }
 
     fn validate(
@@ -3645,7 +3658,7 @@ impl ModelMemoryGeometry {
             let layout = layouts.get(&key).ok_or_else(|| {
                 publication_input_error("model storage view lacks its original tensor layout")
             })?;
-            let (_, offset) = self.location(view.role, view.index)?;
+            let (_, offset) = self.location_of_view(view)?;
             let storage = &self.storages[view.storage as usize];
             let span = tensor_layout_bytes(layout)? as u64;
             if layout.logical_axis != u64::MAX
@@ -12511,6 +12524,20 @@ impl<B: PublicationByteStorage> PublicationMaterialStorage<B> {
         })
     }
 
+    fn encoded_extent(&self) -> Result<u64, SemanticTransitionError> {
+        let mut length = 0u64;
+        self.write_encoded(|part| {
+            length = length
+                .checked_add(
+                    u64::try_from(part.len())
+                        .map_err(|_| SemanticTransitionError::GenerationExhausted)?,
+                )
+                .ok_or(SemanticTransitionError::GenerationExhausted)?;
+            Ok(())
+        })?;
+        Ok(length)
+    }
+
     fn encoded_identity(&self) -> Result<(Identity256, u64), SemanticTransitionError> {
         let mut hash = Sha256::new();
         let mut length = 0u64;
@@ -13880,32 +13907,52 @@ impl PublicationStorage {
         }
     }
 
+    pub(super) fn selected_model_slots(
+        &self,
+        directory: &[PublicationRange],
+        fallback_bank: usize,
+    ) -> Result<Vec<usize>, SemanticTransitionError> {
+        if self.model_slots.len() != self.model_memory.allocation_bytes.len()
+            || self.model_generations.len() != self.model_slots.len()
+            || fallback_bank > 1
+        {
+            return Err(SemanticTransitionError::ObservationMismatch);
+        }
+        let mut selected: Vec<Option<usize>> = vec![None; self.model_slots.len()];
+        for range in directory
+            .iter()
+            .filter(|range| matches!(range.role, 18..=25))
+        {
+            let (allocation, _) = self.model_memory.location(range.role, range.index)?;
+            let slot = usize::try_from(range.storage_slot)
+                .map_err(|_| SemanticTransitionError::ObservationMismatch)?;
+            if selected[allocation]
+                .replace(slot)
+                .is_some_and(|previous| previous != slot)
+            {
+                return Err(SemanticTransitionError::ObservationMismatch);
+            }
+        }
+        let mut resolved = Vec::with_capacity(self.model_slots.len());
+        for (allocation, slots) in self.model_slots.iter().enumerate() {
+            let slot = selected[allocation].unwrap_or(slots[fallback_bank]);
+            if !self.model_generations[allocation].contains(&slot) {
+                return Err(SemanticTransitionError::ObservationMismatch);
+            }
+            resolved.push(slot);
+        }
+        Ok(resolved)
+    }
+
     fn model_slots_for_directory(
         &self,
         directory: &[PublicationRange],
     ) -> Result<Vec<[usize; 2]>, SemanticTransitionError> {
-        let mut model_slots = Vec::with_capacity(self.model_slots.len());
-        for (allocation, slots) in self.model_slots.iter().enumerate() {
-            let mut selected = None;
-            for range in directory
-                .iter()
-                .filter(|range| matches!(range.role, 18..=25))
-            {
-                if self.model_memory.location(range.role, range.index)?.0 == allocation {
-                    let slot = usize::try_from(range.storage_slot)
-                        .map_err(|_| SemanticTransitionError::ObservationMismatch)?;
-                    if selected
-                        .replace(slot)
-                        .is_some_and(|previous| previous != slot)
-                        || !self.model_generations[allocation].contains(&slot)
-                    {
-                        return Err(SemanticTransitionError::ObservationMismatch);
-                    }
-                }
-            }
-            model_slots.push([selected.unwrap_or(slots[0]); 2]);
-        }
-        Ok(model_slots)
+        Ok(self
+            .selected_model_slots(directory, 0)?
+            .into_iter()
+            .map(|slot| [slot; 2])
+            .collect())
     }
 
     /// Extend only the cold storage catalogue. Previously published numerical
@@ -27070,6 +27117,25 @@ impl SemanticTransitionSession {
         Ok(())
     }
 
+    /// Execute all prepared model-work scratch resets while the segment's
+    /// cold native work allowance is still open (after structural freeze and
+    /// cold-plan admission, before closing cold work). Idempotent with
+    /// `enter_segment_recording()`.
+    pub fn initialize_prepared_model_work_resets(
+        &mut self,
+    ) -> Result<(), SemanticTransitionError> {
+        if self
+            .prepared_segment
+            .as_ref()
+            .is_some_and(|build| build.structural_only && !build.structural_frozen)
+        {
+            return Err(publication_input_error(
+                "original initialization requires the complete frozen structural roster",
+            ));
+        }
+        self.resolve_original_prepared_model_work_resets()
+    }
+
     fn resolve_original_prepared_model_work_resets(
         &mut self,
     ) -> Result<(), SemanticTransitionError> {
@@ -38317,26 +38383,9 @@ impl SemanticTransitionSession {
         } else {
             None
         };
-        for (allocation_index, slots) in storage.model_slots.iter().enumerate() {
-            let mut selected_slot = None;
-            for range in lease
-                .directory
-                .iter()
-                .filter(|range| matches!(range.role, 18..=25))
-            {
-                let (owner, _) = storage.model_memory.location(range.role, range.index)?;
-                if owner == allocation_index
-                    && selected_slot
-                        .replace(range.storage_slot as usize)
-                        .is_some_and(|prior| prior != range.storage_slot as usize)
-                {
-                    return Err(SemanticTransitionError::ObservationMismatch);
-                }
-            }
-            let slot = selected_slot.unwrap_or(slots[(lease.identity.word & 1) as usize]);
-            if !storage.model_generations[allocation_index].contains(&slot) {
-                return Err(SemanticTransitionError::ObservationMismatch);
-            }
+        let selected_slots = storage
+            .selected_model_slots(&lease.directory, (lease.identity.word & 1) as usize)?;
+        for slot in selected_slots {
             let allocation = &storage.allocations[slot];
             if let Some(views) = &mut model_views {
                 views.push(if allocation.is_empty() {
@@ -38729,7 +38778,7 @@ impl SemanticTransitionSession {
             self.resolve_published_state_observation_with_poison(lease, original, &mut poisoned);
         self.poisoned |= poisoned;
         let material = material?;
-        let (_, extent) = material.encoded_identity()?;
+        let extent = material.encoded_extent()?;
         let extent =
             usize::try_from(extent).map_err(|_| SemanticTransitionError::GenerationExhausted)?;
         let frame_extent = frame_prefix
@@ -38830,15 +38879,31 @@ impl SemanticTransitionSession {
             terminals,
         } = self.resolve_publication_observation_metadata(original, poisoned)?;
         let mut model_allocations = Vec::with_capacity(original.models.len());
-        for model in &mut original.models {
-            model_allocations.push(PublicationMaterialBytes::readback(
-                if let Some(model) = model {
-                    self.resolve_publication_read_with_poison(model, poisoned)?
-                } else {
-                    Vec::new()
-                },
-                original.allocation_reservation.clone(),
-            ));
+        for chunk in original.models.chunks_mut(256) {
+            for model in chunk.iter_mut().flatten() {
+                if !Arc::ptr_eq(&model.issuer, &self.publication_issuer) {
+                    return Err(publication_input_error(
+                        "publication observation changed its original Session",
+                    ));
+                }
+                #[cfg(feature = "semantic-policy")]
+                self.require_publication_read_dma_allowance(model)?;
+                if !model.read.entered() {
+                    self.submit_publication_read_with_poison(model, poisoned)?;
+                }
+                #[cfg(feature = "semantic-policy")]
+                self.record_publication_read_submitted_dma(model)?;
+            }
+            for model in chunk.iter_mut() {
+                model_allocations.push(PublicationMaterialBytes::readback(
+                    if let Some(model) = model {
+                        self.resolve_publication_read_with_poison(model, poisoned)?
+                    } else {
+                        Vec::new()
+                    },
+                    original.allocation_reservation.clone(),
+                ));
+            }
         }
         let mut ranges = Vec::with_capacity(original.directory.len());
         for range in &original.directory {

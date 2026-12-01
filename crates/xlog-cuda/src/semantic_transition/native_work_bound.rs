@@ -1098,7 +1098,10 @@ impl ColdNativeAllowance {
     }
 
     pub(super) fn require_unfrozen_prepared_scratch(&self) -> Result<(), SemanticTransitionError> {
-        if self.model_scratch_ceiling.is_some() {
+        if self.model_scratch_ceiling.is_some()
+            && !self.is_model_context_report()
+            && self.model_context_preparation.is_none()
+        {
             return Err(publication_input_error(
                 "prepared scratch allocation must precede its original complete cold admission",
             ));

@@ -2603,15 +2603,26 @@ impl PySemanticModelContextContinuation {
         Ok(parent)
     }
 
-    #[pyo3(signature = (parent, instruction_bytes, *, checkpoint))]
+    #[pyo3(signature = (parent, instruction_bytes, *, checkpoint, consumer_streams=None))]
     fn admit_instruction(
         slf: Py<Self>,
         py: Python<'_>,
         parent: Py<PySemanticPublishedParent>,
         instruction_bytes: &Bound<'_, PyAny>,
         checkpoint: &Bound<'_, PyAny>,
+        consumer_streams: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PySemanticSegmentInstructionAdmission>> {
         let context = slf.borrow(py);
+        if let Some(extra) = consumer_streams {
+            let mut parse_budget = 16 * 1024 * 1024;
+            let parsed = checkpoint_consumer_streams(extra, &mut parse_budget)?;
+            let mut state = context.state()?;
+            for stream in parsed {
+                if !state.consumer_streams.contains(&stream) {
+                    state.consumer_streams.push(stream);
+                }
+            }
+        }
         let parent_matches = {
             let state = context.state()?;
             state.callback_complete
