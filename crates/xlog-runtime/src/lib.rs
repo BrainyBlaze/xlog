@@ -24,7 +24,7 @@ pub use executor::{
     EpistemicGpuRuntimeTrace, EpistemicGpuRuntimeWcojCertification,
     EpistemicGpuTransferBudgetTrace, EpistemicGpuWorkspace, EpistemicGpuWorkspaceCapacities,
     EpistemicGpuWorkspaceLayout, EpistemicGpuWorkspaceResetTrace,
-    EpistemicGpuWorldViewValidationTrace, Executor, RelationDelta,
+    EpistemicGpuWorldViewValidationTrace, Executor, RelationDelta, ENV_DISABLE_DRED_IVM,
 };
 pub use ilp_registry::{read_device_row_count, IlpRegistry, IlpTagEntry, IlpTaggedResult};
 pub use profiler::{
