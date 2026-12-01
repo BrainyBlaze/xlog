@@ -25,6 +25,7 @@ const INVERSE_DISTANCE: usize = CLICK_RADII + 2;
 const MATCH_CLICK: usize = INVERSE_DISTANCE + 1;
 const CLICK_WIDTH: usize = MATCH_CLICK + PATCH_CELLS;
 const MAX_ACTION_WIDTH: usize = ACTION_MENU_WIDTH + CLICK_XY_WIDTH + CLICK_WIDTH;
+pub(super) const LOCAL_CLICK_WIDTH: usize = 4;
 
 /// The encoding is part of the snapshot: it determines both the graph and its input bytes.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,19 +62,9 @@ impl GridEncoding {
         }
     }
 
-    pub(super) fn local_click_width(self) -> usize {
-        match self {
-            Self::SharedCellHead => 3,
-            _ => 4,
-        }
-    }
-
-    pub(super) fn cell_click_features(self, sub: usize) -> Vec<usize> {
-        let offsets = [sub, CLICK_RADII, CLICK_RADII + 1, MATCH_CLICK + sub];
-        offsets[..self.local_click_width()]
-            .iter()
+    pub(super) fn cell_click_features(self, sub: usize) -> [usize; LOCAL_CLICK_WIDTH] {
+        [sub, CLICK_RADII, CLICK_RADII + 1, MATCH_CLICK + sub]
             .map(|offset| self.click_start() + offset)
-            .collect()
     }
 
     pub(super) fn width(self) -> usize {
