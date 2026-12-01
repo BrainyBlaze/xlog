@@ -34139,56 +34139,51 @@ impl SemanticTransitionSession {
             if let Some(initial) = &mut self.initial_model {
                 initial.model = None;
             }
-            self.retained_initial_prefill =
-                self.initial_prefill
-                    .take()
-                    .map(|mut stage| {
-                        let model = {
-                            let retained_model = stage
-                                .model_content
-                                .take()
-                                .expect("verified model content");
-                            #[cfg(feature = "semantic-policy")]
-                            let joined = stage
-                                .external_memory
-                                .as_ref()
-                                .is_some_and(|memory| memory.is_joined());
-                            #[cfg(not(feature = "semantic-policy"))]
-                            let joined = false;
-                            if joined {
-                                InitialPrefillTensorOwners {
-                                    tensors: Vec::new(),
-                                }
-                            } else {
-                                retained_model
-                            }
-                        };
-                        RetainedInitialPrefillContent {
-                            scope: stage.scope,
-                            task_identity: stage.task_identity,
-                            task_epoch: stage.task_epoch,
-                            model_generation: stage.model_generation,
-                            model,
-                            #[cfg(feature = "semantic-policy")]
-                            output: stage
-                                .output_content
-                                .take()
-                                .expect("verified output content"),
-                            #[cfg(feature = "semantic-policy")]
-                            _external_slab: stage.external_memory.and_then(|memory| memory.slab),
-                            #[cfg(feature = "semantic-policy")]
-                            record: InitialPrefillRecord {
-                                predecessor,
-                                semantic_root: header.semantic_digest,
-                                task_identity,
-                                task_epoch: stage.task_epoch,
-                                task_content,
-                                model_generation: stage.model_generation,
-                                tokens: stage.layout.prefill_tokens,
-                                mapping: stage.layout.prefill_mapping,
-                            },
+            self.retained_initial_prefill = self.initial_prefill.take().map(|mut stage| {
+                let model = {
+                    let retained_model =
+                        stage.model_content.take().expect("verified model content");
+                    #[cfg(feature = "semantic-policy")]
+                    let joined = stage
+                        .external_memory
+                        .as_ref()
+                        .is_some_and(|memory| memory.is_joined());
+                    #[cfg(not(feature = "semantic-policy"))]
+                    let joined = false;
+                    if joined {
+                        InitialPrefillTensorOwners {
+                            tensors: Vec::new(),
                         }
-                    });
+                    } else {
+                        retained_model
+                    }
+                };
+                RetainedInitialPrefillContent {
+                    scope: stage.scope,
+                    task_identity: stage.task_identity,
+                    task_epoch: stage.task_epoch,
+                    model_generation: stage.model_generation,
+                    model,
+                    #[cfg(feature = "semantic-policy")]
+                    output: stage
+                        .output_content
+                        .take()
+                        .expect("verified output content"),
+                    #[cfg(feature = "semantic-policy")]
+                    _external_slab: stage.external_memory.and_then(|memory| memory.slab),
+                    #[cfg(feature = "semantic-policy")]
+                    record: InitialPrefillRecord {
+                        predecessor,
+                        semantic_root: header.semantic_digest,
+                        task_identity,
+                        task_epoch: stage.task_epoch,
+                        task_content,
+                        model_generation: stage.model_generation,
+                        tokens: stage.layout.prefill_tokens,
+                        mapping: stage.layout.prefill_mapping,
+                    },
+                }
+            });
         } else {
             self.poisoned = true;
         }
