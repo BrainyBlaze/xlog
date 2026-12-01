@@ -929,7 +929,7 @@ impl PyDirectSemanticSession {
         py: Python<'_>,
         rows: &Bound<'_, PyAny>,
         objective: &Bound<'_, PyAny>,
-    ) -> PyResult<Py<PyAny>> {
+    ) -> PyResult<Py<PyDict>> {
         let parsed_rows = parse_direct_training_rows(rows)?;
         let mut budget = 16 * 1024 * 1024;
         let cv = ColdValue::read(objective, &mut budget, 0)?;
