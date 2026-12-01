@@ -1579,3 +1579,184 @@ extern "C" __global__ void xgcf_semiring_free_var_reduce_stage_cached(
     }
     out_vals[tid] = semantic_measure::semiring_mul2(a, b, semiring_mode);
 }
+
+// ============================================================================
+// Standalone Multi-World Batched Semiring Kernels (GpuXgcf + Zero-Copy DLPack)
+// ============================================================================
+// Evaluates B parallel variable-weight worlds against one compiled XGCF circuit
+// in a single launch (1 block = 1 world), with optional inline free-variable
+// correction and direct upstream VJP cotangent seeding (`grad_out_batch`).
+
+extern "C" __global__ void xgcf_semiring_eval_all_levels_batched(
+    const uint8_t* __restrict__ node_type,
+    const uint32_t* __restrict__ child_offsets,
+    const uint32_t* __restrict__ child_indices,
+    const int32_t* __restrict__ lit,
+    const uint32_t* __restrict__ decision_var,
+    const uint32_t* __restrict__ decision_child_false,
+    const uint32_t* __restrict__ decision_child_true,
+    const uint32_t* __restrict__ level_nodes,
+    const uint32_t* __restrict__ level_offsets,
+    uint32_t num_levels,
+    uint32_t root,
+    const uint8_t* __restrict__ free_var_mask,
+    const double* __restrict__ var_log_true_batch,
+    const double* __restrict__ var_log_false_batch,
+    uint32_t var_stride,
+    double* __restrict__ values_batch,
+    uint32_t value_stride,
+    double* __restrict__ out_roots,
+    uint32_t batch_size,
+    uint32_t semiring_mode,
+    double beta
+) {
+    uint32_t q = blockIdx.x;
+    if (q >= batch_size) {
+        return;
+    }
+
+    size_t q_var_base = static_cast<size_t>(q) * static_cast<size_t>(var_stride);
+    size_t q_val_base = static_cast<size_t>(q) * static_cast<size_t>(value_stride);
+    const double* var_log_true_q = var_log_true_batch + q_var_base;
+    const double* var_log_false_q = var_log_false_batch + q_var_base;
+    double* values_q = values_batch + q_val_base;
+
+    const semantic_measure::CircuitView circuit{
+        node_type, child_offsets, child_indices, lit,
+        decision_var, decision_child_false, decision_child_true};
+
+    for (uint32_t level = 0u; level < num_levels; ++level) {
+        uint32_t level_offset = level_offsets[level];
+        uint32_t num_level_nodes = level_offsets[level + 1u] - level_offset;
+        for (uint32_t idx = threadIdx.x; idx < num_level_nodes; idx += blockDim.x) {
+            uint32_t node = level_nodes[level_offset + idx];
+            values_q[node] = semantic_measure::forward_node_semiring(
+                circuit, node, var_log_true_q, var_log_false_q, values_q, semiring_mode, beta);
+        }
+        __syncthreads();
+    }
+
+    if (free_var_mask != nullptr) {
+        __shared__ double s_free[BLOCK_SIZE];
+        double local_free = 0.0;
+        for (uint32_t var = 1u + threadIdx.x; var < var_stride; var += blockDim.x) {
+            if (free_var_mask[var] != 0u) {
+                double fv = semantic_measure::semiring_add2(
+                    var_log_true_q[var], var_log_false_q[var], semiring_mode, beta);
+                local_free = semantic_measure::semiring_mul2(local_free, fv, semiring_mode);
+            }
+        }
+        s_free[threadIdx.x] = local_free;
+        __syncthreads();
+        for (uint32_t s = blockDim.x / 2u; s > 0u; s >>= 1u) {
+            if (threadIdx.x < s) {
+                s_free[threadIdx.x] = semantic_measure::semiring_mul2(
+                    s_free[threadIdx.x], s_free[threadIdx.x + s], semiring_mode);
+            }
+            __syncthreads();
+        }
+        if (threadIdx.x == 0u) {
+            values_q[root] = semantic_measure::semiring_mul2(
+                values_q[root], s_free[0], semiring_mode);
+        }
+    }
+
+    if (threadIdx.x == 0u && out_roots != nullptr) {
+        out_roots[q] = values_q[root];
+    }
+}
+
+extern "C" __global__ void xgcf_semiring_backward_all_levels_batched(
+    const uint8_t* __restrict__ node_type,
+    const uint32_t* __restrict__ child_offsets,
+    const uint32_t* __restrict__ child_indices,
+    const int32_t* __restrict__ lit,
+    const uint32_t* __restrict__ decision_var,
+    const uint32_t* __restrict__ decision_child_false,
+    const uint32_t* __restrict__ decision_child_true,
+    const uint32_t* __restrict__ level_nodes,
+    const uint32_t* __restrict__ level_offsets,
+    uint32_t num_levels,
+    uint32_t root,
+    const uint8_t* __restrict__ free_var_mask,
+    const double* __restrict__ var_log_true_batch,
+    const double* __restrict__ var_log_false_batch,
+    uint32_t var_stride,
+    const double* __restrict__ values_batch,
+    uint32_t value_stride,
+    const double* __restrict__ grad_out_batch,
+    double* __restrict__ adj_batch,
+    uint32_t adj_stride,
+    double* __restrict__ grad_true_batch,
+    double* __restrict__ grad_false_batch,
+    uint32_t grad_stride,
+    uint32_t batch_size,
+    uint32_t semiring_mode,
+    double beta
+) {
+    uint32_t q = blockIdx.x;
+    if (q >= batch_size) {
+        return;
+    }
+
+    size_t q_var_base = static_cast<size_t>(q) * static_cast<size_t>(var_stride);
+    size_t q_val_base = static_cast<size_t>(q) * static_cast<size_t>(value_stride);
+    size_t q_adj_base = static_cast<size_t>(q) * static_cast<size_t>(adj_stride);
+    size_t q_grad_base = static_cast<size_t>(q) * static_cast<size_t>(grad_stride);
+
+    const double* var_log_true_q = var_log_true_batch + q_var_base;
+    const double* var_log_false_q = var_log_false_batch + q_var_base;
+    const double* values_q = values_batch + q_val_base;
+    double* adj_q = adj_batch + q_adj_base;
+    double* grad_true_q = grad_true_batch + q_grad_base;
+    double* grad_false_q = grad_false_batch + q_grad_base;
+
+    double root_adj = (grad_out_batch != nullptr) ? grad_out_batch[q] : 1.0;
+    if (threadIdx.x == 0u) {
+        adj_q[root] = root_adj;
+    }
+    __syncthreads();
+
+    const semantic_measure::CircuitView circuit{
+        node_type, child_offsets, child_indices, lit,
+        decision_var, decision_child_false, decision_child_true};
+
+    for (int32_t level = static_cast<int32_t>(num_levels) - 1; level >= 0; --level) {
+        uint32_t level_off = level_offsets[level];
+        uint32_t num_level_nodes = level_offsets[level + 1] - level_off;
+        for (uint32_t idx = threadIdx.x; idx < num_level_nodes; idx += blockDim.x) {
+            uint32_t node = level_nodes[level_off + idx];
+            double adjoint = adj_q[node];
+            semantic_measure::propagate_node_adjoint_semiring(
+                circuit, node, adjoint, var_log_true_q, var_log_false_q, values_q,
+                semantic_measure::AtomicNodeAdjoints{adj_q}, semiring_mode, beta);
+            semantic_measure::accumulate_node_weight_gradients_semiring(
+                circuit, node, adjoint, var_log_true_q, var_log_false_q, values_q,
+                semantic_measure::AtomicWeightGradients{grad_true_q, grad_false_q},
+                semiring_mode, beta);
+        }
+        __syncthreads();
+    }
+
+    if (free_var_mask != nullptr
+        && root_adj != 0.0
+        && !semantic_measure::is_semiring_zero(values_q[root], semiring_mode)
+        && !isnan(values_q[root]))
+    {
+        for (uint32_t var = 1u + threadIdx.x; var < var_stride; var += blockDim.x) {
+            if (free_var_mask[var] == 0u) {
+                continue;
+            }
+            double wt = 0.0;
+            double wf = 0.0;
+            semantic_measure::semiring_branch_weights2(
+                var_log_true_q[var], var_log_false_q[var], semiring_mode, beta, &wt, &wf);
+            if (wt != 0.0) {
+                grad_true_q[var] += root_adj * wt;
+            }
+            if (wf != 0.0) {
+                grad_false_q[var] += root_adj * wf;
+            }
+        }
+    }
+}

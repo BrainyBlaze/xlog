@@ -522,10 +522,19 @@ def _install_runtime_api_extensions() -> None:
 if _NATIVE_AVAILABLE:
     _install_runtime_api_extensions()
 
+from pyxlog.autograd import (
+    SemiringAnnealingSchedule,
+    SemiringCircuitLayer,
+    parse_semiring_spec,
+)
+
 try:
     __all__ = list(__all__) + [
         "AsyncEvaluation",
         "LogicQueryChunk",
+        "SemiringAnnealingSchedule",
+        "SemiringCircuitLayer",
+        "parse_semiring_spec",
         "put_temporal_relation",
         "temporal_provenance",
     ]

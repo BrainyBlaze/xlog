@@ -1080,6 +1080,80 @@ impl Xgcf {
         Ok((root_value, grad_true, grad_false))
     }
 
+    /// Evaluates a batch of independent variable-weight assignments over the same
+    /// circuit under [`SemiringKind`].
+    pub fn eval_semiring_batched(
+        &self,
+        semiring: SemiringKind,
+        var_weights_batch: &[&[(f64, f64)]],
+    ) -> Result<Vec<f64>> {
+        semiring.validate()?;
+        let mut out = Vec::with_capacity(var_weights_batch.len());
+        for weights in var_weights_batch {
+            let max_var = max_var_in_circuit(self)?;
+            let needed = (max_var as usize) + 1;
+            if weights.len() < needed {
+                return Err(XlogError::Compilation(format!(
+                    "XGCF batched eval expects weight table len >= {}, got {}",
+                    needed,
+                    weights.len()
+                )));
+            }
+            out.push(self.eval_semiring(semiring, |var| weights[var as usize])?);
+        }
+        Ok(out)
+    }
+
+    /// Evaluates a batch of independent variable-weight assignments and returns
+    /// root values plus reverse-mode vector-Jacobian products scaled by optional
+    /// per-world upstream cotangents `grad_out` (default `1.0` per world).
+    pub fn eval_semiring_and_grads_batched(
+        &self,
+        semiring: SemiringKind,
+        var_weights_batch: &[&[(f64, f64)]],
+        grad_out: Option<&[f64]>,
+    ) -> Result<(Vec<f64>, Vec<Vec<f64>>, Vec<Vec<f64>>)> {
+        semiring.validate()?;
+        if let Some(cotangents) = grad_out {
+            if cotangents.len() != var_weights_batch.len() {
+                return Err(XlogError::Compilation(format!(
+                    "XGCF batched grad_out len {} != batch_size {}",
+                    cotangents.len(),
+                    var_weights_batch.len()
+                )));
+            }
+            for (idx, &g) in cotangents.iter().enumerate() {
+                if !g.is_finite() {
+                    return Err(XlogError::Compilation(format!(
+                        "XGCF batched grad_out[{idx}] must be finite"
+                    )));
+                }
+            }
+        }
+        let batch_size = var_weights_batch.len();
+        let mut values = Vec::with_capacity(batch_size);
+        let mut grads_true = Vec::with_capacity(batch_size);
+        let mut grads_false = Vec::with_capacity(batch_size);
+
+        for (q, weights) in var_weights_batch.iter().enumerate() {
+            let (v, mut gt, mut gf) = self.eval_semiring_and_grads(semiring, weights)?;
+            let scale = grad_out.map(|g| g[q]).unwrap_or(1.0);
+            if scale != 1.0 {
+                for g in &mut gt {
+                    *g *= scale;
+                }
+                for g in &mut gf {
+                    *g *= scale;
+                }
+                validate_circuit_gradient_values(&gt, &gf)?;
+            }
+            values.push(v);
+            grads_true.push(gt);
+            grads_false.push(gf);
+        }
+        Ok((values, grads_true, grads_false))
+    }
+
     fn validate_structure(&self) -> Result<()> {
         if self.roots.len() != 1 {
             return Err(XlogError::Compilation(format!(
@@ -2058,5 +2132,42 @@ mod tests {
         assert!(circuit
             .eval_semiring_and_grads(SemiringKind::TropicalMaxPlus, &nan_weights)
             .is_err());
+    }
+
+    #[test]
+    fn batched_semiring_vjp_matches_finite_differences_across_worlds() {
+        let circuit = build_test_circuit();
+        let w0 = vec![(0.0, 0.0), (-0.45, -1.10), (-0.92, -0.51), (-0.31, -1.38)];
+        let w1 = vec![(0.0, 0.0), (-1.20, -0.35), (-0.25, -1.45), (-0.88, -0.54)];
+        let w2 = vec![(0.0, 0.0), (-0.65, -0.75), (-0.65, -0.75), (-0.50, -0.95)];
+        let batch: [&[(f64, f64)]; 3] = [&w0, &w1, &w2];
+        let cotangents = [1.5, -0.75, 2.25];
+
+        for semiring in [
+            SemiringKind::LogProb,
+            SemiringKind::SmoothMax { beta: 3.0 },
+            SemiringKind::SmoothMin { beta: 2.5 },
+            SemiringKind::TropicalMaxPlus,
+            SemiringKind::TropicalMinPlus,
+        ] {
+            let v_only = circuit
+                .eval_semiring_batched(semiring, &batch)
+                .expect("eval_semiring_batched");
+            let (vals, gts, gfs) = circuit
+                .eval_semiring_and_grads_batched(semiring, &batch, Some(&cotangents))
+                .expect("eval_semiring_and_grads_batched");
+            assert_eq!(v_only.len(), 3);
+            for q in 0..3 {
+                assert!((v_only[q] - vals[q]).abs() < 1e-12);
+                let (sv, sgt, sgf) = circuit
+                    .eval_semiring_and_grads(semiring, batch[q])
+                    .expect("single reference");
+                assert!((vals[q] - sv).abs() < 1e-12);
+                for var in 1..4 {
+                    assert!((gts[q][var] - cotangents[q] * sgt[var]).abs() < 1e-12);
+                    assert!((gfs[q][var] - cotangents[q] * sgf[var]).abs() < 1e-12);
+                }
+            }
+        }
     }
 }

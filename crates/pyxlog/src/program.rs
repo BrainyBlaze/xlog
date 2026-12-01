@@ -25,7 +25,7 @@ use super::neural_registry::NeuralPredicateInfo;
 use super::{
     dlpack_capsule_from_tensor, enforce_call_memory_limit, pack_query_proof_traces,
     pack_rule_provenance, provider_memory_stats, types, CompiledProgram, EpochStats, EvalResult,
-    McDeviceEvalResult, TrainingHistory,
+    McDeviceEvalResult, SemiringEvalResult, TrainingHistory,
 };
 
 // =========================================================================
@@ -194,6 +194,34 @@ pub(crate) fn atom_to_string(atom: &xlog_prob::provenance::GroundAtom) -> String
     }
     s.push(')');
     s
+}
+
+fn parse_semiring_spec(
+    semiring: &str,
+    beta: f64,
+) -> PyResult<(&'static str, xlog_prob::SemiringKind)> {
+    let normalized = semiring.trim().to_ascii_lowercase();
+    let (canonical, kind) = match normalized.as_str() {
+        "log_prob" | "logprob" | "wmc" => ("log_prob", xlog_prob::SemiringKind::LogProb),
+        "max_plus" | "tropical_max_plus" | "mpe" | "viterbi" => (
+            "tropical_max_plus",
+            xlog_prob::SemiringKind::TropicalMaxPlus,
+        ),
+        "min_plus" | "tropical_min_plus" => (
+            "tropical_min_plus",
+            xlog_prob::SemiringKind::TropicalMinPlus,
+        ),
+        "smooth_max" | "smoothmax" => ("smooth_max", xlog_prob::SemiringKind::SmoothMax { beta }),
+        "smooth_min" | "smoothmin" => ("smooth_min", xlog_prob::SemiringKind::SmoothMin { beta }),
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "Unknown semiring '{other}'. Expected one of: 'log_prob', 'max_plus' (or 'mpe'/'viterbi'), \
+                 'min_plus', 'smooth_max', or 'smooth_min'."
+            )));
+        }
+    };
+    kind.validate().map_err(types::val_err)?;
+    Ok((canonical, kind))
 }
 
 fn resolve_mc_eval_config(
@@ -577,6 +605,147 @@ impl CompiledProgram {
 
 #[pymethods]
 impl CompiledProgram {
+    /// Evaluate exact compiled queries under a differentiable additive-space semiring.
+    ///
+    /// Supported `semiring` values:
+    /// - `"log_prob"` — exact log-probability WMC
+    /// - `"max_plus"` / `"tropical_max_plus"` / `"mpe"` / `"viterbi"` — exact MPE decoding
+    /// - `"smooth_max"` — temperature-annealed smooth tropical max (`beta > 0`, finite)
+    #[pyo3(signature = (semiring="log_prob", beta=1.0, return_grads=false, memory_mb=None))]
+    pub fn evaluate_semiring(
+        &self,
+        py: Python<'_>,
+        semiring: &str,
+        beta: f64,
+        return_grads: bool,
+        memory_mb: Option<u64>,
+    ) -> PyResult<SemiringEvalResult> {
+        enforce_call_memory_limit(&self.output_provider, memory_mb)?;
+        let (canonical_name, kind) = parse_semiring_spec(semiring, beta)?;
+        match &self.program {
+            CompiledProbProgram::Exact(_program) => {
+                #[cfg(feature = "host-io")]
+                {
+                    let schema = Schema::new(vec![("col0".to_string(), ScalarType::F64)]);
+                    let num_vars = _program.num_vars();
+                    if return_grads {
+                        let result = py
+                            .detach(|| _program.evaluate_semiring_with_grads(kind))
+                            .map_err(types::xlog_err)?;
+                        let mut atoms = Vec::with_capacity(result.query_grads.len());
+                        let mut joint_vals = Vec::with_capacity(result.query_grads.len());
+                        let mut cond_vals = Vec::with_capacity(result.query_grads.len());
+                        let mut grad_true_caps = Vec::with_capacity(result.query_grads.len());
+                        let mut grad_false_caps = Vec::with_capacity(result.query_grads.len());
+                        for q in result.query_grads {
+                            atoms.push(atom_to_string(&q.atom));
+                            joint_vals.push(q.joint_value);
+                            cond_vals.push(q.conditional_value);
+                            let gt_buf = self
+                                .output_provider
+                                .create_buffer_from_slice::<f64>(&q.grad_true, schema.clone())
+                                .map_err(types::xlog_err)?;
+                            let gf_buf = self
+                                .output_provider
+                                .create_buffer_from_slice::<f64>(&q.grad_false, schema.clone())
+                                .map_err(types::xlog_err)?;
+                            let gt_tensor = self
+                                .output_provider
+                                .to_dlpack_table(gt_buf)
+                                .column(0)
+                                .map_err(types::xlog_err)?;
+                            let gf_tensor = self
+                                .output_provider
+                                .to_dlpack_table(gf_buf)
+                                .column(0)
+                                .map_err(types::xlog_err)?;
+                            grad_true_caps.push(dlpack_capsule_from_tensor(py, gt_tensor)?);
+                            grad_false_caps.push(dlpack_capsule_from_tensor(py, gf_tensor)?);
+                        }
+                        let joint_buf = self
+                            .output_provider
+                            .create_buffer_from_slice::<f64>(&joint_vals, schema.clone())
+                            .map_err(types::xlog_err)?;
+                        let cond_buf = self
+                            .output_provider
+                            .create_buffer_from_slice::<f64>(&cond_vals, schema)
+                            .map_err(types::xlog_err)?;
+                        let joint_tensor = self
+                            .output_provider
+                            .to_dlpack_table(joint_buf)
+                            .column(0)
+                            .map_err(types::xlog_err)?;
+                        let cond_tensor = self
+                            .output_provider
+                            .to_dlpack_table(cond_buf)
+                            .column(0)
+                            .map_err(types::xlog_err)?;
+                        Ok(SemiringEvalResult {
+                            semiring: canonical_name.to_string(),
+                            beta: kind.kernel_beta(),
+                            atoms,
+                            evidence_value: result.evidence_value,
+                            joint_values: dlpack_capsule_from_tensor(py, joint_tensor)?,
+                            conditional_values: dlpack_capsule_from_tensor(py, cond_tensor)?,
+                            num_vars,
+                            grad_true: Some(grad_true_caps),
+                            grad_false: Some(grad_false_caps),
+                        })
+                    } else {
+                        let result = py
+                            .detach(|| _program.evaluate_semiring(kind))
+                            .map_err(types::xlog_err)?;
+                        let mut atoms = Vec::with_capacity(result.query_values.len());
+                        let mut joint_vals = Vec::with_capacity(result.query_values.len());
+                        let mut cond_vals = Vec::with_capacity(result.query_values.len());
+                        for q in result.query_values {
+                            atoms.push(atom_to_string(&q.atom));
+                            joint_vals.push(q.joint_value);
+                            cond_vals.push(q.conditional_value);
+                        }
+                        let joint_buf = self
+                            .output_provider
+                            .create_buffer_from_slice::<f64>(&joint_vals, schema.clone())
+                            .map_err(types::xlog_err)?;
+                        let cond_buf = self
+                            .output_provider
+                            .create_buffer_from_slice::<f64>(&cond_vals, schema)
+                            .map_err(types::xlog_err)?;
+                        let joint_tensor = self
+                            .output_provider
+                            .to_dlpack_table(joint_buf)
+                            .column(0)
+                            .map_err(types::xlog_err)?;
+                        let cond_tensor = self
+                            .output_provider
+                            .to_dlpack_table(cond_buf)
+                            .column(0)
+                            .map_err(types::xlog_err)?;
+                        Ok(SemiringEvalResult {
+                            semiring: canonical_name.to_string(),
+                            beta: kind.kernel_beta(),
+                            atoms,
+                            evidence_value: result.evidence_value,
+                            joint_values: dlpack_capsule_from_tensor(py, joint_tensor)?,
+                            conditional_values: dlpack_capsule_from_tensor(py, cond_tensor)?,
+                            num_vars,
+                            grad_true: None,
+                            grad_false: None,
+                        })
+                    }
+                }
+                #[cfg(not(feature = "host-io"))]
+                {
+                    let _ = (canonical_name, kind, return_grads);
+                    Err(types::host_io_disabled_pyerr())
+                }
+            }
+            CompiledProbProgram::Mc(_) => Err(PyValueError::new_err(
+                "evaluate_semiring is supported only for exact Decision-DNNF programs (prob_engine='exact_ddnnf')",
+            )),
+        }
+    }
+
     #[pyo3(signature = (return_grads=false, samples=None, seed=None, confidence=None, max_nonmonotone_iterations=None, sampling_method=None, memory_mb=None, allow_cpu_oracle=false))]
     #[expect(
         clippy::too_many_arguments,

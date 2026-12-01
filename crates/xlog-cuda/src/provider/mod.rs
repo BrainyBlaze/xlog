@@ -919,6 +919,9 @@ pub mod circuit_kernels {
         "xgcf_semiring_free_var_apply_grad_cached";
     pub const XGCF_SEMIRING_FREE_VAR_REDUCE_STAGE_CACHED: &str =
         "xgcf_semiring_free_var_reduce_stage_cached";
+    pub const XGCF_SEMIRING_EVAL_ALL_LEVELS_BATCHED: &str = "xgcf_semiring_eval_all_levels_batched";
+    pub const XGCF_SEMIRING_BACKWARD_ALL_LEVELS_BATCHED: &str =
+        "xgcf_semiring_backward_all_levels_batched";
 }
 
 /// Kernel function names in the cache module

@@ -407,6 +407,8 @@ pub const KERNEL_MODULES: &[KernelModuleSpec] = &[
             "xgcf_semiring_backward_all_levels_cached_batched",
             "xgcf_semiring_free_var_apply_grad_cached",
             "xgcf_semiring_free_var_reduce_stage_cached",
+            "xgcf_semiring_eval_all_levels_batched",
+            "xgcf_semiring_backward_all_levels_batched",
         ],
     },
     KernelModuleSpec {
