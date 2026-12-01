@@ -7,6 +7,15 @@
 #[cfg(feature = "semantic-policy")]
 use crate::semantic_work::FrozenModelWorkRecording;
 use crate::semantic_work::{ExecutionWork, ModelWorkEvent, ModelWorkKind, ModelWorkRecording};
+#[cfg(feature = "semantic-policy")]
+mod direct_session;
+#[cfg(feature = "semantic-policy")]
+pub use direct_session::{
+    DirectCheckpointSummary, DirectFeedbackIntervention, DirectFoldAssignment,
+    DirectHostIoDelta, DirectOutputIntent, DirectPolicyGradients, DirectPolicyInputs,
+    DirectPublishedState, DirectSemanticSession, DirectStepContinuationInput,
+    DirectStepInputViews, DirectStepOutcome,
+};
 mod acknowledgement_archive;
 #[cfg(feature = "semantic-policy")]
 mod actor_refresh;
@@ -5435,7 +5444,7 @@ pub enum SemanticTransitionKind {
 }
 
 impl SemanticTransitionKind {
-    fn code(self) -> u64 {
+    pub fn code(self) -> u64 {
         match self {
             Self::Proposal => 1,
             Self::Recompute => 2,

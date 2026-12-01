@@ -255,6 +255,40 @@ pub struct SemanticTrainingViewRow<B = Vec<u8>> {
     pub bytes: B,
 }
 
+impl<B> SemanticTrainingViewRow<B> {
+    #[expect(clippy::too_many_arguments)]
+    pub fn new_direct(
+        basis: SemanticTrainingViewBasis,
+        identity: Identity256,
+        bytes_identity: Identity256,
+        content_identity: Identity256,
+        data_manifest: Identity256,
+        mask_policy: Identity256,
+        training_seed: String,
+        mask_weighting: SemanticMaskWeightingLaw,
+        clean_conditioning: SemanticCleanConditioningLaw,
+        task_content: Option<SemanticTaskContentIdentity>,
+        origin: Option<SemanticTrainingViewOrigin>,
+        bytes: B,
+    ) -> Self {
+        Self {
+            basis,
+            identity,
+            bytes_identity,
+            content_identity,
+            data_manifest,
+            mask_policy,
+            training_seed,
+            mask_weighting,
+            clean_conditioning,
+            task_content,
+            origin,
+            edit_demonstration: None,
+            bytes,
+        }
+    }
+}
+
 pub(crate) struct QualifiedEditDemonstration {
     pub(crate) roots: [Identity256; 4],
     pub(crate) origin: SemanticTrainingViewOrigin,
@@ -539,7 +573,7 @@ unsafe impl DeviceRepr for SemanticTrainingCanaryRecord {}
 /// tallies checked against the frozen ceilings.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct SemanticTrainingCanaryResultRecord {
+pub struct SemanticTrainingCanaryResultRecord {
     pub abi: u64,
     pub kind: u64,
     pub row_ordinal: u64,
