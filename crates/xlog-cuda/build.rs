@@ -953,13 +953,16 @@ fn main() {
     let kernels_dir = find_kernel_sources(&manifest_dir);
     println!("cargo:rerun-if-changed=src/kernel_manifest_data.rs");
     println!("cargo:rerun-if-changed={}", kernels_dir.display());
+    println!("cargo:rerun-if-env-changed=XLOG_NO_CUDA_CHECK");
     println!("cargo:rerun-if-env-changed=XLOG_RUSTDOC_NO_CUDA");
     println!("cargo:rerun-if-env-changed=DOCS_RS");
     let build_flag = |name| {
         xlog_core::resolve_bool(None, name, false)
             .unwrap_or_else(|error| panic!("invalid CUDA build configuration: {error}"))
     };
-    let docs_only = build_flag("XLOG_RUSTDOC_NO_CUDA") || build_flag("DOCS_RS");
+    let skip_cuda_build = build_flag("XLOG_NO_CUDA_CHECK")
+        || build_flag("XLOG_RUSTDOC_NO_CUDA")
+        || build_flag("DOCS_RS");
     let no_cubin = build_flag("XLOG_NO_CUBIN");
     let cubin_archs: Vec<String> = env::var("XLOG_CUBIN_ARCHS")
         .unwrap_or_else(|_| "sm_120".to_string())
@@ -981,7 +984,7 @@ fn main() {
     // Keep valid outputs. Remove only modules/targets no longer in this build
     // so staging and the wheel glob cannot collect obsolete artifacts.
     let mut expected = BTreeSet::new();
-    if !docs_only {
+    if !skip_cuda_build {
         for name in KERNEL_CU_NAMES {
             expected.insert(format!("{name}.portable.ptx"));
             if !no_cubin {
@@ -1003,7 +1006,7 @@ fn main() {
         }
     }
     println!("cargo:kernel-out-dir={}", out_dir.display());
-    if docs_only {
+    if skip_cuda_build {
         write_empty_embedded_kernel_data(&out_dir);
         return;
     }

@@ -1233,7 +1233,13 @@ impl SemanticTransitionSession {
             crate::cuda_graph::reserve_uncaptured_stream(&self.stream).map_err(|error| {
                 runtime_error("receiver authentication retirement stream admission", error)
             })?;
-        self.retire_original_published_reader(&mut lease, &[], false)?;
+        self.retire_original_published_reader(
+            &mut lease,
+            &[],
+            false,
+            #[cfg(feature = "semantic-policy")]
+            None,
+        )?;
         self.steps.remove(&lease.token);
         self.replay_authentication
             .as_mut()

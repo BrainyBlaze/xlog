@@ -978,6 +978,11 @@ pub enum FunctionDimension {
         /// Number of elements along this axis.
         size: usize,
     },
+    /// Positions in an observed field with bidirectional visibility.
+    SpatialPositions {
+        /// Maximum admitted number of positions including global tokens.
+        maximum: usize,
+    },
     /// The complete causal sequence, with no implicit truncation.
     CausalSequence {
         /// Maximum admitted number of original tokens.
@@ -1195,42 +1200,51 @@ impl<'a> AstAllocationSize<'a> {
     }
 
     pub(crate) fn type_ref(&mut self, typ: &TypeRef) -> Result<()> {
-        match typ {
-            TypeRef::Domain(name) => self.text(name),
-            TypeRef::List(inner) => {
-                self.boxes::<TypeRef>(1)?;
-                self.type_ref(inner)
+        let mut current = typ;
+        loop {
+            match current {
+                TypeRef::Domain(name) => return self.text(name),
+                TypeRef::List(inner) => {
+                    self.boxes::<TypeRef>(1)?;
+                    current = inner;
+                }
+                TypeRef::Scalar(_) | TypeRef::Term | TypeRef::Compound | TypeRef::PredRef => {
+                    return Ok(());
+                }
             }
-            TypeRef::Scalar(_) | TypeRef::Term | TypeRef::Compound | TypeRef::PredRef => Ok(()),
         }
     }
 
     pub(crate) fn term(&mut self, term: &Term) -> Result<()> {
-        match term {
-            Term::Variable(name) | Term::String(name) | Term::PredRef(name) => self.text(name),
-            Term::List(items) => {
-                self.vector(items)?;
-                for item in items {
-                    self.term(item)?;
+        let mut stack = vec![term];
+        while let Some(current) = stack.pop() {
+            match current {
+                Term::Variable(name) | Term::String(name) | Term::PredRef(name) => {
+                    self.text(name)?;
                 }
-                Ok(())
-            }
-            Term::Cons { head, tail } => {
-                self.boxes::<Term>(2)?;
-                self.term(head)?;
-                self.term(tail)
-            }
-            Term::Compound { functor, args } => {
-                self.text(functor)?;
-                self.vector(args)?;
-                for arg in args {
-                    self.term(arg)?;
+                Term::List(items) => {
+                    self.vector(items)?;
+                    for item in items.iter().rev() {
+                        stack.push(item);
+                    }
                 }
-                Ok(())
+                Term::Cons { head, tail } => {
+                    self.boxes::<Term>(2)?;
+                    stack.push(tail);
+                    stack.push(head);
+                }
+                Term::Compound { functor, args } => {
+                    self.text(functor)?;
+                    self.vector(args)?;
+                    for arg in args.iter().rev() {
+                        stack.push(arg);
+                    }
+                }
+                Term::Aggregate(aggregate) => self.text(&aggregate.variable)?,
+                Term::Anonymous | Term::Integer(_) | Term::Float(_) | Term::Symbol(_) => {}
             }
-            Term::Aggregate(aggregate) => self.text(&aggregate.variable),
-            Term::Anonymous | Term::Integer(_) | Term::Float(_) | Term::Symbol(_) => Ok(()),
         }
+        Ok(())
     }
 
     pub(crate) fn atom(&mut self, atom: &Atom) -> Result<()> {
@@ -1243,47 +1257,50 @@ impl<'a> AstAllocationSize<'a> {
     }
 
     fn expression(&mut self, expression: &ArithExpr) -> Result<()> {
-        match expression {
-            ArithExpr::Variable(name) => self.text(name),
-            ArithExpr::Integer(_) | ArithExpr::Float(_) => Ok(()),
-            ArithExpr::Add(left, right)
-            | ArithExpr::Sub(left, right)
-            | ArithExpr::Mul(left, right)
-            | ArithExpr::Div(left, right)
-            | ArithExpr::Mod(left, right)
-            | ArithExpr::Min(left, right)
-            | ArithExpr::Max(left, right)
-            | ArithExpr::Pow(left, right) => {
-                self.boxes::<ArithExpr>(2)?;
-                self.expression(left)?;
-                self.expression(right)
-            }
-            ArithExpr::Abs(inner) | ArithExpr::Cast(inner, _) => {
-                self.boxes::<ArithExpr>(1)?;
-                self.expression(inner)
-            }
-            ArithExpr::FuncCall { name, args } => {
-                self.text(name)?;
-                self.vector(args)?;
-                for arg in args {
-                    self.expression(arg)?;
+        let mut stack = vec![expression];
+        while let Some(current) = stack.pop() {
+            match current {
+                ArithExpr::Variable(name) => self.text(name)?,
+                ArithExpr::Integer(_) | ArithExpr::Float(_) => {}
+                ArithExpr::Add(left, right)
+                | ArithExpr::Sub(left, right)
+                | ArithExpr::Mul(left, right)
+                | ArithExpr::Div(left, right)
+                | ArithExpr::Mod(left, right)
+                | ArithExpr::Min(left, right)
+                | ArithExpr::Max(left, right)
+                | ArithExpr::Pow(left, right) => {
+                    self.boxes::<ArithExpr>(2)?;
+                    stack.push(right);
+                    stack.push(left);
                 }
-                Ok(())
-            }
-            ArithExpr::Conditional {
-                cond_left,
-                cond_right,
-                then_expr,
-                else_expr,
-                ..
-            } => {
-                self.boxes::<ArithExpr>(4)?;
-                self.expression(cond_left)?;
-                self.expression(cond_right)?;
-                self.expression(then_expr)?;
-                self.expression(else_expr)
+                ArithExpr::Abs(inner) | ArithExpr::Cast(inner, _) => {
+                    self.boxes::<ArithExpr>(1)?;
+                    stack.push(inner);
+                }
+                ArithExpr::FuncCall { name, args } => {
+                    self.text(name)?;
+                    self.vector(args)?;
+                    for arg in args.iter().rev() {
+                        stack.push(arg);
+                    }
+                }
+                ArithExpr::Conditional {
+                    cond_left,
+                    cond_right,
+                    then_expr,
+                    else_expr,
+                    ..
+                } => {
+                    self.boxes::<ArithExpr>(4)?;
+                    stack.push(else_expr);
+                    stack.push(then_expr);
+                    stack.push(cond_right);
+                    stack.push(cond_left);
+                }
             }
         }
+        Ok(())
     }
 
     pub(crate) fn body(&mut self, body: &[BodyLiteral]) -> Result<()> {
@@ -1505,8 +1522,14 @@ impl FuncDef {
             element: FunctionElement::F32,
             dimensions: vec![rows, FunctionDimension::Fixed { size: width }],
         };
-        let sequence = FunctionDimension::CausalSequence {
-            maximum: max_context,
+        let sequence = if matches!(signature, TensorSignature::Spatial { .. }) {
+            FunctionDimension::SpatialPositions {
+                maximum: max_context,
+            }
+        } else {
+            FunctionDimension::CausalSequence {
+                maximum: max_context,
+            }
         };
         let one = FunctionDimension::Fixed { size: 1 };
         let mut params = Vec::new();
@@ -1525,7 +1548,11 @@ impl FuncDef {
         let result = match signature {
             TensorSignature::Observations {
                 input_widths,
-                output_rows,
+                output_width,
+                ..
+            }
+            | TensorSignature::Spatial {
+                input_widths,
                 output_width,
             } => {
                 for (id, &width) in input_widths.iter().enumerate() {
@@ -1534,14 +1561,18 @@ impl FuncDef {
                         typ: Some(tensor(sequence.clone(), width)),
                     });
                 }
-                params.push(FuncParam {
-                    name: "prediction_position".into(),
-                    typ: Some(ScalarType::U32.into()),
-                });
-                tensor(
-                    FunctionDimension::Fixed { size: *output_rows },
-                    *output_width,
-                )
+                if let TensorSignature::Observations { output_rows, .. } = signature {
+                    params.push(FuncParam {
+                        name: "prediction_position".into(),
+                        typ: Some(ScalarType::U32.into()),
+                    });
+                    tensor(
+                        FunctionDimension::Fixed { size: *output_rows },
+                        *output_width,
+                    )
+                } else {
+                    tensor(sequence, *output_width)
+                }
             }
             TensorSignature::Decoder => {
                 params.push(FuncParam {

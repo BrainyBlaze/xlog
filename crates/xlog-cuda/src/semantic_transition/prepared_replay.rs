@@ -1183,6 +1183,7 @@ impl SemanticTransitionSession {
                 graph,
                 learning_phases: history,
                 evaluation_fork: self.evaluation_fork.clone(),
+                _decode_reservation: None,
             };
             let RetainedPublication {
                 bank: next,

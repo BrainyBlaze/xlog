@@ -2362,18 +2362,55 @@ impl SemanticTransitionSession {
     }
 
     pub(super) fn require_completed_cold_model_work(&self) -> Result<(), SemanticTransitionError> {
-        self.require_completed_cold_model_work_for_prefill(None)
+        self.require_completed_cold_model_work_except(None)
     }
 
     pub(super) fn require_completed_cold_model_work_for_prefill(
         &self,
         work: Option<&SemanticColdModelWork>,
     ) -> Result<(), SemanticTransitionError> {
-        // Only the report that needs this stage may still be recording. Its
-        // scratch aliases and all other reports obey the usual requirements.
         let preparing = work
             .map(|work| self.original_initial_prefill_cold_model_work(work))
             .transpose()?;
+        self.require_completed_cold_model_work_except(preparing)
+    }
+
+    pub(super) fn require_completed_cold_model_work_for_admitted_segment(
+        &self,
+        admission: &SemanticSegmentInstructionAdmission,
+        parent: &SemanticPublishedLease,
+    ) -> Result<(), SemanticTransitionError> {
+        self.require_segment_instruction_admission(admission, parent)?;
+        let claim = self.instruction_admission(admission)?;
+        let preparing = self.steps.get(&parent.token).and_then(|step| {
+            let storage = step.cold_model_work.as_ref()?;
+            let work = claim.cold_work.as_ref()?;
+            // A shared preparation records in the source session. It does not
+            // allow an unfinished report in this session to continue.
+            (work.token == parent.token
+                && Arc::ptr_eq(&work.issuer, &self.publication_issuer)
+                && Arc::ptr_eq(&work.invocation, &storage.invocation)
+                && storage.purpose == SemanticColdModelWorkPurpose::PrivatePrefix
+                && storage.prepared_scope.is_none()
+                && storage.admission.matches_instruction(&claim.instruction)
+                && matches!(
+                    storage.state,
+                    RecordingState::Waiting | RecordingState::Recording | RecordingState::Closed
+                ))
+            .then_some(work)
+        });
+        let preparing = preparing
+            .map(|work| self.original_cold_model_work(work))
+            .transpose()?;
+        self.require_completed_cold_model_work_except(preparing)
+    }
+
+    fn require_completed_cold_model_work_except(
+        &self,
+        preparing: Option<&ColdModelWorkStorage>,
+    ) -> Result<(), SemanticTransitionError> {
+        // The original report may still be recording. Every report must have
+        // returned all scratch aliases before state changes or reader release.
         if self
             .steps
             .values()
@@ -7077,6 +7114,11 @@ impl SemanticTransitionSession {
                 .map_err(|error| runtime_error("cold model work metadata staging", error))?,
             )
         };
+        storage
+            .allowance
+            .lock()
+            .map_err(|_| publication_input_error("original cold native allowance is poisoned"))?
+            .claim_cold_report_read_dma()?;
         let completion = ColdReportCompletion {
             metadata,
             metadata_counted: false,

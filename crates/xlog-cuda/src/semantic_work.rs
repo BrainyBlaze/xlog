@@ -676,7 +676,7 @@ pub(crate) struct ExecutionWork {
 }
 
 impl ExecutionWork {
-    #[cfg(any(test, feature = "semantic-policy"))]
+    #[cfg(test)]
     pub(crate) fn validate_model(
         &self,
         recording: &ModelWorkRecording,

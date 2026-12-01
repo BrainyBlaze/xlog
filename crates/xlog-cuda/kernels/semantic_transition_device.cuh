@@ -1576,13 +1576,31 @@ __device__ uint8_t* publication_range_bytes(const PublicationControl& control,co
     uint8_t* bytes=nullptr;
     return publication_resolve_range(control,range,&bytes) ? bytes : nullptr;
 }
+template<typename Record>
+__device__ bool publication_key_before(const Record& record,uint64_t role,uint64_t index) {
+    return record.role<role || (record.role==role && record.index<index);
+}
+// Published and pending directories and their tensor rosters are keyed by role and index.
+template<typename Record>
+__device__ const Record* publication_find_ordered(const Record* records,uint64_t count,
+        uint64_t role,uint64_t index,semantic_graph::NativeWorkTally* work) {
+    const Record* match=nullptr;
+    uint64_t begin=0,end=count;
+    while(begin<end) {
+        const uint64_t middle=begin+(end-begin)/2;
+        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
+        const auto& record=records[middle];
+        if(publication_key_before(record,role,index))begin=middle+1;
+        else {
+            if(record.role==role && record.index==index)match=&record;
+            end=middle;
+        }
+    }
+    return match;
+}
 __device__ const PublicationRange* publication_find_range(const PublicationRange* ranges,uint64_t count,
         uint64_t role,uint64_t index=0,semantic_graph::NativeWorkTally* work=nullptr) {
-    for(uint64_t i=0;i<count;++i) {
-        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
-        if(ranges[i].role==role && ranges[i].index==index)return &ranges[i];
-    }
-    return nullptr;
+    return publication_find_ordered(ranges,count,role,index,work);
 }
 __device__ bool publication_model_cache_ready(const PublicationControl& control,const PublicationBank& bank,
         semantic_graph::NativeWorkTally* work) {
@@ -1647,11 +1665,7 @@ __device__ const PublicationTensorLayout* publication_find_layout(const Publicat
         semantic_graph::NativeWorkTally* work=nullptr) {
     TensorLayoutTableView table{};
     if(!publication_tensor_table(control,ranges,count,&table,work))return nullptr;
-    for(uint64_t i=0;i<table.header->layout_count;++i) {
-        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
-        if(table.layouts[i].role==role && table.layouts[i].index==index)return &table.layouts[i];
-    }
-    return nullptr;
+    return publication_find_ordered(table.layouts,table.header->layout_count,role,index,work);
 }
 
 __device__ bool publication_active_map_shape(const TensorLayoutTableView& table,const PublicationContract& contract,
@@ -1826,23 +1840,18 @@ __device__ uint64_t publication_validate_directory(const PublicationControl& con
     TensorLayoutTableView table{};
     if(!publication_tensor_table(control,ranges,count,&table,work) || table.header->layout_count!=tensor_count ||
        !publication_active_map_shape(table,contract,work))return 1;
-    const auto* layouts=table.layouts;
-    for(uint64_t i=0;i<tensor_count;++i) {
-        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
-        if(!publication_tensor_role(layouts[i].role) || !publication_find_range(ranges,count,layouts[i].role,layouts[i].index,work))return 1;
-        for(uint64_t j=0;j<i;++j) {
-            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
-            if(layouts[j].role==layouts[i].role && layouts[j].index==layouts[i].index)return 1;
-        }
-    }
-    uint64_t cursor=0;
+    uint64_t cursor=0,layout_cursor=0;
     for(uint64_t role=1;role<=PUBLICATION_ROLE_COUNT;++role)for(uint64_t index=0;index<roles[role-1].count;++index) {
         semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
-        PublicationRange& range=ranges[cursor++];
+        const PublicationRange& range=ranges[cursor++];
         if(range.role!=role || range.index!=index)return 1;
-        const auto* layout=publication_find_layout(control,ranges,count,role,index,work);
-        if(publication_tensor_role(role)!=bool(layout))return 1;
-        if(!publication_tensor_role(role) && role!=1 && role!=2 && role!=57 && !range.length_bytes)return 1;
+        const PublicationTensorLayout* layout=nullptr;
+        if(publication_tensor_role(role)) {
+            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
+            layout=&table.layouts[layout_cursor++];
+            if(layout->role!=role || layout->index!=index)return 1;
+        }
+        if(!layout && role!=1 && role!=2 && role!=57 && !range.length_bytes)return 1;
         if(role==14 && range.length_bytes!=sizeof(CompletionCoverage))return 1;
         if(role==15 && (contract.feedback_capacity<roles[15].count || contract.feedback_capacity>UINT64_MAX/sizeof(RawFeedbackRecord) ||
             range.length_bytes!=contract.feedback_capacity*sizeof(RawFeedbackRecord)))return 1;
@@ -2082,9 +2091,9 @@ __device__ uint64_t publication_validate_continuation(const PublicationControl& 
         const auto& layout=table.layouts[i];
         if(!((layout.role>=4 && layout.role<=13) || (layout.role>=51 && layout.role<=54)) ||
            !publication_find_range(ranges,pending.range_count,layout.role,layout.index,work))return 1;
-        for(uint64_t j=0;j<i;++j) {
+        if(i) {
             semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
-            if(layout.role==table.layouts[j].role && layout.index==table.layouts[j].index)return 1;
+            if(!publication_key_before(table.layouts[i-1],layout.role,layout.index))return 1;
         }
     }
     for(uint64_t i=0;i<pending.range_count;++i) {
@@ -2092,9 +2101,9 @@ __device__ uint64_t publication_validate_continuation(const PublicationControl& 
         const PublicationRange& r=ranges[i];
         const bool active=r.role>=51 && r.role<=54;
         if((r.role!=1 && r.role!=39 && r.role!=55 && (r.role<4 || r.role>13) && !active) || !publication_range_bytes(control,r))return 1;
-        for(uint64_t j=0;j<i;++j) {
+        if(i) {
             semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
-            if(ranges[j].role==r.role && ranges[j].index==r.index)return 1;
+            if(!publication_key_before(ranges[i-1],r.role,r.index))return 1;
         }
         if(r.role==55) { if(r.index)return 1;continue; }
         if(r.role==39) {
@@ -3796,7 +3805,8 @@ __device__ uint64_t publication_initialize(const Descriptor& descriptor,Publicat
             if(!semantic_task_ground::decode_plane(initial.task_ground,initial.task_ground_bytes,program.task,&plane) ||
                task_program_rebase_entry(initial,program.task,plane,root,native_work)!=semantic_program::Status::Ok)return 6;
             if(native_work)checked->execution_work=semantic_work;
-            if(task_program_queries(initial,task,program,0,checked)!=TaskProgramQueryOutcome::Ok)return 6;
+            const InitialPublicationDirectory initial_directory{ranges,bank.header.range_count};
+            if(task_program_queries(initial,task,program,0,checked,&initial_directory)!=TaskProgramQueryOutcome::Ok)return 6;
             if(native_work)semantic_work=checked->execution_work;
             if(!publication_charge_native_work(native_work,semantic_work,charged))return 6;
         }

@@ -68,7 +68,11 @@ impl FunctionRegistry {
             return Err(invalid("execution requires a numerical entrypoint"));
         }
         if let Some(disabled) = disabled_definition {
-            if self.numerical(disabled)?.signature.is_entrypoint() {
+            let signature = &self.numerical(disabled)?.signature;
+            if disabled == name
+                || (signature.is_entrypoint()
+                    && !matches!(signature, TensorSignature::Spatial { .. }))
+            {
                 return Err(invalid("only a numerical callee can be disabled"));
             }
         }
@@ -86,11 +90,13 @@ impl FunctionRegistry {
             .map(|argument| emit(&mut program, Op::Argument { argument }))
             .collect::<NativeResult<Vec<_>>>()?;
         program.output = self.expand_numerical(name, &arguments, &mut program, &mut expansion)?;
-        if matches!(program.signature, TensorSignature::Observations { .. })
-            && program
-                .operations
-                .iter()
-                .any(|op| matches!(op, Op::TokenIndicators { .. } | Op::Embedding { .. }))
+        if matches!(
+            program.signature,
+            TensorSignature::Observations { .. } | TensorSignature::Spatial { .. }
+        ) && program
+            .operations
+            .iter()
+            .any(|op| matches!(op, Op::TokenIndicators { .. } | Op::Embedding { .. }))
         {
             return Err(invalid("a numerical observation cannot read token IDs"));
         }

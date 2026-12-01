@@ -749,8 +749,7 @@ extern "C" __global__ void semantic_publication_step_inputs(uint64_t control_ptr
     auto* ranges=reinterpret_cast<PublicationRange*>(control.directories[lease.bank]);
     const uint64_t count=bank->header.range_count;
     if(publication_validate_selected_model(control,*bank,work)) { semantic_content_integrity_trap();return; }
-    const auto* table_range=publication_find_range(ranges,count,55,0,work);
-    if(!table_range || publication_validate_directory(control,contract,ranges,count,work)) {
+    if(publication_validate_directory(control,contract,ranges,count,work)) {
         semantic_content_integrity_trap();return;
     }
     const auto* roles=reinterpret_cast<const PublicationRoleCount*>(contract.role_counts);
@@ -779,10 +778,11 @@ extern "C" __global__ void semantic_publication_step_inputs(uint64_t control_ptr
     }
     const auto* bindings=reinterpret_cast<const PublicationStepInput*>(bindings_ptr);
     const auto* storage=reinterpret_cast<const PublicationStorageEntry*>(control.storage);
-    uint64_t cursor=0;
+    uint64_t cursor=0,first_model_binding=0;
     for(uint64_t role=1;role<=44;++role) {
         semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
         if(role==2 || role==14 || (role>25 && role!=44))continue;
+        if(role==18)first_model_binding=cursor;
         const bool model=role>=18 && role<=25;
         for(uint64_t index=0;index<roles[role-1].count;++index) {
             semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
@@ -805,7 +805,9 @@ extern "C" __global__ void semantic_publication_step_inputs(uint64_t control_ptr
                    (binding.backing_bytes && !publication_pointer_span(binding.backing,binding.backing_bytes))) {
                     semantic_content_integrity_trap();return;
                 }
-                for(uint64_t i=0;i+1<cursor;++i) {
+                // Every model binding proves its backing against the storage slot above.
+                // Earlier inputs outside the model have a separate backing contract.
+                for(uint64_t i=0;i<first_model_binding;++i) {
                     semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
                     const auto* previous=publication_find_range(ranges,count,bindings[i].role,bindings[i].index,work);
                     if(previous->storage_slot==range->storage_slot) {
@@ -875,9 +877,7 @@ extern "C" __global__ void semantic_publication_step_inputs(uint64_t control_ptr
             }
             for(uint64_t i=0;i+1<cursor;++i) {
                 semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
-                const auto* previous=publication_find_range(ranges,count,bindings[i].role,bindings[i].index,work);
-                const bool same_model=model && bindings[i].role>=18 && previous->storage_slot==range->storage_slot;
-                if(!same_model && publication_spans_overlap(binding.backing,binding.backing_bytes,bindings[i].backing,bindings[i].backing_bytes)) {
+                if(publication_spans_overlap(binding.backing,binding.backing_bytes,bindings[i].backing,bindings[i].backing_bytes)) {
                     semantic_content_integrity_trap();return;
                 }
             }

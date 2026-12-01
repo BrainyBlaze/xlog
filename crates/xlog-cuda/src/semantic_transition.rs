@@ -4000,6 +4000,8 @@ struct InitialPrefillStage {
     model_content: Option<InitialPrefillTensorOwners>,
     output_content: Option<InitialPrefillTensorOwners>,
     consumer_stream: Option<u64>,
+    #[cfg(feature = "semantic-policy")]
+    external_memory: Option<initial_model::InitialPrefillExternalMemory>,
 }
 
 /// Storage needed by the original forward after the one-use prefill stage has
@@ -4013,6 +4015,8 @@ struct RetainedInitialPrefillContent {
     model: InitialPrefillTensorOwners,
     #[cfg(feature = "semantic-policy")]
     output: InitialPrefillTensorOwners,
+    #[cfg(feature = "semantic-policy")]
+    _external_slab: Option<PreparedSemanticTensor>,
     #[cfg(feature = "semantic-policy")]
     record: InitialPrefillRecord,
 }
@@ -4504,6 +4508,7 @@ pub fn initial_source_layout(
             provenance: 1,
             valid: 1,
             committed: 1,
+            recomputed: 1,
             ..SemanticTextSlot::default()
         });
         prefill_tokens.push(token);
@@ -6134,7 +6139,7 @@ struct PublicationStorageEntry {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct PublicationRange {
+pub(crate) struct PublicationRange {
     role: u64,
     index: u64,
     storage_slot: u64,
@@ -7394,8 +7399,11 @@ trait PublicationByteStorage:
         self,
     ) -> Result<SemanticLearningPhaseAdmission, SemanticTransitionError>;
     fn learning_admission_decode_bound(bytes: usize) -> Result<usize, SemanticTransitionError>;
-    fn reserve_decode(&self, _bytes: usize) -> Result<(), SemanticTransitionError> {
-        Ok(())
+    fn reserve_decode(
+        &self,
+        _bytes: usize,
+    ) -> Result<Option<SemanticReplayMaterialReservation>, SemanticTransitionError> {
+        Ok(None)
     }
     fn evaluation_origin_budget(&self) -> Option<&SemanticReplayMaterialBudget> {
         None
@@ -7787,7 +7795,6 @@ impl SemanticReplayMaterialReservation {
                     bytes: PublicationMaterialByteAllocation::Owned(bytes),
                     reservation: Some(self),
                     readback_reservation: None,
-                    decode_reservation: Mutex::new(None),
                     _metadata_reservation: Some(metadata),
                     _shared_metadata: None,
                 }),
@@ -7819,7 +7826,6 @@ impl SemanticReplayMaterialReservation {
                     bytes: PublicationMaterialByteAllocation::Shared(bytes),
                     reservation: Some(self),
                     readback_reservation: None,
-                    decode_reservation: Mutex::new(None),
                     _metadata_reservation: None,
                     _shared_metadata: None,
                 }),
@@ -8317,7 +8323,6 @@ impl SemanticReplayLoadedMaterial {
                 bytes: PublicationMaterialByteAllocation::Retained(self.bytes),
                 reservation: None,
                 readback_reservation: None,
-                decode_reservation: Mutex::new(None),
                 _metadata_reservation: Some(owner_metadata),
                 _shared_metadata: Some(metadata),
             }),
@@ -8344,7 +8349,7 @@ impl SemanticReplayLoadedMaterial {
     }
 
     /// A checked view of the same original payload allocation and reservation.
-    /// Keep one mutable view for the canonical decoded-material cache.
+    /// The decoded cache and its reservation belong to the view that reads it.
     pub fn slice_payload(
         &self,
         range: std::ops::Range<usize>,
@@ -8529,7 +8534,6 @@ struct PublicationMaterialBytesOwner {
     bytes: PublicationMaterialByteAllocation,
     reservation: Option<SemanticReplayMaterialReservation>,
     readback_reservation: Option<Arc<SemanticReplayMaterialReservation>>,
-    decode_reservation: Mutex<Option<SemanticReplayMaterialReservation>>,
     _metadata_reservation: Option<SemanticReplayMaterialReservation>,
     _shared_metadata: Option<Arc<SemanticReplayMaterialReservation>>,
 }
@@ -8559,7 +8563,6 @@ impl PublicationMaterialBytes {
                 bytes: PublicationMaterialByteAllocation::Owned(bytes),
                 reservation,
                 readback_reservation: None,
-                decode_reservation: Mutex::new(None),
                 _metadata_reservation: None,
                 _shared_metadata: None,
             }),
@@ -8594,7 +8597,6 @@ impl PublicationMaterialBytes {
                 bytes: PublicationMaterialByteAllocation::Owned(bytes),
                 reservation: None,
                 readback_reservation: reservation,
-                decode_reservation: Mutex::new(None),
                 _metadata_reservation: None,
                 _shared_metadata: None,
             }),
@@ -8698,24 +8700,16 @@ impl PublicationByteStorage for PublicationMaterialBytes {
     fn learning_admission_decode_bound(_bytes: usize) -> Result<usize, SemanticTransitionError> {
         Ok(0)
     }
-    fn reserve_decode(&self, bytes: usize) -> Result<(), SemanticTransitionError> {
+    fn reserve_decode(
+        &self,
+        bytes: usize,
+    ) -> Result<Option<SemanticReplayMaterialReservation>, SemanticTransitionError> {
         let Some(budget) = self.budget() else {
-            return Ok(());
+            return Ok(None);
         };
-        let mut original = self
-            .owner
-            .decode_reservation
-            .lock()
-            .map_err(|_| SemanticTransitionError::Poisoned)?;
-        if original.is_some() {
-            return Err(publication_input_error(
-                "loaded replay material cannot repeat its original decoder",
-            ));
-        }
         let bytes =
             u64::try_from(bytes).map_err(|_| SemanticTransitionError::GenerationExhausted)?;
-        *original = Some(budget.reserve_owned(bytes, bytes)?);
-        Ok(())
+        budget.reserve_owned(bytes, bytes).map(Some)
     }
 }
 
@@ -11736,6 +11730,7 @@ struct PublicationMaterialStorage<B> {
     graph: SemanticRootMaterial,
     learning_phases: Vec<SemanticLearningPhaseRecord>,
     evaluation_fork: Option<SemanticEvaluationForkOrigin>,
+    _decode_reservation: Option<SemanticReplayMaterialReservation>,
 }
 
 impl OwnedPublicationMaterial {
@@ -12857,7 +12852,7 @@ impl<B: PublicationByteStorage> PublicationMaterialStorage<B> {
         mode: &PublicationMaterialMode<'_, B>,
     ) -> Result<Self, SemanticTransitionError> {
         let bytes = owner.as_ref();
-        owner.reserve_decode(Self::decode_allocation_bound(bytes)?)?;
+        let decode_reservation = owner.reserve_decode(Self::decode_allocation_bound(bytes)?)?;
         let mut reader = SemanticMaterialReader::new(bytes);
         if reader.take(26).map_err(SemanticTransitionError::Semantic)?
             != b"XLOG-PUBLICATION-MATERIAL\0"
@@ -12993,6 +12988,7 @@ impl<B: PublicationByteStorage> PublicationMaterialStorage<B> {
             graph,
             learning_phases,
             evaluation_fork,
+            _decode_reservation: decode_reservation,
         };
         material.validate_mode(mode)?;
 
@@ -14480,6 +14476,8 @@ struct PublishedReaderRetirement {
     identity: SemanticPublishedIdentity,
     consumers: Arc<Mutex<OriginalStepConsumers>>,
     retire_content: bool,
+    #[cfg(feature = "semantic-policy")]
+    admission: Option<SemanticSegmentInstructionAdmission>,
     content_quiesced: bool,
     command: OriginalNativeCommand,
     read: Arc<Mutex<PublicationRead<PublicationLease>>>,
@@ -14800,8 +14798,8 @@ fn plan_step_inputs(
                 && slot == other_slot
                 && span == other_span
                 && matches!(*role, 1 | 16 | 17);
-            let same_model =
-                bank == other_bank && matches!(*role, 18..=25) && matches!(*other_role, 18..=25);
+            // Both banks can reference the same immutable model backing.
+            let same_model = matches!(*role, 18..=25) && matches!(*other_role, 18..=25);
             if slot == other_slot
                 && span.start < other_span.end
                 && other_span.start < span.end
@@ -16424,6 +16422,8 @@ struct PreparedStepStorage {
     observed_parent: Option<PublicationHeader>,
     #[cfg(feature = "semantic-policy")]
     observed_result: Option<PreparedStepResult>,
+    #[cfg(feature = "semantic-policy")]
+    observed_execution_work: Option<ExecutionWork>,
     result: TrackedCudaSlice<PreparedStepResult>,
     training_origin: Option<DeviceMemoryView<SemanticTrainingViewOriginRecord>>,
     training_view: Option<Arc<SemanticSelectedTrainingView>>,
@@ -18717,7 +18717,7 @@ fn validate_parent_records(
             || slot.token >= TEXT_CARDINALITY as u64
             || !matches!(slot.provenance, 1 | 2)
             || slot.provenance_record >= parent.provenance_records
-            || slot.recomputed > 1
+            || slot.recomputed != 1
         {
             return Err(publication_input_error(
                 "committed prefix source is not the exact ordered valid prefix",
@@ -23209,6 +23209,7 @@ impl SemanticTransitionSession {
                 {
                     prepared.observed_parent = Some(parent);
                     prepared.observed_result = Some(result);
+                    prepared.observed_execution_work = Some(state.execution_work);
                     prepared.observed_outcome = Some(outcome.clone());
                 }
                 outcomes.push(outcome);
@@ -23311,6 +23312,7 @@ impl SemanticTransitionSession {
                     .expect("retained original prepared owner");
                 prepared.observed_parent = Some(parent);
                 prepared.observed_result = Some(result);
+                prepared.observed_execution_work = Some(state.execution_work);
                 prepared.observed_outcome = Some(outcome.clone());
             }
             outcomes.push(outcome);
@@ -25691,7 +25693,10 @@ impl SemanticTransitionSession {
             &SemanticPublishedLease,
         )>,
     ) -> Result<Vec<SemanticPreparedStep>, SemanticTransitionError> {
-        self.ensure_rebindable()?;
+        self.ensure_rebindable_for_segment(
+            #[cfg(feature = "semantic-policy")]
+            admission,
+        )?;
         self.require_authenticated_task_observations()?;
         let external_floor = cold_capacity.external_floor()?;
         let transitions = transitions.collect::<Vec<_>>();
@@ -25888,6 +25893,14 @@ impl SemanticTransitionSession {
             PreparedSegmentSource::AdmittedPublication => {
                 let (_, parent) = admission.ok_or(SemanticTransitionError::NotBound)?;
                 let header = parent.model_context_header()?;
+                if let Some(allowance) = self.graph.cold_work_allowance() {
+                    allowance
+                        .lock()
+                        .map_err(|_| {
+                            publication_input_error("original cold native allowance is poisoned")
+                        })?
+                        .claim_admitted_structure_control_read()?;
+                }
                 let control = self.publication_read(storage.control.view())?[0];
                 if control.abi != 1
                     || control.instance != parent.identity.instance
@@ -26579,6 +26592,8 @@ impl SemanticTransitionSession {
                     observed_parent: None,
                     #[cfg(feature = "semantic-policy")]
                     observed_result: None,
+                    #[cfg(feature = "semantic-policy")]
+                    observed_execution_work: None,
                     result,
                     training_origin: training_origins
                         .as_ref()
@@ -28010,6 +28025,7 @@ impl SemanticTransitionSession {
             .clone();
         let original_parent = prepared.observed_parent;
         let original_result = prepared.observed_result;
+        let original_work = prepared.observed_execution_work;
         let reader = prepared.reader.view();
         let result = prepared.result.view();
         let mut streams = original.consumer_streams.clone();
@@ -28134,20 +28150,11 @@ impl SemanticTransitionSession {
                 return Err(SemanticTransitionError::ObservationMismatch);
             }
             let work = state.execution_work;
-            if work.overflow != 0
+            // Completion has already checked this bank's combined model and
+            // child work against every original recording and device receipt.
+            if original_work != Some(work)
+                || work.overflow != 0
                 || work.model_once.checked_add(work.native_attempt) != Some(work.raw)
-                || (transition != SemanticTransitionKind::Drain
-                    && !work.validate_model(
-                        &self.steps[&step.token]
-                            .prepared
-                            .as_ref()
-                            .expect("retained original step")
-                            .model_work
-                            .as_ref()
-                            .expect("original work checked above")
-                            .recording,
-                        false,
-                    ))
             {
                 return Err(SemanticTransitionError::ObservationMismatch);
             }
@@ -33336,6 +33343,8 @@ impl SemanticTransitionSession {
             model_content: None,
             output_content: None,
             consumer_stream: None,
+            #[cfg(feature = "semantic-policy")]
+            external_memory: None,
         });
         Ok(SemanticInitialPrefillLease {
             issuer: Arc::clone(&self.publication_issuer),
@@ -33448,6 +33457,16 @@ impl SemanticTransitionSession {
                 "initial prefill roster belongs to another stage, stream or forward order",
             ));
         }
+        #[cfg(feature = "semantic-policy")]
+        if stage
+            .external_memory
+            .as_ref()
+            .is_some_and(|memory| !memory.is_bound())
+        {
+            return Err(publication_input_error(
+                "initial prefill requires its admitted external memory before model execution",
+            ));
+        }
         if tensors.is_empty()
             || tensors.iter().any(|tensor| {
                 if model {
@@ -33534,6 +33553,16 @@ impl SemanticTransitionSession {
                 "nonempty initial prefix requires its original model prefill stage",
             )
         })?;
+        #[cfg(feature = "semantic-policy")]
+        if stage
+            .external_memory
+            .as_ref()
+            .is_some_and(|memory| !memory.is_joined())
+        {
+            return Err(publication_input_error(
+                "initial parent requires the original external prefill stream join",
+            ));
+        }
         let model = stage.model_content.as_ref().ok_or_else(|| {
             publication_input_error("initial prefill has no original model-content witness")
         })?;
@@ -33722,7 +33751,9 @@ impl SemanticTransitionSession {
             .as_ref()
             .ok_or(SemanticTransitionError::NotBound)?
             .layout;
-        if parent.role_counts[15] != ground_layout.queries as u64 {
+        if parent.role_counts[SemanticStateRole::FeedbackStatements as usize - 1]
+            != ground_layout.queries as u64
+        {
             return Err(publication_input_error(
                 "feedback statement count differs from the original task query roster",
             ));
@@ -33815,11 +33846,19 @@ impl SemanticTransitionSession {
                 payload: PublicationPayload::Metadata(record.bytes.clone().into()),
             });
         }
-        let statements = self
+        let feedback_statements = self
             .feedback_statement_bytes()?
             .into_iter()
-            .map(<[u8]>::to_vec)
-            .collect::<Vec<_>>();
+            .enumerate()
+            .map(|(index, statement)| {
+                (
+                    SemanticStateRole::FeedbackStatements as u64,
+                    index as u64,
+                    statement.to_vec(),
+                    statement.len(),
+                    0,
+                )
+            });
         let layout_rows: Vec<_> = layouts.values().copied().collect();
         let prefix_capacity = usize::try_from(parent.prefix_capacity)
             .ok()
@@ -33848,9 +33887,6 @@ impl SemanticTransitionSession {
                 0,
             ),
             (15, 0, vec![0; feedback_capacity], feedback_capacity, 0),
-            (16, 0, statements[0].clone(), statements[0].len(), 0),
-            (16, 1, statements[1].clone(), statements[1].len(), 0),
-            (16, 2, statements[2].clone(), statements[2].len(), 0),
             (
                 33,
                 0,
@@ -33879,7 +33915,10 @@ impl SemanticTransitionSession {
                 tensor_table_capacity(layout_rows.len(), 32 + parent.feedback_capacity)?,
                 0,
             ),
-        ] {
+        ]
+        .into_iter()
+        .chain(feedback_statements)
+        {
             plans.push(PublicationAllocationPlan {
                 role,
                 index,
@@ -34091,35 +34130,60 @@ impl SemanticTransitionSession {
         if let Ok(_predecessor) = &result {
             #[cfg(feature = "semantic-policy")]
             let predecessor = *_predecessor;
-            // Publication joins the original model and output snapshots. Only
-            // their one-use stage closes: the actual model and output owners remain
-            // retained by this Session until stream-safe release.
-            self.retained_initial_prefill =
-                self.initial_prefill
-                    .take()
-                    .map(|mut stage| RetainedInitialPrefillContent {
-                        scope: stage.scope,
-                        task_identity: stage.task_identity,
+            // `initialize_publication` already synchronized `self.stream`, copied
+            // every model backing into native PublicationStorage, and cleared
+            // `self.publication_uploads`. Release duplicate cold producer model
+            // DLPack owners immediately once joined so external CUDA allocators
+            // can reclaim the cold model before segment physical memory admission,
+            // while retaining scope/record/output metadata until segment retirement.
+            if let Some(initial) = &mut self.initial_model {
+                initial.model = None;
+            }
+            self.retained_initial_prefill = self.initial_prefill.take().map(|mut stage| {
+                let model = {
+                    let retained_model =
+                        stage.model_content.take().expect("verified model content");
+                    #[cfg(feature = "semantic-policy")]
+                    let joined = stage
+                        .external_memory
+                        .as_ref()
+                        .is_some_and(|memory| memory.is_joined());
+                    #[cfg(not(feature = "semantic-policy"))]
+                    let joined = false;
+                    if joined {
+                        InitialPrefillTensorOwners {
+                            tensors: Vec::new(),
+                        }
+                    } else {
+                        retained_model
+                    }
+                };
+                RetainedInitialPrefillContent {
+                    scope: stage.scope,
+                    task_identity: stage.task_identity,
+                    task_epoch: stage.task_epoch,
+                    model_generation: stage.model_generation,
+                    model,
+                    #[cfg(feature = "semantic-policy")]
+                    output: stage
+                        .output_content
+                        .take()
+                        .expect("verified output content"),
+                    #[cfg(feature = "semantic-policy")]
+                    _external_slab: stage.external_memory.and_then(|memory| memory.slab),
+                    #[cfg(feature = "semantic-policy")]
+                    record: InitialPrefillRecord {
+                        predecessor,
+                        semantic_root: header.semantic_digest,
+                        task_identity,
                         task_epoch: stage.task_epoch,
+                        task_content,
                         model_generation: stage.model_generation,
-                        model: stage.model_content.take().expect("verified model content"),
-                        #[cfg(feature = "semantic-policy")]
-                        output: stage
-                            .output_content
-                            .take()
-                            .expect("verified output content"),
-                        #[cfg(feature = "semantic-policy")]
-                        record: InitialPrefillRecord {
-                            predecessor,
-                            semantic_root: header.semantic_digest,
-                            task_identity,
-                            task_epoch: stage.task_epoch,
-                            task_content,
-                            model_generation: stage.model_generation,
-                            tokens: stage.layout.prefill_tokens,
-                            mapping: stage.layout.prefill_mapping,
-                        },
-                    });
+                        tokens: stage.layout.prefill_tokens,
+                        mapping: stage.layout.prefill_mapping,
+                    },
+                }
+            });
         } else {
             self.poisoned = true;
         }
@@ -38838,6 +38902,7 @@ impl SemanticTransitionSession {
             graph,
             learning_phases: original.learning_phases.clone(),
             evaluation_fork: self.evaluation_fork.clone(),
+            _decode_reservation: None,
         };
         (|| {
             if original.control.is_some() {
@@ -39926,15 +39991,13 @@ impl SemanticTransitionSession {
                 "publication reader still owns aliases or an admitted transition",
             ));
         }
-        self.handoff_published_reader(lease, consumer_streams)
-    }
-
-    fn handoff_published_reader(
-        &mut self,
-        lease: &mut SemanticPublishedLease,
-        consumer_streams: &[u64],
-    ) -> Result<(), SemanticTransitionError> {
-        self.retire_original_published_reader(lease, consumer_streams, false)
+        self.retire_original_published_reader(
+            lease,
+            consumer_streams,
+            false,
+            #[cfg(feature = "semantic-policy")]
+            None,
+        )
     }
 
     fn retire_original_published_reader(
@@ -39942,6 +40005,7 @@ impl SemanticTransitionSession {
         lease: &mut SemanticPublishedLease,
         consumer_streams: &[u64],
         retire_content: bool,
+        #[cfg(feature = "semantic-policy")] admission: Option<&SemanticSegmentInstructionAdmission>,
     ) -> Result<(), SemanticTransitionError> {
         let _ordinary = crate::cuda_graph::reserve_uncaptured_stream(&self.stream)
             .map_err(|error| runtime_error("reader retirement stream admission", error))?;
@@ -39969,9 +40033,15 @@ impl SemanticTransitionSession {
         if retire_content {
             self.require_step_content_retirement(lease)?;
         }
+        #[cfg(feature = "semantic-policy")]
+        match admission {
+            Some(admission) => {
+                self.require_closed_evaluations_for_admitted_segment(admission, lease)?
+            }
+            None if reader.retirement_owner.is_none() => self.require_closed_evaluations()?,
+            None => (),
+        }
         if reader.retirement_owner.is_none() {
-            #[cfg(feature = "semantic-policy")]
-            self.require_closed_evaluations()?;
             self.ensure_retirement_quiescent(lease.token)?;
             let consumers = Arc::new(Mutex::new(OriginalStepConsumers::new(
                 &self.stream,
@@ -39993,6 +40063,8 @@ impl SemanticTransitionSession {
                 identity: lease.identity,
                 consumers,
                 retire_content,
+                #[cfg(feature = "semantic-policy")]
+                admission: admission.cloned(),
                 content_quiesced: false,
                 command,
                 read: Arc::clone(&read),
@@ -40015,6 +40087,16 @@ impl SemanticTransitionSession {
         let mut original = original
             .lock()
             .map_err(|_| publication_input_error("original reader retirement owner poisoned"))?;
+        #[cfg(feature = "semantic-policy")]
+        match (original.admission.as_ref(), admission) {
+            (None, None) => (),
+            (Some(retained), Some(current)) if retained.same_handle(current) => (),
+            _ => {
+                return Err(publication_input_error(
+                    "reader retirement changed its original instruction admission",
+                ));
+            }
+        }
         let consumers = Arc::clone(&original.consumers);
         let mut consumers = consumers
             .lock()
@@ -40120,12 +40202,24 @@ impl SemanticTransitionSession {
                 .lock()
                 .map_err(|_| publication_input_error("original reader retirement owner poisoned"))?
                 .retire_content;
-            self.retire_original_published_reader(lease, consumer_streams, retire_content)?;
+            self.retire_original_published_reader(
+                lease,
+                consumer_streams,
+                retire_content,
+                #[cfg(feature = "semantic-policy")]
+                None,
+            )?;
             if !retire_content {
                 self.quiesce_step_content(lease, consumer_streams)?;
             }
         } else if lease.active {
-            self.retire_original_published_reader(lease, consumer_streams, true)?;
+            self.retire_original_published_reader(
+                lease,
+                consumer_streams,
+                true,
+                #[cfg(feature = "semantic-policy")]
+                None,
+            )?;
         } else {
             // A reader-only handoff retains this step. Its later consumers
             // have a distinct final-use occasion, without another Release.
@@ -42802,16 +42896,12 @@ impl SemanticTransitionSession {
                 "publication replay reservation differs from its retained original training arena",
             ));
         }
-        // SAFETY: the native control, directory and storage ABIs contain only u64 words.
+        // SAFETY: the native control and storage ABIs contain only u64 words.
         let control = unsafe { storage.control.view().cast::<u64>() }
             .ok_or(SemanticTransitionError::ObservationMismatch)?;
         let word = control
             .try_slice(1..2)
             .ok_or(SemanticTransitionError::ObservationMismatch)?;
-        let directory = |bank: usize| {
-            unsafe { storage.directories[bank].view().cast::<u64>() }
-                .ok_or(SemanticTransitionError::ObservationMismatch)
-        };
         let allocation = |bank: usize, role: SemanticStateRole| {
             let range = storage.bank_templates[bank]
                 .iter()
@@ -42832,7 +42922,7 @@ impl SemanticTransitionSession {
         };
         arena.bind_publication(
             word,
-            [directory(0)?, directory(1)?],
+            storage.directories.each_ref().map(TrackedCudaSlice::view),
             unsafe { storage.storage.view().cast::<u64>() }
                 .ok_or(SemanticTransitionError::ObservationMismatch)?,
             [
@@ -43647,7 +43737,7 @@ impl SemanticTransitionSession {
         Ok(task.spec())
     }
 
-    /// Native learned-value projection for the three fixed queries, in query order.
+    /// Native learned-value projection for the admitted queries, in query order.
     /// Each payload is a length-delimited canonical predicate/arity/argument
     /// byte sequence followed by the ordered, length-delimited qualifier values.
     /// Encoding-domain and schema-digest service headers are excluded. The
@@ -47743,6 +47833,19 @@ impl SemanticTransitionSession {
     }
 
     fn ensure_rebindable(&self) -> Result<(), SemanticTransitionError> {
+        self.ensure_rebindable_for_segment(
+            #[cfg(feature = "semantic-policy")]
+            None,
+        )
+    }
+
+    fn ensure_rebindable_for_segment(
+        &self,
+        #[cfg(feature = "semantic-policy")] admission: Option<(
+            &SemanticSegmentInstructionAdmission,
+            &SemanticPublishedLease,
+        )>,
+    ) -> Result<(), SemanticTransitionError> {
         #[cfg(feature = "semantic-policy")]
         if self.publication.is_none() && self.initial_cold_model_work.is_some() {
             return Err(publication_input_error(
@@ -47753,6 +47856,12 @@ impl SemanticTransitionSession {
             return Err(publication_input_error(
                 "an imported task's initial prefill stage cannot be rebound",
             ));
+        }
+        #[cfg(feature = "semantic-policy")]
+        if let Some((admission, parent)) = admission {
+            self.ensure_quiescent()?;
+            self.require_closed_evaluations_for_admitted_segment(admission, parent)?;
+            return self.require_rebinding_state();
         }
         self.ensure_rebindable_with_prefill()
     }
@@ -51520,6 +51629,7 @@ mod text_parent_tests {
             model_allocations.push(bytes);
         }
         let mut material = PublicationMaterial {
+            _decode_reservation: None,
             bank: PublicationBank {
                 header,
                 source: [SemanticTextSlot::default(); 32],

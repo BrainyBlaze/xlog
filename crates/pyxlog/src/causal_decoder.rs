@@ -15,8 +15,10 @@ use super::{dlpack_capsule_from_tensor, types::xlog_err};
 mod acquisition;
 mod edits;
 mod grid;
+mod grid_world;
 pub(crate) use acquisition::PyNativeAcquisitionMask;
 pub(crate) use grid::PyGridMemory;
+pub(crate) use grid_world::PyNativeGridWorldModel;
 
 pyo3::create_exception!(
     pyxlog,
@@ -24,6 +26,25 @@ pyo3::create_exception!(
     PyRuntimeError,
     "A native finite check observed a nonfinite causal-function result during fit_binary, before committing an update."
 );
+
+#[cfg(feature = "host-io")]
+fn parse_snapshot_identity(snapshot_identity: &str) -> PyResult<[u8; 32]> {
+    if snapshot_identity.len() != 64
+        || !snapshot_identity
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(PyValueError::new_err(
+            "snapshot_identity must be a 64-digit SHA256",
+        ));
+    }
+    let mut identity = [0u8; 32];
+    for (id, byte) in identity.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&snapshot_identity[id * 2..id * 2 + 2], 16)
+            .map_err(|_| PyValueError::new_err("invalid snapshot SHA256"))?;
+    }
+    Ok(identity)
+}
 
 /// Native BF16 causal decoder imported from a local SafeTensors checkpoint.
 #[pyclass(name = "NativeCausalModel", module = "pyxlog._native")]
@@ -58,20 +79,7 @@ impl PyNativeCausalModel {
         device: usize,
         memory_budget_bytes: u64,
     ) -> PyResult<(Self, Py<PyBytes>)> {
-        if snapshot_identity.len() != 64
-            || !snapshot_identity
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit())
-        {
-            return Err(PyValueError::new_err(
-                "snapshot_identity must be a 64-digit SHA256",
-            ));
-        }
-        let mut identity = [0u8; 32];
-        for (id, byte) in identity.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(&snapshot_identity[id * 2..id * 2 + 2], 16)
-                .map_err(|_| PyValueError::new_err("invalid snapshot SHA256"))?;
-        }
+        let identity = parse_snapshot_identity(snapshot_identity)?;
         let (inner, application_state) = py
             .detach(|| {
                 NativeCausalModel::from_snapshot(&path, identity, device, memory_budget_bytes)

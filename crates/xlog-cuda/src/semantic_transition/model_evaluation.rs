@@ -2565,13 +2565,28 @@ impl SemanticTransitionSession {
     }
 
     pub(super) fn require_closed_evaluations(&self) -> Result<(), SemanticTransitionError> {
-        self.require_closed_evaluations_for_prefill(None)
+        self.require_completed_evaluations()?;
+        self.require_completed_cold_model_work()
     }
 
     pub(super) fn require_closed_evaluations_for_prefill(
         &self,
         work: Option<&SemanticColdModelWork>,
     ) -> Result<(), SemanticTransitionError> {
+        self.require_completed_evaluations()?;
+        self.require_completed_cold_model_work_for_prefill(work)
+    }
+
+    pub(super) fn require_closed_evaluations_for_admitted_segment(
+        &self,
+        admission: &SemanticSegmentInstructionAdmission,
+        parent: &SemanticPublishedLease,
+    ) -> Result<(), SemanticTransitionError> {
+        self.require_completed_evaluations()?;
+        self.require_completed_cold_model_work_for_admitted_segment(admission, parent)
+    }
+
+    fn require_completed_evaluations(&self) -> Result<(), SemanticTransitionError> {
         if self.steps.values().any(|step| {
             (step.evaluation_preparation.is_some() && step.evaluation.is_none())
                 || step.evaluation.as_ref().is_some_and(|evaluation| {
@@ -2584,7 +2599,7 @@ impl SemanticTransitionSession {
                 "state-changing work or release cannot interrupt an original read-only evaluation",
             ));
         }
-        self.require_completed_cold_model_work_for_prefill(work)
+        Ok(())
     }
 
     /// A later cold operation may release only the original completed temporary

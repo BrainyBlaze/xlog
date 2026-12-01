@@ -4,7 +4,7 @@ use super::*;
 
 impl TensorExecutor {
     fn indices(&self, indices: &[u32]) -> Result<TrackedCudaSlice<u32>> {
-        let mut result = self.provider.memory().alloc::<u32>(indices.len())?;
+        let mut result = self.workspace_buffer::<u32>(indices.len())?;
         self.provider
             .htod_sync_copy_into_tracked(indices, &mut result)?;
         Ok(result)
@@ -122,6 +122,32 @@ impl TensorExecutor {
                     ),
                 )
             }
+            Op::LayerNorm {
+                input: source,
+                epsilon,
+            } => {
+                let x = input(*source)?;
+                self.launch(
+                    self.recorder(&[x], output),
+                    "tensor_layer_norm_f32",
+                    grid(x.shape.rows)?,
+                    (
+                        x.pointer(),
+                        output.pointer(),
+                        dimension(x.shape.columns)?,
+                        *epsilon,
+                    ),
+                )
+            }
+            Op::ConcatColumns { inputs } => {
+                let mut offset = 0;
+                for &id in inputs {
+                    let source = input(id)?;
+                    self.copy_columns(source, 0, output, offset, source.shape.columns)?;
+                    offset += source.shape.columns;
+                }
+                Ok(())
+            }
             Op::MatMul { left, right } => {
                 let (left, right) = (input(*left)?, input(*right)?);
                 // Row-major C=A*B is column-major C^T=B^T*A^T on the same bytes.
@@ -179,11 +205,7 @@ impl TensorExecutor {
                 indices,
             } => {
                 let source = input(*source)?;
-                let ids = indices
-                    .iter()
-                    .map(|&id| u32::try_from(id).map_err(failure))
-                    .collect::<Result<Vec<_>>>()?;
-                let ids = self.indices(&ids)?;
+                let ids = self.gather_indices(indices)?;
                 let mut recorder = self.recorder(&[source], output);
                 recorder.read(&ids);
                 self.launch(
@@ -241,6 +263,32 @@ impl TensorExecutor {
             self.copy_row(state, 0, &output, 0)?;
         }
         Ok(output)
+    }
+
+    fn copy_columns(
+        &self,
+        source: &NativeTensor,
+        start: usize,
+        output: &NativeTensor,
+        destination: usize,
+        width: usize,
+    ) -> Result<()> {
+        let elements = source.shape.rows * width;
+        self.launch(
+            self.recorder(&[source], output),
+            "tensor_copy_columns_f32",
+            grid(elements.div_ceil(256))?,
+            (
+                source.pointer(),
+                output.pointer(),
+                elements as u64,
+                dimension(width)?,
+                dimension(source.shape.columns)?,
+                dimension(output.shape.columns)?,
+                start as u32,
+                destination as u32,
+            ),
+        )
     }
 
     pub(super) fn copy_row(
@@ -316,6 +364,35 @@ impl TensorExecutor {
                     ),
                 )?;
                 contributions.push((*source, dx));
+            }
+            Op::LayerNorm {
+                input: source,
+                epsilon,
+            } => {
+                let x = input(*source)?;
+                let dx = self.float_shape(x.shape)?;
+                self.launch(
+                    self.recorder(&[x, dy], &dx),
+                    "tensor_layer_norm_vjp_f32",
+                    grid(x.shape.rows)?,
+                    (
+                        x.pointer(),
+                        dy.pointer(),
+                        dx.pointer(),
+                        dimension(x.shape.columns)?,
+                        *epsilon,
+                    ),
+                )?;
+                contributions.push((*source, dx));
+            }
+            Op::ConcatColumns { inputs } => {
+                let mut offset = 0;
+                for &id in inputs {
+                    let dx = self.float_shape(input(id)?.shape)?;
+                    self.copy_columns(dy, offset, &dx, 0, dx.shape.columns)?;
+                    offset += dx.shape.columns;
+                    contributions.push((id, dx));
+                }
             }
             Op::MatMul { left, right } => {
                 let (a, b) = (input(*left)?, input(*right)?);
@@ -411,11 +488,7 @@ impl TensorExecutor {
                 indices,
             } => {
                 let dx = self.zeros(input(*source)?.shape)?;
-                let ids = indices
-                    .iter()
-                    .map(|&id| u32::try_from(id).map_err(failure))
-                    .collect::<Result<Vec<_>>>()?;
-                let ids = self.indices(&ids)?;
+                let ids = self.gather_indices(indices)?;
                 let mut recorder = LaunchRecorder::new_strict(self.stream);
                 recorder
                     .read(dy.storage.as_ref())

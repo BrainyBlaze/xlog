@@ -417,77 +417,73 @@ impl RetainedDeviceMemoryCommand {
         self.source.as_ref()
     }
 
-    pub(crate) fn enqueue(&mut self) -> ResourceResult<()> {
+    /// Submit the original command using the caller's admitted byte ranges.
+    pub(crate) fn enqueue_admitted(
+        &mut self,
+        enqueue: &crate::launch::CudaEnqueue<'_>,
+    ) -> ResourceResult<()> {
         if self.completed {
             return Ok(());
         }
         if let Some(error) = self.completion_failure {
             return Err(DriverError(error).into());
         }
-        if self.entered || crate::cuda_graph::stream_execution_id(&self.stream)? != self.stream_id {
+        let stream = enqueue.stream();
+        if self.entered || crate::cuda_graph::stream_execution_id(stream)? != self.stream_id {
             return Err(DriverError(sys::CUresult::CUDA_ERROR_INVALID_VALUE).into());
         }
         if self.completion_entered {
             self.completion
-                .resolve_original_on(&self.stream)
+                .resolve_original_on(stream)
                 .map_err(|error| {
                     self.completion_failure = self.completion.known_completion_failure();
                     error
                 })?;
-            self.completion = ExecutionCompletion::new(self.stream.context())?;
+            self.completion = ExecutionCompletion::new(stream.context())?;
             self.completion_entered = false;
         }
-        let mut accesses = vec![self.destination.access(Access::Write)?];
-        if let Some(source) = &self.source {
-            accesses.push(source.access(Access::Read)?);
-        }
-        let destination = &self.destination;
-        let bytes = destination.len();
-        let source = &self.source;
+        let proof = enqueue.memory_access()?;
+        let bytes = self.destination.len();
+        let mut destination = proof.write(&self.destination)?;
+        let (destination_ptr, _destination_guard) = destination.device_ptr_mut(stream);
+        let source = self
+            .source
+            .as_ref()
+            .map(|source| proof.read(source))
+            .transpose()?;
+        let source = source.as_ref().map(|source| source.device_ptr(stream));
+        // A failed event/manifest prefix is distinct from memory-command
+        // entry. Only a positively unentered memory suffix may be rearmed.
+        self.completion_entered = true;
         let entered = &mut self.entered;
         let submitted = &mut self.submitted;
-        let completion = &mut self.completion;
-        let completion_entered = &mut self.completion_entered;
         let completion_failure = &mut self.completion_failure;
-        let stream = &self.stream;
-        with_memory_access(Arc::clone(stream), accesses, |proof| {
-            let mut destination = proof.write(destination)?;
-            let (destination_ptr, _destination_guard) = destination.device_ptr_mut(stream);
-            let source = source
-                .as_ref()
-                .map(|source| proof.read(source))
-                .transpose()?;
-            let source = source.as_ref().map(|source| source.device_ptr(stream));
-            // A failed event/manifest prefix is distinct from memory-command
-            // entry. Only a positively unentered memory suffix may be rearmed.
-            *completion_entered = true;
-            let result = completion.submit(stream, None, || {
-                // SAFETY: original typed views and their access proof retain
-                // both exact byte extents through this one driver command.
-                unsafe {
-                    *entered = true;
-                    let submitted_result = match source.as_ref() {
-                        Some((source_ptr, _guard)) => sys::cuMemcpyDtoDAsync_v2(
-                            destination_ptr,
-                            *source_ptr,
-                            bytes,
-                            stream.cu_stream(),
-                        )
-                        .result(),
-                        None => sys::cuMemsetD8Async(destination_ptr, 0, bytes, stream.cu_stream())
-                            .result(),
-                    };
-                    if let Err(error) = &submitted_result {
-                        *completion_failure = known_command_submission_failure(error);
+        self.completion.submit(stream, None, || {
+            *entered = true;
+            // SAFETY: the original typed views and the caller's access proof
+            // retain both exact byte ranges and validate their access on this stream.
+            let result = unsafe {
+                match source.as_ref() {
+                    Some((source_ptr, _guard)) => sys::cuMemcpyDtoDAsync_v2(
+                        destination_ptr,
+                        *source_ptr,
+                        bytes,
+                        stream.cu_stream(),
+                    )
+                    .result(),
+                    None => {
+                        sys::cuMemsetD8Async(destination_ptr, 0, bytes, stream.cu_stream()).result()
                     }
-                    submitted_result?;
-                    *submitted = true;
                 }
-                Ok(())
-            });
+            };
+            if let Err(error) = &result {
+                *completion_failure = known_command_submission_failure(error);
+            }
             result?;
+            *submitted = true;
             Ok(())
-        })
+        })?;
+        Ok(())
     }
 
     pub(crate) fn resolve(&mut self) -> std::result::Result<(), DriverError> {

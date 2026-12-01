@@ -8230,15 +8230,15 @@ fn parse_parent(
     Ok(parent)
 }
 
-fn text_slot_fields(slot: &SemanticTextSlot) -> (u64, u64, u64, u64, u64, u64, u64, u64) {
+fn text_slot_fields(slot: &SemanticTextSlot) -> (u64, u64, u64, u64, bool, bool, bool, u64) {
     (
         slot.token,
         slot.logical_position,
         slot.kind,
         slot.provenance,
-        slot.valid,
-        slot.committed,
-        slot.recomputed,
+        slot.valid != 0,
+        slot.committed != 0,
+        slot.recomputed != 0,
         slot.provenance_record,
     )
 }
@@ -21968,6 +21968,13 @@ impl PySemanticPublishedParent {
     }
 }
 
+#[cfg(feature = "semantic-policy")]
+enum InitialPrefillAdmission<'a> {
+    RegisteredModel,
+    Recorded(&'a xlog_cuda::SemanticColdModelWork),
+    ExternalMemory(xlog_cuda::SemanticSegmentColdCapacity),
+}
+
 fn issue_initial_prefill_stage(
     py: Python<'_>,
     task_use: Py<PySemanticTransitionTaskUse>,
@@ -21975,7 +21982,7 @@ fn issue_initial_prefill_stage(
     layout: SemanticInitialSourceLayout,
     layout_parts: Py<PyTuple>,
     model_generation: u64,
-    #[cfg(feature = "semantic-policy")] work: Option<&xlog_cuda::SemanticColdModelWork>,
+    #[cfg(feature = "semantic-policy")] admission: InitialPrefillAdmission<'_>,
 ) -> PyResult<Py<PySemanticInitialPrefillStage>> {
     let prefix_len = layout.prefill_tokens.len();
     let session = task_use.borrow(py).session.clone_ref(py);
@@ -21983,9 +21990,16 @@ fn issue_initial_prefill_stage(
         let session_ref = session.borrow(py);
         let mut owner = session_ref.owner()?;
         #[cfg(feature = "semantic-policy")]
-        let begun = match work {
-            Some(work) => owner.begin_prepared_initial_prefill(work, layout, model_generation),
-            None => owner.begin_initial_prefill(layout, model_generation),
+        let begun = match admission {
+            InitialPrefillAdmission::RegisteredModel => {
+                owner.begin_initial_prefill(layout, model_generation)
+            }
+            InitialPrefillAdmission::Recorded(work) => {
+                owner.begin_prepared_initial_prefill(work, layout, model_generation)
+            }
+            InitialPrefillAdmission::ExternalMemory(capacity) => {
+                owner.begin_initial_prefill_with_external_memory(layout, model_generation, capacity)
+            }
         };
         #[cfg(not(feature = "semantic-policy"))]
         let begun = owner.begin_initial_prefill(layout, model_generation);
@@ -22031,7 +22045,8 @@ impl PySemanticTransitionTaskUse {
     /// Return ``(source, prefix, prefill_tokens, ring_head)`` for this task's
     /// admitted observed mapping. ``source`` is the original 32-row active
     /// ring and ``prefix`` is its ordered committed predecessor; each row has
-    /// the eight fields accepted by ``bind_parent``. ``prefill_tokens`` are
+    /// the eight fields accepted by ``bind_parent``, including Python booleans
+    /// for ``valid``, ``committed``, and ``recomputed``. ``prefill_tokens`` are
     /// exactly the tokens whose model cache must be computed before that bind.
     /// This imported-phase layout is not a model-cache or publication witness.
     #[pyo3(signature = (*, prefix_capacity, feedback_capacity, max_position, pad_token, provenance_capacity_records))]
@@ -22105,7 +22120,7 @@ impl PySemanticTransitionTaskUse {
             parts,
             model_generation,
             #[cfg(feature = "semantic-policy")]
-            None,
+            InitialPrefillAdmission::RegisteredModel,
         )
     }
 
@@ -26432,6 +26447,7 @@ impl PySemanticTransitionController {
         session.install_checkpoint_prefix(py, &pending)?;
         let checkpoint = session.seal_owned_checkpoint(py, &pool, &pending)?;
         session.complete_checkpoint_export(&pending)?;
+        task_use.state()?.snapshot = snapshot;
         Ok(checkpoint)
     }
 
@@ -30313,27 +30329,26 @@ impl PySemanticTransitionController {
                 };
                 self.check_import_callback(py, &issued, &acquired, import, &expected)?;
                 let arguments = object_sequence(&continuation, &mut budget)?;
-                let (blocks, schema, identity, tensors_index, owner_index) = if kind
-                    == SemanticTransitionKind::Proposal
-                {
-                    if arguments.len() != 11 {
-                        return Err(invalid("final proposal continuation requires seven CUDA services, sealed model identities, tensors and its retained tensor owner"));
+                let (blocks, schema, identity, tensors_index) = match (kind, arguments.len()) {
+                    (_, 8) => (None, None, None, 6),
+                    (SemanticTransitionKind::Proposal, 11) => {
+                        let blocks = (!arguments[6].is_none()).then_some(&arguments[6]);
+                        (
+                            blocks,
+                            blocks.map(|_| &arguments[7]),
+                            blocks.map(|_| &arguments[8]),
+                            9,
+                        )
                     }
-                    (
-                        Some(&arguments[6]),
-                        Some(&arguments[7]),
-                        Some(&arguments[8]),
-                        9,
-                        10,
-                    )
-                } else {
-                    if arguments.len() != 8 {
+                    (SemanticTransitionKind::Proposal, _) => {
+                        return Err(invalid("final proposal continuation requires six CUDA services, tensors and their retained owner, plus both sealed model identities when numerical blocks are supplied"));
+                    }
+                    _ => {
                         return Err(invalid("final non-drawing continuation requires six CUDA services, tensors and its retained tensor owner"));
                     }
-                    (None, None, None, 6, 7)
                 };
                 let tensor_owner =
-                    arguments[owner_index].extract::<PyRef<'_, PySemanticTensorOwner>>()?;
+                    arguments[tensors_index + 1].extract::<PyRef<'_, PySemanticTensorOwner>>()?;
                 self.bind_continuation_in_execution(
                     py,
                     &issued,

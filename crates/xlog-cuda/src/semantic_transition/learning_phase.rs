@@ -1294,7 +1294,9 @@ fn resolve_fold_memory_command(
         if let Some(source) = command.source() {
             recorder.read(source);
         }
-        enqueue_recorded(domain, poisoned, recorder, |_| command.enqueue())?;
+        enqueue_recorded(domain, poisoned, recorder, |enqueue| {
+            command.enqueue_admitted(enqueue)
+        })?;
     }
     command.resolve().map_err(|error| {
         *poisoned = true;
