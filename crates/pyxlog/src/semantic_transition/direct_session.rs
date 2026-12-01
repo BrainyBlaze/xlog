@@ -423,7 +423,7 @@ fn parse_direct_parent(
         let slab_layout = SemanticTensorLayout {
             role: 0,
             index: 0,
-            scalar_type: 8,
+            scalar_type: 1,
             element_bytes: 1,
             rank: 1,
             dimensions: [slab_bytes, 0, 0, 0],
@@ -433,7 +433,7 @@ fn parse_direct_parent(
         allocs.push(SemanticTensorInput {
             layout: slab_layout,
             logical_begin: 0,
-            logical_end: slab_bytes,
+            logical_end: 0,
             tensor: dlpack,
             native_allocation: None,
         });
