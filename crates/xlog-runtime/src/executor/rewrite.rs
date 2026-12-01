@@ -3,9 +3,13 @@
 use std::collections::{HashMap, HashSet};
 
 use xlog_core::{RelId, Result, XlogError};
+use xlog_cuda::CudaBuffer;
 use xlog_ir::rir::{LookupPerm, ProjectExpr, VariableOrder};
-use xlog_ir::{ExecutionPlan, JoinType, RirNode};
+#[cfg(test)]
+use xlog_ir::JoinType;
+use xlog_ir::{ExecutionPlan, RirNode};
 
+use super::dred::{classify_affected_sccs, dred_ivm_enabled, is_pure_changed_edb_carry_scc};
 use super::RelationDelta;
 use super::{DeltaRecomputeStats, Executor};
 
@@ -139,8 +143,14 @@ impl Executor {
         let has_deletes = deltas
             .values()
             .any(|d| d.delete.as_ref().map(|b| !b.is_empty()).unwrap_or(false));
+        let use_dred = dred_ivm_enabled()?;
 
-        // 1) Apply EDB updates.
+        // 1) Apply EDB updates and retain exact net deletion/insertion deltas
+        //    plus pre-update snapshots for DRed over-deletion.
+        let mut del_deltas: HashMap<String, CudaBuffer> = HashMap::new();
+        let mut ins_deltas: HashMap<String, CudaBuffer> = HashMap::new();
+        let mut old_snapshots: HashMap<String, CudaBuffer> = HashMap::new();
+
         for (name, delta) in deltas {
             let existing = self.store.get(name);
 
@@ -155,12 +165,13 @@ impl Executor {
                     ))
                 })?;
 
-            let mut updated = if let Some(buf) = existing {
+            let old_buf = if let Some(buf) = existing {
                 self.clone_buffer(buf)?
             } else {
                 self.create_empty_buffer(base_schema)?
             };
 
+            let mut updated = self.clone_buffer(&old_buf)?;
             if let Some(delete_buf) = &delta.delete {
                 updated = self.provider.diff_gpu(&updated, delete_buf)?;
             }
@@ -168,58 +179,41 @@ impl Executor {
                 updated = self.provider.union_gpu(&updated, insert_buf)?;
             }
 
+            if use_dred {
+                let old_rows = self.buffer_row_count(&old_buf)?;
+                let new_rows = self.buffer_row_count(&updated)?;
+                if old_rows > 0 {
+                    let net_del = if new_rows == 0 {
+                        self.clone_buffer(&old_buf)?
+                    } else {
+                        self.provider.diff_gpu(&old_buf, &updated)?
+                    };
+                    if self.buffer_row_count(&net_del)? > 0 {
+                        del_deltas.insert(name.clone(), net_del);
+                        old_snapshots.insert(name.clone(), self.clone_buffer(&old_buf)?);
+                    }
+                }
+                if new_rows > 0 {
+                    let net_ins = if old_rows == 0 {
+                        self.clone_buffer(&updated)?
+                    } else {
+                        self.provider.diff_gpu(&updated, &old_buf)?
+                    };
+                    if self.buffer_row_count(&net_ins)? > 0 {
+                        ins_deltas.insert(name.clone(), net_ins);
+                    }
+                }
+            }
+
             self.store_put(name, updated);
         }
 
-        // 2) Compute affected SCC closure.
+        // 2) Compute affected SCC closure and classify monotone DRed vs full-recompute SCCs.
         let changed_preds: HashSet<&str> = deltas.keys().map(|s| s.as_str()).collect();
-
-        let mut pred_to_scc: HashMap<&str, u32> = HashMap::new();
-        for scc in &plan.sccs {
-            for pred in &scc.predicates {
-                pred_to_scc.insert(pred.as_str(), scc.id);
-            }
-        }
-
-        let mut dependents: HashMap<u32, Vec<u32>> = HashMap::new();
-        for (scc_id, rules) in plan.rules_by_scc.iter().enumerate() {
-            let scc_id = scc_id as u32;
-            for rule in rules {
-                let mut rels = Vec::new();
-                Self::collect_scan_rels(&rule.body, &mut rels);
-                for rel in rels {
-                    let Some(name) = self.get_rel_name(rel) else {
-                        continue;
-                    };
-                    let Some(&dep_scc) = pred_to_scc.get(name) else {
-                        continue;
-                    };
-                    if dep_scc == scc_id {
-                        continue;
-                    }
-                    dependents.entry(dep_scc).or_default().push(scc_id);
-                }
-            }
-        }
-
-        let mut affected: HashSet<u32> = HashSet::new();
-        let mut queue: Vec<u32> = Vec::new();
-        for pred in &changed_preds {
-            if let Some(&scc) = pred_to_scc.get(*pred) {
-                affected.insert(scc);
-                queue.push(scc);
-            }
-        }
-
-        while let Some(scc) = queue.pop() {
-            if let Some(deps) = dependents.get(&scc) {
-                for &next in deps {
-                    if affected.insert(next) {
-                        queue.push(next);
-                    }
-                }
-            }
-        }
+        let classification =
+            classify_affected_sccs(plan, &changed_preds, &self.rel_names, has_deletes, use_dred);
+        let affected = classification.affected;
+        let recompute_sccs = classification.recompute;
 
         if affected.is_empty() {
             return Ok(DeltaRecomputeStats {
@@ -231,72 +225,7 @@ impl Executor {
             });
         }
 
-        fn contains_non_monotonic_ops(node: &RirNode) -> bool {
-            match node {
-                RirNode::Unit | RirNode::Scan { .. } => false,
-                RirNode::Filter { input, .. }
-                | RirNode::Project { input, .. }
-                | RirNode::Distinct { input, .. } => contains_non_monotonic_ops(input),
-                RirNode::Union { inputs } => inputs.iter().any(contains_non_monotonic_ops),
-                RirNode::GroupBy { .. } | RirNode::Diff { .. } => true,
-                RirNode::Join {
-                    left,
-                    right,
-                    join_type,
-                    ..
-                } => {
-                    matches!(join_type, JoinType::Anti | JoinType::LeftOuter)
-                        || contains_non_monotonic_ops(left)
-                        || contains_non_monotonic_ops(right)
-                }
-                RirNode::Fixpoint {
-                    base, recursive, ..
-                } => contains_non_monotonic_ops(base) || contains_non_monotonic_ops(recursive),
-                RirNode::TensorMaskedJoin { .. } => false,
-                // Walk the fallback. The promoter only wraps already-monotonic
-                // multiway subtrees, but the fallback is the load-bearing
-                // source of truth.
-                RirNode::MultiWayJoin { fallback, .. } | RirNode::ChainJoin { fallback, .. } => {
-                    contains_non_monotonic_ops(fallback)
-                }
-            }
-        }
-
-        // 3) Decide which SCCs must be recomputed (cleared first).
-        //
-        // If there are deletes, we always recompute for correctness.
-        // If there are only inserts, we can incrementally update SCCs that are monotone w.r.t.
-        // insertion (no anti-joins, diffs, or aggregates) and do a targeted recompute for the rest.
-        let mut recompute_sccs: HashSet<u32> = HashSet::new();
-        if has_deletes {
-            recompute_sccs = affected.clone();
-        } else {
-            for &scc_id in &affected {
-                if let Some(rules) = plan.rules_by_scc.get(scc_id as usize) {
-                    if rules.iter().any(|r| contains_non_monotonic_ops(&r.body)) {
-                        recompute_sccs.insert(scc_id);
-                    }
-                }
-            }
-
-            // If any SCC is recomputed due to non-monotonic ops, all dependents must also be
-            // recomputed because their prior outputs may now be invalid.
-            let mut queue: Vec<u32> = recompute_sccs.iter().copied().collect();
-            while let Some(scc) = queue.pop() {
-                if let Some(deps) = dependents.get(&scc) {
-                    for &next in deps {
-                        if !affected.contains(&next) {
-                            continue;
-                        }
-                        if recompute_sccs.insert(next) {
-                            queue.push(next);
-                        }
-                    }
-                }
-            }
-        }
-
-        // 4) Clear IDB relations for SCCs we are recomputing (but never clear directly-updated bases).
+        // 3) Clear IDB relations for SCCs requiring full recompute (never clearing updated bases).
         for scc_id in &recompute_sccs {
             let Some(scc) = plan.sccs.iter().find(|s| s.id == *scc_id) else {
                 continue;
@@ -335,7 +264,10 @@ impl Executor {
             }
         }
 
-        // 5) Re-execute affected SCCs in plan order (incremental for insert-only monotone SCCs).
+        // 4) Execute affected SCCs in topological stratum order:
+        //    - full recompute for non-monotone SCCs (or when DRed is disabled on deletes),
+        //    - no-op for pure EDB carry rules already updated in step 1,
+        //    - GPU-native 3-phase DRed / insert-delta maintenance for monotone SCCs.
         for stratum in &plan.strata {
             for &scc_id in &stratum.sccs {
                 if !affected.contains(&scc_id) {
@@ -351,7 +283,23 @@ impl Executor {
                     .map(|s| s.is_recursive)
                     .unwrap_or(false);
 
-                if is_recursive {
+                if recompute_sccs.contains(&scc_id) {
+                    if is_recursive {
+                        self.execute_recursive_scc(rules)?;
+                    } else {
+                        self.execute_non_recursive_scc(rules)?;
+                    }
+                } else if is_pure_changed_edb_carry_scc(rules, &changed_preds, &self.rel_names) {
+                    // Base relation already updated in step 1 with exact net deltas recorded.
+                } else if use_dred {
+                    self.execute_dred_monotone_scc(
+                        rules,
+                        is_recursive,
+                        &mut del_deltas,
+                        &mut ins_deltas,
+                        &mut old_snapshots,
+                    )?;
+                } else if is_recursive {
                     self.execute_recursive_scc(rules)?;
                 } else {
                     self.execute_non_recursive_scc(rules)?;

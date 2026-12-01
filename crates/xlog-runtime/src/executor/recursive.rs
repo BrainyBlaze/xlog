@@ -19,7 +19,7 @@ impl Executor {
     /// Takes the provider and profiler as explicit arguments (instead of
     /// `&mut self`) so call sites can hold `self.store` borrows across the
     /// call; the field borrows stay disjoint.
-    fn union_batch_profiled(
+    pub(super) fn union_batch_profiled(
         provider: &CudaKernelProvider,
         profiler: &mut Profiler,
         inputs: &[&CudaBuffer],
@@ -53,7 +53,7 @@ impl Executor {
     /// Counter semantics: `wcoj_*_dispatch_count` increments once per
     /// successful WCOJ kernel result: once per recursive rule, iteration, and
     /// variant. Non-recursive dispatch sites increment once per rule per call.
-    fn execute_wcoj_or_fallback_node(&mut self, node: &RirNode) -> Result<CudaBuffer> {
+    pub(super) fn execute_wcoj_or_fallback_node(&mut self, node: &RirNode) -> Result<CudaBuffer> {
         if let RirNode::ChainJoin { .. } = node {
             if let Some(buf) = self.try_dispatch_chain_on_body(node)? {
                 return Ok(buf);
