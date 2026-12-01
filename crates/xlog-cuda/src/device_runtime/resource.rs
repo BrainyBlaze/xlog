@@ -598,6 +598,195 @@ mod tests {
         assert!(waited.contains(&"left write"));
         assert!(waited.contains(&"right write"));
     }
+
+    #[test]
+    fn retired_storage_buckets_and_max_span_reclaim_across_sequential_sessions() {
+        let registry = Arc::new(Mutex::new(BlockUseRegistry::default()));
+        let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        // Simulate 13 sequential sessions allocating distinct CUDA addresses,
+        // including one large 512 MiB buffer in the first session.
+        let mut next_addr: u64 = 0x10_0000_0000;
+        for session in 0..13u64 {
+            let mut session_allocs = Vec::new();
+            if session == 0 {
+                let large_bytes = 512 * 1024 * 1024;
+                let range = span(next_addr, large_bytes, Access::ReadWrite);
+                next_addr += (large_bytes as u64) + 0x1000;
+                let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let owner: Arc<dyn MemoryStorageOwner> = Arc::new(StorageDropProbe {
+                    drops: Arc::clone(&drops),
+                    released: Arc::clone(&released),
+                    registry: Arc::downgrade(&registry),
+                });
+                registry.lock().unwrap().register_storage(
+                    7,
+                    range,
+                    Arc::downgrade(&owner),
+                    Arc::clone(&released),
+                );
+                session_allocs.push((range, owner, released));
+            }
+            for _ in 0..200 {
+                let range = span(next_addr, 4096, Access::ReadWrite);
+                next_addr += 0x2000;
+                let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let owner: Arc<dyn MemoryStorageOwner> = Arc::new(StorageDropProbe {
+                    drops: Arc::clone(&drops),
+                    released: Arc::clone(&released),
+                    registry: Arc::downgrade(&registry),
+                });
+                registry.lock().unwrap().register_storage(
+                    7,
+                    range,
+                    Arc::downgrade(&owner),
+                    Arc::clone(&released),
+                );
+                session_allocs.push((range, owner, released));
+            }
+            // Active bucket count stays bounded to this session's live allocations.
+            {
+                let locked = registry.lock().unwrap();
+                let index = locked.storage.get(&7).expect("context indexed");
+                let expected_buckets = if session == 0 { 201 } else { 200 };
+                let expected_max_span = if session == 0 {
+                    512 * 1024 * 1024
+                } else {
+                    4096
+                };
+                assert_eq!(index.by_start.len(), expected_buckets);
+                assert_eq!(index.max_span, expected_max_span);
+            }
+            // Retire all session allocations through with_reclamation_admission.
+            for (range, owner, released) in session_allocs {
+                let mut admission = None;
+                with_reclamation_admission(
+                    &registry,
+                    7,
+                    range,
+                    Arc::clone(&released),
+                    &mut admission,
+                    || {
+                        drop(owner);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert!(admission.is_none());
+            }
+            let locked = registry.lock().unwrap();
+            assert!(
+                locked.storage.is_empty(),
+                "retired session {session} left stale storage buckets behind"
+            );
+            assert!(
+                locked.prepared_memory.is_empty(),
+                "retired session {session} left stale reclamation reservations behind"
+            );
+        }
+    }
+
+    #[test]
+    fn retain_storage_uses_lazily_prunes_empty_buckets_and_shrinks_max_span() {
+        let mut registry = BlockUseRegistry::default();
+        let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let large_released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let small_released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let large_owner: Arc<dyn MemoryStorageOwner> = Arc::new(StorageDropProbe {
+            drops: Arc::clone(&drops),
+            released: Arc::clone(&large_released),
+            registry: std::sync::Weak::new(),
+        });
+        let small_owner: Arc<dyn MemoryStorageOwner> = Arc::new(StorageDropProbe {
+            drops: Arc::clone(&drops),
+            released: Arc::clone(&small_released),
+            registry: std::sync::Weak::new(),
+        });
+
+        let large_range = span(0x1000, 64 * 1024, Access::ReadWrite);
+        let small_range = span(0x20_000, 256, Access::ReadWrite);
+        registry.register_storage(
+            7,
+            large_range,
+            Arc::downgrade(&large_owner),
+            Arc::clone(&large_released),
+        );
+        registry.register_storage(
+            7,
+            small_range,
+            Arc::downgrade(&small_owner),
+            Arc::clone(&small_released),
+        );
+        assert_eq!(registry.storage[&7].max_span, 64 * 1024);
+
+        // Mark large allocation released without calling unregister_released_storage.
+        drop(large_owner);
+        assert!(large_released.load(Ordering::Acquire));
+
+        let mut retained = Vec::new();
+        registry
+            .retain_storage_uses(7, &[span(0x20_000, 64, Access::Read)], &mut retained)
+            .unwrap();
+        assert_eq!(retained.len(), 1);
+        assert_eq!(registry.storage[&7].by_start.len(), 1);
+        assert_eq!(registry.storage[&7].max_span, 256);
+
+        drop(retained);
+        drop(small_owner);
+        let mut after_all = Vec::new();
+        registry
+            .retain_storage_uses(7, &[span(0x20_000, 64, Access::Read)], &mut after_all)
+            .unwrap();
+        assert!(after_all.is_empty());
+        assert!(registry.storage.is_empty());
+    }
+
+    #[test]
+    fn retain_storage_uses_merges_access_on_small_and_large_owner_paths() {
+        let mut registry = BlockUseRegistry::default();
+        let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut owners = Vec::new();
+        let mut uses = Vec::new();
+        for idx in 0..24u64 {
+            let start = 0x10_000 + idx * 0x1000;
+            let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let owner: Arc<dyn MemoryStorageOwner> = Arc::new(StorageDropProbe {
+                drops: Arc::clone(&drops),
+                released: Arc::clone(&released),
+                registry: std::sync::Weak::new(),
+            });
+            registry.register_storage(
+                7,
+                span(start, 256, Access::ReadWrite),
+                Arc::downgrade(&owner),
+                released,
+            );
+            owners.push(owner);
+            uses.push(span(start, 64, Access::Read));
+            uses.push(span(start + 64, 64, Access::Write));
+        }
+
+        // Small path (<= 16 uses)
+        let mut small_retained = Vec::new();
+        registry
+            .retain_storage_uses(7, &uses[..4], &mut small_retained)
+            .unwrap();
+        assert_eq!(small_retained.len(), 2);
+        assert!(small_retained
+            .iter()
+            .all(|entry| entry.access == Access::ReadWrite));
+
+        // Large path (> 16 uses, upgrades to HashMap deduplication)
+        let mut large_retained = Vec::new();
+        registry
+            .retain_storage_uses(7, &uses, &mut large_retained)
+            .unwrap();
+        assert_eq!(large_retained.len(), 24);
+        assert!(large_retained
+            .iter()
+            .all(|entry| entry.access == Access::ReadWrite));
+    }
 }
 
 /// Caller-supplied tag for allocation log lines. Short-lived strings
@@ -1348,10 +1537,76 @@ struct RegisteredStorage {
 
 #[derive(Default)]
 struct RegisteredStorageIndex {
-    // The maximum registered span bounds the only start keys that can overlap
-    // a queried range, while the ordered map excludes later allocations.
+    // Ordered by start address; empty start buckets are removed once all
+    // entries at that address prove physical release so retired allocations
+    // never accumulate across sequential sessions.
     by_start: BTreeMap<u64, Vec<RegisteredStorage>>,
+    // Reference-counted multiset of active spans (`end - start`) so `max_span`
+    // shrinks accurately when large buffers are released.
+    active_spans: BTreeMap<u64, usize>,
     max_span: u64,
+}
+
+impl RegisteredStorageIndex {
+    fn record_span(active_spans: &mut BTreeMap<u64, usize>, max_span: &mut u64, span: u64) {
+        *active_spans.entry(span).or_insert(0) += 1;
+        *max_span = (*max_span).max(span);
+    }
+
+    fn remove_span(active_spans: &mut BTreeMap<u64, usize>, max_span: &mut u64, span: u64) {
+        if let std::collections::btree_map::Entry::Occupied(mut entry) = active_spans.entry(span) {
+            if *entry.get() <= 1 {
+                entry.remove();
+                if span == *max_span {
+                    *max_span = active_spans.keys().next_back().copied().unwrap_or(0);
+                }
+            } else {
+                *entry.get_mut() -= 1;
+            }
+        }
+    }
+
+    fn prune_released_entries(
+        entries: &mut Vec<RegisteredStorage>,
+        active_spans: &mut BTreeMap<u64, usize>,
+        max_span: &mut u64,
+    ) {
+        entries.retain(|entry| {
+            if entry.released.load(Ordering::Acquire) {
+                let span = entry.range.end.saturating_sub(entry.range.start);
+                Self::remove_span(active_spans, max_span, span);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    fn insert(&mut self, entry: RegisteredStorage) {
+        let start = entry.range.start;
+        let span = entry.range.end.saturating_sub(start);
+        let entries = self.by_start.entry(start).or_default();
+        Self::prune_released_entries(entries, &mut self.active_spans, &mut self.max_span);
+        Self::record_span(&mut self.active_spans, &mut self.max_span, span);
+        entries.push(entry);
+    }
+
+    fn unregister_released(&mut self, start: u64) {
+        let remove_key = match self.by_start.get_mut(&start) {
+            Some(entries) => {
+                Self::prune_released_entries(entries, &mut self.active_spans, &mut self.max_span);
+                entries.is_empty()
+            }
+            None => false,
+        };
+        if remove_key {
+            self.by_start.remove(&start);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.by_start.is_empty()
+    }
 }
 
 /// Exact reservation identity. Releasing one operation cannot release a
@@ -1399,14 +1654,26 @@ impl BlockUseRegistry {
         released: Arc<std::sync::atomic::AtomicBool>,
     ) {
         let index = self.storage.entry(context).or_default();
-        index.max_span = index.max_span.max(range.end.saturating_sub(range.start));
-        let entries = index.by_start.entry(range.start).or_default();
-        entries.retain(|entry| !entry.released.load(std::sync::atomic::Ordering::Acquire));
-        entries.push(RegisteredStorage {
+        index.insert(RegisteredStorage {
             range,
             owner,
             released,
         });
+    }
+
+    /// Remove released storage entries at `range.start` and shrink `max_span`
+    /// once physical release is proven. Unreleased overlapping entries remain.
+    pub(crate) fn unregister_released_storage(&mut self, context: usize, range: MemoryUse) {
+        let remove_context = match self.storage.get_mut(&context) {
+            Some(index) => {
+                index.unregister_released(range.start);
+                index.is_empty()
+            }
+            None => false,
+        };
+        if remove_context {
+            self.storage.remove(&context);
+        }
     }
 
     /// Append strong owner snapshots to caller-owned storage. On error this
@@ -1418,38 +1685,63 @@ impl BlockUseRegistry {
         uses: &[MemoryUse],
         retained: &mut Vec<RetainedStorageUse>,
     ) -> ResourceResult<()> {
+        if uses.is_empty() {
+            return Ok(());
+        }
         let Some(index) = self.storage.get_mut(&context) else {
             return Ok(());
         };
-        // A resident graph may admit thousands of spans for each captured
-        // region. Preserve the first matching owner and its access merge
-        // semantics without rescanning the growing retained list per span.
-        // Arc::ptr_eq compares the allocation data pointer, not trait metadata.
-        let mut retained_by_owner = HashMap::with_capacity(retained.len());
-        for (position, existing) in retained.iter().enumerate() {
-            retained_by_owner
-                .entry(Arc::as_ptr(&existing.owner) as *const ())
-                .or_insert(position);
-        }
-        for use_ in uses {
+        // Avoid allocating a HashMap on the common single-kernel hot path
+        // where only a few buffers are admitted; switch to an index map when
+        // a resident graph admits many spans.
+        const SMALL_OWNER_SCAN_LIMIT: usize = 16;
+        let mut retained_by_owner =
+            if uses.len().saturating_add(retained.len()) > SMALL_OWNER_SCAN_LIMIT {
+                let mut map = HashMap::with_capacity(retained.len());
+                for (position, existing) in retained.iter().enumerate() {
+                    map.entry(Arc::as_ptr(&existing.owner) as *const ())
+                        .or_insert(position);
+                }
+                Some(map)
+            } else {
+                None
+            };
+        let mut empty_starts: Vec<u64> = Vec::new();
+        let mut scan_result = Ok(());
+        'uses: for use_ in uses {
             let first_possible_start = use_.start.saturating_sub(index.max_span);
-            for entries in index
-                .by_start
-                .range_mut(first_possible_start..use_.end)
-                .map(|(_, entries)| entries)
-            {
-                entries.retain(|entry| !entry.released.load(std::sync::atomic::Ordering::Acquire));
-                for entry in entries {
+            for (&start, entries) in index.by_start.range_mut(first_possible_start..use_.end) {
+                RegisteredStorageIndex::prune_released_entries(
+                    entries,
+                    &mut index.active_spans,
+                    &mut index.max_span,
+                );
+                if entries.is_empty() {
+                    empty_starts.push(start);
+                    continue;
+                }
+                for entry in entries.iter() {
                     if !use_.overlaps(entry.range) {
                         continue;
                     }
-                    let owner = entry.owner.upgrade().ok_or_else(|| {
-                        ResourceError::StreamMisuse(
-                            "overlapping device storage is retiring without proven release".into(),
-                        )
-                    })?;
+                    let owner = match entry.owner.upgrade() {
+                        Some(owner) => owner,
+                        None => {
+                            scan_result = Err(ResourceError::StreamMisuse(
+                                "overlapping device storage is retiring without proven release"
+                                    .into(),
+                            ));
+                            break 'uses;
+                        }
+                    };
                     let owner_key = Arc::as_ptr(&owner) as *const ();
-                    if let Some(&position) = retained_by_owner.get(&owner_key) {
+                    let existing_position = match &mut retained_by_owner {
+                        Some(map) => map.get(&owner_key).copied(),
+                        None => retained.iter().position(|existing| {
+                            (Arc::as_ptr(&existing.owner) as *const ()) == owner_key
+                        }),
+                    };
+                    if let Some(position) = existing_position {
                         let existing = &mut retained[position];
                         existing.access = if existing.access.writes() || use_.access.writes() {
                             Access::ReadWrite
@@ -1457,7 +1749,18 @@ impl BlockUseRegistry {
                             Access::Read
                         };
                     } else {
-                        retained_by_owner.insert(owner_key, retained.len());
+                        let position = retained.len();
+                        if let Some(map) = &mut retained_by_owner {
+                            map.insert(owner_key, position);
+                        } else if position >= SMALL_OWNER_SCAN_LIMIT {
+                            let mut map = HashMap::with_capacity(position + 1);
+                            for (idx, existing) in retained.iter().enumerate() {
+                                map.entry(Arc::as_ptr(&existing.owner) as *const ())
+                                    .or_insert(idx);
+                            }
+                            map.insert(owner_key, position);
+                            retained_by_owner = Some(map);
+                        }
                         retained.push(RetainedStorageUse {
                             owner,
                             access: use_.access,
@@ -1466,7 +1769,15 @@ impl BlockUseRegistry {
                 }
             }
         }
-        Ok(())
+        for start in empty_starts {
+            if index.by_start.get(&start).is_some_and(Vec::is_empty) {
+                index.by_start.remove(&start);
+            }
+        }
+        if index.is_empty() {
+            self.storage.remove(&context);
+        }
+        scan_result
     }
 
     /// Admit a complete operation atomically. Aliases within the operation are
@@ -1490,17 +1801,19 @@ impl BlockUseRegistry {
         &mut self,
         uses: &[(usize, MemoryUse)],
     ) -> ResourceResult<MemoryUseGroup> {
-        self.prepared_memory
-            .retain(|_, pending| !pending.physically_released());
-        for pending in self.prepared_memory.values() {
-            if pending.uses.iter().any(|(prior_context, prior)| {
-                uses.iter().any(|(next_context, next)| {
-                    prior_context == next_context && prior.conflicts(*next)
-                })
-            }) {
-                return Err(ResourceError::StreamMisuse(
-                    "device storage overlaps a conflicting pending operation".into(),
-                ));
+        if !self.prepared_memory.is_empty() {
+            self.prepared_memory
+                .retain(|_, pending| !pending.physically_released());
+            for pending in self.prepared_memory.values() {
+                if pending.uses.iter().any(|(prior_context, prior)| {
+                    uses.iter().any(|(next_context, next)| {
+                        prior_context == next_context && prior.conflicts(*next)
+                    })
+                }) {
+                    return Err(ResourceError::StreamMisuse(
+                        "device storage overlaps a conflicting pending operation".into(),
+                    ));
+                }
             }
         }
         let next = self.next_memory_group.checked_add(1).ok_or_else(|| {
@@ -1598,11 +1911,21 @@ pub(crate) fn with_reclamation_admission(
             registry
                 .lock()
                 .expect("device block-use registry poisoned")
-                .reserve_reclamation(context, memory, released)?,
+                .reserve_reclamation(context, memory, Arc::clone(&released))?,
         );
     }
     // No driver work, owner destruction, or callback runs under the registry.
-    reclaim()
+    let result = reclaim();
+    if result.is_ok() && released.load(Ordering::Acquire) {
+        let mut locked = registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(group) = admission.take() {
+            locked.prepared_memory.remove(&group);
+        }
+        locked.unregister_released_storage(context, memory);
+    }
+    result
 }
 
 /// Stream-ordered device memory resource. Implementations:

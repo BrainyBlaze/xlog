@@ -2461,7 +2461,7 @@ dependencies = [
 
 [[package]]
 name = "xlog-cuda-tests"
-version = "0.5.0"
+version = "0.12.0"
 dependencies = [
  "cudarc",
  "fs2",
@@ -2499,7 +2499,7 @@ dependencies = [
 
 [[package]]
 name = "xlog-integration"
-version = "0.1.0"
+version = "0.12.0"
 dependencies = [
  "bytemuck",
  "criterion",
@@ -2534,6 +2534,7 @@ dependencies = [
  "pest",
  "pest_derive",
  "serde",
+ "serde_json",
  "serial_test",
  "sha2 0.11.0",
  "tempfile",

@@ -112,9 +112,9 @@ the **Data provenance** table at the top of the evidence package; `run_caviar_cv
   this is for, the smallest runnable command with its real output, how the protocols and
   the fit gate work, and the limits.
 - **[The evidence package](../../docs/experiments/caviar/README.md)** — the complete
-  record: every protocol A–H, every committed result JSON, the corpus integrity audit,
+  record: every protocol A–H, the corpus integrity audit,
   verbatim extracts from the OLED and WOLED papers, and the claims summary stating exactly
   what may and may not be concluded.
 
-Result JSONs live under `docs/experiments/caviar/results/`. Reproduction commands for
-every one of them are in the evidence package's final section.
+Raw result JSON dumps are not checked into git; reproduction commands for generating them
+locally under `docs/experiments/caviar/results/` are in the evidence package's final section.
