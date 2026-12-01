@@ -923,6 +923,25 @@ impl PyDirectSemanticSession {
         })
     }
 
+    #[pyo3(signature = (*, rows, objective))]
+    fn materialize_training_arena(
+        &self,
+        py: Python<'_>,
+        rows: &Bound<'_, PyAny>,
+        objective: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let parsed_rows = parse_direct_training_rows(rows)?;
+        let mut budget = 16 * 1024 * 1024;
+        let cv = ColdValue::read(objective, &mut budget, 0)?;
+        let parsed_obj = read_training_objective(&cv)?
+            .ok_or_else(|| PyValueError::new_err("materialize_training_arena requires a non-null objective"))?;
+        let state = self.with_session(|s| {
+            s.materialize_training_arena(parsed_rows, parsed_obj)
+                .map_err(xlog_err)
+        })?;
+        published_state_to_py(py, &state)
+    }
+
     #[pyo3(signature = (
         *,
         metadata,

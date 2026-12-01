@@ -911,6 +911,124 @@ impl DirectSemanticSession {
             .bind_training_view_arena_inner(rows, objective, replay_capacity, None)
     }
 
+    /// Materialize the original verified training roster (rows + 8 groups +
+    /// 9 §7.3 coefficients + 5 canaries) in place into the reserved GPU
+    /// `SemanticTrainingViewArena` via `publication_command(op = 9)`.
+    pub fn materialize_training_arena(
+        &mut self,
+        rows: Vec<SemanticTrainingViewRow>,
+        objective: SemanticTrainingObjective,
+    ) -> Result<DirectPublishedState, SemanticTransitionError> {
+        if self.active_capture.is_some() {
+            return Err(publication_input_error(
+                "cannot materialize training arena during active segment capture",
+            ));
+        }
+        self.inner
+            .task_objective_law()
+            .ok_or(SemanticTransitionError::NotBound)?
+            .require_objective(&objective)?;
+        let (task_identity, task_content) = {
+            let (task, _) = self
+                .inner
+                .task
+                .as_ref()
+                .ok_or(SemanticTransitionError::NotBound)?;
+            (task.identity(), task.content().0)
+        };
+        let canary_source = self
+            .inner
+            .training_canary_source
+            .as_deref()
+            .ok_or(SemanticTransitionError::NotBound)?;
+        let arena = self
+            .inner
+            .training_views
+            .as_ref()
+            .ok_or(SemanticTransitionError::NotBound)?;
+        if Arc::strong_count(arena) != 1 || arena.replay_capacity().is_none() {
+            return Err(publication_input_error(
+                "training arena materialization requires an exclusive reserved arena",
+            ));
+        }
+        let prepared = arena.prepare_materialization(
+            rows,
+            objective,
+            task_identity,
+            task_content,
+            canary_source,
+        )?;
+        let mut packed = Vec::new();
+        for bytes in [
+            publication_abi_bytes(&prepared.descriptors),
+            prepared.raw.clone(),
+            publication_abi_bytes(&[prepared.objective]),
+            publication_abi_bytes(&prepared.groups),
+            publication_abi_bytes(&prepared.group_members),
+            publication_abi_bytes(&prepared.canaries),
+        ] {
+            packed.extend_from_slice(&bytes);
+        }
+        #[cfg(feature = "semantic-policy")]
+        packed.extend_from_slice(&publication_abi_bytes(&prepared.protected_members));
+
+        let destinations = arena.materialization_destinations();
+        let destination_bytes = destinations.iter().try_fold(0usize, |sum, d| {
+            sum.checked_add(d.len())
+                .ok_or(SemanticTransitionError::GenerationExhausted)
+        })?;
+        if packed.len() != destination_bytes {
+            return Err(SemanticTransitionError::ObservationMismatch);
+        }
+
+        let src_buf = allocate_publication::<u8>(&self.inner.provider, packed.len().max(1))?;
+        if !packed.is_empty() {
+            sync_htod_slice(&self.inner.stream, &packed, src_buf.device_ptr_value())?;
+        }
+        let lease_buf = allocate_publication::<PublicationLease>(&self.inner.provider, 1)?;
+        let input_buf = allocate_publication::<
+            crate::semantic_training_view::TrainingOriginalMaterializationInput,
+        >(&self.inner.provider, 1)?;
+        let sink_ptr = self.native_work_sink.device_ptr_value();
+
+        let acq_refusal = self.run_pub_cmd_raw(2, lease_buf.device_ptr_value(), sink_ptr)?;
+        if acq_refusal != 0 {
+            return Err(SemanticTransitionError::PublicationRefused {
+                status: acq_refusal,
+            });
+        }
+        let mut input = crate::semantic_training_view::TrainingOriginalMaterializationInput {
+            lease: lease_buf.device_ptr_value(),
+            source: src_buf.device_ptr_value(),
+            source_bytes: packed.len() as u64,
+            destinations: [0; 7],
+            lengths: [0; 7],
+            original_count: prepared.initial_row_count as u64,
+            original_prefix_identity: prepared.prefix_identity,
+        };
+        for (idx, dest) in destinations.iter().enumerate() {
+            input.destinations[idx] = *dest.device_ptr();
+            input.lengths[idx] = dest.len() as u64;
+        }
+        sync_htod_slice(&self.inner.stream, &[input], input_buf.device_ptr_value())?;
+        let mat_refusal = self.run_pub_cmd_raw(9, input_buf.device_ptr_value(), sink_ptr)?;
+        let _ = self.run_pub_cmd_raw(3, lease_buf.device_ptr_value(), sink_ptr);
+        if mat_refusal != 0 {
+            return Err(SemanticTransitionError::PublicationRefused {
+                status: mat_refusal,
+            });
+        }
+        let arena_mut = Arc::get_mut(
+            self.inner
+                .training_views
+                .as_mut()
+                .ok_or(SemanticTransitionError::NotBound)?,
+        )
+        .ok_or(SemanticTransitionError::ObservationMismatch)?;
+        arena_mut.finish_materialization(prepared);
+        self.published_state()
+    }
+
     /// Configure scientific feedback ablation mode (`docs/design.md` §11).
     pub fn set_feedback_intervention(
         &mut self,
