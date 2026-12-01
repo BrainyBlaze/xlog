@@ -761,6 +761,7 @@ struct DeviceStorage {
     backing: ManuallyDrop<Backing>,
     stream: Arc<CudaStream>,
     dependencies: Arc<DeviceAccessDependencies>,
+    registered_foreign_range: Option<MemoryUse>,
 }
 
 enum Backing {
@@ -1491,19 +1492,25 @@ impl DeviceStorage {
                 Arc::default(),
             )),
         };
+        let registered_foreign_range = match &backing {
+            Backing::Foreign { bytes, .. } => Some(
+                MemoryUse::new(raw_ptr, *bytes as usize, Access::ReadWrite)
+                    .expect("CUDA allocation must describe a representable device range"),
+            ),
+            Backing::Native(_) | Backing::Runtime(_) => None,
+        };
         let storage = Arc::new(Self {
             backing: ManuallyDrop::new(backing),
             stream,
             dependencies,
+            registered_foreign_range,
         });
         // Native and runtime storage already register the actual raw owner.
         // A typed wrapper can disappear while its raw lease remains usable;
         // registering that wrapper would leave a false retirement tombstone.
         // Foreign storage instead owns the producer's actual deleter token.
-        if matches!(&*storage.backing, Backing::Foreign { .. }) {
+        if let Some(range) = storage.registered_foreign_range {
             let owner: Arc<dyn MemoryStorageOwner> = storage.clone();
-            let range = MemoryUse::new(raw_ptr, storage.bytes() as usize, Access::ReadWrite)
-                .expect("CUDA allocation must describe a representable device range");
             block_use_registry()
                 .lock()
                 .expect("device block-use registry poisoned")
@@ -1526,14 +1533,6 @@ impl DeviceStorage {
             Backing::Foreign { .. } => None,
         }
     }
-
-    fn bytes(&self) -> u64 {
-        match &*self.backing {
-            Backing::Native(allocation) => allocation.len() as u64,
-            Backing::Runtime(allocation) => allocation.bytes,
-            Backing::Foreign { bytes, .. } => *bytes,
-        }
-    }
 }
 
 impl MemoryStorageOwner for DeviceStorage {
@@ -1547,10 +1546,16 @@ impl Drop for DeviceStorage {
         let backing = unsafe { ManuallyDrop::take(&mut self.backing) };
         let dependencies = Arc::clone(&self.dependencies);
         let stream = Arc::clone(&self.stream);
+        let registered_foreign_range = self.registered_foreign_range;
         match backing {
             Backing::Foreign { .. } => crate::cuda_graph::retire_resources_after_completion(
-                (Some(backing), dependencies, stream),
-                |(_, dependencies, _)| dependencies.synchronize(),
+                (
+                    Some(backing),
+                    dependencies,
+                    stream,
+                    registered_foreign_range,
+                ),
+                |(_, dependencies, _, _)| dependencies.synchronize(),
                 |owners| {
                     // The producer deleter must return before publishing release.
                     // Its context and dependencies remain armed if it unwinds;
@@ -1558,7 +1563,19 @@ impl Drop for DeviceStorage {
                     drop(owners.0.take());
                     Ok(())
                 },
-                |owners| owners.1.mark_allocation_released(),
+                |owners| {
+                    owners.1.mark_allocation_released()?;
+                    if let Some(range) = owners.3 {
+                        block_use_registry()
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .unregister_released_storage(
+                                owners.2.context().cu_ctx() as usize,
+                                range,
+                            );
+                    }
+                    Ok(())
+                },
                 |_, error| eprintln!("CUDA imported storage retirement incomplete: {error}"),
             ),
             backing => crate::cuda_graph::retire_after_stream_captures(move || {
