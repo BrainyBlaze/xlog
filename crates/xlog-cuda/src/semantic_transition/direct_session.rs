@@ -862,7 +862,7 @@ impl DirectSemanticSession {
             .task
             .as_ref()
             .ok_or(SemanticTransitionError::NotBound)?;
-        let qcount = u32::try_from(task.spec.queries.len())
+        let qcount = u32::try_from(task.spec.statement_records.len())
             .map_err(|_| SemanticTransitionError::GenerationExhausted)?;
         semantic_structural_cost_descriptor(task.spec.program.editable_program(), qcount)
     }
