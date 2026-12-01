@@ -35,14 +35,20 @@ pub enum SemanticMeasureFactor {
     Unit,
     /// A base Boolean variable with an explicitly authored Bernoulli law.
     Bernoulli {
+        /// Zero-based Boolean variable identifier.
         variable: u32,
+        /// Exact rational probability numerator.
         numerator: u64,
+        /// Exact rational probability denominator.
         denominator: u64,
     },
     /// A nonnegative potential applied when an authored event holds.
     EventWeight {
+        /// Zero-based authored event identifier.
         event: u32,
+        /// Exact rational weight numerator.
         numerator: u64,
+        /// Exact rational weight denominator.
         denominator: u64,
     },
 }

@@ -435,6 +435,8 @@ pub fn promote_multiway(
         .expect("ordinary promotion has no allocation callback");
 }
 
+/// Promote eligible binary join trees to multiway WCOJ/Free Join plans while
+/// accounting allocations against `scope`.
 pub fn promote_multiway_with_allocation_owner(
     plan: &mut ExecutionPlan,
     rel_ids: &HashMap<String, RelId>,

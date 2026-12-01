@@ -87,6 +87,7 @@ pub use xlog_core::{
     CompilationAllocationScope,
 };
 
+/// Compute the exact byte length required to format `arguments` into an owned string.
 pub fn formatted_text_allocation_bytes(arguments: std::fmt::Arguments<'_>) -> Result<u64> {
     xlog_core::error::formatted_text_allocation_bytes(arguments)
 }
