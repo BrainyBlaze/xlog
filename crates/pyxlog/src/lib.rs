@@ -1125,6 +1125,30 @@ pub struct EvalResult {
     pub mc_engine: Option<String>,
 }
 
+/// Result of evaluating compiled queries under a differentiable semiring
+/// (`log_prob`, `max_plus` / MPE / Viterbi, or `smooth_max` with inverse temperature `beta`).
+#[pyclass]
+pub struct SemiringEvalResult {
+    #[pyo3(get)]
+    pub semiring: String,
+    #[pyo3(get)]
+    pub beta: f64,
+    #[pyo3(get)]
+    pub atoms: Vec<String>,
+    #[pyo3(get)]
+    pub evidence_value: f64,
+    #[pyo3(get)]
+    pub joint_values: Py<PyAny>,
+    #[pyo3(get)]
+    pub conditional_values: Py<PyAny>,
+    #[pyo3(get)]
+    pub num_vars: usize,
+    #[pyo3(get)]
+    pub grad_true: Option<Vec<Py<PyAny>>>,
+    #[pyo3(get)]
+    pub grad_false: Option<Vec<Py<PyAny>>>,
+}
+
 /// Exact probabilities conditioned on an accepted epistemic world view.
 ///
 /// `prob`/`log_prob` are DLPack capsules over device memory, like `EvalResult`.
@@ -1455,6 +1479,7 @@ fn pyxlog(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<LogicEvalResult>()?;
     m.add_class::<McDeviceEvalResult>()?;
     m.add_class::<EvalResult>()?;
+    m.add_class::<SemiringEvalResult>()?;
     m.add_class::<EpistemicEvalResult>()?;
     m.add_class::<EpistemicEvidence>()?;
     // Training infrastructure

@@ -87,6 +87,8 @@ fn semiring_kernels_are_registered_in_circuit_manifest() {
         circuit_kernels::XGCF_SEMIRING_BACKWARD_ALL_LEVELS_CACHED_BATCHED,
         circuit_kernels::XGCF_SEMIRING_FREE_VAR_APPLY_GRAD_CACHED,
         circuit_kernels::XGCF_SEMIRING_FREE_VAR_REDUCE_STAGE_CACHED,
+        circuit_kernels::XGCF_SEMIRING_EVAL_ALL_LEVELS_BATCHED,
+        circuit_kernels::XGCF_SEMIRING_BACKWARD_ALL_LEVELS_BATCHED,
     ] {
         assert!(
             circuit_spec.kernels.contains(&required),

@@ -2911,6 +2911,21 @@ class CompiledProgram:
     # Probabilistic evaluation
     # ------------------------------------------------------------------
 
+    def evaluate_semiring(
+        self,
+        semiring: str = "log_prob",
+        beta: float = 1.0,
+        return_grads: bool = False,
+        memory_mb: Optional[int] = None,
+    ) -> SemiringEvalResult:
+        """Evaluate exact compiled queries under a differentiable semiring.
+
+        Supported *semiring* values: ``"log_prob"``, ``"max_plus"`` (aliases
+        ``"tropical_max_plus"`` / ``"mpe"`` / ``"viterbi"``), and
+        ``"smooth_max"`` (with strictly positive finite *beta*).
+        """
+        ...
+
     def evaluate(
         self,
         return_grads: bool = False,
@@ -3315,6 +3330,19 @@ class CompiledProgram:
 # ---------------------------------------------------------------------------
 # Probabilistic evaluation result types
 # ---------------------------------------------------------------------------
+
+class SemiringEvalResult:
+    """Result from :meth:`CompiledProgram.evaluate_semiring`."""
+
+    semiring: str
+    beta: float
+    atoms: list[str]
+    evidence_value: float
+    joint_values: Any
+    conditional_values: Any
+    num_vars: int
+    grad_true: Optional[list[Any]]
+    grad_false: Optional[list[Any]]
 
 class EvalResult:
     """Result from :meth:`CompiledProgram.evaluate` (host-side tensors)."""

@@ -2402,6 +2402,410 @@ impl GpuXgcf {
 
         Ok((root_val, host_grad_true, host_grad_false))
     }
+
+    /// Evaluate a batch of `batch_size` parallel variable-weight worlds against this
+    /// circuit under [`SemiringKind`] in a single GPU launch (`1` block per world) with
+    /// zero host transfers.
+    ///
+    /// Buffer layouts:
+    /// - `var_true_batch` and `var_false_batch`: `[batch_size, max_var + 1]`
+    /// - `values_batch`: `[batch_size, node_cap]`
+    /// - `out_roots`: `[batch_size]`
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "batched device evaluation keeps the provider, semiring, weight tables, scratch workspace, output roots, and batch size explicit"
+    )]
+    pub fn eval_semiring_batched_device(
+        &self,
+        provider: &CudaKernelProvider,
+        semiring: SemiringKind,
+        var_true_batch: &TrackedCudaSlice<f64>,
+        var_false_batch: &TrackedCudaSlice<f64>,
+        values_batch: &mut TrackedCudaSlice<f64>,
+        out_roots: &mut TrackedCudaSlice<f64>,
+        batch_size: u32,
+    ) -> Result<()> {
+        semiring.validate()?;
+        if batch_size == 0 {
+            return Ok(());
+        }
+        let var_stride = self
+            .max_var
+            .checked_add(1)
+            .ok_or_else(|| XlogError::Compilation("GPU XGCF var_stride overflow".to_string()))?;
+        let value_stride = self.node_cap;
+        let expected_vars = (batch_size as usize)
+            .checked_mul(var_stride as usize)
+            .ok_or_else(|| {
+                XlogError::Compilation("GPU XGCF batched var buffer overflow".to_string())
+            })?;
+        let expected_vals = (batch_size as usize)
+            .checked_mul(value_stride as usize)
+            .ok_or_else(|| {
+                XlogError::Compilation("GPU XGCF batched value buffer overflow".to_string())
+            })?;
+        if var_true_batch.len() != expected_vars || var_false_batch.len() != expected_vars {
+            return Err(XlogError::Compilation(format!(
+                "GPU XGCF batched weight buffers must have len {}",
+                expected_vars
+            )));
+        }
+        if values_batch.len() != expected_vals {
+            return Err(XlogError::Compilation(format!(
+                "GPU XGCF batched values buffer must have len {}",
+                expected_vals
+            )));
+        }
+        if out_roots.len() != batch_size as usize {
+            return Err(XlogError::Compilation(format!(
+                "GPU XGCF batched out_roots len {} != batch_size {}",
+                out_roots.len(),
+                batch_size
+            )));
+        }
+
+        let semiring_mode = semiring.kernel_mode();
+        let beta = semiring.kernel_beta();
+        let device = provider.device().inner();
+        let eval_all = device
+            .get_func(
+                CIRCUIT_MODULE,
+                circuit_kernels::XGCF_SEMIRING_EVAL_ALL_LEVELS_BATCHED,
+            )
+            .ok_or_else(|| {
+                XlogError::Kernel(
+                    "xgcf_semiring_eval_all_levels_batched kernel not found".to_string(),
+                )
+            })?;
+
+        let null_free_mask: cudarc::driver::sys::CUdeviceptr = 0;
+        let free_mask_param = match self.free_var_mask.as_ref() {
+            Some(mask) => mask.as_kernel_param(),
+            None => null_free_mask.as_kernel_param(),
+        };
+
+        let mut params: Vec<*mut c_void> = vec![
+            (&self.node_type).as_kernel_param(),
+            (&self.child_offsets).as_kernel_param(),
+            (&self.child_indices).as_kernel_param(),
+            (&self.lit).as_kernel_param(),
+            (&self.decision_var).as_kernel_param(),
+            (&self.decision_child_false).as_kernel_param(),
+            (&self.decision_child_true).as_kernel_param(),
+            (&self.level_nodes).as_kernel_param(),
+            (&self.level_offsets).as_kernel_param(),
+            self.num_levels.as_kernel_param(),
+            self.root.as_kernel_param(),
+            free_mask_param,
+            var_true_batch.as_kernel_param(),
+            var_false_batch.as_kernel_param(),
+            var_stride.as_kernel_param(),
+            values_batch.as_kernel_param(),
+            value_stride.as_kernel_param(),
+            out_roots.as_kernel_param(),
+            batch_size.as_kernel_param(),
+            semiring_mode.as_kernel_param(),
+            beta.as_kernel_param(),
+        ];
+        // SAFETY: kernel arguments match `xgcf_semiring_eval_all_levels_batched`.
+        unsafe {
+            eval_all.clone().launch(
+                LaunchConfig {
+                    grid_dim: (batch_size, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                &mut params,
+            )
+        }
+        .map_err(|e| {
+            XlogError::Kernel(format!(
+                "xgcf_semiring_eval_all_levels_batched failed: {}",
+                e
+            ))
+        })?;
+        Ok(())
+    }
+
+    /// Evaluate a batch of `batch_size` parallel variable-weight worlds and compute
+    /// reverse-mode VJPs (scaled by optional per-world upstream cotangents `grad_out_batch`)
+    /// under [`SemiringKind`] in two GPU launches (1 forward + 1 backward), zero host copies.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "batched device forward+backward keeps all zero-copy device buffers explicit"
+    )]
+    pub fn eval_semiring_grads_batched_device(
+        &self,
+        provider: &CudaKernelProvider,
+        semiring: SemiringKind,
+        var_true_batch: &TrackedCudaSlice<f64>,
+        var_false_batch: &TrackedCudaSlice<f64>,
+        grad_out_batch: Option<&TrackedCudaSlice<f64>>,
+        values_batch: &mut TrackedCudaSlice<f64>,
+        adj_batch: &mut TrackedCudaSlice<f64>,
+        out_roots: &mut TrackedCudaSlice<f64>,
+        grad_true_batch: &mut TrackedCudaSlice<f64>,
+        grad_false_batch: &mut TrackedCudaSlice<f64>,
+        batch_size: u32,
+    ) -> Result<()> {
+        semiring.validate()?;
+        if batch_size == 0 {
+            return Ok(());
+        }
+        if let Some(go) = grad_out_batch {
+            if go.len() != batch_size as usize {
+                return Err(XlogError::Compilation(format!(
+                    "GPU XGCF batched grad_out len {} != batch_size {}",
+                    go.len(),
+                    batch_size
+                )));
+            }
+        }
+        let var_stride = self
+            .max_var
+            .checked_add(1)
+            .ok_or_else(|| XlogError::Compilation("GPU XGCF var_stride overflow".to_string()))?;
+        let value_stride = self.node_cap;
+        let expected_vars = (batch_size as usize)
+            .checked_mul(var_stride as usize)
+            .ok_or_else(|| {
+                XlogError::Compilation("GPU XGCF batched var buffer overflow".to_string())
+            })?;
+        let expected_vals = (batch_size as usize)
+            .checked_mul(value_stride as usize)
+            .ok_or_else(|| {
+                XlogError::Compilation("GPU XGCF batched value buffer overflow".to_string())
+            })?;
+        if adj_batch.len() != expected_vals {
+            return Err(XlogError::Compilation(format!(
+                "GPU XGCF batched adj buffer must have len {}",
+                expected_vals
+            )));
+        }
+        if grad_true_batch.len() != expected_vars || grad_false_batch.len() != expected_vars {
+            return Err(XlogError::Compilation(format!(
+                "GPU XGCF batched grad buffers must have len {}",
+                expected_vars
+            )));
+        }
+
+        self.eval_semiring_batched_device(
+            provider,
+            semiring,
+            var_true_batch,
+            var_false_batch,
+            values_batch,
+            out_roots,
+            batch_size,
+        )?;
+
+        let device = provider.device().inner();
+        device
+            .memset_zeros(adj_batch)
+            .map_err(|e| XlogError::Kernel(format!("Failed to zero batched adj: {}", e)))?;
+        device
+            .memset_zeros(grad_true_batch)
+            .map_err(|e| XlogError::Kernel(format!("Failed to zero batched grad_true: {}", e)))?;
+        device
+            .memset_zeros(grad_false_batch)
+            .map_err(|e| XlogError::Kernel(format!("Failed to zero batched grad_false: {}", e)))?;
+
+        let backward_all = device
+            .get_func(
+                CIRCUIT_MODULE,
+                circuit_kernels::XGCF_SEMIRING_BACKWARD_ALL_LEVELS_BATCHED,
+            )
+            .ok_or_else(|| {
+                XlogError::Kernel(
+                    "xgcf_semiring_backward_all_levels_batched kernel not found".to_string(),
+                )
+            })?;
+
+        let semiring_mode = semiring.kernel_mode();
+        let beta = semiring.kernel_beta();
+        let null_free_mask: cudarc::driver::sys::CUdeviceptr = 0;
+        let null_grad_out: cudarc::driver::sys::CUdeviceptr = 0;
+        let free_mask_param = match self.free_var_mask.as_ref() {
+            Some(mask) => mask.as_kernel_param(),
+            None => null_free_mask.as_kernel_param(),
+        };
+        let grad_out_param = match grad_out_batch {
+            Some(go) => go.as_kernel_param(),
+            None => null_grad_out.as_kernel_param(),
+        };
+
+        let mut params: Vec<*mut c_void> = vec![
+            (&self.node_type).as_kernel_param(),
+            (&self.child_offsets).as_kernel_param(),
+            (&self.child_indices).as_kernel_param(),
+            (&self.lit).as_kernel_param(),
+            (&self.decision_var).as_kernel_param(),
+            (&self.decision_child_false).as_kernel_param(),
+            (&self.decision_child_true).as_kernel_param(),
+            (&self.level_nodes).as_kernel_param(),
+            (&self.level_offsets).as_kernel_param(),
+            self.num_levels.as_kernel_param(),
+            self.root.as_kernel_param(),
+            free_mask_param,
+            var_true_batch.as_kernel_param(),
+            var_false_batch.as_kernel_param(),
+            var_stride.as_kernel_param(),
+            values_batch.as_kernel_param(),
+            value_stride.as_kernel_param(),
+            grad_out_param,
+            adj_batch.as_kernel_param(),
+            value_stride.as_kernel_param(),
+            grad_true_batch.as_kernel_param(),
+            grad_false_batch.as_kernel_param(),
+            var_stride.as_kernel_param(),
+            batch_size.as_kernel_param(),
+            semiring_mode.as_kernel_param(),
+            beta.as_kernel_param(),
+        ];
+        // SAFETY: kernel arguments match `xgcf_semiring_backward_all_levels_batched`.
+        unsafe {
+            backward_all.clone().launch(
+                LaunchConfig {
+                    grid_dim: (batch_size, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                &mut params,
+            )
+        }
+        .map_err(|e| {
+            XlogError::Kernel(format!(
+                "xgcf_semiring_backward_all_levels_batched failed: {}",
+                e
+            ))
+        })?;
+        Ok(())
+    }
+
+    #[cfg(feature = "host-io")]
+    /// Host convenience wrapper evaluating a batch of weight tables on GPU and returning
+    /// root values plus VJP gradients scaled by optional per-world cotangents `grad_out`.
+    pub fn eval_semiring_and_grads_batched(
+        &self,
+        provider: &CudaKernelProvider,
+        semiring: SemiringKind,
+        var_weights_batch: &[&[(f64, f64)]],
+        grad_out: Option<&[f64]>,
+    ) -> Result<(Vec<f64>, Vec<Vec<f64>>, Vec<Vec<f64>>)> {
+        semiring.validate()?;
+        let batch_size = u32::try_from(var_weights_batch.len()).map_err(|_| {
+            XlogError::Compilation("GPU XGCF batch_size exceeds u32::MAX".to_string())
+        })?;
+        if batch_size == 0 {
+            return Ok((Vec::new(), Vec::new(), Vec::new()));
+        }
+        let var_stride = (self.max_var as usize) + 1;
+        let total_vars = (batch_size as usize)
+            .checked_mul(var_stride)
+            .ok_or_else(|| XlogError::Compilation("GPU XGCF batched var overflow".to_string()))?;
+        let total_nodes = (batch_size as usize)
+            .checked_mul(self.node_cap as usize)
+            .ok_or_else(|| XlogError::Compilation("GPU XGCF batched node overflow".to_string()))?;
+
+        let mut host_t = vec![0.0_f64; total_vars];
+        let mut host_f = vec![0.0_f64; total_vars];
+        for (q, weights) in var_weights_batch.iter().enumerate() {
+            if weights.len() < var_stride {
+                return Err(XlogError::Compilation(format!(
+                    "GPU XGCF batched row {q} expects len >= {var_stride}, got {}",
+                    weights.len()
+                )));
+            }
+            let base = q * var_stride;
+            for (v, &(wt, wf)) in weights.iter().take(var_stride).enumerate() {
+                let (wt, wf) = validate_circuit_log_weight_pair((wt, wf))?;
+                host_t[base + v] = wt;
+                host_f[base + v] = wf;
+            }
+        }
+
+        let memory = provider.memory();
+        let mut dev_t = memory.alloc::<f64>(total_vars)?;
+        let mut dev_f = memory.alloc::<f64>(total_vars)?;
+        let device = provider.device().inner();
+        device
+            .htod_sync_copy_into(&host_t, &mut dev_t)
+            .map_err(|e| XlogError::Kernel(format!("Failed to upload batched var_true: {}", e)))?;
+        device
+            .htod_sync_copy_into(&host_f, &mut dev_f)
+            .map_err(|e| XlogError::Kernel(format!("Failed to upload batched var_false: {}", e)))?;
+
+        let dev_grad_out = if let Some(cotangents) = grad_out {
+            if cotangents.len() != batch_size as usize {
+                return Err(XlogError::Compilation(format!(
+                    "GPU XGCF batched grad_out len {} != batch_size {}",
+                    cotangents.len(),
+                    batch_size
+                )));
+            }
+            let mut buf = memory.alloc::<f64>(batch_size as usize)?;
+            device
+                .htod_sync_copy_into(cotangents, &mut buf)
+                .map_err(|e| {
+                    XlogError::Kernel(format!("Failed to upload batched grad_out: {}", e))
+                })?;
+            Some(buf)
+        } else {
+            None
+        };
+
+        let mut dev_vals = memory.alloc::<f64>(total_nodes)?;
+        let mut dev_adj = memory.alloc::<f64>(total_nodes)?;
+        let mut dev_roots = memory.alloc::<f64>(batch_size as usize)?;
+        let mut dev_gt = memory.alloc::<f64>(total_vars)?;
+        let mut dev_gf = memory.alloc::<f64>(total_vars)?;
+
+        self.eval_semiring_grads_batched_device(
+            provider,
+            semiring,
+            &dev_t,
+            &dev_f,
+            dev_grad_out.as_ref(),
+            &mut dev_vals,
+            &mut dev_adj,
+            &mut dev_roots,
+            &mut dev_gt,
+            &mut dev_gf,
+            batch_size,
+        )?;
+
+        let mut host_roots = vec![0.0_f64; batch_size as usize];
+        let mut host_gt = vec![0.0_f64; total_vars];
+        let mut host_gf = vec![0.0_f64; total_vars];
+        device
+            .dtoh_sync_copy_into(&dev_roots, &mut host_roots)
+            .map_err(|e| XlogError::Kernel(format!("Failed to download batched roots: {}", e)))?;
+        device
+            .dtoh_sync_copy_into(&dev_gt, &mut host_gt)
+            .map_err(|e| {
+                XlogError::Kernel(format!("Failed to download batched grad_true: {}", e))
+            })?;
+        device
+            .dtoh_sync_copy_into(&dev_gf, &mut host_gf)
+            .map_err(|e| {
+                XlogError::Kernel(format!("Failed to download batched grad_false: {}", e))
+            })?;
+
+        for r in &mut host_roots {
+            *r = validate_circuit_value(*r)?;
+        }
+        validate_circuit_gradient_values(&host_gt, &host_gf)?;
+
+        let gts = host_gt
+            .chunks_exact(var_stride)
+            .map(|row| row.to_vec())
+            .collect();
+        let gfs = host_gf
+            .chunks_exact(var_stride)
+            .map(|row| row.to_vec())
+            .collect();
+        Ok((host_roots, gts, gfs))
+    }
 }
 
 /// Returns the single declared cumulative mutation budget shared by the complete
