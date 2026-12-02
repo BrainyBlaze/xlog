@@ -1300,6 +1300,8 @@ fn pyxlog(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<CompiledConditionedProgram>()?;
     m.add_class::<LogicRelationSession>()?;
     m.add_class::<semantic_transition::PySemanticTransitionSession>()?;
+    #[cfg(feature = "semantic-policy")]
+    m.add_class::<semantic_transition::direct_session::PyDirectSemanticSession>()?;
     m.add_class::<semantic_transition::PySemanticTransitionController>()?;
     m.add(
         "SemanticReplayDeliveryPending",

@@ -6,7 +6,7 @@
 
 use super::*;
 
-const MODEL_STREAM_LEAF_BYTES: u64 = 4096;
+pub(super) const MODEL_STREAM_LEAF_BYTES: u64 = 4096;
 
 /// Independent original counters, merged exactly once by the existing Update
 /// canary gate. These are checked execution ceilings, never observed work.
@@ -455,7 +455,7 @@ pub(super) fn model_stream_native_work_ceilings(
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct ModelStreamLeaf {
+pub(super) struct ModelStreamLeaf {
     digest: Identity256,
     finite: u64,
     work: [u64; 11],
@@ -524,7 +524,7 @@ pub(super) struct ModelCanaryStreamState {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct ModelCanaryStreamPosition {
+pub(super) struct ModelCanaryStreamPosition {
     metrics: ModelCanaryStreamRow,
     work: [u64; 11],
 }
@@ -571,36 +571,36 @@ pub(super) struct ModelForwardStreamInputs {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct ModelCanaryStreamInputs {
-    control: u64,
-    lease: u64,
-    selection: u64,
-    roster_rows: u64,
-    objective: u64,
-    canaries: u64,
-    protected_members: u64,
-    protected_member_count: u64,
-    task: u64,
-    task_words: u64,
-    retention_labels: u64,
-    kinds: u64,
-    state: u64,
-    receipt: u64,
-    baseline_state: u64,
-    candidate_state: u64,
-    baseline_row_seals: u64,
-    candidate_row_seals: u64,
-    forward_receipts: u64,
-    canary_index: u64,
-    position_begin: u64,
-    count: u64,
-    baseline_logits: u64,
-    candidate_logits: u64,
-    position_stride_bytes: u64,
-    baseline_leaf_scratch: u64,
-    candidate_leaf_scratch: u64,
-    leaf_capacity: u64,
-    position_scratch: u64,
+pub(super) struct ModelCanaryStreamInputs {
+    pub(super) control: u64,
+    pub(super) lease: u64,
+    pub(super) selection: u64,
+    pub(super) roster_rows: u64,
+    pub(super) objective: u64,
+    pub(super) canaries: u64,
+    pub(super) protected_members: u64,
+    pub(super) protected_member_count: u64,
+    pub(super) task: u64,
+    pub(super) task_words: u64,
+    pub(super) retention_labels: u64,
+    pub(super) kinds: u64,
+    pub(super) state: u64,
+    pub(super) receipt: u64,
+    pub(super) baseline_state: u64,
+    pub(super) candidate_state: u64,
+    pub(super) baseline_row_seals: u64,
+    pub(super) candidate_row_seals: u64,
+    pub(super) forward_receipts: u64,
+    pub(super) canary_index: u64,
+    pub(super) position_begin: u64,
+    pub(super) count: u64,
+    pub(super) baseline_logits: u64,
+    pub(super) candidate_logits: u64,
+    pub(super) position_stride_bytes: u64,
+    pub(super) baseline_leaf_scratch: u64,
+    pub(super) candidate_leaf_scratch: u64,
+    pub(super) leaf_capacity: u64,
+    pub(super) position_scratch: u64,
 }
 
 // SAFETY: these are pointer-free, fixed repr(C) records mirrored by the CUDA
@@ -628,7 +628,7 @@ macro_rules! stream_kernel_parameter {
     };
 }
 stream_kernel_parameter!(pub(super) ModelForwardStreamInputs, ModelForwardStreamParameter);
-stream_kernel_parameter!(ModelCanaryStreamInputs, ModelCanaryStreamParameter);
+stream_kernel_parameter!(pub(super) ModelCanaryStreamInputs, ModelCanaryStreamParameter);
 
 const _: () = assert!(size_of::<ModelForwardStreamState>() == 296);
 const _: () = assert!(size_of::<ModelForwardStreamInputs>() == 160);
@@ -684,7 +684,7 @@ impl StreamGeometry {
         Ok(geometry)
     }
 
-    fn element_bytes(self) -> u64 {
+    pub(super) fn element_bytes(self) -> u64 {
         if self.scalar_type == 6 {
             4
         } else {
@@ -692,7 +692,7 @@ impl StreamGeometry {
         }
     }
 
-    fn scratch_bytes(self) -> Result<u64, SemanticTransitionError> {
+    pub(super) fn scratch_bytes(self) -> Result<u64, SemanticTransitionError> {
         self.block_positions
             .min(self.capacity)
             .checked_mul(self.vocabulary)
@@ -700,14 +700,14 @@ impl StreamGeometry {
             .ok_or(SemanticTransitionError::GenerationExhausted)
     }
 
-    fn leaf_capacity(self) -> Result<usize, SemanticTransitionError> {
+    pub(super) fn leaf_capacity(self) -> Result<usize, SemanticTransitionError> {
         let leaves = self.scratch_bytes()?.div_ceil(MODEL_STREAM_LEAF_BYTES);
         u32::try_from(leaves.div_ceil(128))
             .map_err(|_| SemanticTransitionError::GenerationExhausted)?;
         usize::try_from(leaves).map_err(|_| SemanticTransitionError::GenerationExhausted)
     }
 
-    fn count_at(self, begin: u64) -> Result<u64, SemanticTransitionError> {
+    pub(super) fn count_at(self, begin: u64) -> Result<u64, SemanticTransitionError> {
         if begin >= self.capacity || begin % self.block_positions != 0 {
             return Err(publication_input_error(
                 "model stream block is outside its original partition",

@@ -469,6 +469,13 @@ fn trace_metadata(view: &TraceView) -> serde_json::Value {
         "process_buffer_overflows": view.process_buffer_overflows,
         "backing_baseline_bytes": view.backing_baseline_bytes,
         "backing_peak_bytes": view.backing_peak_bytes,
+        "host_to_device_bytes": view.host_to_device_bytes,
+        "device_to_host_bytes": view.device_to_host_bytes,
+        "device_to_device_bytes": view.device_to_device_bytes,
+        "peer_copy_bytes": view.peer_copy_bytes,
+        "unified_host_to_device_bytes": view.unified_host_to_device_bytes,
+        "unified_device_to_host_bytes": view.unified_device_to_host_bytes,
+        "event_count": view.event_count,
     })
 }
 

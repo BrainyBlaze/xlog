@@ -2444,13 +2444,25 @@ impl CheckpointCustody {
         manifest: &impl CheckpointManifestReader,
         phases: &[xlog_cuda::SemanticLearningPhaseRecord],
     ) -> PyResult<Vec<u8>> {
+        self.seal_with_digests(manifest, phases, None)
+    }
+
+    pub(in crate::semantic_transition) fn seal_with_digests(
+        &self,
+        manifest: &impl CheckpointManifestReader,
+        phases: &[xlog_cuda::SemanticLearningPhaseRecord],
+        prefix_digests: Option<&[[u8; 32]; 6]>,
+    ) -> PyResult<Vec<u8>> {
         let manifest = manifest.borrowed();
         let mut bytes = Vec::new();
         bytes
             .try_reserve_exact(self.seal_extent())
             .map_err(|_| invalid("checkpoint signing buffer allocation failed"))?;
         bytes.extend_from_slice(SEAL_DOMAIN);
-        for field in [self.issuer(), manifest.unsigned_phase_root()] {
+        for field in [
+            self.issuer(),
+            manifest.unsigned_phase_root_with_digests(prefix_digests),
+        ] {
             bytes.extend_from_slice(&field);
         }
         if let Some(closure) = &self.closure {

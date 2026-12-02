@@ -255,6 +255,40 @@ pub struct SemanticTrainingViewRow<B = Vec<u8>> {
     pub bytes: B,
 }
 
+impl<B> SemanticTrainingViewRow<B> {
+    #[expect(clippy::too_many_arguments)]
+    pub fn new_direct(
+        basis: SemanticTrainingViewBasis,
+        identity: Identity256,
+        bytes_identity: Identity256,
+        content_identity: Identity256,
+        data_manifest: Identity256,
+        mask_policy: Identity256,
+        training_seed: String,
+        mask_weighting: SemanticMaskWeightingLaw,
+        clean_conditioning: SemanticCleanConditioningLaw,
+        task_content: Option<SemanticTaskContentIdentity>,
+        origin: Option<SemanticTrainingViewOrigin>,
+        bytes: B,
+    ) -> Self {
+        Self {
+            basis,
+            identity,
+            bytes_identity,
+            content_identity,
+            data_manifest,
+            mask_policy,
+            training_seed,
+            mask_weighting,
+            clean_conditioning,
+            task_content,
+            origin,
+            edit_demonstration: None,
+            bytes,
+        }
+    }
+}
+
 pub(crate) struct QualifiedEditDemonstration {
     pub(crate) roots: [Identity256; 4],
     pub(crate) origin: SemanticTrainingViewOrigin,
@@ -539,7 +573,7 @@ unsafe impl DeviceRepr for SemanticTrainingCanaryRecord {}
 /// tallies checked against the frozen ceilings.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct SemanticTrainingCanaryResultRecord {
+pub struct SemanticTrainingCanaryResultRecord {
     pub abi: u64,
     pub kind: u64,
     pub row_ordinal: u64,
@@ -2245,6 +2279,18 @@ impl SemanticTrainingViewArena {
         Ok(())
     }
 
+    pub(crate) fn rebind_publication(
+        &mut self,
+        publication_word: DeviceMemoryView<u64>,
+        directories: [DeviceMemoryView<PublicationRange>; 2],
+        storage: DeviceMemoryView<u64>,
+        entries: [DeviceMemoryView<u8>; 2],
+        payloads: [DeviceMemoryView<u8>; 2],
+    ) -> Result<(), SemanticTransitionError> {
+        self.publication = None;
+        self.bind_publication(publication_word, directories, storage, entries, payloads)
+    }
+
     pub(crate) fn append_storage(
         &self,
     ) -> (
@@ -3538,9 +3584,20 @@ fn validate_row<B: AsRef<[u8]>>(
             "training view lies outside its original manifest or loader domain",
         ));
     }
+    let source_slots_offset =
+        TRAINING_VIEW_HEADER_BYTES + layout.window * 52 + (layout.window % 2) * 4;
     let kinds_offset = TRAINING_VIEW_HEADER_BYTES + layout.window * 68 + (layout.window % 2) * 4;
     for slot in 0..layout.window {
-        let token_offset = TRAINING_VIEW_HEADER_BYTES + slot * 8;
+        let source_slot = i64::from_le_bytes(
+            bytes[source_slots_offset + slot * 8..source_slots_offset + slot * 8 + 8]
+                .try_into()
+                .unwrap(),
+        );
+        let token_slot = usize::try_from(source_slot)
+            .ok()
+            .filter(|&index| index < layout.window)
+            .ok_or_else(|| input_error("training view has an out-of-range source slot"))?;
+        let token_offset = TRAINING_VIEW_HEADER_BYTES + token_slot * 8;
         let kind_offset = kinds_offset + slot * 8;
         let token = i64::from_le_bytes(bytes[token_offset..token_offset + 8].try_into().unwrap());
         let kind = i64::from_le_bytes(bytes[kind_offset..kind_offset + 8].try_into().unwrap());

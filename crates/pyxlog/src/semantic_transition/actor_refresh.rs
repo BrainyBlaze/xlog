@@ -1087,6 +1087,11 @@ impl ActorRefreshCustody {
             };
             if let Some(session) = &owners.0 {
                 let session = session.borrow(py);
+                if let Some(work) = &owners.3 {
+                    if let Ok(mut owner) = session.owner() {
+                        let _ = owner.detach_shared_cold_native_work(work);
+                    }
+                }
                 session.issuance.fetch_add(1, Ordering::AcqRel);
                 session
                     .actor_refresh_child
@@ -2132,6 +2137,46 @@ impl ActorRefreshCustody {
         Ok(())
     }
 
+    pub(super) fn initialize_prepared_model_work_resets(&self, py: Python<'_>) -> PyResult<()> {
+        self.require_access(py)?;
+        for bank in 0..2 {
+            let (session, cold_work) = {
+                let children = self.children()?;
+                let child = &children[bank];
+                if !child.successors_ready || child.recording_entered || child.recorded {
+                    return Err(invalid(
+                        "actor scratch initialization requires its original complete structural preparation",
+                    ));
+                }
+                (
+                    child
+                        .session
+                        .as_ref()
+                        .ok_or_else(|| {
+                            invalid("actor scratch initialization lost its original Session")
+                        })?
+                        .clone_ref(py),
+                    child.cold_work.clone(),
+                )
+            };
+            session
+                .borrow(py)
+                .owner()?
+                .initialize_prepared_model_work_resets()
+                .map_err(xlog_err)?;
+            if let Some(work) = cold_work {
+                session
+                    .borrow(py)
+                    .owner()?
+                    .detach_shared_cold_native_work(&work)
+                    .map_err(xlog_err)?;
+                let retained = self.children()?[bank].cold_work.take();
+                drop(retained);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn enter_recording(&self, py: Python<'_>) -> PyResult<()> {
         self.require_access(py)?;
         for bank in 0..2 {
@@ -2785,16 +2830,6 @@ impl PySemanticPreparedActorRefresh {
                 ));
             }
             self.inner.children()?[bank].prepared = Some(prepared.unbind());
-        }
-        let cold_work = self.inner.children()?[bank].cold_work.clone();
-        if let Some(work) = cold_work {
-            session
-                .borrow(py)
-                .owner()?
-                .detach_shared_cold_native_work(&work)
-                .map_err(xlog_err)?;
-            let retained = self.inner.children()?[bank].cold_work.take();
-            drop(retained);
         }
         let result = self.inner.children()?[bank]
             .prepared

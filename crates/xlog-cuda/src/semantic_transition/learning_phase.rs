@@ -1212,27 +1212,27 @@ impl LearningFoldPlan {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub(super) struct FoldDeviceAssignment {
-    original: u64,
-    scratch: u64,
-    expected: u64,
-    source: u64,
-    up: u64,
-    down: u64,
-    count: u64,
-    mode: u64,
-    phase: u64,
-    scale_bits: u64,
-    serial_scatter: u64,
-    layout: SemanticTensorLayout,
-    source_layout: SemanticTensorLayout,
-    up_layout: SemanticTensorLayout,
-    down_layout: SemanticTensorLayout,
+    pub(super) original: u64,
+    pub(super) scratch: u64,
+    pub(super) expected: u64,
+    pub(super) source: u64,
+    pub(super) up: u64,
+    pub(super) down: u64,
+    pub(super) count: u64,
+    pub(super) mode: u64,
+    pub(super) phase: u64,
+    pub(super) scale_bits: u64,
+    pub(super) serial_scatter: u64,
+    pub(super) layout: SemanticTensorLayout,
+    pub(super) source_layout: SemanticTensorLayout,
+    pub(super) up_layout: SemanticTensorLayout,
+    pub(super) down_layout: SemanticTensorLayout,
 }
 
 unsafe impl DeviceRepr for FoldDeviceAssignment {}
 const _: () = assert!(size_of::<FoldDeviceAssignment>() == 536);
 
-fn packed_layout(
+pub(super) fn packed_layout(
     mut layout: SemanticTensorLayout,
 ) -> Result<SemanticTensorLayout, SemanticTransitionError> {
     let mut stride = layout.element_bytes;
@@ -1272,7 +1272,7 @@ struct LearningFoldKernel {
     command: OriginalNativeCommand,
 }
 
-fn fold_kernel_stage_reached(mode: u64, count: u64, stage: u64) -> bool {
+pub(super) fn fold_kernel_stage_reached(mode: u64, count: u64, stage: u64) -> bool {
     count != 0
         && !(stage == 0 && matches!(mode, 0 | 2))
         && !(stage == 1 && mode != 2)
