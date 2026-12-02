@@ -682,6 +682,7 @@ impl PyDirectSemanticSession {
         supports,
         program_image = None,
         context_source = None,
+        share_provider_from = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn new(
@@ -695,6 +696,7 @@ impl PyDirectSemanticSession {
         supports: Vec<SupportInput>,
         program_image: Option<&Bound<'_, PyAny>>,
         context_source: Option<&Bound<'_, PyAny>>,
+        share_provider_from: Option<&PyDirectSemanticSession>,
     ) -> PyResult<Self> {
         let admission_records = parse_admission(py, predicates, records, supports)?;
         let caps = SemanticHypergraphCapacities::try_new(
@@ -723,17 +725,32 @@ impl PyDirectSemanticSession {
             .and_then(|c| c.owner.declaration.programs.get(c.index as usize))
             .map(Arc::clone);
 
-        let session = DirectSemanticSession::open_fresh(
-            device,
-            memory_bytes,
-            caps,
-            admission_records,
-            limits,
-            prog_admission.as_deref(),
-            None,
-            native_ctx.as_ref(),
-        )
-        .map_err(xlog_err)?;
+        let session = if let Some(owner) = share_provider_from {
+            owner.with_session(|owner_s| {
+                DirectSemanticSession::open_fresh_sharing(
+                    owner_s,
+                    caps,
+                    admission_records,
+                    limits,
+                    prog_admission.as_deref(),
+                    None,
+                    native_ctx.as_ref(),
+                )
+                .map_err(xlog_err)
+            })?
+        } else {
+            DirectSemanticSession::open_fresh(
+                device,
+                memory_bytes,
+                caps,
+                admission_records,
+                limits,
+                prog_admission.as_deref(),
+                None,
+                native_ctx.as_ref(),
+            )
+            .map_err(xlog_err)?
+        };
         Ok(Self {
             inner: Mutex::new(Some(session)),
             task_epoch: AtomicU64::new(0),
@@ -766,6 +783,10 @@ impl PyDirectSemanticSession {
 
     fn candidate_slab_index(&self) -> PyResult<Option<usize>> {
         self.with_session(|s| Ok(s.candidate_slab_index()))
+    }
+
+    fn ensure_candidate_slab(&self) -> PyResult<usize> {
+        self.with_session(|s| s.ensure_candidate_slab().map_err(xlog_err))
     }
 
     fn slab_dlpack(&self, py: Python<'_>, slab_index: usize) -> PyResult<Py<PyAny>> {
@@ -890,6 +911,120 @@ impl PyDirectSemanticSession {
         rule_library = None,
     ))]
     #[expect(clippy::too_many_arguments)]
+    fn observe_cold_task_content(
+        &self,
+        py: Python<'_>,
+        statements: &Bound<'_, PyAny>,
+        supports: &Bound<'_, PyAny>,
+        source: &Bound<'_, PyAny>,
+        queries: &Bound<'_, PyAny>,
+        scoring: &Bound<'_, PyAny>,
+        truth_masks: &Bound<'_, PyAny>,
+        actor_eligible: &Bound<'_, PyAny>,
+        task_ground: &Bound<'_, PyAny>,
+        priority_levels: &Bound<'_, PyAny>,
+        semantic_context: &Bound<'_, PyAny>,
+        training_domain: Option<&Bound<'_, PyAny>>,
+        initial_program_source: Option<String>,
+        rule_library: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<TaskContentRead> {
+        let mut budget = 64 * 1024 * 1024;
+        let values = read_task_evaluation_values(
+            statements,
+            supports,
+            source,
+            queries,
+            scoring,
+            truth_masks,
+            actor_eligible,
+            task_ground,
+            &mut budget,
+        )?;
+        let priorities = parse_priority_levels_py(priority_levels)?;
+        let td = match training_domain {
+            Some(v) if !v.is_none() => ColdValue::read(v, &mut budget, 0)?,
+            _ => ColdValue::None,
+        };
+        let ctx_data = world::context_source(semantic_context)?;
+        let native_ctx = ctx_data.native_context()?;
+        let editable_owner = ctx_data
+            .owner
+            .declaration
+            .programs
+            .get(ctx_data.index as usize)
+            .map(|prog| cold_task::EditableProgramOwner::from_program(Arc::clone(prog)));
+        let effective_initial = ctx_data
+            .owner
+            .declaration
+            .initial_sources
+            .get(ctx_data.index as usize)
+            .map(String::as_str)
+            .or(initial_program_source.as_deref());
+        let content = task_evaluation_spec(
+            &values,
+            priorities,
+            editable_owner,
+            &td,
+            effective_initial,
+        )?;
+        let spec = content.bind(native_ctx);
+        let _ = rule_library;
+        let native_rule_lib = None;
+        let obs = self.with_session(|s| {
+            s.observe_cold_task_content(&spec, native_rule_lib)
+                .map_err(xlog_err)
+        })?;
+        task_content_read(py, obs)
+    }
+
+    #[staticmethod]
+    fn freeze_model_contexts(
+        py: Python<'_>,
+        sessions: Vec<Py<PyDirectSemanticSession>>,
+    ) -> PyResult<(u64, Py<PyBytes>, String)> {
+        if sessions.len() < 2 {
+            return Err(invalid(
+                "freeze_model_contexts requires at least [source, target] sessions",
+            ));
+        }
+        let borrowed: Vec<PyRef<'_, PyDirectSemanticSession>> =
+            sessions.iter().map(|s| s.borrow(py)).collect();
+        let mut guards = Vec::with_capacity(borrowed.len());
+        for b in &borrowed {
+            guards.push(b.lock_inner()?);
+        }
+        let mut refs: Vec<&mut DirectSemanticSession> = Vec::with_capacity(guards.len());
+        for g in &mut guards {
+            let s = g
+                .as_mut()
+                .ok_or_else(|| PyRuntimeError::new_err("DirectSemanticSession is closed"))?;
+            refs.push(s);
+        }
+        let binding = DirectSemanticSession::freeze_model_contexts(&mut refs).map_err(xlog_err)?;
+        Ok((
+            binding.generation,
+            PyBytes::new(py, binding.digest.as_bytes()).unbind(),
+            id_hex(binding.digest),
+        ))
+    }
+
+    #[pyo3(signature = (
+        *,
+        statements,
+        supports,
+        source,
+        queries,
+        scoring,
+        truth_masks,
+        actor_eligible,
+        task_ground,
+        priority_levels,
+        semantic_context,
+        training_domain = None,
+        initial_program_source = None,
+        rule_library = None,
+    ))]
+    #[expect(clippy::too_many_arguments)]
     fn bind_task(
         &self,
         py: Python<'_>,
@@ -949,8 +1084,11 @@ impl PyDirectSemanticSession {
         let spec = content.bind(native_ctx);
         let _ = rule_library;
         let native_rule_lib = None;
-        let id = self.with_session(|s| s.bind_task(spec, native_rule_lib).map_err(xlog_err))?;
-        self.task_epoch.fetch_add(1, Ordering::AcqRel);
+        let (id, epoch) = self.with_session(|s| {
+            let id = s.bind_task(spec, native_rule_lib).map_err(xlog_err)?;
+            Ok((id, s.task_epoch()))
+        })?;
+        self.task_epoch.store(epoch, Ordering::Release);
         Ok(PyBytes::new(py, id.as_bytes()).unbind())
     }
 
@@ -1118,13 +1256,15 @@ impl PyDirectSemanticSession {
 
     /// Capture a multi-step resident CUDA graph (`ConditionalCudaGraphSequenceBuilder`).
     /// Invokes `step_callback(step_idx, bank, bank_inputs)` while the CUDA stream is actively capturing.
-    #[pyo3(signature = (step_kinds, step_callback, authority_decisions = None))]
+    #[pyo3(signature = (step_kinds, step_callback, authority_decisions = None, forward_stream_spec = None, phased_update = false))]
     fn capture_segment(
         &self,
         py: Python<'_>,
         step_kinds: Vec<String>,
         step_callback: Bound<'_, PyAny>,
         authority_decisions: Option<Vec<u8>>,
+        forward_stream_spec: Option<(u64, u64, u64)>,
+        phased_update: bool,
     ) -> PyResult<u64> {
         let kinds: Vec<SemanticTransitionKind> = step_kinds
             .iter()
@@ -1132,9 +1272,10 @@ impl PyDirectSemanticSession {
             .collect::<PyResult<_>>()?;
         let stream = self.with_session(|s| Ok(Arc::clone(s.stream())))?;
         let (_seg_id, mut builder) = self.with_session(|s| {
-            s.begin_capture_segment(&kinds, authority_decisions.as_deref())
+            s.begin_capture_segment(&kinds, authority_decisions.as_deref(), forward_stream_spec)
                 .map_err(xlog_err)
         })?;
+        let required_initial_bank = self.with_session(|s| Ok(s.active_capture_initial_bank()))?;
 
         let capture_res: PyResult<()> = (|| {
             for step_idx in 0..kinds.len() {
@@ -1169,6 +1310,63 @@ impl PyDirectSemanticSession {
 
                 // 2. Bank 0 and Bank 1 requested transition branches
                 for bank in 0..2 {
+                    let skip_dead_branch =
+                        step_idx == 0 && required_initial_bank.is_some_and(|b| b != bank);
+                    if phased_update && matches!(kinds[step_idx], SemanticTransitionKind::Update | SemanticTransitionKind::Control) && !skip_dead_branch {
+                        // Phased Update: split into sequential conditional IF bodies (each <=28K nodes)
+                        // within the SAME single resident CUDA graph, all gated by the same bank gate.
+                        let views = self.with_session(|s| {
+                            s.step_bank_input_views(step_idx, bank).map_err(xlog_err)
+                        })?;
+                        let py_views = step_input_views_to_py(py, views)?;
+                        let phase_obj = step_callback.call1((step_idx, bank, py_views))?;
+                        let phase_fns: Vec<Bound<'_, PyAny>> = phase_obj
+                            .try_iter()?
+                            .collect::<PyResult<Vec<_>>>()?;
+                        if phase_fns.is_empty() {
+                            return Err(invalid("phased Update callback returned empty phase list"));
+                        }
+                        let total_phases = phase_fns.len();
+                        for (p_idx, phase_fn) in phase_fns.into_iter().enumerate() {
+                            let is_last = p_idx + 1 == total_phases;
+                            let b_err = std::cell::RefCell::new(None);
+                            let b_res = builder.add_conditional_if(
+                                &stream,
+                                |handle| -> PyResult<()> {
+                                    let r = self.with_session(|s| {
+                                        s.record_step_bank_gate(step_idx, bank, handle)
+                                            .map_err(xlog_err)
+                                    });
+                                    if let Err(e) = &r {
+                                        *b_err.borrow_mut() = Some(e.clone_ref(py));
+                                    }
+                                    r
+                                },
+                                |body| {
+                                    body.capture_on_stream(&stream, || -> PyResult<()> {
+                                        let r = (|| -> PyResult<()> {
+                                            phase_fn.call0()?;
+                                            if is_last {
+                                                self.with_session(|s| {
+                                                    s.record_step_transition(step_idx, bank)
+                                                        .map_err(xlog_err)
+                                                })?;
+                                            }
+                                            Ok(())
+                                        })();
+                                        if let Err(e) = &r {
+                                            *b_err.borrow_mut() = Some(e.clone_ref(py));
+                                        }
+                                        r
+                                    })
+                                },
+                            );
+                            if let Err(ge) = b_res {
+                                return Err(b_err.into_inner().unwrap_or_else(|| xlog_err(ge)));
+                            }
+                        }
+                        continue;
+                    }
                     let b_err = std::cell::RefCell::new(None);
                     let b_res = builder.add_conditional_if(
                         &stream,
@@ -1184,6 +1382,9 @@ impl PyDirectSemanticSession {
                         },
                         |body| {
                             body.capture_on_stream(&stream, || -> PyResult<()> {
+                                if skip_dead_branch {
+                                    return Ok(());
+                                }
                                 let r = (|| -> PyResult<()> {
                                     let views = self.with_session(|s| {
                                         s.step_bank_input_views(step_idx, bank).map_err(xlog_err)
@@ -1502,15 +1703,13 @@ impl PyDirectSemanticSession {
     ) -> PyResult<Py<PyDict>> {
         let observer = if observe_resources {
             let dev_id = self.with_session(|s| s.resource_device_identity().map_err(xlog_err))?;
-            match learning_phase::ResourceObserver::capture_registered(py, dev_id) {
-                Ok(obs) => Some(obs),
-                Err(_) => None,
-            }
+            Some(learning_phase::ResourceObserver::capture_registered(py, dev_id)?)
         } else {
             None
         };
-        // Cold authority ingress runs strictly before the CUPTI ZERO TRANSFER interval.
+        // Cold authority ingress and initial-bank verification run strictly before the CUPTI ZERO TRANSFER interval.
         self.with_session(|s| {
+            s.verify_segment_initial_bank(segment_id).map_err(xlog_err)?;
             s.upload_segment_authority(segment_id, authority_decisions.as_deref())
                 .map_err(xlog_err)
         })?;
@@ -1519,15 +1718,33 @@ impl PyDirectSemanticSession {
         }
         let launch_res = self.with_session(|s| s.launch_segment(segment_id).map_err(xlog_err));
         let mut cupti_json: Option<String> = None;
+        let mut obs_err: Option<PyErr> = None;
         if let Some(obs) = &observer {
-            let _ = obs.finish(py);
-            let _ = obs.backing_peak(py);
-            if let Ok(proj) = obs.original_interval_projection() {
-                cupti_json = serde_json::to_string(&proj).ok();
+            if let Err(e) = obs.finish(py) {
+                obs_err = Some(e);
+            } else if let Err(e) = obs.backing_peak(py) {
+                obs_err = Some(e);
+            } else {
+                match obs.original_interval_projection() {
+                    Ok(proj) => {
+                        cupti_json = Some(
+                            serde_json::to_string(&proj)
+                                .map_err(|e| PyValueError::new_err(e.to_string()))?,
+                        );
+                    }
+                    Err(e) => obs_err = Some(e),
+                }
             }
-            let _ = obs.release(py);
+            if let Err(e) = obs.release(py) {
+                if obs_err.is_none() {
+                    obs_err = Some(e);
+                }
+            }
         }
         let delta = launch_res?;
+        if let Some(e) = obs_err {
+            return Err(e);
+        }
         let out = PyDict::new(py);
         let io = PyDict::new(py);
         io.set_item("htod_bytes", delta.htod_bytes)?;
@@ -1682,6 +1899,7 @@ impl PyDirectSemanticSession {
         program_image = None,
         rule_library = None,
         allocate_candidate_slab = true,
+        frozen_context_from = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn restore_checkpoint(
@@ -1704,6 +1922,7 @@ impl PyDirectSemanticSession {
         program_image: Option<&Bound<'_, PyAny>>,
         rule_library: Option<&Bound<'_, PyAny>>,
         allocate_candidate_slab: bool,
+        frozen_context_from: Option<&PyDirectSemanticSession>,
     ) -> PyResult<Self> {
         let mut budget = 64 * 1024 * 1024;
         let values = read_task_evaluation_values(
@@ -1761,22 +1980,41 @@ impl PyDirectSemanticSession {
             capacities.3,
         )
         .map_err(xlog_err)?;
-        let session = DirectSemanticSession::restore_checkpoint(
-            &PathBuf::from(path),
-            device,
-            memory_bytes,
-            caps,
-            spec,
-            prog_admission.as_deref(),
-            None,
-            Some(&native_ctx),
-            native_rule_lib,
-            allocate_candidate_slab,
-        )
-        .map_err(xlog_err)?;
+        let session = if let Some(frozen_owner) = frozen_context_from {
+            frozen_owner.with_session(|src_s| {
+                DirectSemanticSession::restore_checkpoint(
+                    &PathBuf::from(path),
+                    device,
+                    memory_bytes,
+                    caps,
+                    spec,
+                    prog_admission.as_deref(),
+                    Some(src_s),
+                    Some(&native_ctx),
+                    native_rule_lib,
+                    allocate_candidate_slab,
+                )
+                .map_err(xlog_err)
+            })?
+        } else {
+            DirectSemanticSession::restore_checkpoint(
+                &PathBuf::from(path),
+                device,
+                memory_bytes,
+                caps,
+                spec,
+                prog_admission.as_deref(),
+                None,
+                Some(&native_ctx),
+                native_rule_lib,
+                allocate_candidate_slab,
+            )
+            .map_err(xlog_err)?
+        };
+        let restored_epoch = session.task_epoch();
         Ok(Self {
             inner: Mutex::new(Some(session)),
-            task_epoch: AtomicU64::new(1),
+            task_epoch: AtomicU64::new(restored_epoch),
         })
     }
 }
