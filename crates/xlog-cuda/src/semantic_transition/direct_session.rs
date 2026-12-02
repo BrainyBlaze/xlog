@@ -193,6 +193,98 @@ pub struct DirectPolicyGradients {
     pub status: DlpackManagedTensor,
 }
 
+/// Per-edit-component cold diagnostic summary from an executed Proposal.
+#[derive(Clone, Debug)]
+pub struct DirectEditComponentDiagnostic {
+    pub ordinal: u32,
+    pub lane: u32,
+    pub slot: u32,
+    pub field: u32,
+    pub choice: u32,
+    pub legal_count: u32,
+    pub active_count: u32,
+    pub selected_active: bool,
+    pub selected_rank: u32,
+    pub log_prob: f64,
+    pub top2_margin: f32,
+    pub max_score: f32,
+    pub selected_score: f32,
+}
+
+/// Complete cold Proposal diagnostics & bit-exact pre-Proposal replay inputs
+/// exported OUTSIDE the CUPTI ZERO TRANSFER interval before segment release.
+#[derive(Clone, Debug)]
+pub struct DirectProposalStepDiagnostics {
+    pub step_index: usize,
+    pub executed_bank: usize,
+    pub advanced: bool,
+    pub status: u64,
+    pub winner_lane: u64,
+    pub return_value: f64,
+    pub importance_weight: f64,
+    pub actor_eligible: u64,
+    pub cost_cap: u64,
+    pub lane_refusal: [u64; 2],
+    pub edit_work: [(u64, u64, u64); 2],
+    pub facts: [(f64, f64, u64, f64, u64, u64); 3],
+    pub edit_tuples: [[u32; 18]; 4],
+    pub query_truths: [Vec<u8>; 3],
+    pub query_attainments: [Vec<f64>; 3],
+    pub choices: Vec<u64>,
+    pub legal_counts: Vec<u32>,
+    pub active_counts: Vec<u32>,
+    pub selected_active: Vec<u8>,
+    pub selected_ranks: Vec<u32>,
+    pub log_probs: Vec<f64>,
+    pub component_baselines: Vec<f32>,
+    pub text_margins: Vec<f32>,
+    pub edit_margins: Vec<f32>,
+    pub edit_details: Vec<DirectEditComponentDiagnostic>,
+    // Pre-Proposal bit-exact replay inputs for standalone policy_backward in Update
+    pub pre_source_u64: Vec<u64>,
+    pub pre_prefix_u64: Vec<u64>,
+    pub pre_prefix_extent: u64,
+    pub pre_terminal: u64,
+    pub pre_feedback_features: Vec<f32>,
+    pub pre_feedback_validity: Vec<u8>,
+    pub pre_feedback_slots: usize,
+    pub pre_feedback_width: usize,
+    pub pre_task_ground_bytes: Vec<u8>,
+    pub pre_world_source_bytes: Vec<u8>,
+    pub pre_world_state_bytes: Vec<u8>,
+    pub pre_product_support: Vec<u8>,
+    pub pre_text_rows_u64: Vec<u64>,
+    pub pre_text_count: u64,
+    pub pre_text_selected: Vec<u8>,
+}
+
+/// Cold input for staging one episode or edit demonstration into reusable
+/// standalone policy-backward work buffers before Update graph capture.
+#[derive(Clone, Debug)]
+pub struct DirectStandalonePolicyRow {
+    pub demonstrated_choices: [u64; COMPONENT_COUNT],
+    pub product_support: Vec<u8>,
+    pub task_ground_bytes: Vec<u8>,
+    pub world_source_bytes: Vec<u8>,
+    pub world_state_bytes: Vec<u8>,
+    pub text_rows_u64: Vec<u64>,
+    pub text_count: u64,
+    pub text_selected: Vec<u8>,
+}
+
+/// Cold post-launch observation of one standalone policy-backward row executed
+/// inside an Update CUDA graph (exact live log-probs, active/selected counts, statuses).
+#[derive(Clone, Debug)]
+pub struct DirectStandalonePolicyRowOutcome {
+    pub row_index: usize,
+    pub forward_status: u64,
+    pub backward_status: u64,
+    pub legal_counts: Vec<u32>,
+    pub active_counts: Vec<u32>,
+    pub selected_active: Vec<u8>,
+    pub log_probs: Vec<f64>,
+}
+
 /// Fold assignment descriptor for `transition_learning_phase` (`alignment -> fast -> consolidation`).
 #[derive(Clone, Debug)]
 pub struct DirectFoldAssignment {
@@ -588,6 +680,59 @@ struct DirectCaptureState {
     required_initial_bank: Option<usize>,
 }
 
+struct StandaloneWorldReplay {
+    world_source: TrackedCudaSlice<u8>,
+    world_state: TrackedCudaSlice<u8>,
+    bank: TrackedCudaSlice<PublicationBank>,
+    lease: TrackedCudaSlice<PublicationLease>,
+    actual: TrackedCudaSlice<u64>,
+    directory: TrackedCudaSlice<PublicationRange>,
+    rows: TrackedCudaSlice<prepared_replay::ReplayCopyRow>,
+}
+
+struct StagedStandalonePolicyRow {
+    demonstration: TrackedCudaSlice<actor_refresh::PreparedActorRefreshDevice>,
+    product_support: TrackedCudaSlice<u8>,
+    task_ground: TrackedCudaSlice<u8>,
+    replay: Option<StandaloneWorldReplay>,
+    text_rows: TrackedCudaSlice<u64>,
+    text_count: TrackedCudaSlice<u64>,
+    text_selected: TrackedCudaSlice<u8>,
+    last_receipts: TrackedCudaSlice<SemanticTransitionReceipt>,
+    last_selected_vjps: TrackedCudaSlice<SemanticPolicySelectedScoreVjp>,
+    last_forward_status: TrackedCudaSlice<u64>,
+    last_backward_status: TrackedCudaSlice<u64>,
+}
+
+struct StandalonePolicyWork {
+    policy: Arc<PolicyBuffers>,
+    codebooks: TrackedCudaSlice<u64>,
+    support: TrackedCudaSlice<u8>,
+    receipts: TrackedCudaSlice<SemanticTransitionReceipt>,
+    state: TrackedCudaSlice<DeviceState>,
+    base_state_template: TrackedCudaSlice<DeviceState>,
+    task_ground: Option<TrackedCudaSlice<u8>>,
+    staged_rows: Vec<StagedStandalonePolicyRow>,
+}
+
+fn u192_words_to_f64(v: [u64; 3]) -> f64 {
+    let scale64 = 18446744073709551616.0f64; // 2^64
+    let scale128 = scale64 * scale64; // 2^128
+    (v[2] as f64) * scale128 + (v[1] as f64) * scale64 + (v[0] as f64)
+}
+
+fn u192_prob_to_log_f64(p: [u64; 3], q: [u64; 3], legal_count: u32) -> f64 {
+    if legal_count <= 1 {
+        return 0.0;
+    }
+    let num = u192_words_to_f64(p);
+    let den = u192_words_to_f64(q);
+    if !(num > 0.0 && den > 0.0 && num.is_finite() && den.is_finite()) {
+        return f64::NEG_INFINITY;
+    }
+    (num / den).min(1.0).ln()
+}
+
 struct RetainedDirectPolicy {
     policy: Arc<PolicyBuffers>,
     support: TrackedCudaSlice<u8>,
@@ -694,6 +839,7 @@ pub struct DirectSemanticSession {
     continuation_dir_suffix: Option<TrackedCudaSlice<PublicationRange>>,
     continuation_dir_full: Option<TrackedCudaSlice<PublicationRange>>,
     continuation_table_slot: Option<usize>,
+    standalone_policy: Option<StandalonePolicyWork>,
 }
 
 impl DirectSemanticSession {
@@ -816,6 +962,7 @@ impl DirectSemanticSession {
             continuation_dir_suffix: None,
             continuation_dir_full: None,
             continuation_table_slot: None,
+            standalone_policy: None,
         })
     }
 
@@ -1071,6 +1218,49 @@ impl DirectSemanticSession {
         replay_capacity: Option<SemanticReplayAppendBinding>,
     ) -> Result<(), SemanticTransitionError> {
         self.inner.training_canary_source = Some(Arc::new(canary_source));
+        if self.inner.publication.is_some() && self.inner.training_views.is_none() {
+            if let Some(obj) = &objective {
+                self.inner
+                    .task_objective_law()
+                    .ok_or(SemanticTransitionError::NotBound)?
+                    .require_objective(obj)?;
+            }
+            let (task_identity, task_content, training_domain) = {
+                let (binding, _) = self
+                    .inner
+                    .task
+                    .as_ref()
+                    .ok_or(SemanticTransitionError::NotBound)?;
+                let dom = binding.spec.training_domain.clone().ok_or_else(|| {
+                    publication_input_error(
+                        "training arena requires its original pre-action input domain",
+                    )
+                })?;
+                (binding.identity(), binding.content().0, dom)
+            };
+            #[cfg(feature = "semantic-policy")]
+            let dma_allowance = self.inner.graph.cold_work_allowance();
+            let arena = crate::semantic_training_view::SemanticTrainingViewArena::allocate_rows(
+                &self.inner.provider,
+                &self.inner.domain,
+                rows,
+                objective,
+                &training_domain,
+                task_identity,
+                task_content,
+                self.inner
+                    .training_canary_source
+                    .as_deref()
+                    .ok_or(SemanticTransitionError::NotBound)?,
+                replay_capacity,
+                None,
+                &mut self.inner.poisoned,
+                #[cfg(feature = "semantic-policy")]
+                dma_allowance.as_ref(),
+            )?;
+            self.inner.training_views = Some(arena);
+            return Ok(());
+        }
         self.inner
             .bind_training_view_arena_inner(rows, objective, replay_capacity, None)
     }
@@ -1188,46 +1378,101 @@ impl DirectSemanticSession {
             return Err(SemanticTransitionError::ObservationMismatch);
         }
 
-        let src_buf = allocate_publication::<u8>(&self.inner.provider, packed.len().max(1))?;
-        if !packed.is_empty() {
-            sync_htod_slice(&self.inner.stream, &packed, src_buf.device_ptr_value())?;
+        // Check whether the restored PublicationBank already sealed original_stage == 1.
+        let mut already_materialized = false;
+        if let Some(storage) = &self.inner.publication {
+            let ctrl = sync_dtoh_vec::<PublicationControl>(
+                &self.inner.stream,
+                storage.control.device_ptr_value(),
+                1,
+            )?[0];
+            let live_bank = (ctrl.word & 1) as usize;
+            let live_ranges = sync_dtoh_vec::<PublicationRange>(
+                &self.inner.stream,
+                storage.directories[live_bank].device_ptr_value(),
+                storage.bank_templates[live_bank].len(),
+            )?;
+            if let Some(r56) = live_ranges.iter().find(|r| r.role == 56 && r.index == 0) {
+                if r56.length_bytes as usize
+                    >= size_of::<crate::semantic_training_view::SemanticTrainingReplayAppendHeader>(
+                    )
+                {
+                    let ptr = storage.allocations[r56.storage_slot as usize]
+                        .slice()?
+                        .device_ptr_value()
+                        + r56.offset_bytes;
+                    let hdr = sync_dtoh_vec::<
+                        crate::semantic_training_view::SemanticTrainingReplayAppendHeader,
+                    >(&self.inner.stream, ptr, 1)?[0];
+                    if hdr.original_stage == 1 {
+                        if hdr.original_count != prepared.initial_row_count as u64
+                            || hdr.original_prefix_identity != prepared.prefix_identity
+                        {
+                            return Err(publication_input_error(
+                                "restored training arena rows differ from checkpoint original_prefix_identity",
+                            ));
+                        }
+                        already_materialized = true;
+                    }
+                }
+            }
         }
-        let lease_buf = allocate_zeroed_publication::<PublicationLease>(
-            &self.inner.provider,
-            &self.inner.stream,
-            1,
-        )?;
-        let input_buf = allocate_publication::<
-            crate::semantic_training_view::TrainingOriginalMaterializationInput,
-        >(&self.inner.provider, 1)?;
-        let sink_ptr = self.native_work_sink.device_ptr_value();
 
-        let acq_refusal = self.run_pub_cmd_raw(2, lease_buf.device_ptr_value(), sink_ptr)?;
-        if acq_refusal != 0 {
-            return Err(SemanticTransitionError::PublicationRefused {
-                status: acq_refusal,
-            });
-        }
-        let mut input = crate::semantic_training_view::TrainingOriginalMaterializationInput {
-            lease: lease_buf.device_ptr_value(),
-            source: src_buf.device_ptr_value(),
-            source_bytes: packed.len() as u64,
-            destinations: [0; 7],
-            lengths: [0; 7],
-            original_count: prepared.initial_row_count as u64,
-            original_prefix_identity: prepared.prefix_identity,
-        };
-        for (idx, dest) in destinations.iter().take(7).enumerate() {
-            input.destinations[idx] = *dest.device_ptr();
-            input.lengths[idx] = dest.len() as u64;
-        }
-        sync_htod_slice(&self.inner.stream, &[input], input_buf.device_ptr_value())?;
-        let mat_refusal = self.run_pub_cmd_raw(9, input_buf.device_ptr_value(), sink_ptr)?;
-        let _ = self.run_pub_cmd_raw(3, lease_buf.device_ptr_value(), sink_ptr);
-        if mat_refusal != 0 {
-            return Err(SemanticTransitionError::PublicationRefused {
-                status: mat_refusal,
-            });
+        if already_materialized {
+            let mut cursor = 0usize;
+            for dest in destinations.iter().take(7) {
+                let len = dest.len();
+                if len > 0 {
+                    sync_htod_slice(
+                        &self.inner.stream,
+                        &packed[cursor..cursor + len],
+                        *dest.device_ptr(),
+                    )?;
+                }
+                cursor += len;
+            }
+        } else {
+            let src_buf = allocate_publication::<u8>(&self.inner.provider, packed.len().max(1))?;
+            if !packed.is_empty() {
+                sync_htod_slice(&self.inner.stream, &packed, src_buf.device_ptr_value())?;
+            }
+            let lease_buf = allocate_zeroed_publication::<PublicationLease>(
+                &self.inner.provider,
+                &self.inner.stream,
+                1,
+            )?;
+            let input_buf = allocate_publication::<
+                crate::semantic_training_view::TrainingOriginalMaterializationInput,
+            >(&self.inner.provider, 1)?;
+            let sink_ptr = self.native_work_sink.device_ptr_value();
+
+            let acq_refusal = self.run_pub_cmd_raw(2, lease_buf.device_ptr_value(), sink_ptr)?;
+            if acq_refusal != 0 {
+                return Err(SemanticTransitionError::PublicationRefused {
+                    status: acq_refusal,
+                });
+            }
+            let mut input = crate::semantic_training_view::TrainingOriginalMaterializationInput {
+                lease: lease_buf.device_ptr_value(),
+                source: src_buf.device_ptr_value(),
+                source_bytes: packed.len() as u64,
+                destinations: [0; 7],
+                lengths: [0; 7],
+                original_count: prepared.initial_row_count as u64,
+                original_prefix_identity: prepared.prefix_identity,
+            };
+            for (idx, dest) in destinations.iter().take(7).enumerate() {
+                input.destinations[idx] = *dest.device_ptr();
+                input.lengths[idx] = dest.len() as u64;
+            }
+            sync_htod_slice(&self.inner.stream, &[input], input_buf.device_ptr_value())?;
+            let mat_refusal = self.run_pub_cmd_raw(9, input_buf.device_ptr_value(), sink_ptr)?;
+            let _ = self.run_pub_cmd_raw(3, lease_buf.device_ptr_value(), sink_ptr);
+            if mat_refusal != 0 {
+                return Err(SemanticTransitionError::PublicationRefused {
+                    status: mat_refusal,
+                });
+            }
         }
         let arena_mut = Arc::get_mut(
             self.inner
@@ -2215,6 +2460,48 @@ impl DirectSemanticSession {
             1,
         )?[0];
         let base_bank = (ctrl.word & 1) as usize;
+        if step_kinds.iter().any(|k| k.uses_pending_model()) {
+            // Keep role 29 (SemanticStateRole::TrainingView) synchronized with
+            // the live published bank's `training_cursor` row in the GPU arena
+            // (cold D2D before graph capture; zero H2D/D2H during resident launch).
+            if let Some(arena) = &self.inner.training_views {
+                if arena.is_materialized() {
+                    let live_bank = sync_dtoh_vec::<PublicationBank>(
+                        &self.inner.stream,
+                        storage.banks[base_bank].device_ptr_value(),
+                        1,
+                    )?[0];
+                    let cursor = live_bank.header.training_cursor as usize;
+                    let phys = arena.physical_ordinal(cursor)?;
+                    let (descs_view, raw_view) = arena.append_storage();
+                    let desc_ptr = *descs_view.device_ptr()
+                        + (phys
+                            * size_of::<crate::semantic_training_view::TrainingViewRowDescriptor>())
+                            as u64;
+                    let desc = sync_dtoh_vec::<
+                        crate::semantic_training_view::TrainingViewRowDescriptor,
+                    >(&self.inner.stream, desc_ptr, 1)?[0];
+                    let src_ptr = *raw_view.device_ptr() + desc.raw_offset;
+                    let n_bytes = desc.raw_bytes as usize;
+                    for b in 0..2 {
+                        if let Some(tv_r) = storage.bank_templates[b].iter().find(|r| {
+                            r.role == SemanticStateRole::TrainingView as u64 && r.index == 0
+                        }) {
+                            if tv_r.length_bytes as usize == n_bytes && n_bytes > 0 {
+                                let dst_ptr = storage.allocations[tv_r.storage_slot as usize]
+                                    .slice()?
+                                    .device_ptr_value()
+                                    + tv_r.offset_bytes;
+                                async_dtod(&self.inner.stream, dst_ptr, src_ptr, n_bytes)?;
+                            }
+                        }
+                    }
+                    self.inner.stream.synchronize().map_err(|e| {
+                        runtime_error("sync role-29 TrainingView for training_cursor", e)
+                    })?;
+                }
+            }
+        }
         let active_slot =
             self.slab_slots[self.active_slab_index].ok_or(SemanticTransitionError::NotBound)?;
         let candidate_slot = self.candidate_slab_index().and_then(|i| self.slab_slots[i]);
@@ -5962,5 +6249,1256 @@ impl DirectSemanticSession {
         session.saved_terminal_tokens = terminal_tokens;
         session.saved_role_counts = role_counts;
         Ok(session)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Iteration 1A: Cold Proposal Diagnostics & Standalone Policy Backward (mode=0)
+// ---------------------------------------------------------------------------
+
+impl DirectSemanticSession {
+    /// Export complete cold Proposal diagnostics & bit-exact pre-Proposal replay
+    /// inputs OUTSIDE the CUPTI ZERO TRANSFER window (before `release_segment`).
+    pub fn export_segment_proposal_diagnostics(
+        &mut self,
+        segment_id: u64,
+    ) -> Result<Vec<DirectProposalStepDiagnostics>, SemanticTransitionError> {
+        let storage = Arc::clone(
+            self.inner
+                .publication
+                .as_ref()
+                .ok_or(SemanticTransitionError::NotBound)?,
+        );
+        let stream = Arc::clone(&self.inner.stream);
+        let cost_cap = self
+            .structural_cost_descriptor()
+            .map(|d| d.cap)
+            .unwrap_or(1);
+        let components = self.inner.codebooks.components.clone();
+        let policy_layout = self.inner.policy_layout()?;
+        let seg = self
+            .segments
+            .get(&segment_id)
+            .ok_or(SemanticTransitionError::NotBound)?;
+
+        let mut out = Vec::new();
+        for step in &seg.steps {
+            if step.requested_kind != SemanticTransitionKind::Proposal {
+                continue;
+            }
+            let lease =
+                sync_dtoh_vec::<PublicationLease>(&stream, step.reader.device_ptr_value(), 1)?[0];
+            let res =
+                sync_dtoh_vec::<PreparedStepResult>(&stream, step.result.device_ptr_value(), 1)?[0];
+            let executed_bank = (lease.bank & 1) as usize;
+            let branch = &step.branches[executed_bank];
+            let dev_state =
+                sync_dtoh_vec::<DeviceState>(&stream, branch.state.device_ptr_value(), 1)?[0];
+            let receipts = sync_dtoh_vec::<SemanticTransitionReceipt>(
+                &stream,
+                branch.receipts.device_ptr_value(),
+                COMPONENT_COUNT,
+            )?;
+
+            let policy_arc = branch
+                .policy
+                .as_ref()
+                .or_else(|| {
+                    self.retained_policies
+                        .get(&(segment_id, step.step_index, executed_bank))
+                        .map(|r| &r.policy)
+                })
+                .ok_or(SemanticTransitionError::NotBound)?;
+
+            let vjps = sync_dtoh_vec::<SemanticPolicySelectedScoreVjp>(
+                &stream,
+                policy_arc.selected_score_vjps.device_ptr_value(),
+                COMPONENT_COUNT,
+            )?;
+            let baselines = sync_dtoh_vec::<f32>(
+                &stream,
+                policy_arc.component_baselines.device_ptr_value(),
+                COMPONENT_COUNT,
+            )?;
+            let retained_scores = sync_dtoh_vec::<f32>(
+                &stream,
+                policy_arc.retained_scores.device_ptr_value(),
+                policy_arc.retained_scores.len(),
+            )?;
+            let final_masks = sync_dtoh_vec::<u8>(
+                &stream,
+                policy_arc.final_masks.device_ptr_value(),
+                policy_arc.final_masks.len(),
+            )?;
+            let pre_product_support = sync_dtoh_vec::<u8>(
+                &stream,
+                branch.support.device_ptr_value(),
+                branch.support.len(),
+            )?;
+
+            // Read pre-Proposal TextBinding (rows, count, selected)
+            let (pre_text_rows_u64, pre_text_count, pre_text_selected) =
+                if let Some(cont) = &branch.continuation {
+                    let rows = sync_dtoh_vec::<u64>(&stream, cont.text.rows, 64)?;
+                    let cnt = sync_dtoh_vec::<u64>(&stream, cont.text.count, 1)?[0];
+                    let sel = sync_dtoh_vec::<u8>(&stream, cont.text.selected, 32)?;
+                    (rows, cnt, sel)
+                } else {
+                    (vec![0u64; 64], 0u64, vec![0u8; 32])
+                };
+
+            // Read only the active text rows from policy.text_logits (<= 32 * 248077 * 4 bytes)
+            let active_text_rows = (pre_text_count as usize).min(32);
+            let text_logits_host = if active_text_rows > 0 {
+                sync_dtoh_vec::<f32>(
+                    &stream,
+                    policy_arc.text_logits.device_ptr_value(),
+                    active_text_rows * TEXT_CARDINALITY,
+                )?
+            } else {
+                Vec::new()
+            };
+
+            let mut choices = Vec::with_capacity(COMPONENT_COUNT);
+            let mut legal_counts = Vec::with_capacity(COMPONENT_COUNT);
+            let mut active_counts = Vec::with_capacity(COMPONENT_COUNT);
+            let mut selected_active = Vec::with_capacity(COMPONENT_COUNT);
+            let mut selected_ranks = Vec::with_capacity(COMPONENT_COUNT);
+            let mut log_probs = Vec::with_capacity(COMPONENT_COUNT);
+            let mut text_margins = Vec::new();
+            let mut edit_margins = Vec::new();
+            let mut edit_details = Vec::new();
+            let mut edit_tuples = [[0u32; 18]; 4];
+
+            let score_stride = policy_layout.retained_score_stride();
+            let mut field_retained_offsets = [0usize; 18];
+            let mut acc_off = 0usize;
+            for f in 0..18 {
+                field_retained_offsets[f] = acc_off;
+                acc_off += policy_layout.fields[f].cardinality;
+            }
+            for ordinal in 0..COMPONENT_COUNT {
+                let r = receipts[ordinal];
+                let v = vjps[ordinal];
+                let c = components[ordinal];
+                choices.push(u64::from(r.choice));
+                legal_counts.push(r.legal_count);
+                active_counts.push(r.active_count);
+                let sel_act = v.selected_active != 0;
+                selected_active.push(u8::from(sel_act));
+                selected_ranks.push(r.selected_rank);
+                let lp = u192_prob_to_log_f64(r.p, r.q, r.legal_count);
+                log_probs.push(lp);
+
+                let mask_off = c.offset as usize;
+                let card = c.cardinality as usize;
+                if (c.kind as usize) == COMPONENT_KIND_EDIT {
+                    let lane = ordinal / 68;
+                    let slot = c.slot as usize;
+                    let field = c.field as usize;
+                    if lane < 2 && slot < 2 && field < 18 {
+                        edit_tuples[lane * 2 + slot][field] = r.choice;
+                    }
+                    let row_off = (lane * 2 + slot) * score_stride + field_retained_offsets[field];
+                    let mut top1 = f32::NEG_INFINITY;
+                    let mut top2 = f32::NEG_INFINITY;
+                    let mut sel_score = f32::NAN;
+                    if row_off + card <= retained_scores.len()
+                        && mask_off + card <= final_masks.len()
+                    {
+                        for j in 0..card {
+                            if final_masks[mask_off + j] != 0 {
+                                let s = retained_scores[row_off + j];
+                                if j == r.choice as usize {
+                                    sel_score = s;
+                                }
+                                if s > top1 {
+                                    top2 = top1;
+                                    top1 = s;
+                                } else if s > top2 {
+                                    top2 = s;
+                                }
+                            }
+                        }
+                    }
+                    let margin = if r.legal_count > 1 && top1.is_finite() && top2.is_finite() {
+                        top1 - top2
+                    } else {
+                        f32::NAN
+                    };
+                    if r.legal_count > 1 && margin.is_finite() {
+                        edit_margins.push(margin);
+                    }
+                    if r.legal_count > 1 {
+                        edit_details.push(DirectEditComponentDiagnostic {
+                            ordinal: ordinal as u32,
+                            lane: lane as u32,
+                            slot: slot as u32,
+                            field: field as u32,
+                            choice: r.choice,
+                            legal_count: r.legal_count,
+                            active_count: r.active_count,
+                            selected_active: sel_act,
+                            selected_rank: r.selected_rank,
+                            log_prob: lp,
+                            top2_margin: margin,
+                            max_score: top1,
+                            selected_score: sel_score,
+                        });
+                    }
+                } else if (c.kind as usize) == COMPONENT_KIND_TEXT && r.legal_count > 1 {
+                    let field_slot = c.field as u64;
+                    let row_idx =
+                        (0..active_text_rows).find(|&idx| pre_text_rows_u64[idx * 2] == field_slot);
+                    if let Some(ri) = row_idx {
+                        let base = ri * TEXT_CARDINALITY;
+                        let mut top1 = f32::NEG_INFINITY;
+                        let mut top2 = f32::NEG_INFINITY;
+                        if base + card <= text_logits_host.len()
+                            && mask_off + card <= final_masks.len()
+                        {
+                            for j in 0..card {
+                                if final_masks[mask_off + j] != 0 {
+                                    let s = text_logits_host[base + j];
+                                    if s > top1 {
+                                        top2 = top1;
+                                        top1 = s;
+                                    } else if s > top2 {
+                                        top2 = s;
+                                    }
+                                }
+                            }
+                        }
+                        if top1.is_finite() && top2.is_finite() {
+                            text_margins.push(top1 - top2);
+                        }
+                    }
+                }
+            }
+
+            // Read pre-Proposal source, prefix, feedback, and role-47 TaskGround from untouched `executed_bank`
+            let pre_header = sync_dtoh_vec::<PublicationHeader>(
+                &stream,
+                step.step_inputs.header.device_ptr_value(),
+                1,
+            )?[0];
+            let pre_prefix_extent = pre_header.prefix_extent;
+            let pre_terminal = pre_header.terminal;
+            let pre_source_u64 =
+                sync_dtoh_vec::<u64>(&stream, step.step_inputs.source.device_ptr_value(), 32 * 8)?;
+            let pre_prefix_u64 = if pre_prefix_extent > 0 {
+                let prefix_view = step.step_inputs.views[executed_bank]
+                    .get(&(SemanticStateRole::PrefixSource as u64, 0))
+                    .ok_or(SemanticTransitionError::ObservationMismatch)?;
+                sync_dtoh_vec::<u64>(
+                    &stream,
+                    *prefix_view.device_ptr(),
+                    (pre_prefix_extent as usize) * 8,
+                )?
+            } else {
+                Vec::new()
+            };
+            let fb = &step.feedback;
+            let pre_feedback_slots = fb.slots as usize;
+            let pre_feedback_width = fb.schema.feature_width as usize;
+            let pre_feedback_features = sync_dtoh_vec::<f32>(
+                &stream,
+                fb.features.device_ptr_value(),
+                pre_feedback_slots * pre_feedback_width,
+            )?;
+            let pre_feedback_validity =
+                sync_dtoh_vec::<u8>(&stream, fb.validity.device_ptr_value(), pre_feedback_slots)?;
+
+            // Read role-47 TaskGround bytes from pre-Proposal bank directory
+            let dir_len = storage.bank_templates[executed_bank].len();
+            let pre_ranges = sync_dtoh_vec::<PublicationRange>(
+                &stream,
+                storage.directories[executed_bank].device_ptr_value(),
+                dir_len,
+            )?;
+            let read_pre_role = |role_id: u64| -> Result<Vec<u8>, SemanticTransitionError> {
+                if let Some(r) = pre_ranges
+                    .iter()
+                    .find(|r| r.role == role_id && r.index == 0)
+                {
+                    let ptr = storage.allocations[r.storage_slot as usize]
+                        .slice()?
+                        .device_ptr_value()
+                        + r.offset_bytes;
+                    sync_dtoh_vec::<u8>(&stream, ptr, r.length_bytes as usize)
+                } else {
+                    Ok(Vec::new())
+                }
+            };
+            let pre_task_ground_bytes = {
+                let bytes = read_pre_role(SemanticStateRole::TaskGround as u64)?;
+                if !bytes.is_empty() {
+                    bytes
+                } else if let Some(tg) = &self.inner.task_ground {
+                    sync_dtoh_vec::<u8>(&stream, tg.device.device_ptr_value(), tg.layout.bytes)?
+                } else {
+                    Vec::new()
+                }
+            };
+            let pre_world_source_bytes = read_pre_role(59)?;
+            let pre_world_state_bytes = read_pre_role(60)?;
+
+            // Decode per-candidate query truths & attainments from post-Proposal task_ground
+            let mut query_truths: [Vec<u8>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+            let mut query_attainments: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+            if let Some(tg) = &self.inner.task_ground {
+                let post_tg =
+                    sync_dtoh_vec::<u8>(&stream, tg.device.device_ptr_value(), tg.layout.bytes)?;
+                if post_tg.len() >= 64 {
+                    let read_u64 = |off: usize| -> u64 {
+                        u64::from_le_bytes(post_tg[off..off + 8].try_into().unwrap())
+                    };
+                    let n_queries = read_u64(16) as usize;
+                    let n_bindings = read_u64(24) as usize;
+                    let query_words = read_u64(32) as usize;
+                    let obs_words = read_u64(40) as usize;
+                    let query_off = 64 + n_bindings * obs_words * 8;
+                    if query_words >= 50
+                        && query_off + 3 * n_queries * query_words * 8 <= post_tg.len()
+                    {
+                        for cand in 0..3 {
+                            let mut ts = Vec::with_capacity(n_queries);
+                            let mut atts = Vec::with_capacity(n_queries);
+                            for q in 0..n_queries {
+                                let base_q = query_off + (cand * n_queries + q) * query_words * 8;
+                                ts.push(read_u64(base_q + 42 * 8) as u8);
+                                atts.push(f64::from_bits(read_u64(base_q + 49 * 8)));
+                            }
+                            query_truths[cand] = ts;
+                            query_attainments[cand] = atts;
+                        }
+                    }
+                }
+            }
+
+            let te = dev_state.task_evaluation;
+            let facts: [(f64, f64, u64, f64, u64, u64); 3] = [0, 1, 2].map(|i| {
+                let f = te.facts[i];
+                (
+                    f64::from_bits(f.expected_g_bits),
+                    f64::from_bits(f.expected_p_bits),
+                    f.c,
+                    f64::from_bits(f.value_bits),
+                    f.eligible,
+                    f.complete,
+                )
+            });
+            let edit_work = [
+                (
+                    dev_state.work[0].edit_commands,
+                    dev_state.work[0].added_supports,
+                    dev_state.work[0].defined_truth_changes,
+                ),
+                (
+                    dev_state.work[1].edit_commands,
+                    dev_state.work[1].added_supports,
+                    dev_state.work[1].defined_truth_changes,
+                ),
+            ];
+
+            out.push(DirectProposalStepDiagnostics {
+                step_index: step.step_index,
+                executed_bank,
+                advanced: res.advanced != 0,
+                status: dev_state.status,
+                winner_lane: te.winner,
+                return_value: f64::from_bits(te.return_bits),
+                importance_weight: dev_state.importance_weight,
+                actor_eligible: dev_state.actor_eligible,
+                cost_cap,
+                lane_refusal: te.lane_refusal,
+                edit_work,
+                facts,
+                edit_tuples,
+                query_truths,
+                query_attainments,
+                choices,
+                legal_counts,
+                active_counts,
+                selected_active,
+                selected_ranks,
+                log_probs,
+                component_baselines: baselines,
+                text_margins,
+                edit_margins,
+                edit_details,
+                pre_source_u64,
+                pre_prefix_u64,
+                pre_prefix_extent,
+                pre_terminal,
+                pre_feedback_features,
+                pre_feedback_validity,
+                pre_feedback_slots,
+                pre_feedback_width,
+                pre_task_ground_bytes,
+                pre_world_source_bytes,
+                pre_world_state_bytes,
+                pre_product_support,
+                pre_text_rows_u64,
+                pre_text_count,
+                pre_text_selected,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Cold staging of episode/demonstration rows before Update graph capture.
+    /// Lazily allocates one reusable `StandalonePolicyWork` buffer set (~2.86 GiB)
+    /// and uploads tiny per-row fixed-score metadata (~400 KB/row) strictly BEFORE
+    /// the CUPTI ZERO TRANSFER interval.
+    pub fn stage_standalone_policy_rows(
+        &mut self,
+        rows: Vec<DirectStandalonePolicyRow>,
+    ) -> Result<usize, SemanticTransitionError> {
+        let stream = Arc::clone(&self.inner.stream);
+        let provider = Arc::clone(&self.inner.provider);
+        let input_cells = self.inner.codebooks.input_cells;
+        let tg_bytes = self
+            .inner
+            .task_ground
+            .as_ref()
+            .map_or(0usize, |tg| tg.layout.bytes);
+
+        let (live_header, fallback_world_source, fallback_world_state) =
+            if let Some(storage) = &self.inner.publication {
+                let ctrl = sync_dtoh_vec::<PublicationControl>(
+                    &stream,
+                    storage.control.device_ptr_value(),
+                    1,
+                )?[0];
+                let live_bank_idx = (ctrl.word & 1) as usize;
+                let live_bank = sync_dtoh_vec::<PublicationBank>(
+                    &stream,
+                    storage.banks[live_bank_idx].device_ptr_value(),
+                    1,
+                )?[0];
+                let dir_len = storage.bank_templates[live_bank_idx].len();
+                let live_ranges = sync_dtoh_vec::<PublicationRange>(
+                    &stream,
+                    storage.directories[live_bank_idx].device_ptr_value(),
+                    dir_len,
+                )?;
+                let read_live_role = |role_id: u64| -> Result<Vec<u8>, SemanticTransitionError> {
+                    if let Some(r) = live_ranges
+                        .iter()
+                        .find(|r| r.role == role_id && r.index == 0)
+                    {
+                        let ptr = storage.allocations[r.storage_slot as usize]
+                            .slice()?
+                            .device_ptr_value()
+                            + r.offset_bytes;
+                        sync_dtoh_vec::<u8>(&stream, ptr, r.length_bytes as usize)
+                    } else {
+                        Ok(Vec::new())
+                    }
+                };
+                (
+                    Some(live_bank.header),
+                    read_live_role(59)?,
+                    read_live_role(60)?,
+                )
+            } else {
+                (None, Vec::new(), Vec::new())
+            };
+
+        let mut patched_codebooks = sync_dtoh_vec::<u64>(
+            &stream,
+            self.inner.device_codebooks.device_ptr_value(),
+            self.inner.device_codebooks.len(),
+        )?;
+        if let Some(hdr) = live_header {
+            if patched_codebooks.len() > 16 {
+                patched_codebooks[14] = hdr.semantic_owner;
+                patched_codebooks[15] = hdr.semantic_slot;
+                patched_codebooks[16] = hdr.semantic_generation;
+            }
+        }
+        let binding = self.inner.binding();
+        let dev_state = DeviceState {
+            model_generation: live_header.map_or(1, |h| h.model_generation as u32),
+            family_id: live_header.map_or(0, |h| h.family_id as u32),
+            stream_serial: live_header.map_or(0, |h| h.stream_serial),
+            proposal: live_header.map_or(0, |h| h.proposal),
+            next_proposal: live_header.map_or(0, |h| h.proposal),
+            catalogue_generation: binding.generation,
+            catalogue_digest: Identity256::from_bytes(CATALOGUE_DIGEST),
+            binding_digest: binding.digest,
+            ..DeviceState::default()
+        };
+
+        if self.standalone_policy.is_none() {
+            let policy = Arc::new(self.inner.allocate_policy_buffers()?);
+            let codebooks = allocate_publication::<u64>(&provider, patched_codebooks.len())?;
+            let support = allocate_zeroed_publication::<u8>(&provider, &stream, input_cells)?;
+            let receipts = allocate_zeroed_publication::<SemanticTransitionReceipt>(
+                &provider,
+                &stream,
+                COMPONENT_COUNT,
+            )?;
+            let state = allocate_publication::<DeviceState>(&provider, 1)?;
+            let base_state_template = allocate_publication::<DeviceState>(&provider, 1)?;
+            let task_ground = if tg_bytes > 0 {
+                Some(allocate_zeroed_publication::<u8>(
+                    &provider, &stream, tg_bytes,
+                )?)
+            } else {
+                None
+            };
+            self.standalone_policy = Some(StandalonePolicyWork {
+                policy,
+                codebooks,
+                support,
+                receipts,
+                state,
+                base_state_template,
+                task_ground,
+                staged_rows: Vec::new(),
+            });
+        }
+        if let Some(work) = &self.standalone_policy {
+            sync_htod_slice(
+                &stream,
+                &patched_codebooks,
+                work.codebooks.device_ptr_value(),
+            )?;
+            sync_htod_slice(
+                &stream,
+                &[dev_state],
+                work.base_state_template.device_ptr_value(),
+            )?;
+            sync_htod_slice(&stream, &[dev_state], work.state.device_ptr_value())?;
+        }
+
+        let mut staged = Vec::with_capacity(rows.len());
+        for row in rows {
+            if row.product_support.len() != input_cells {
+                return Err(publication_input_error(
+                    "standalone policy product_support length mismatch",
+                ));
+            }
+            if row.text_rows_u64.len() != 64 || row.text_selected.len() != 32 {
+                return Err(publication_input_error(
+                    "standalone policy text_rows must be 64 u64s and text_selected 32 u8s",
+                ));
+            }
+            if tg_bytes > 0
+                && !row.task_ground_bytes.is_empty()
+                && row.task_ground_bytes.len() != tg_bytes
+            {
+                return Err(publication_input_error(
+                    "standalone policy task_ground_bytes length mismatch",
+                ));
+            }
+            // SAFETY: PreparedActorRefreshDevice is #[repr(C)] plain integers.
+            let mut demo: actor_refresh::PreparedActorRefreshDevice = unsafe { std::mem::zeroed() };
+            demo.abi = 1;
+            demo.role = 1;
+            demo.demonstrated_lane = 1;
+            demo.demonstrated_choices = row.demonstrated_choices;
+            let demonstration =
+                allocate_publication::<actor_refresh::PreparedActorRefreshDevice>(&provider, 1)?;
+            sync_htod_slice(&stream, &[demo], demonstration.device_ptr_value())?;
+
+            let product_support = allocate_publication::<u8>(&provider, input_cells)?;
+            sync_htod_slice(
+                &stream,
+                &row.product_support,
+                product_support.device_ptr_value(),
+            )?;
+
+            let task_ground = if tg_bytes > 0 {
+                let buf = allocate_publication::<u8>(&provider, tg_bytes)?;
+                if !row.task_ground_bytes.is_empty() {
+                    sync_htod_slice(&stream, &row.task_ground_bytes, buf.device_ptr_value())?;
+                } else if let Some(tg) = &self.inner.task_ground {
+                    async_dtod(
+                        &stream,
+                        buf.device_ptr_value(),
+                        tg.device.device_ptr_value(),
+                        tg_bytes,
+                    )?;
+                    stream
+                        .synchronize()
+                        .map_err(|e| runtime_error("standalone default task_ground sync", e))?;
+                }
+                buf
+            } else {
+                allocate_zeroed_publication::<u8>(&provider, &stream, 8)?
+            };
+
+            let src_bytes: &[u8] = if !row.world_source_bytes.is_empty() {
+                &row.world_source_bytes
+            } else {
+                &fallback_world_source
+            };
+            let st_bytes: &[u8] = if !row.world_state_bytes.is_empty() {
+                &row.world_state_bytes
+            } else {
+                &fallback_world_state
+            };
+            let replay = if !src_bytes.is_empty() && !st_bytes.is_empty() {
+                let world_source = allocate_publication::<u8>(&provider, src_bytes.len())?;
+                sync_htod_slice(&stream, src_bytes, world_source.device_ptr_value())?;
+                let world_state = allocate_publication::<u8>(&provider, st_bytes.len())?;
+                sync_htod_slice(&stream, st_bytes, world_state.device_ptr_value())?;
+                // SAFETY: PublicationBank is #[repr(C)] plain integers.
+                let mut rbank: PublicationBank = unsafe { std::mem::zeroed() };
+                rbank.header.publication_word = 1;
+                rbank.header.range_count = 2;
+                let bank = allocate_publication::<PublicationBank>(&provider, 1)?;
+                sync_htod_slice(&stream, &[rbank], bank.device_ptr_value())?;
+                let rlease = PublicationLease {
+                    abi: 1,
+                    status: 0,
+                    instance: Identity256::default(),
+                    word: 1,
+                    bank: 0,
+                    epoch: 1,
+                    active: 1,
+                    transition_kind: 1,
+                };
+                let lease = allocate_publication::<PublicationLease>(&provider, 1)?;
+                sync_htod_slice(&stream, &[rlease], lease.device_ptr_value())?;
+                let actual = allocate_publication::<u64>(&provider, 3)?;
+                sync_htod_slice(&stream, &[0u64, 1u64, 1u64], actual.device_ptr_value())?;
+                let dir_entries = [
+                    PublicationRange {
+                        role: 59,
+                        index: 0,
+                        storage_slot: 0,
+                        generation: 0,
+                        offset_bytes: 0,
+                        length_bytes: src_bytes.len() as u64,
+                        logical_begin: 0,
+                        logical_end: src_bytes.len() as u64,
+                    },
+                    PublicationRange {
+                        role: 60,
+                        index: 0,
+                        storage_slot: 0,
+                        generation: 0,
+                        offset_bytes: 0,
+                        length_bytes: st_bytes.len() as u64,
+                        logical_begin: 0,
+                        logical_end: st_bytes.len() as u64,
+                    },
+                ];
+                let directory = allocate_publication::<PublicationRange>(&provider, 2)?;
+                sync_htod_slice(&stream, &dir_entries, directory.device_ptr_value())?;
+                let copy_rows = [
+                    prepared_replay::ReplayCopyRow {
+                        role: 59,
+                        index: 0,
+                        model: 0,
+                        slots: [0, 0],
+                        offsets: [0, 0],
+                        bytes: [src_bytes.len() as u64, 0],
+                        destination: world_source.device_ptr_value(),
+                        capacity: src_bytes.len() as u64,
+                    },
+                    prepared_replay::ReplayCopyRow {
+                        role: 60,
+                        index: 0,
+                        model: 0,
+                        slots: [0, 0],
+                        offsets: [0, 0],
+                        bytes: [st_bytes.len() as u64, 0],
+                        destination: world_state.device_ptr_value(),
+                        capacity: st_bytes.len() as u64,
+                    },
+                ];
+                let rows_buf =
+                    allocate_publication::<prepared_replay::ReplayCopyRow>(&provider, 2)?;
+                sync_htod_slice(&stream, &copy_rows, rows_buf.device_ptr_value())?;
+                Some(StandaloneWorldReplay {
+                    world_source,
+                    world_state,
+                    bank,
+                    lease,
+                    actual,
+                    directory,
+                    rows: rows_buf,
+                })
+            } else {
+                None
+            };
+
+            let text_rows = allocate_publication::<u64>(&provider, 64)?;
+            sync_htod_slice(&stream, &row.text_rows_u64, text_rows.device_ptr_value())?;
+            let text_count = allocate_publication::<u64>(&provider, 1)?;
+            sync_htod_slice(&stream, &[row.text_count], text_count.device_ptr_value())?;
+            let text_selected = allocate_publication::<u8>(&provider, 32)?;
+            sync_htod_slice(
+                &stream,
+                &row.text_selected,
+                text_selected.device_ptr_value(),
+            )?;
+
+            let last_receipts = allocate_zeroed_publication::<SemanticTransitionReceipt>(
+                &provider,
+                &stream,
+                COMPONENT_COUNT,
+            )?;
+            let last_selected_vjps = allocate_zeroed_publication::<SemanticPolicySelectedScoreVjp>(
+                &provider,
+                &stream,
+                COMPONENT_COUNT,
+            )?;
+            let last_forward_status = allocate_zeroed_publication::<u64>(&provider, &stream, 1)?;
+            let last_backward_status = allocate_zeroed_publication::<u64>(&provider, &stream, 1)?;
+
+            staged.push(StagedStandalonePolicyRow {
+                demonstration,
+                product_support,
+                task_ground,
+                replay,
+                text_rows,
+                text_count,
+                text_selected,
+                last_receipts,
+                last_selected_vjps,
+                last_forward_status,
+                last_backward_status,
+            });
+        }
+        stream
+            .synchronize()
+            .map_err(|e| runtime_error("stage_standalone_policy_rows sync", e))?;
+        let count = staged.len();
+        if let Some(work) = &mut self.standalone_policy {
+            work.staged_rows = staged;
+        }
+        Ok(count)
+    }
+
+    pub fn release_standalone_policy_work(&mut self) -> Result<(), SemanticTransitionError> {
+        self.inner
+            .stream
+            .synchronize()
+            .map_err(|e| runtime_error("sync before release_standalone_policy_work", e))?;
+        self.standalone_policy = None;
+        Ok(())
+    }
+
+    /// Record unmodified `semantic_policy_uniform_domains`, `semantic_transition_execute`
+    /// (`publication.control = 0, fixed_score = true`), and `semantic_transition_policy_backward`
+    /// (`mode = 0`) straight into the active Update CUDA graph phase — ZERO H2D, ZERO D2H!
+    #[expect(clippy::too_many_arguments)]
+    pub fn record_standalone_policy_backward(
+        &mut self,
+        row_idx: usize,
+        inputs: DirectPolicyInputs,
+        score_cotangents: DlpackManagedTensor,
+        d_params_out: DlpackManagedTensor,
+        d_text_out: DlpackManagedTensor,
+        status_out: DlpackManagedTensor,
+    ) -> Result<(), SemanticTransitionError> {
+        let dev = self.device_ordinal() as i32;
+        let (tl_ptr, tl_bytes, _) = dlpack_ptr_bytes(&inputs.text_logits, dev)?;
+        let (sup_ptr, sup_bytes, _) = dlpack_ptr_bytes(&inputs.product_support, dev)?;
+        let (par_ptr, par_bytes, _) = dlpack_ptr_bytes(&inputs.parameters, dev)?;
+        let (base_ptr, base_bytes, _) = dlpack_ptr_bytes(&inputs.component_baselines, dev)?;
+        let (pe_ptr, pe_bytes, _) = dlpack_ptr_bytes(&inputs.parameter_errors, dev)?;
+        let (be_ptr, be_bytes, _) = dlpack_ptr_bytes(&inputs.baseline_errors, dev)?;
+        let (pd_ptr, pd_bytes, _) = dlpack_ptr_bytes(&inputs.parameter_domains, dev)?;
+        let (td_ptr, td_bytes, _) = dlpack_ptr_bytes(&inputs.text_domains, dev)?;
+        let (bd_ptr, bd_bytes, _) = dlpack_ptr_bytes(&inputs.baseline_domains, dev)?;
+        let (cot_ptr, cot_bytes, _) = dlpack_ptr_bytes(&score_cotangents, dev)?;
+        let (dp_out_ptr, dp_out_bytes, _) = dlpack_ptr_bytes(&d_params_out, dev)?;
+        let (dt_out_ptr, dt_out_bytes, _) = dlpack_ptr_bytes(&d_text_out, dev)?;
+        let (st_out_ptr, st_out_bytes, _) = dlpack_ptr_bytes(&status_out, dev)?;
+
+        if cot_bytes != COMPONENT_COUNT * size_of::<f64>() {
+            return Err(publication_input_error(
+                "score_cotangents must be FP64[136]",
+            ));
+        }
+        if st_out_bytes != size_of::<u64>() {
+            return Err(publication_input_error("status_out must be U64[1]"));
+        }
+
+        let stream = Arc::clone(&self.inner.stream);
+        let work = self
+            .standalone_policy
+            .as_ref()
+            .ok_or(SemanticTransitionError::NotBound)?;
+        let staged = work
+            .staged_rows
+            .get(row_idx)
+            .ok_or_else(|| publication_input_error("standalone policy row_idx out of range"))?;
+        let policy = &work.policy;
+        let adjoint = &policy.temporal_adjoints;
+
+        let checked_copy = |name: &str,
+                            dst: u64,
+                            src: u64,
+                            actual: usize,
+                            expected: usize|
+         -> Result<(u64, u64, usize), SemanticTransitionError> {
+            if actual != expected {
+                return Err(SemanticTransitionError::InvalidInput {
+                    detail: format!(
+                        "record_standalone_policy_backward {name} byte size mismatch: got {actual}, expected {expected}"
+                    ),
+                });
+            }
+            Ok((dst, src, expected))
+        };
+
+        let copies = [
+            checked_copy(
+                "text_logits",
+                policy.text_logits.device_ptr_value(),
+                tl_ptr,
+                tl_bytes,
+                policy.text_logits.len() * 4,
+            )?,
+            checked_copy(
+                "parameters",
+                policy.parameters.device_ptr_value(),
+                par_ptr,
+                par_bytes,
+                policy.parameters.len() * 4,
+            )?,
+            checked_copy(
+                "component_baselines",
+                policy.component_baselines.device_ptr_value(),
+                base_ptr,
+                base_bytes,
+                policy.component_baselines.len() * 4,
+            )?,
+            checked_copy(
+                "parameter_errors",
+                policy.numerical.parameter_errors.device_ptr_value(),
+                pe_ptr,
+                pe_bytes,
+                policy.numerical.parameter_errors.len() * 8,
+            )?,
+            checked_copy(
+                "baseline_errors",
+                policy.numerical.baseline_errors.device_ptr_value(),
+                be_ptr,
+                be_bytes,
+                policy.numerical.baseline_errors.len() * 8,
+            )?,
+            checked_copy(
+                "parameter_domains",
+                policy.numerical.parameter_domains.device_ptr_value(),
+                pd_ptr,
+                pd_bytes,
+                policy.numerical.parameter_domains.len() * 8,
+            )?,
+            checked_copy(
+                "text_domains",
+                policy.numerical.text_domains.device_ptr_value(),
+                td_ptr,
+                td_bytes,
+                policy.numerical.text_domains.len() * 8,
+            )?,
+            checked_copy(
+                "baseline_domains",
+                policy.numerical.baseline_domains.device_ptr_value(),
+                bd_ptr,
+                bd_bytes,
+                policy.numerical.baseline_domains.len() * 8,
+            )?,
+            checked_copy(
+                "d_params_out",
+                dp_out_ptr,
+                adjoint.parameters.device_ptr_value(),
+                dp_out_bytes,
+                adjoint.parameters.len() * 4,
+            )?,
+            checked_copy(
+                "d_text_out",
+                dt_out_ptr,
+                adjoint.text_logits.device_ptr_value(),
+                dt_out_bytes,
+                adjoint.text_logits.len() * 4,
+            )?,
+        ];
+        // Input D2D copies (first 8) + staged support, task_ground, fresh state template
+        for &(dst, src, bytes) in &copies[..8] {
+            async_dtod(&stream, dst, src, bytes)?;
+        }
+        // Use caller product_support if same size (or staged support — prefer staged bit-exact support!)
+        let _ = (sup_ptr, sup_bytes);
+        async_dtod(
+            &stream,
+            work.support.device_ptr_value(),
+            staged.product_support.device_ptr_value(),
+            work.support.len(),
+        )?;
+        if let Some(dst_tg) = &work.task_ground {
+            async_dtod(
+                &stream,
+                dst_tg.device_ptr_value(),
+                staged.task_ground.device_ptr_value(),
+                dst_tg.len(),
+            )?;
+        }
+        async_dtod(
+            &stream,
+            work.state.device_ptr_value(),
+            work.base_state_template.device_ptr_value(),
+            size_of::<DeviceState>(),
+        )?;
+
+        // 1. Launch unmodified `semantic_policy_uniform_domains`
+        let pol_desc = SemanticTransitionSession::retained_policy_descriptor(policy.as_ref());
+        let mut uniform = policy.numerical.uniform.initial_descriptor;
+        uniform.transfer_target = self.native_work_sink.device_ptr_value();
+        uniform.transferred = 0;
+        {
+            let mut recorder = self.inner.domain.new_strict_recorder();
+            recorder.read(&policy.parameters);
+            recorder.read(&policy.component_baselines);
+            recorder.read(&self.inner.device_components);
+            recorder.read(&work.support);
+            policy.numerical.record(&mut recorder);
+            recorder.write(&policy.numerical.uniform.descriptor);
+            recorder.read_write(&self.native_work_sink);
+            let components_ptr = self.inner.device_components.device_ptr_value();
+            let support_ptr = work.support.device_ptr_value();
+            let kernel = self.kernels.policy_uniform_domains.clone();
+            enqueue_recorded(
+                &self.inner.domain,
+                &mut self.inner.poisoned,
+                recorder,
+                |enqueue| {
+                    unsafe {
+                        kernel.launch_in(
+                            enqueue,
+                            LaunchConfig {
+                                grid_dim: (1, 1, 1),
+                                block_dim: (256, 1, 1),
+                                shared_mem_bytes: 0,
+                            },
+                            (pol_desc, uniform, components_ptr, support_ptr, 0u64),
+                        )
+                    }
+                    .map_err(|e| XlogError::Kernel(e.to_string()))
+                },
+            )?;
+        }
+
+        // 2. Launch unmodified `semantic_transition_execute` with publication.control = 0 & fixed_score = true
+        let text_binding = TextBinding {
+            rows: staged.text_rows.device_ptr_value(),
+            count: staged.text_count.device_ptr_value(),
+            selected: staged.text_selected.device_ptr_value(),
+        };
+        let mut descriptor = self.inner.descriptor();
+        descriptor.publication = PublicationCommand::default(); // control = 0!
+        descriptor.codebooks = work.codebooks.device_ptr_value();
+        descriptor.logits = policy.text_logits.device_ptr_value();
+        descriptor.support = work.support.device_ptr_value();
+        descriptor.receipts = work.receipts.device_ptr_value();
+        descriptor.state = work.state.device_ptr_value();
+        descriptor.text = text_binding;
+        descriptor.policy = pol_desc;
+        descriptor.model_work = ModelWorkInput::default();
+        descriptor.replay = prepared_replay::PreparedReplayDescriptor::default();
+        if let Some(replay) = &staged.replay {
+            descriptor.publication.lease = replay.lease.device_ptr_value();
+            descriptor.replay.parent = prepared_replay::ReplayCopyDescriptor {
+                rows: replay.rows.device_ptr_value(),
+                count: 2,
+                bank: replay.bank.device_ptr_value(),
+                directory: replay.directory.device_ptr_value(),
+                directory_count: 2,
+                arena: 0,
+                arena_words: 0,
+                actual: replay.actual.device_ptr_value(),
+            };
+        }
+        descriptor.policy_work = 0;
+        descriptor.policy_score = staged.demonstration.device_ptr_value();
+        if let Some(dst_tg) = &work.task_ground {
+            descriptor.task_ground = dst_tg.device_ptr_value();
+            descriptor.task_ground_bytes = dst_tg.len() as u64;
+        }
+        {
+            let mut exec_rec = self.inner.domain.new_strict_recorder();
+            exec_rec.read(&work.codebooks);
+            if let Some(replay) = &staged.replay {
+                exec_rec.read(&replay.world_source);
+                exec_rec.read(&replay.world_state);
+                exec_rec.read(&replay.bank);
+                exec_rec.read(&replay.lease);
+                exec_rec.read(&replay.actual);
+                exec_rec.read(&replay.directory);
+                exec_rec.read(&replay.rows);
+            }
+            exec_rec.read(&self.inner.device_components);
+            exec_rec.read(&staged.demonstration);
+            exec_rec.read(&staged.text_rows);
+            exec_rec.read(&staged.text_count);
+            exec_rec.read(&staged.text_selected);
+            exec_rec.read(&work.support);
+            exec_rec.write(&self.inner.scratch);
+            exec_rec.read_write(&work.receipts);
+            exec_rec.read_write(&work.state);
+            exec_rec.read(&policy.parameters);
+            exec_rec.read(&policy.text_logits);
+            exec_rec.read(&policy.component_baselines);
+            exec_rec.read_write(&policy.recurrent);
+            exec_rec.write(&policy.hidden);
+            exec_rec.write(&policy.scores);
+            exec_rec.write(&policy.retained_scores);
+            exec_rec.write(&policy.final_masks);
+            exec_rec.write(&policy.active_sets);
+            exec_rec.write(&policy.pwl_cells);
+            exec_rec.write(&policy.selected_score_vjps);
+            policy.numerical.record(&mut exec_rec);
+            if let Some((_, task_words)) = &self.inner.task {
+                exec_rec.read(task_words);
+            }
+            if let Some(dst_tg) = &work.task_ground {
+                exec_rec.read_write(dst_tg);
+            }
+            if let Some(tg) = &self.inner.task_ground {
+                exec_rec.read_write(&tg.support_truths);
+                exec_rec.read_write(&tg.support_lineage);
+                if !tg.measure.is_empty() {
+                    exec_rec.read_write(&tg.measure);
+                }
+            }
+            self.inner.graph.record_transition(&mut exec_rec);
+            let execute_k = self.inner.execute.clone();
+            enqueue_recorded(
+                &self.inner.domain,
+                &mut self.inner.poisoned,
+                exec_rec,
+                |enqueue| {
+                    unsafe {
+                        execute_k.launch_in(
+                            enqueue,
+                            LaunchConfig {
+                                grid_dim: (1, 1, 1),
+                                block_dim: (256, 1, 1),
+                                shared_mem_bytes: 0,
+                            },
+                            (descriptor,),
+                        )
+                    }
+                    .map_err(|e| XlogError::Kernel(e.to_string()))
+                },
+            )?;
+        }
+
+        // 3. Launch unmodified `semantic_transition_policy_backward` with mode = 0
+        descriptor.policy_score = 0;
+        descriptor.backward = PolicyBackward {
+            mode: 0,
+            cotangents: adjoint.coefficients.device_ptr_value(),
+            score_cotangent_snapshot: cot_ptr,
+            parameters: adjoint.parameters.device_ptr_value(),
+            text: adjoint.text_logits.device_ptr_value(),
+            baselines: adjoint.component_baselines.device_ptr_value(),
+            recurrent: adjoint.recurrent.device_ptr_value(),
+            scores: adjoint.scores.device_ptr_value(),
+            status: adjoint.status.device_ptr_value(),
+            parameter_cells: policy.parameters.len() as u64,
+            text_cells: policy.text_logits.len() as u64,
+            work: adjoint.work.device_ptr_value(),
+            numerical: adjoint.numerical.descriptor(),
+            ..PolicyBackward::default()
+        };
+        {
+            let mut bwd_rec = self.inner.domain.new_strict_recorder();
+            bwd_rec.read(&work.support);
+            bwd_rec.read(&work.receipts);
+            bwd_rec.read(&work.state);
+            bwd_rec.read(&staged.text_rows);
+            bwd_rec.read(&staged.text_count);
+            bwd_rec.read(&staged.text_selected);
+            bwd_rec.read(&work.codebooks);
+            if let Some(replay) = &staged.replay {
+                bwd_rec.read(&replay.world_source);
+                bwd_rec.read(&replay.world_state);
+                bwd_rec.read(&replay.bank);
+                bwd_rec.read(&replay.lease);
+                bwd_rec.read(&replay.actual);
+                bwd_rec.read(&replay.directory);
+                bwd_rec.read(&replay.rows);
+            }
+            bwd_rec.read(&self.inner.device_components);
+            if let Some((_, task_words)) = &self.inner.task {
+                bwd_rec.read(task_words);
+            }
+            if let Some(dst_tg) = &work.task_ground {
+                bwd_rec.read(dst_tg);
+            }
+            bwd_rec.read(&policy.parameters);
+            bwd_rec.read(&policy.recurrent);
+            bwd_rec.read(&policy.text_logits);
+            bwd_rec.read(&policy.component_baselines);
+            bwd_rec.read(&policy.retained_scores);
+            bwd_rec.read(&policy.final_masks);
+            bwd_rec.read(&policy.active_sets);
+            bwd_rec.read(&policy.pwl_cells);
+            bwd_rec.read(&policy.selected_score_vjps);
+            policy.numerical.record(&mut bwd_rec);
+            bwd_rec.write(&self.inner.scratch);
+            bwd_rec.write(&policy.hidden);
+            bwd_rec.write(&policy.scores);
+            bwd_rec.write(&adjoint.parameters);
+            bwd_rec.write(&adjoint.text_logits);
+            bwd_rec.write(&adjoint.component_baselines);
+            bwd_rec.write(&adjoint.recurrent);
+            bwd_rec.write(&adjoint.scores);
+            bwd_rec.write(&adjoint.coefficients);
+            bwd_rec.write(&adjoint.status);
+            bwd_rec.write(&adjoint.work);
+            for buf in adjoint.numerical.buffers() {
+                bwd_rec.write(buf);
+            }
+            let bwd_k = self.inner.execute_policy_backward.clone();
+            enqueue_recorded(
+                &self.inner.domain,
+                &mut self.inner.poisoned,
+                bwd_rec,
+                |enqueue| {
+                    unsafe {
+                        bwd_k.launch_in(
+                            enqueue,
+                            LaunchConfig {
+                                grid_dim: (1, 1, 1),
+                                block_dim: (256, 1, 1),
+                                shared_mem_bytes: 0,
+                            },
+                            (descriptor,),
+                        )
+                    }
+                    .map_err(|e| XlogError::Kernel(e.to_string()))
+                },
+            )?;
+        }
+
+        // 4. Async D2D copy outputs to caller tensors & per-row cold observation buffers
+        async_dtod(
+            &stream,
+            dp_out_ptr,
+            adjoint.parameters.device_ptr_value(),
+            adjoint.parameters.len() * 4,
+        )?;
+        async_dtod(
+            &stream,
+            dt_out_ptr,
+            adjoint.text_logits.device_ptr_value(),
+            adjoint.text_logits.len() * 4,
+        )?;
+        async_dtod(
+            &stream,
+            st_out_ptr,
+            adjoint.status.device_ptr_value(),
+            size_of::<u64>(),
+        )?;
+        async_dtod(
+            &stream,
+            staged.last_receipts.device_ptr_value(),
+            work.receipts.device_ptr_value(),
+            COMPONENT_COUNT * size_of::<SemanticTransitionReceipt>(),
+        )?;
+        async_dtod(
+            &stream,
+            staged.last_selected_vjps.device_ptr_value(),
+            policy.selected_score_vjps.device_ptr_value(),
+            COMPONENT_COUNT * size_of::<SemanticPolicySelectedScoreVjp>(),
+        )?;
+        let state_status_ptr =
+            work.state.device_ptr_value() + (std::mem::offset_of!(DeviceState, status) as u64);
+        async_dtod(
+            &stream,
+            staged.last_forward_status.device_ptr_value(),
+            state_status_ptr,
+            size_of::<u64>(),
+        )?;
+        async_dtod(
+            &stream,
+            staged.last_backward_status.device_ptr_value(),
+            adjoint.status.device_ptr_value(),
+            size_of::<u64>(),
+        )?;
+
+        if let Some(cap) = &mut self.active_capture {
+            if let Some(step) = cap.steps.first_mut() {
+                step.retained_dlpacks.extend([
+                    inputs.text_logits,
+                    inputs.product_support,
+                    inputs.parameters,
+                    inputs.component_baselines,
+                    inputs.parameter_errors,
+                    inputs.baseline_errors,
+                    inputs.parameter_domains,
+                    inputs.text_domains,
+                    inputs.baseline_domains,
+                    score_cotangents,
+                    d_params_out,
+                    d_text_out,
+                    status_out,
+                ]);
+            }
+        }
+        Ok(())
+    }
+
+    /// Cold post-launch readback of exact live `log pi_rel` and active/selected counts
+    /// for every standalone policy-backward row executed in the completed Update.
+    pub fn observe_standalone_policy_rows(
+        &self,
+    ) -> Result<Vec<DirectStandalonePolicyRowOutcome>, SemanticTransitionError> {
+        let Some(work) = &self.standalone_policy else {
+            return Ok(Vec::new());
+        };
+        let stream = Arc::clone(&self.inner.stream);
+        let mut out = Vec::with_capacity(work.staged_rows.len());
+        for (row_index, staged) in work.staged_rows.iter().enumerate() {
+            let forward_status =
+                sync_dtoh_vec::<u64>(&stream, staged.last_forward_status.device_ptr_value(), 1)?[0];
+            let backward_status =
+                sync_dtoh_vec::<u64>(&stream, staged.last_backward_status.device_ptr_value(), 1)?
+                    [0];
+            let receipts = sync_dtoh_vec::<SemanticTransitionReceipt>(
+                &stream,
+                staged.last_receipts.device_ptr_value(),
+                COMPONENT_COUNT,
+            )?;
+            let vjps = sync_dtoh_vec::<SemanticPolicySelectedScoreVjp>(
+                &stream,
+                staged.last_selected_vjps.device_ptr_value(),
+                COMPONENT_COUNT,
+            )?;
+            let mut legal_counts = Vec::with_capacity(COMPONENT_COUNT);
+            let mut active_counts = Vec::with_capacity(COMPONENT_COUNT);
+            let mut selected_active = Vec::with_capacity(COMPONENT_COUNT);
+            let mut log_probs = Vec::with_capacity(COMPONENT_COUNT);
+            for i in 0..COMPONENT_COUNT {
+                legal_counts.push(receipts[i].legal_count);
+                active_counts.push(receipts[i].active_count);
+                selected_active.push(u8::from(vjps[i].selected_active != 0));
+                log_probs.push(u192_prob_to_log_f64(
+                    receipts[i].p,
+                    receipts[i].q,
+                    receipts[i].legal_count,
+                ));
+            }
+            out.push(DirectStandalonePolicyRowOutcome {
+                row_index,
+                forward_status,
+                backward_status,
+                legal_counts,
+                active_counts,
+                selected_active,
+                log_probs,
+            });
+        }
+        Ok(out)
     }
 }

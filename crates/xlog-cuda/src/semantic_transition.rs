@@ -11,9 +11,11 @@ use crate::semantic_work::{ExecutionWork, ModelWorkEvent, ModelWorkKind, ModelWo
 mod direct_session;
 #[cfg(feature = "semantic-policy")]
 pub use direct_session::{
-    DirectCheckpointSummary, DirectFeedbackIntervention, DirectFoldAssignment, DirectHostIoDelta,
-    DirectOutputIntent, DirectPolicyGradients, DirectPolicyInputs, DirectPublishedState,
-    DirectSemanticSession, DirectStepContinuationInput, DirectStepInputViews, DirectStepOutcome,
+    DirectCheckpointSummary, DirectEditComponentDiagnostic, DirectFeedbackIntervention,
+    DirectFoldAssignment, DirectHostIoDelta, DirectOutputIntent, DirectPolicyGradients,
+    DirectPolicyInputs, DirectProposalStepDiagnostics, DirectPublishedState, DirectSemanticSession,
+    DirectStandalonePolicyRow, DirectStandalonePolicyRowOutcome, DirectStepContinuationInput,
+    DirectStepInputViews, DirectStepOutcome,
 };
 mod acknowledgement_archive;
 #[cfg(feature = "semantic-policy")]
