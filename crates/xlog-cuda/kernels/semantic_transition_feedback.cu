@@ -451,7 +451,7 @@ extern "C" __global__ void semantic_feedback_encode(uint64_t control_ptr,
         // reached work is merged atomically without deduplicating execution.
         semantic_graph::NativeWorkTally local{};
         input_error=publication_feedback_inputs(control_ptr,lease,slots,&inputs,work ? &local : nullptr);
-        if(!input_error && inputs.statement_capacity!=capacity)input_error=1;
+        if(!input_error && inputs.statement_capacity>capacity)input_error=1;
         for(unsigned event=0;event<9;++event)
             semantic_graph::charge_native_parallel(work,semantic_graph::NativeWorkEvent(event),local.events[event]);
         if(work && local.overflow)atomicExch(reinterpret_cast<unsigned long long*>(&work->overflow),1ULL);
