@@ -621,6 +621,18 @@ struct DirectKernelCache {
 
 impl DirectKernelCache {
     fn load(provider: &CudaKernelProvider) -> Result<Self, SemanticTransitionError> {
+        provider
+            .ensure_modules_loaded(&[
+                "xlog_semantic_hypergraph",
+                "xlog_semantic_training_view",
+                "xlog_semantic_transition",
+                "xlog_semantic_transition_feedback",
+                "xlog_semantic_transition_publication",
+                "xlog_semantic_transition_training",
+                "xlog_semantic_transition_model",
+                "xlog_semantic_transition_policy",
+            ])
+            .map_err(|e| runtime_error("preload semantic CUDA modules", e))?;
         let get = |name: &str| {
             provider
                 .device()
