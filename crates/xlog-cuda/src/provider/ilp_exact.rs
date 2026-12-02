@@ -7,9 +7,10 @@
 //! Design: `docs/plans/2026-04-17-m8-ilp-exact-kernel-design.md`.
 
 use crate::memory::DeviceRead;
+use std::ffi::c_void;
 use std::sync::atomic::Ordering;
 
-use crate::{LaunchAsync, LaunchConfig};
+use crate::{IntoKernelParamStorage, KernelParamStorage, LaunchAsync, LaunchConfig};
 use xlog_core::{resolve_bool, Result, ScalarType, XlogError};
 
 use super::{ilp_exact_kernels, ILP_EXACT_MODULE};
@@ -17,9 +18,67 @@ use crate::memory::{CudaBuffer, TrackedCudaSlice};
 
 const ILP_EXACT_BLOCK_SIZE: u32 = 256;
 const ILP_EXACT_TOPK_FIELDS: usize = 9;
+const ILP_SOFT_METRIC_FIELDS: usize = 3;
 const ENV_ILP_EXACT_CHAIN_SMEM: &str = "XLOG_ILP_EXACT_CHAIN_SMEM";
 const ENV_ILP_EXACT_CHAIN_SMEM_MIN_ROWS: &str = "XLOG_ILP_EXACT_CHAIN_SMEM_MIN_ROWS";
 const DEFAULT_ILP_EXACT_CHAIN_SMEM_MIN_ROWS: u32 = 256;
+
+/// Differentiable semantics used by `ilp_soft_score_f64` for combining
+/// continuous fact probabilities across body conjunctions and witness disjunctions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum IlpSoftSemantics {
+    /// Product conjunction (`a * b`) and Noisy-OR disjunction (`1 - prod(1 - s_k)`).
+    ProbabilisticNoisyOr,
+    /// Gödel t-norm conjunction (`min(a, b)`) and max disjunction (`max_k s_k`).
+    GodelMaxMin,
+    /// Product conjunction (`a * b`) and bounded Boltzmann weighted-average
+    /// disjunction (`sum(s_k * exp(beta * (s_k - m))) / sum(exp(beta * (s_k - m)))`).
+    SmoothMaxProduct { beta: f64 },
+}
+
+impl IlpSoftSemantics {
+    /// Validate hyperparameters (strictly finite positive `beta` for smooth-max).
+    pub fn validate(self) -> Result<()> {
+        if let Self::SmoothMaxProduct { beta } = self {
+            if !beta.is_finite() || beta <= 0.0 {
+                return Err(XlogError::Kernel(format!(
+                    "ilp_soft_score_f64: SmoothMaxProduct beta must be finite and > 0, got {}",
+                    beta
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Integer kernel tag matching `ILP_SOFT_SEMANTICS_*` in `kernels/ilp_exact.cu`.
+    pub fn tag(self) -> u32 {
+        match self {
+            Self::ProbabilisticNoisyOr => 0,
+            Self::GodelMaxMin => 1,
+            Self::SmoothMaxProduct { .. } => 2,
+        }
+    }
+
+    /// Temperature parameter passed to the kernel (`1.0` when unused).
+    pub fn beta(self) -> f64 {
+        match self {
+            Self::SmoothMaxProduct { beta } => beta,
+            Self::ProbabilisticNoisyOr | Self::GodelMaxMin => 1.0,
+        }
+    }
+}
+
+/// Output arrays from one batched `ilp_soft_score_f64` launch across all
+/// `4 * C * C` candidate `(topology, L, R)` triples.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IlpSoftScores {
+    /// Expected positive coverage per slot (`slot = topology * C * C + L * C + R`).
+    pub pos_soft_covered: Vec<f64>,
+    /// Expected negative coverage per slot.
+    pub neg_soft_covered: Vec<f64>,
+    /// Mean smoothed binary cross-entropy loss across positive and negative queries per slot.
+    pub mean_bce: Vec<f64>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IlpExactTopkCandidate {
@@ -427,6 +486,277 @@ impl super::CudaKernelProvider {
             neg_covered: neg_covered_buf,
         })
     }
+
+    /// Score all `4 * C * C` `(topology, L, R)` candidate rules over continuous
+    /// probabilistic binary relations on GPU in a single batched launch.
+    ///
+    /// Contract:
+    /// * Each candidate buffer has arity 3 with column types `(U64, U64, F64)`
+    ///   (`arg0`, `arg1`, fact probability in `[0, 1]`) and populated `cached_row_count()`.
+    /// * `positives` and `negatives` have arity 2 with column types `(U64, U64)`
+    ///   and populated `cached_row_count()`.
+    /// * Transfers all `3 * 4 * C * C` metrics back in a single D2H copy.
+    pub fn ilp_soft_score_f64(
+        &self,
+        candidate_buffers: &[&CudaBuffer],
+        positives: &CudaBuffer,
+        negatives: &CudaBuffer,
+        semantics: IlpSoftSemantics,
+    ) -> Result<IlpSoftScores> {
+        semantics.validate()?;
+        let c = candidate_buffers.len();
+        if c == 0 {
+            return Err(XlogError::Kernel(
+                "ilp_soft_score_f64: candidate list is empty".to_string(),
+            ));
+        }
+        let c_u32 = u32::try_from(c).map_err(|_| {
+            XlogError::Kernel(format!(
+                "ilp_soft_score_f64: candidate count {} exceeds u32::MAX",
+                c
+            ))
+        })?;
+
+        require_exact_pair_layout(positives, "positives", ExactPairLayout::U64)?;
+        require_exact_pair_layout(negatives, "negatives", ExactPairLayout::U64)?;
+        let pos_rows = cached_rows(positives, "positives")?;
+        let neg_rows = cached_rows(negatives, "negatives")?;
+
+        let mut cand_rows: Vec<u32> = Vec::with_capacity(c);
+        for (i, buf) in candidate_buffers.iter().enumerate() {
+            let label = format!("candidate[{}]", i);
+            validate_soft_weighted_pair_buffer(buf, &label)?;
+            cand_rows.push(cached_rows(buf, &label)?);
+        }
+
+        let mut cand_offsets_host: Vec<u32> = Vec::with_capacity(c + 1);
+        let mut running: u32 = 0;
+        cand_offsets_host.push(0);
+        for &r in &cand_rows {
+            running = running.checked_add(r).ok_or_else(|| {
+                XlogError::Kernel("ilp_soft_score_f64: candidate row count overflow u32".into())
+            })?;
+            cand_offsets_host.push(running);
+        }
+        let total_rows = running as usize;
+        let total_u64_bytes = total_rows
+            .checked_mul(std::mem::size_of::<u64>())
+            .ok_or_else(|| {
+                XlogError::Kernel("ilp_soft_score_f64: candidate byte count overflow".into())
+            })?;
+        let total_f64_bytes = total_rows
+            .checked_mul(std::mem::size_of::<f64>())
+            .ok_or_else(|| {
+                XlogError::Kernel("ilp_soft_score_f64: candidate prob byte count overflow".into())
+            })?;
+
+        let device = self.device.inner();
+
+        let mut cand_arg0_buf = self.memory.alloc::<u8>(total_u64_bytes)?;
+        let mut cand_arg1_buf = self.memory.alloc::<u8>(total_u64_bytes)?;
+        let mut cand_probs_buf = self.memory.alloc::<u8>(total_f64_bytes)?;
+        if total_rows > 0 {
+            let mut u64_byte_offset = 0usize;
+            let mut f64_byte_offset = 0usize;
+            for (i, buf) in candidate_buffers.iter().enumerate() {
+                let rows = cand_rows[i] as usize;
+                if rows == 0 {
+                    continue;
+                }
+                let u64_bytes = rows * std::mem::size_of::<u64>();
+                let f64_bytes = rows * std::mem::size_of::<f64>();
+                let src0 = buf.column(0).ok_or_else(|| {
+                    XlogError::Kernel(format!("candidate[{}] missing column 0", i))
+                })?;
+                let src1 = buf.column(1).ok_or_else(|| {
+                    XlogError::Kernel(format!("candidate[{}] missing column 1", i))
+                })?;
+                let src2 = buf.column(2).ok_or_else(|| {
+                    XlogError::Kernel(format!("candidate[{}] missing column 2", i))
+                })?;
+                let src_view0 = self.column_bytes_view(src0, u64_bytes)?;
+                let src_view1 = self.column_bytes_view(src1, u64_bytes)?;
+                let src_view2 = self.column_bytes_view(src2, f64_bytes)?;
+                let mut dst0 =
+                    cand_arg0_buf.slice_mut(u64_byte_offset..u64_byte_offset + u64_bytes);
+                let mut dst1 =
+                    cand_arg1_buf.slice_mut(u64_byte_offset..u64_byte_offset + u64_bytes);
+                let mut dst2 =
+                    cand_probs_buf.slice_mut(f64_byte_offset..f64_byte_offset + f64_bytes);
+                device.dtod_copy(&src_view0, &mut dst0).map_err(|e| {
+                    XlogError::Kernel(format!(
+                        "ilp_soft_score_f64: d2d concat arg0 (candidate {}): {}",
+                        i, e
+                    ))
+                })?;
+                device.dtod_copy(&src_view1, &mut dst1).map_err(|e| {
+                    XlogError::Kernel(format!(
+                        "ilp_soft_score_f64: d2d concat arg1 (candidate {}): {}",
+                        i, e
+                    ))
+                })?;
+                device.dtod_copy(&src_view2, &mut dst2).map_err(|e| {
+                    XlogError::Kernel(format!(
+                        "ilp_soft_score_f64: d2d concat prob (candidate {}): {}",
+                        i, e
+                    ))
+                })?;
+                u64_byte_offset += u64_bytes;
+                f64_byte_offset += f64_bytes;
+            }
+        }
+
+        let mut cand_offsets_buf = self.memory.alloc::<u32>(c + 1)?;
+        self.htod_sync_copy_into_tracked(&cand_offsets_host, &mut cand_offsets_buf)
+            .map_err(|e| XlogError::Kernel(format!("ilp_soft_score_f64: h2d offsets: {}", e)))?;
+
+        let n_slots = 4usize
+            .checked_mul(c)
+            .and_then(|v| v.checked_mul(c))
+            .ok_or_else(|| XlogError::Kernel("ilp_soft_score_f64: slot overflow".into()))?;
+        let out_len = n_slots.checked_mul(ILP_SOFT_METRIC_FIELDS).ok_or_else(|| {
+            XlogError::Kernel("ilp_soft_score_f64: output length overflow".into())
+        })?;
+        let mut out_metrics_buf = self.memory.alloc::<f64>(out_len)?;
+
+        let cand_arg0_view = unsafe { cand_arg0_buf.device_view().cast::<u64>() }
+            .and_then(|view| view.try_slice(..total_rows))
+            .ok_or_else(|| {
+                XlogError::Kernel("ilp_soft_score_f64: invalid cand_arg0 view".into())
+            })?;
+        let cand_arg1_view = unsafe { cand_arg1_buf.device_view().cast::<u64>() }
+            .and_then(|view| view.try_slice(..total_rows))
+            .ok_or_else(|| {
+                XlogError::Kernel("ilp_soft_score_f64: invalid cand_arg1 view".into())
+            })?;
+        let cand_probs_view = unsafe { cand_probs_buf.device_view().cast::<f64>() }
+            .and_then(|view| view.try_slice(..total_rows))
+            .ok_or_else(|| {
+                XlogError::Kernel("ilp_soft_score_f64: invalid cand_probs view".into())
+            })?;
+
+        let pos_col0 = positives
+            .column(0)
+            .ok_or_else(|| XlogError::Kernel("positives: missing column 0".to_string()))?;
+        let pos_col1 = positives
+            .column(1)
+            .ok_or_else(|| XlogError::Kernel("positives: missing column 1".to_string()))?;
+        let neg_col0 = negatives
+            .column(0)
+            .ok_or_else(|| XlogError::Kernel("negatives: missing column 0".to_string()))?;
+        let neg_col1 = negatives
+            .column(1)
+            .ok_or_else(|| XlogError::Kernel("negatives: missing column 1".to_string()))?;
+
+        let pos_arg0_view = self.column_as_u64_view(pos_col0, pos_rows as usize)?;
+        let pos_arg1_view = self.column_as_u64_view(pos_col1, pos_rows as usize)?;
+        let neg_arg0_view = self.column_as_u64_view(neg_col0, neg_rows as usize)?;
+        let neg_arg1_view = self.column_as_u64_view(neg_col1, neg_rows as usize)?;
+
+        let func = device
+            .get_func(ILP_EXACT_MODULE, ilp_exact_kernels::ILP_SOFT_SCORE_F64)
+            .ok_or_else(|| {
+                XlogError::Kernel(format!(
+                    "{} kernel not loaded",
+                    ilp_exact_kernels::ILP_SOFT_SCORE_F64
+                ))
+            })?;
+
+        let semantics_tag = semantics.tag();
+        let beta = semantics.beta();
+
+        let p0 = (&cand_arg0_view).into_kernel_param_storage();
+        let p1 = (&cand_arg1_view).into_kernel_param_storage();
+        let p2 = (&cand_probs_view).into_kernel_param_storage();
+        let p3 = (&cand_offsets_buf).into_kernel_param_storage();
+        let p4 = c_u32.into_kernel_param_storage();
+        let p5 = (&pos_arg0_view).into_kernel_param_storage();
+        let p6 = (&pos_arg1_view).into_kernel_param_storage();
+        let p7 = pos_rows.into_kernel_param_storage();
+        let p8 = (&neg_arg0_view).into_kernel_param_storage();
+        let p9 = (&neg_arg1_view).into_kernel_param_storage();
+        let p10 = neg_rows.into_kernel_param_storage();
+        let p11 = semantics_tag.into_kernel_param_storage();
+        let p12 = beta.into_kernel_param_storage();
+        let p13 = (&mut out_metrics_buf).into_kernel_param_storage();
+
+        let mut params: Vec<*mut c_void> = vec![
+            p0.as_kernel_param(),
+            p1.as_kernel_param(),
+            p2.as_kernel_param(),
+            p3.as_kernel_param(),
+            p4.as_kernel_param(),
+            p5.as_kernel_param(),
+            p6.as_kernel_param(),
+            p7.as_kernel_param(),
+            p8.as_kernel_param(),
+            p9.as_kernel_param(),
+            p10.as_kernel_param(),
+            p11.as_kernel_param(),
+            p12.as_kernel_param(),
+            p13.as_kernel_param(),
+        ];
+
+        unsafe {
+            func.clone().launch(
+                LaunchConfig {
+                    grid_dim: (c_u32, c_u32, 4),
+                    block_dim: (ILP_EXACT_BLOCK_SIZE, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                &mut params,
+            )
+        }
+        .map_err(|e| XlogError::Kernel(format!("ilp_soft_score_f64 launch: {}", e)))?;
+
+        self.device.synchronize()?;
+        let mut flat = vec![0.0f64; out_len];
+        self.d2h_transfer_count.fetch_add(1, Ordering::Relaxed);
+        device
+            .dtoh_sync_copy_into(&out_metrics_buf, &mut flat)
+            .map_err(|e| XlogError::Kernel(format!("ilp_soft_score_f64: dtoh metrics: {}", e)))?;
+
+        let mut pos_soft_covered = Vec::with_capacity(n_slots);
+        let mut neg_soft_covered = Vec::with_capacity(n_slots);
+        let mut mean_bce = Vec::with_capacity(n_slots);
+        for chunk in flat.chunks_exact(ILP_SOFT_METRIC_FIELDS) {
+            pos_soft_covered.push(chunk[0]);
+            neg_soft_covered.push(chunk[1]);
+            mean_bce.push(chunk[2]);
+        }
+
+        Ok(IlpSoftScores {
+            pos_soft_covered,
+            neg_soft_covered,
+            mean_bce,
+        })
+    }
+}
+
+fn validate_soft_weighted_pair_buffer(buf: &CudaBuffer, label: &str) -> Result<()> {
+    if buf.arity() != 3 {
+        return Err(XlogError::Kernel(format!(
+            "ilp_soft_score_f64: {} buffer arity = {}, expected 3 (arg0: U64, arg1: U64, prob: F64)",
+            label,
+            buf.arity(),
+        )));
+    }
+    let expected = [ScalarType::U64, ScalarType::U64, ScalarType::F64];
+    for (col_idx, exp) in expected.iter().enumerate() {
+        let actual = buf.schema().column_type(col_idx).ok_or_else(|| {
+            XlogError::Kernel(format!(
+                "ilp_soft_score_f64: {} buffer missing column {} type",
+                label, col_idx,
+            ))
+        })?;
+        if actual != *exp {
+            return Err(XlogError::Kernel(format!(
+                "ilp_soft_score_f64: {} buffer column {} type = {:?}, expected {:?}",
+                label, col_idx, actual, exp,
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn validate_exact_pair_buffer(buf: &CudaBuffer, label: &str) -> Result<ExactPairLayout> {

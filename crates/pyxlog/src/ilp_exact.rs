@@ -21,11 +21,12 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
-use xlog_core::RelId;
+use xlog_core::{RelId, ScalarType, Schema};
 use xlog_cuda::CudaBuffer;
 use xlog_induce::{
-    induce_exact as induce_exact_engine, ExactInductionConfig, ExactInductionResult,
-    InduceExactRequest,
+    induce_exact as induce_exact_engine, induce_soft_gpu, ExactInductionConfig,
+    ExactInductionResult, InduceExactRequest, InduceSoftGpuRequest, SoftLogicSemantics,
+    SoftScoringConfig, SoftScoringResult,
 };
 
 use super::{dlpack_from_py, types, CompiledIlpProgram};
@@ -165,6 +166,194 @@ impl CompiledIlpProgram {
         //       the same `rel_index` we resolved names against. ─────────────
         result_to_py_dict(py, &result, &head_relation, &self.rel_index)
     }
+
+    /// Native GPU entrypoint for differentiable soft-ILP candidate scoring over
+    /// continuous probabilistic binary relations `(name, arg0_u64, arg1_u64, prob_f64)`.
+    ///
+    /// Supports `semantics` in `{"noisy_or", "godel", "smooth_max"}` (with `beta > 0`
+    /// for `"smooth_max"`). Returns a `dict` containing ranked candidates per topology
+    /// with `expected_positives`, `expected_negatives`, `soft_precision`, `soft_recall`,
+    /// `soft_f1`, `mean_bce`, and `local_rank`.
+    #[pyo3(signature = (
+        head_relation,
+        candidate_relations,
+        positive_arg0,
+        positive_arg1,
+        negative_arg0 = None,
+        negative_arg1 = None,
+        semantics = "noisy_or",
+        beta = 1.0,
+        k_per_topology = 2,
+    ))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the Python binding exposes each soft-induction input as a named argument"
+    )]
+    pub fn induce_soft_native<'py>(
+        &mut self,
+        py: Python<'py>,
+        head_relation: String,
+        candidate_relations: Vec<(
+            String,
+            Bound<'py, PyAny>,
+            Bound<'py, PyAny>,
+            Bound<'py, PyAny>,
+        )>,
+        positive_arg0: &Bound<'py, PyAny>,
+        positive_arg1: &Bound<'py, PyAny>,
+        negative_arg0: Option<&Bound<'py, PyAny>>,
+        negative_arg1: Option<&Bound<'py, PyAny>>,
+        semantics: &str,
+        beta: f64,
+        k_per_topology: u32,
+    ) -> PyResult<Py<PyAny>> {
+        let parsed_semantics = parse_soft_ilp_semantics(semantics, beta)?;
+        if candidate_relations.is_empty() {
+            return empty_result_dict(py);
+        }
+
+        let pair_schema = Schema::new(vec![
+            ("arg0".to_string(), ScalarType::U64),
+            ("arg1".to_string(), ScalarType::U64),
+        ]);
+        let weighted_schema = Schema::new(vec![
+            ("arg0".to_string(), ScalarType::U64),
+            ("arg1".to_string(), ScalarType::U64),
+            ("prob".to_string(), ScalarType::F64),
+        ]);
+
+        let pos_buf = self
+            .provider
+            .from_dlpack_tensors_with_schema(
+                pair_schema.clone(),
+                vec![
+                    dlpack_from_py(positive_arg0)?,
+                    dlpack_from_py(positive_arg1)?,
+                ],
+            )
+            .map_err(types::xlog_err)?;
+
+        let neg_buf = match (negative_arg0, negative_arg1) {
+            (Some(a0), Some(a1)) => Some(
+                self.provider
+                    .from_dlpack_tensors_with_schema(
+                        pair_schema,
+                        vec![dlpack_from_py(a0)?, dlpack_from_py(a1)?],
+                    )
+                    .map_err(types::xlog_err)?,
+            ),
+            (None, None) => None,
+            _ => {
+                return Err(PyValueError::new_err(
+                    "induce_soft_native: negative_arg0 and negative_arg1 must both be set or both None",
+                ));
+            }
+        };
+
+        let mut cand_names = Vec::with_capacity(candidate_relations.len());
+        let mut cand_bufs = Vec::with_capacity(candidate_relations.len());
+        for (name, arg0, arg1, prob) in &candidate_relations {
+            let buf = self
+                .provider
+                .from_dlpack_tensors_with_schema(
+                    weighted_schema.clone(),
+                    vec![
+                        dlpack_from_py(arg0)?,
+                        dlpack_from_py(arg1)?,
+                        dlpack_from_py(prob)?,
+                    ],
+                )
+                .map_err(types::xlog_err)?;
+            cand_names.push(name.clone());
+            cand_bufs.push(buf);
+        }
+
+        let candidates_with_bufs: Vec<(RelId, &CudaBuffer)> = cand_bufs
+            .iter()
+            .enumerate()
+            .map(|(idx, buf)| (RelId(idx as u32), buf))
+            .collect();
+
+        let head_rid = self
+            .rel_index
+            .iter()
+            .find(|(_, n)| n == &head_relation)
+            .map(|(rid, _)| *rid)
+            .unwrap_or(RelId(0));
+
+        let request = InduceSoftGpuRequest {
+            head_rel_idx: head_rid,
+            candidates: &candidates_with_bufs,
+            positives: &pos_buf,
+            negatives: neg_buf.as_ref(),
+            config: SoftScoringConfig {
+                semantics: parsed_semantics,
+                k_per_topology,
+            },
+        };
+        let result = induce_soft_gpu(&self.provider, &request).map_err(types::xlog_err)?;
+        soft_result_to_py_dict(py, &result, &head_relation, &cand_names)
+    }
+}
+
+fn parse_soft_ilp_semantics(semantics: &str, beta: f64) -> PyResult<SoftLogicSemantics> {
+    let parsed = match semantics.trim().to_ascii_lowercase().as_str() {
+        "noisy_or" | "probabilistic_noisy_or" => SoftLogicSemantics::ProbabilisticNoisyOr,
+        "godel" | "godel_max_min" => SoftLogicSemantics::GodelMaxMin,
+        "smooth_max" | "smooth_max_product" => SoftLogicSemantics::SmoothMaxProduct { beta },
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "induce_soft_native: unsupported semantics {:?}; expected 'noisy_or', 'godel', or 'smooth_max'",
+                other
+            )));
+        }
+    };
+    parsed.validate().map_err(types::xlog_err)?;
+    Ok(parsed)
+}
+
+fn soft_result_to_py_dict(
+    py: Python<'_>,
+    result: &SoftScoringResult,
+    head_relation: &str,
+    cand_names: &[String],
+) -> PyResult<Py<PyAny>> {
+    let name_of = |rid: RelId| -> PyResult<&str> {
+        cand_names
+            .get(rid.0 as usize)
+            .map(String::as_str)
+            .ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "induce_soft_native: result references out-of-range RelId {:?}",
+                    rid
+                ))
+            })
+    };
+
+    let candidates_list = PyList::empty(py);
+    for c in &result.candidates {
+        let entry = PyDict::new(py);
+        entry.set_item("topology", c.topology.as_str())?;
+        entry.set_item("head_relation", head_relation)?;
+        entry.set_item("left_relation", name_of(c.left_rel_idx)?)?;
+        entry.set_item("right_relation", name_of(c.right_rel_idx)?)?;
+        entry.set_item("expected_positives", c.expected_positives)?;
+        entry.set_item("expected_negatives", c.expected_negatives)?;
+        entry.set_item("soft_precision", c.soft_precision)?;
+        entry.set_item("soft_recall", c.soft_recall)?;
+        entry.set_item("soft_f1", c.soft_f1)?;
+        entry.set_item("mean_bce", c.mean_bce)?;
+        entry.set_item("local_rank", c.local_rank)?;
+        candidates_list.append(entry)?;
+    }
+
+    let d = PyDict::new(py);
+    d.set_item("candidates", candidates_list)?;
+    d.set_item("total_scored", result.total_scored)?;
+    d.set_item("candidate_count", result.candidate_count)?;
+    d.set_item("positive_count", result.positive_count)?;
+    d.set_item("negative_count", result.negative_count)?;
+    Ok(d.into())
 }
 
 fn empty_result_dict(py: Python<'_>) -> PyResult<Py<PyAny>> {
