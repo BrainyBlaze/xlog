@@ -19,15 +19,15 @@ pub struct SemanticCompletedReplayMaterials<B = Vec<u8>> {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct ReplayCopyRow {
-    role: u64,
-    index: u64,
-    model: u64,
-    slots: [u64; 2],
-    offsets: [u64; 2],
-    bytes: [u64; 2],
-    destination: u64,
-    capacity: u64,
+pub(super) struct ReplayCopyRow {
+    pub(super) role: u64,
+    pub(super) index: u64,
+    pub(super) model: u64,
+    pub(super) slots: [u64; 2],
+    pub(super) offsets: [u64; 2],
+    pub(super) bytes: [u64; 2],
+    pub(super) destination: u64,
+    pub(super) capacity: u64,
 }
 
 // SAFETY: fixed integer-only device ABI; no host references or drop state.
@@ -36,21 +36,21 @@ unsafe impl DeviceRepr for ReplayCopyRow {}
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub(super) struct ReplayCopyDescriptor {
-    rows: u64,
-    count: u64,
-    bank: u64,
-    directory: u64,
-    directory_count: u64,
-    arena: u64,
-    arena_words: u64,
-    actual: u64,
+    pub(super) rows: u64,
+    pub(super) count: u64,
+    pub(super) bank: u64,
+    pub(super) directory: u64,
+    pub(super) directory_count: u64,
+    pub(super) arena: u64,
+    pub(super) arena_words: u64,
+    pub(super) actual: u64,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub(super) struct PreparedReplayDescriptor {
-    parent: ReplayCopyDescriptor,
-    successor: ReplayCopyDescriptor,
+    pub(super) parent: ReplayCopyDescriptor,
+    pub(super) successor: ReplayCopyDescriptor,
 }
 
 struct ReplaySnapshot {
