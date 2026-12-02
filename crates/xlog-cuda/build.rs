@@ -115,14 +115,19 @@ fn default_cubin_archs_for_version(version: Option<(u32, u32)>) -> Vec<String> {
     archs
 }
 
-fn detect_default_cubin_archs(nvcc: &Path) -> Vec<String> {
-    let version = Command::new(nvcc)
+fn detect_nvcc_release_version(nvcc: &Path) -> Option<(u32, u32)> {
+    Command::new(nvcc)
         .arg("--version")
         .output()
         .ok()
         .filter(|out| out.status.success())
-        .and_then(|out| parse_nvcc_release_version(&String::from_utf8_lossy(&out.stdout)));
-    default_cubin_archs_for_version(version)
+        .and_then(|out| parse_nvcc_release_version(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// `--frandom-seed` was added in CUDA 13.0 NVCC; older CUDA 12.x toolkits reject
+/// it with `Unknown option`.
+fn nvcc_supports_frandom_seed(version: Option<(u32, u32)>) -> bool {
+    matches!(version, Some((major, _)) if major >= 13)
 }
 
 fn write_embedded_kernel_data(
@@ -230,15 +235,17 @@ fn push_wcoj_register_cap(args: &mut Vec<String>, name: &str) {
     }
 }
 
-fn push_common_nvcc_options(args: &mut Vec<String>, name: &str) {
+fn push_common_nvcc_options(args: &mut Vec<String>, name: &str, nvcc_version: Option<(u32, u32)>) {
     // CUDA 13's CCCL/libcu++ headers require C++17. Apply the dialect to every
     // kernel instead of coupling it to an optional kernel-specific feature.
     args.push("--std=c++17".to_string());
 
-    // NVCC otherwise assigns process-dependent suffixes to internal PTX symbols.
-    // A distinct stable seed per CUDA source keeps both PTX and cubin output
-    // independent of build directory and invocation order.
-    args.push(format!("--frandom-seed=xlog-{name}"));
+    // NVCC 13+ supports `--frandom-seed` to keep internal PTX symbol suffixes
+    // deterministic across build directories and invocation order. CUDA 12.x
+    // rejects this option, so gate it on the detected NVCC major version.
+    if nvcc_supports_frandom_seed(nvcc_version) {
+        args.push(format!("--frandom-seed=xlog-{name}"));
+    }
 }
 
 fn prepare_semantic_policy_header(out_dir: &Path) -> bool {
@@ -618,6 +625,7 @@ fn dependency_paths(output: &[u8]) -> Vec<PathBuf> {
 
 struct KernelCompiler {
     nvcc: PathBuf,
+    nvcc_version: Option<(u32, u32)>,
     ptxas: Option<PathBuf>,
     out_dir: PathBuf,
     kernels_dir: PathBuf,
@@ -717,7 +725,7 @@ impl KernelCompiler {
             format!("-arch={arch}"),
             "-O3".to_owned(),
         ];
-        push_common_nvcc_options(&mut args, name);
+        push_common_nvcc_options(&mut args, name, self.nvcc_version);
         push_semantic_policy_options(&mut args, name, self.semantic_policy);
         push_wcoj_register_cap(&mut args, name);
         args.push(
@@ -1051,6 +1059,7 @@ fn main() {
     }
 
     let nvcc_path = resolve_compiler(&find_nvcc());
+    let nvcc_version = detect_nvcc_release_version(&nvcc_path);
     let cubin_archs: Vec<String> = match env::var("XLOG_CUBIN_ARCHS") {
         Ok(value) => value
             .split(',')
@@ -1059,7 +1068,7 @@ fn main() {
             .map(str::to_owned)
             .collect(),
         Err(_) if no_cubin => Vec::new(),
-        Err(_) => detect_default_cubin_archs(&nvcc_path),
+        Err(_) => default_cubin_archs_for_version(nvcc_version),
     };
 
     // Keep valid outputs. Remove only modules/targets no longer in this build
@@ -1087,6 +1096,7 @@ fn main() {
 
     let mut compiler = KernelCompiler {
         nvcc: nvcc_path,
+        nvcc_version,
         ptxas: find_ptxas_override().map(|path| resolve_compiler(&path)),
         out_dir,
         kernels_dir,
@@ -1371,5 +1381,18 @@ mod semantic_policy_build_tests {
         assert!(core_only.contains(&"join"));
         assert!(core_only.contains(&"wcoj"));
         assert!(core_only.contains(&"tensor"));
+
+        for unsupported in [None, Some((12, 4)), Some((12, 8)), Some((12, 9))] {
+            assert!(!nvcc_supports_frandom_seed(unsupported));
+            let mut args = Vec::new();
+            push_common_nvcc_options(&mut args, "join", unsupported);
+            assert_eq!(args, vec!["--std=c++17"]);
+        }
+        for supported in [Some((13, 0)), Some((13, 1)), Some((14, 0))] {
+            assert!(nvcc_supports_frandom_seed(supported));
+            let mut args = Vec::new();
+            push_common_nvcc_options(&mut args, "join", supported);
+            assert_eq!(args, vec!["--std=c++17", "--frandom-seed=xlog-join"]);
+        }
     }
 }
