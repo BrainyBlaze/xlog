@@ -104,9 +104,11 @@ fn semiring_kernels_are_registered_in_circuit_manifest() {
 
 #[cfg(feature = "host-io")]
 #[test]
-#[ignore = "requires authorized CUDA execution"]
 fn gpu_semiring_eval_and_grads_match_cpu_reference() {
-    let provider = common::setup_provider().expect("CUDA provider");
+    let Some(provider) = common::setup_provider() else {
+        eprintln!("Skipping: no CUDA device");
+        return;
+    };
     let circuit = build_parity_circuit();
     let mut gpu = GpuXgcf::upload(&provider, &circuit).expect("upload XGCF");
 
@@ -150,6 +152,65 @@ fn gpu_semiring_eval_and_grads_match_cpu_reference() {
                 cpu_gf[var],
                 gpu_gf[var]
             );
+        }
+    }
+}
+
+#[cfg(feature = "host-io")]
+#[test]
+fn gpu_batched_semiring_vjp_matches_cpu_reference() {
+    let Some(provider) = common::setup_provider() else {
+        eprintln!("Skipping: no CUDA device");
+        return;
+    };
+    let circuit = build_parity_circuit();
+    let gpu = GpuXgcf::upload(&provider, &circuit).expect("upload XGCF");
+
+    let worlds = vec![
+        vec![(0.0, 0.0), (-0.45, -1.10), (-0.92, -0.51), (-0.31, -1.38)],
+        vec![(0.0, 0.0), (-1.20, -0.35), (-0.40, -1.15), (-0.80, -0.60)],
+        vec![(0.0, 0.0), (-0.69, -0.69), (-0.69, -0.69), (-0.25, -1.50)],
+    ];
+    let world_slices: Vec<&[(f64, f64)]> = worlds.iter().map(Vec::as_slice).collect();
+    let upstream = vec![1.0, -0.65, 2.25];
+
+    for semiring in [
+        SemiringKind::LogProb,
+        SemiringKind::TropicalMaxPlus,
+        SemiringKind::TropicalMinPlus,
+        SemiringKind::SmoothMax { beta: 3.5 },
+        SemiringKind::SmoothMin { beta: 3.5 },
+        SemiringKind::SmoothMax { beta: 1e18 },
+    ] {
+        let (cpu_vals, cpu_gt, cpu_gf) = circuit
+            .eval_semiring_and_grads_batched(semiring, &world_slices, Some(&upstream))
+            .expect("cpu batched semiring VJP");
+        let (gpu_vals, gpu_gt, gpu_gf) = gpu
+            .eval_semiring_and_grads_batched(&provider, semiring, &world_slices, Some(&upstream))
+            .expect("gpu batched semiring VJP");
+
+        assert_eq!(cpu_vals.len(), gpu_vals.len());
+        for w in 0..worlds.len() {
+            assert!(
+                (cpu_vals[w] - gpu_vals[w]).abs() < 1e-11,
+                "{semiring:?} world[{w}] value mismatch: cpu={} gpu={}",
+                cpu_vals[w],
+                gpu_vals[w]
+            );
+            for var in 1..worlds[w].len() {
+                assert!(
+                    (cpu_gt[w][var] - gpu_gt[w][var]).abs() < 1e-11,
+                    "{semiring:?} world[{w}] grad_true[{var}]: cpu={} gpu={}",
+                    cpu_gt[w][var],
+                    gpu_gt[w][var]
+                );
+                assert!(
+                    (cpu_gf[w][var] - gpu_gf[w][var]).abs() < 1e-11,
+                    "{semiring:?} world[{w}] grad_false[{var}]: cpu={} gpu={}",
+                    cpu_gf[w][var],
+                    gpu_gf[w][var]
+                );
+            }
         }
     }
 }
