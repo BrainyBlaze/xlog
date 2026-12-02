@@ -2204,7 +2204,8 @@ impl LogicArgumentSchema {
     }
 }
 
-/// Kill switch disabling the in-process [`LogicProgram::compile`] cache.
+/// Kill switch disabling the in-process [`LogicProgram::compile`] and
+/// [`LogicProgram::compile_file`] LRU cache.
 pub const ENV_DISABLE_COMPILE_CACHE: &str = "XLOG_DISABLE_COMPILE_CACHE";
 
 /// Maximum number of compiled [`LogicProgram`] templates retained in the
@@ -2220,24 +2221,71 @@ struct CompileCacheKey {
     buried_skew_threshold: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileCompileCacheKey {
+    entry_file: PathBuf,
+    search_paths: Vec<PathBuf>,
+    buried_skew_threshold: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SourceBytesDigest {
+    len: usize,
+    fnv1a: u64,
+    siphash: u64,
+}
+
+impl SourceBytesDigest {
+    fn of(bytes: &[u8]) -> Self {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let mut fnv1a: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in bytes {
+            fnv1a ^= b as u64;
+            fnv1a = fnv1a.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        let mut hasher = DefaultHasher::new();
+        bytes.hash(&mut hasher);
+        Self {
+            len: bytes.len(),
+            fnv1a,
+            siphash: hasher.finish(),
+        }
+    }
+}
+
+struct FileCompileCacheEntry {
+    key: FileCompileCacheKey,
+    source_digests: Vec<(PathBuf, SourceBytesDigest)>,
+    template: LogicProgram,
+}
+
 struct CompileCache {
     entries: std::collections::VecDeque<(CompileCacheKey, LogicProgram)>,
+    file_entries: std::collections::VecDeque<FileCompileCacheEntry>,
 }
 
 impl CompileCache {
     fn new() -> Self {
         Self {
             entries: std::collections::VecDeque::new(),
+            file_entries: std::collections::VecDeque::new(),
         }
+    }
+
+    fn clone_with_fresh_identity(template: &LogicProgram) -> LogicProgram {
+        let mut cloned = template.clone();
+        // Always mint a fresh execution identity so distinct compilation callers
+        // never share mutable resident-graph state or materialized-store identity.
+        cloned.reusable_state_identity = Arc::new(LogicProgramIdentity::new());
+        cloned
     }
 
     fn get(&mut self, key: &CompileCacheKey) -> Option<LogicProgram> {
         let pos = self.entries.iter().position(|(k, _)| k == key)?;
         let (k, template) = self.entries.remove(pos)?;
-        let mut cloned = template.clone();
-        // Always mint a fresh execution identity so distinct `LogicProgram::compile`
-        // callers never share mutable resident-graph state or materialized-store identity.
-        cloned.reusable_state_identity = Arc::new(LogicProgramIdentity::new());
+        let cloned = Self::clone_with_fresh_identity(&template);
         self.entries.push_back((k, template));
         Some(cloned)
     }
@@ -2256,6 +2304,54 @@ impl CompileCache {
         }
         self.entries.push_back((key, compiled));
     }
+
+    fn get_file(&mut self, key: &FileCompileCacheKey) -> Option<LogicProgram> {
+        let pos = self.file_entries.iter().position(|e| &e.key == key)?;
+        let entry = self.file_entries.remove(pos)?;
+        // Verify exact byte-for-byte content digests of the entry file and every
+        // transitively imported module so edits (even within the same filesystem
+        // timestamp tick) invalidate immediately.
+        let valid = !entry.source_digests.is_empty()
+            && entry.source_digests.iter().all(|(path, expected)| {
+                std::fs::read(path)
+                    .map(|bytes| SourceBytesDigest::of(&bytes) == *expected)
+                    .unwrap_or(false)
+            });
+        if !valid {
+            return None;
+        }
+        let cloned = Self::clone_with_fresh_identity(&entry.template);
+        self.file_entries.push_back(entry);
+        Some(cloned)
+    }
+
+    fn insert_file(
+        &mut self,
+        key: FileCompileCacheKey,
+        source_digests: Vec<(PathBuf, SourceBytesDigest)>,
+        mut compiled: LogicProgram,
+        capacity: usize,
+    ) {
+        if capacity == 0 || source_digests.is_empty() {
+            return;
+        }
+        compiled.reusable_state_identity = Arc::new(LogicProgramIdentity::new());
+        if let Some(pos) = self.file_entries.iter().position(|e| e.key == key) {
+            self.file_entries.remove(pos);
+        }
+        while self.file_entries.len() >= capacity {
+            self.file_entries.pop_front();
+        }
+        self.file_entries.push_back(FileCompileCacheEntry {
+            key,
+            source_digests,
+            template: compiled,
+        });
+    }
+}
+
+fn normalize_cache_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn compile_cache() -> &'static Mutex<CompileCache> {
@@ -2303,8 +2399,36 @@ impl LogicProgram {
 
     /// Compile an entry file and its complete transitive module closure.
     pub fn compile_file(entry_file: &Path, search_paths: Vec<PathBuf>) -> Result<Self> {
+        let capacity = compile_cache_capacity();
+        let cache_key = if capacity > 0 {
+            let key = FileCompileCacheKey {
+                entry_file: normalize_cache_path(entry_file),
+                search_paths: search_paths
+                    .iter()
+                    .map(|p| normalize_cache_path(p))
+                    .collect(),
+                buried_skew_threshold: std::env::var("XLOG_BURIED_SKEW_THRESHOLD").ok(),
+            };
+            if let Ok(mut cache) = compile_cache().lock() {
+                if let Some(hit) = cache.get_file(&key) {
+                    return Ok(hit);
+                }
+            }
+            Some(key)
+        } else {
+            None
+        };
         let resolver = xlog_logic::compile::load_modules(entry_file, search_paths)
             .map_err(|error| XlogError::Compilation(error.to_string()))?;
+        let source_digests = if cache_key.is_some() {
+            resolver
+                .loaded_source_files()
+                .into_iter()
+                .map(|(path, text)| (path, SourceBytesDigest::of(text.as_bytes())))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let entry_program = resolver
             .entry()
             .ok_or_else(|| XlogError::Compilation("module resolver has no entry program".into()))?
@@ -2313,7 +2437,13 @@ impl LogicProgram {
         let merged = resolver
             .merge_imports(entry_program)
             .map_err(|error| XlogError::Compilation(error.to_string()))?;
-        Self::compile_program(merged)
+        let compiled = Self::compile_program(merged)?;
+        if let Some(key) = cache_key {
+            if let Ok(mut cache) = compile_cache().lock() {
+                cache.insert_file(key, source_digests, compiled.clone(), capacity);
+            }
+        }
+        Ok(compiled)
     }
 
     /// Compile an already parsed program into a GPU-executable program.

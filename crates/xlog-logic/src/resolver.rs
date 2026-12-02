@@ -928,6 +928,19 @@ impl ModuleResolver {
         self.module_aliases.keys().map(String::as_str).collect()
     }
 
+    /// Return the deduplicated, canonically ordered `(path, source_text)` pairs
+    /// for the entry file and every transitively loaded module.
+    pub fn loaded_source_files(&self) -> Vec<(PathBuf, &str)> {
+        let mut files: BTreeMap<PathBuf, &str> = BTreeMap::new();
+        if let (Some(path), Some(text)) = (&self.entry_source, &self.entry_source_text) {
+            files.insert(path.clone(), text.as_str());
+        }
+        for (path, text) in &self.loaded_source_texts {
+            files.insert(path.clone(), text.as_str());
+        }
+        files.into_iter().collect()
+    }
+
     fn imported_item_set(imports: &Option<Vec<String>>) -> Option<HashSet<String>> {
         match imports {
             Some(items) if !items.is_empty() => Some(items.iter().cloned().collect()),

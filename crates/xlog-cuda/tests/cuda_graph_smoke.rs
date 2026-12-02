@@ -12,6 +12,7 @@ const UPDATED_PATTERN: u8 = 0xa5;
 
 #[test]
 fn cuda_graph_replays_runtime_backed_memset_on_launch_stream() {
+    let _guard = graph_test_lock().lock().expect("graph test lock");
     let Some(handles) = common::setup_provider_with_runtime() else {
         eprintln!("Skipping: CUDA runtime unavailable");
         return;
@@ -94,7 +95,7 @@ fn cuda_graph_replays_runtime_backed_memset_on_launch_stream() {
 
 #[test]
 fn csm_inner_join_uses_bounded_cuda_graph_when_enabled() {
-    let _guard = env_lock().lock().expect("env lock");
+    let _guard = graph_test_lock().lock().expect("graph test lock");
     let _env = EnvVarRestore::set("XLOG_USE_CSM_CUDA_GRAPH", "1");
 
     let Some(handles) = common::setup_provider_with_runtime() else {
@@ -206,7 +207,7 @@ fn csm_inner_join_uses_bounded_cuda_graph_when_enabled() {
     assert_eq!(right_keys2, vec![5, 5, 5, 5]);
 }
 
-fn env_lock() -> &'static Mutex<()> {
+fn graph_test_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
 }
