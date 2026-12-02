@@ -12,6 +12,7 @@
 //! trivial-dead-end early returns, the batched scoring kernel, device-side top-K
 //! selection, and compact selected-row transfers.
 
+pub mod differentiable;
 pub mod index;
 pub mod nary;
 pub mod nary_engine;
@@ -22,6 +23,14 @@ pub mod reduce;
 pub mod score;
 pub mod types;
 mod validate;
+
+pub use differentiable::{
+    enumerate_soft_candidate_rules, evaluate_ensemble_and_grads, fit_soft_rule_ensemble,
+    induce_soft_gpu, score_soft_candidate_rules, InduceSoftGpuRequest, LabeledPairQuery,
+    SoftCandidateRule, SoftEnsembleFitResult, SoftEnsembleGradients, SoftEnsembleTrainConfig,
+    SoftLogicSemantics, SoftRuleEnsemble, SoftScoredCandidate, SoftScoringConfig,
+    SoftScoringResult, WeightedPairFact, WeightedPairRelation, SOFT_BCE_EPS,
+};
 
 pub use nary::{
     canonical_binary_pattern, enumerate_patterns, BodyAtomPattern, NaryEnumerationConfig,

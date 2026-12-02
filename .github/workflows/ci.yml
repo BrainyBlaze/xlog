@@ -108,3 +108,4 @@ jobs:
           cargo test --locked \
             -p xlog-core -p xlog-ir -p xlog-stats -p xlog-logic -p xlog-neural
           cargo test --locked -p xlog-world-model --lib
+          cargo test --locked -p xlog-induce --lib

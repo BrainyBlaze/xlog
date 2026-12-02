@@ -3776,6 +3776,26 @@ class CompiledIlpProgram:
         """Append *rule_source* to the base program and recompile."""
         ...
 
+    def induce_soft_native(
+        self,
+        head_relation: str,
+        candidate_relations: Sequence[tuple[str, Any, Any, Any]],
+        positive_arg0: Any,
+        positive_arg1: Any,
+        negative_arg0: Any | None = None,
+        negative_arg1: Any | None = None,
+        semantics: str = "noisy_or",
+        beta: float = 1.0,
+        k_per_topology: int = 2,
+    ) -> dict[str, Any]:
+        """Score 2-body candidate rules over continuous probabilistic GPU relations.
+
+        Each entry in *candidate_relations* is ``(name, arg0_u64, arg1_u64, prob_f64)``
+        supplied as DLPack tensors. *semantics* must be one of ``"noisy_or"``,
+        ``"godel"``, or ``"smooth_max"`` (with strictly positive *beta*).
+        """
+        ...
+
     # ------------------------------------------------------------------
     # Transfer statistics
     # ------------------------------------------------------------------
