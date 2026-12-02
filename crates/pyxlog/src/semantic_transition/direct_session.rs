@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use xlog_cuda::{
     DirectFeedbackIntervention, DirectFoldAssignment, DirectPolicyInputs, DirectPublishedState,
     DirectSemanticSession, DirectStepContinuationInput, DirectStepInputViews, DirectStepOutcome,
-    SemanticCleanConditioningLaw, SemanticMaskWeightingLaw,
-    SemanticTaskPriorityGoal, SemanticTaskPriorityLevel, SemanticTrainingViewOrigin,
+    SemanticCleanConditioningLaw, SemanticMaskWeightingLaw, SemanticTaskPriorityGoal,
+    SemanticTaskPriorityLevel, SemanticTrainingViewOrigin,
 };
 
 fn parse_kind(kind: &str) -> PyResult<SemanticTransitionKind> {
@@ -52,13 +52,25 @@ fn published_state_to_py(py: Python<'_>, st: &DirectPublishedState) -> PyResult<
     let d = PyDict::new(py);
     d.set_item("instance", PyBytes::new(py, st.instance.as_bytes()))?;
     d.set_item("instance_hex", id_hex(st.instance))?;
-    d.set_item("original_instance", PyBytes::new(py, st.original_instance.as_bytes()))?;
+    d.set_item(
+        "original_instance",
+        PyBytes::new(py, st.original_instance.as_bytes()),
+    )?;
     d.set_item("original_instance_hex", id_hex(st.original_instance))?;
-    d.set_item("recovered_instance", PyBytes::new(py, st.recovered_instance.as_bytes()))?;
+    d.set_item(
+        "recovered_instance",
+        PyBytes::new(py, st.recovered_instance.as_bytes()),
+    )?;
     d.set_item("word", st.word)?;
-    d.set_item("logical_digest", PyBytes::new(py, st.logical_digest.as_bytes()))?;
+    d.set_item(
+        "logical_digest",
+        PyBytes::new(py, st.logical_digest.as_bytes()),
+    )?;
     d.set_item("logical_digest_hex", id_hex(st.logical_digest))?;
-    d.set_item("model_geometry_digest", PyBytes::new(py, st.model_geometry_digest.as_bytes()))?;
+    d.set_item(
+        "model_geometry_digest",
+        PyBytes::new(py, st.model_geometry_digest.as_bytes()),
+    )?;
     d.set_item("model_generation", st.model_generation)?;
     d.set_item("authority_generation", st.authority_generation)?;
     d.set_item("prefix_extent", st.prefix_extent)?;
@@ -88,7 +100,10 @@ fn step_outcome_to_py(py: Python<'_>, o: &DirectStepOutcome) -> PyResult<Py<PyDi
     d.set_item("advanced", o.advanced)?;
     d.set_item("base_word", o.base_word)?;
     d.set_item("published_word", o.published_word)?;
-    d.set_item("logical_digest", PyBytes::new(py, o.logical_digest.as_bytes()))?;
+    d.set_item(
+        "logical_digest",
+        PyBytes::new(py, o.logical_digest.as_bytes()),
+    )?;
     d.set_item("logical_digest_hex", id_hex(o.logical_digest))?;
     d.set_item("model_generation", o.model_generation)?;
     d.set_item("prefix_extent", o.prefix_extent)?;
@@ -99,7 +114,10 @@ fn step_outcome_to_py(py: Python<'_>, o: &DirectStepOutcome) -> PyResult<Py<PyDi
     d.set_item("return_value", o.return_value)?;
     d.set_item("importance_weight", o.importance_weight)?;
     d.set_item("actor_eligible", o.actor_eligible)?;
-    d.set_item("attempt_receipt_digest", PyBytes::new(py, o.attempt_receipt_digest.as_bytes()))?;
+    d.set_item(
+        "attempt_receipt_digest",
+        PyBytes::new(py, o.attempt_receipt_digest.as_bytes()),
+    )?;
     d.set_item("action_receipt_words", &o.action_receipt_words)?;
     d.set_item("state_bytes", PyBytes::new(py, &o.state_bytes))?;
     if let Some(canaries) = &o.canary_results {
@@ -147,22 +165,49 @@ fn step_input_views_to_py(py: Python<'_>, v: DirectStepInputViews) -> PyResult<P
     d.set_item("model_slab_index", v.model_slab_index)?;
     d.set_item("candidate_slab_index", v.candidate_slab_index)?;
     d.set_item("source", crate::dlpack_capsule_from_tensor(py, v.source)?)?;
-    d.set_item("prefix_extent", crate::dlpack_capsule_from_tensor(py, v.prefix_extent)?)?;
-    d.set_item("ring_head", crate::dlpack_capsule_from_tensor(py, v.ring_head)?)?;
-    d.set_item("terminal", crate::dlpack_capsule_from_tensor(py, v.terminal)?)?;
+    d.set_item(
+        "prefix_extent",
+        crate::dlpack_capsule_from_tensor(py, v.prefix_extent)?,
+    )?;
+    d.set_item(
+        "ring_head",
+        crate::dlpack_capsule_from_tensor(py, v.ring_head)?,
+    )?;
+    d.set_item(
+        "terminal",
+        crate::dlpack_capsule_from_tensor(py, v.terminal)?,
+    )?;
     d.set_item("prefix", crate::dlpack_capsule_from_tensor(py, v.prefix)?)?;
-    d.set_item("feedback_features", crate::dlpack_capsule_from_tensor(py, v.feedback_features)?)?;
-    d.set_item("feedback_validity", crate::dlpack_capsule_from_tensor(py, v.feedback_validity)?)?;
-    d.set_item("feedback_receipts", crate::dlpack_capsule_from_tensor(py, v.feedback_receipts)?)?;
-    d.set_item("feedback_originals", crate::dlpack_capsule_from_tensor(py, v.feedback_originals)?)?;
+    d.set_item(
+        "feedback_features",
+        crate::dlpack_capsule_from_tensor(py, v.feedback_features)?,
+    )?;
+    d.set_item(
+        "feedback_validity",
+        crate::dlpack_capsule_from_tensor(py, v.feedback_validity)?,
+    )?;
+    d.set_item(
+        "feedback_receipts",
+        crate::dlpack_capsule_from_tensor(py, v.feedback_receipts)?,
+    )?;
+    d.set_item(
+        "feedback_originals",
+        crate::dlpack_capsule_from_tensor(py, v.feedback_originals)?,
+    )?;
     d.set_item(
         "feedback_support_offsets",
         crate::dlpack_capsule_from_tensor(py, v.feedback_support_offsets)?,
     )?;
-    d.set_item("feedback_supports", crate::dlpack_capsule_from_tensor(py, v.feedback_supports)?)?;
+    d.set_item(
+        "feedback_supports",
+        crate::dlpack_capsule_from_tensor(py, v.feedback_supports)?,
+    )?;
     let caches = PyDict::new(py);
     for (role, index, tensor) in v.cache_views {
-        caches.set_item((role, index), crate::dlpack_capsule_from_tensor(py, tensor)?)?;
+        caches.set_item(
+            (role, index),
+            crate::dlpack_capsule_from_tensor(py, tensor)?,
+        )?;
     }
     d.set_item("caches", caches)?;
     if let Some(tvs) = v.training_views {
@@ -293,16 +338,16 @@ fn parse_direct_parent(
         .ok_or_else(|| invalid("missing rng"))?
         .extract()?;
     if rng_vals.len() != 4 {
-        return Err(invalid("rng must have 4 entries (model_gen, serial, family, proposal)"));
+        return Err(invalid(
+            "rng must have 4 entries (model_gen, serial, family, proposal)",
+        ));
     }
     let rng = SemanticRngBinding {
         model_generation: u32::try_from(rng_vals[0])
             .map_err(|_| invalid("rng model_generation exceeds u32"))?,
         stream_serial: rng_vals[1],
-        family_id: u8::try_from(rng_vals[2])
-            .map_err(|_| invalid("rng family_id exceeds u8"))?,
-        proposal: u32::try_from(rng_vals[3])
-            .map_err(|_| invalid("rng proposal exceeds u32"))?,
+        family_id: u8::try_from(rng_vals[2]).map_err(|_| invalid("rng family_id exceeds u8"))?,
+        proposal: u32::try_from(rng_vals[3]).map_err(|_| invalid("rng proposal exceeds u32"))?,
     };
 
     let terminal_tokens: Vec<u64> = md
@@ -316,7 +361,8 @@ fn parse_direct_parent(
         .map(parse_tensor_layout)
         .collect::<PyResult<Vec<_>>>()?;
     let model_numerical_mode = get_cv("model_numerical_mode", &mut budget)?.canonical_bytes();
-    let model_contract_layout = parse_model_contract_layout(&get_cv("model_contract_layout", &mut budget)?)?;
+    let model_contract_layout =
+        parse_model_contract_layout(&get_cv("model_contract_layout", &mut budget)?)?;
 
     let nonterminal_intent = match md.get_item("nonterminal_intent")? {
         Some(v) if !v.is_none() => Some(read_nonterminal_intent(&v, &mut budget)?),
@@ -469,7 +515,9 @@ fn parse_direct_parent(
         intent_effect,
         intent_entry_capacity: get_u64("intent_entry_capacity")?,
         intent_payload_capacity_bytes: usize::try_from(get_u64("intent_payload_capacity_bytes")?)
-            .map_err(|_| invalid("intent_payload_capacity_bytes overflow"))?,
+            .map_err(|_| {
+            invalid("intent_payload_capacity_bytes overflow")
+        })?,
         acknowledgement_payload_capacity_bytes: usize::try_from(get_u64(
             "acknowledgement_payload_capacity_bytes",
         )?)
@@ -560,14 +608,13 @@ fn parse_direct_training_rows(obj: &Bound<'_, PyAny>) -> PyResult<Vec<SemanticTr
             .get_item("mask_weighting")?
             .ok_or_else(|| invalid("training row missing mask_weighting"))?
             .extract()?;
-        let mask_weighting = SemanticMaskWeightingLaw::from_wire_name(&mw_str)
-            .map_err(invalid)?;
+        let mask_weighting = SemanticMaskWeightingLaw::from_wire_name(&mw_str).map_err(invalid)?;
         let cc_str: String = d
             .get_item("clean_conditioning")?
             .ok_or_else(|| invalid("training row missing clean_conditioning"))?
             .extract()?;
-        let clean_conditioning = SemanticCleanConditioningLaw::from_wire_name(&cc_str)
-            .map_err(invalid)?;
+        let clean_conditioning =
+            SemanticCleanConditioningLaw::from_wire_name(&cc_str).map_err(invalid)?;
         let bytes: Vec<u8> = d
             .get_item("bytes")?
             .ok_or_else(|| invalid("training row missing bytes"))?
@@ -578,12 +625,18 @@ fn parse_direct_training_rows(obj: &Bound<'_, PyAny>) -> PyResult<Vec<SemanticTr
             } else {
                 let td = tc.cast::<PyDict>()?;
                 Some(SemanticTaskContentIdentity {
-                    query: identity_from_py(&td.get_item("query")?.ok_or_else(|| invalid("missing query"))?)?,
+                    query: identity_from_py(
+                        &td.get_item("query")?
+                            .ok_or_else(|| invalid("missing query"))?,
+                    )?,
                     theory_program: identity_from_py(
                         &td.get_item("theory_program")?
                             .ok_or_else(|| invalid("missing theory_program"))?,
                     )?,
-                    result: identity_from_py(&td.get_item("result")?.ok_or_else(|| invalid("missing result"))?)?,
+                    result: identity_from_py(
+                        &td.get_item("result")?
+                            .ok_or_else(|| invalid("missing result"))?,
+                    )?,
                 })
             }
         } else {
@@ -598,23 +651,51 @@ fn parse_direct_training_rows(obj: &Bound<'_, PyAny>) -> PyResult<Vec<SemanticTr
                     .get_item("transition")?
                     .ok_or_else(|| invalid("missing origin transition"))?
                     .extract()?;
-                let parse_pub = |obj: &Bound<'_, PyAny>| -> PyResult<xlog_cuda::SemanticPublishedIdentity> {
-                    let pd = obj.cast::<PyDict>()?;
-                    Ok(xlog_cuda::SemanticPublishedIdentity {
-                        instance: identity_from_py(&pd.get_item("instance")?.ok_or_else(|| invalid("missing instance"))?)?,
-                        word: pd.get_item("word")?.ok_or_else(|| invalid("missing word"))?.extract()?,
-                        logical_digest: identity_from_py(&pd.get_item("logical_digest")?.ok_or_else(|| invalid("missing logical_digest"))?)?,
-                    })
-                };
+                let parse_pub =
+                    |obj: &Bound<'_, PyAny>| -> PyResult<xlog_cuda::SemanticPublishedIdentity> {
+                        let pd = obj.cast::<PyDict>()?;
+                        Ok(xlog_cuda::SemanticPublishedIdentity {
+                            instance: identity_from_py(
+                                &pd.get_item("instance")?
+                                    .ok_or_else(|| invalid("missing instance"))?,
+                            )?,
+                            word: pd
+                                .get_item("word")?
+                                .ok_or_else(|| invalid("missing word"))?
+                                .extract()?,
+                            logical_digest: identity_from_py(
+                                &pd.get_item("logical_digest")?
+                                    .ok_or_else(|| invalid("missing logical_digest"))?,
+                            )?,
+                        })
+                    };
                 Some(SemanticTrainingViewOrigin {
                     transition: parse_kind(&kind_str)?,
-                    predecessor: parse_pub(&od.get_item("predecessor")?.ok_or_else(|| invalid("missing predecessor"))?)?,
-                    successor: parse_pub(&od.get_item("successor")?.ok_or_else(|| invalid("missing successor"))?)?,
+                    predecessor: parse_pub(
+                        &od.get_item("predecessor")?
+                            .ok_or_else(|| invalid("missing predecessor"))?,
+                    )?,
+                    successor: parse_pub(
+                        &od.get_item("successor")?
+                            .ok_or_else(|| invalid("missing successor"))?,
+                    )?,
                     invocation: SemanticRngBinding {
-                        model_generation: od.get_item("model_generation")?.ok_or_else(|| invalid("missing model_generation"))?.extract()?,
-                        family_id: od.get_item("family_id")?.ok_or_else(|| invalid("missing family_id"))?.extract()?,
-                        stream_serial: od.get_item("stream_serial")?.ok_or_else(|| invalid("missing stream_serial"))?.extract()?,
-                        proposal: od.get_item("proposal")?.ok_or_else(|| invalid("missing proposal"))?.extract()?,
+                        model_generation: od
+                            .get_item("model_generation")?
+                            .ok_or_else(|| invalid("missing model_generation"))?
+                            .extract()?,
+                        family_id: od
+                            .get_item("family_id")?
+                            .ok_or_else(|| invalid("missing family_id"))?
+                            .extract()?,
+                        stream_serial: od
+                            .get_item("stream_serial")?
+                            .ok_or_else(|| invalid("missing stream_serial"))?
+                            .extract()?,
+                        proposal: od
+                            .get_item("proposal")?
+                            .ok_or_else(|| invalid("missing proposal"))?
+                            .extract()?,
                     },
                     model_geometry_digest: identity_from_py(
                         &od.get_item("model_geometry_digest")?
@@ -713,13 +794,8 @@ impl PyDirectSemanticSession {
             max_utf8_bytes: admission_limits.3,
         };
         let _ = program_image;
-        let ctx_data = context_source
-            .map(world::context_source)
-            .transpose()?;
-        let native_ctx = ctx_data
-            .as_ref()
-            .map(|c| c.native_context())
-            .transpose()?;
+        let ctx_data = context_source.map(world::context_source).transpose()?;
+        let native_ctx = ctx_data.as_ref().map(|c| c.native_context()).transpose()?;
         let prog_admission = ctx_data
             .as_ref()
             .and_then(|c| c.owner.declaration.programs.get(c.index as usize))
@@ -802,7 +878,10 @@ impl PyDirectSemanticSession {
             let d = PyDict::new(py);
             d.set_item("parameter_cells", layout.parameter_cells)?;
             d.set_item("z", (layout.z.start, layout.z.end))?;
-            d.set_item("recurrence", (layout.recurrence.start, layout.recurrence.end))?;
+            d.set_item(
+                "recurrence",
+                (layout.recurrence.start, layout.recurrence.end),
+            )?;
             d.set_item("positions", (layout.positions.start, layout.positions.end))?;
             let fields = PyList::empty(py);
             for f in &layout.fields {
@@ -879,18 +958,21 @@ impl PyDirectSemanticSession {
         counterfactual_features: Option<Vec<f32>>,
         counterfactual_validity: Option<Vec<u8>>,
     ) -> PyResult<()> {
-        let intervention = match mode {
-            "real" => DirectFeedbackIntervention::Real,
-            "detached_zero" => DirectFeedbackIntervention::DetachedZero,
-            "shuffled" => DirectFeedbackIntervention::Shuffled { seed },
-            "counterfactual" => DirectFeedbackIntervention::Counterfactual {
-                features: counterfactual_features
-                    .ok_or_else(|| invalid("counterfactual mode requires features"))?,
-                validity: counterfactual_validity
-                    .ok_or_else(|| invalid("counterfactual mode requires validity"))?,
-            },
-            _ => return Err(invalid("feedback intervention mode must be real|detached_zero|shuffled|counterfactual")),
-        };
+        let intervention =
+            match mode {
+                "real" => DirectFeedbackIntervention::Real,
+                "detached_zero" => DirectFeedbackIntervention::DetachedZero,
+                "shuffled" => DirectFeedbackIntervention::Shuffled { seed },
+                "counterfactual" => DirectFeedbackIntervention::Counterfactual {
+                    features: counterfactual_features
+                        .ok_or_else(|| invalid("counterfactual mode requires features"))?,
+                    validity: counterfactual_validity
+                        .ok_or_else(|| invalid("counterfactual mode requires validity"))?,
+                },
+                _ => return Err(invalid(
+                    "feedback intervention mode must be real|detached_zero|shuffled|counterfactual",
+                )),
+            };
         self.with_session(|s| s.set_feedback_intervention(intervention).map_err(xlog_err))
     }
 
@@ -960,13 +1042,8 @@ impl PyDirectSemanticSession {
             .get(ctx_data.index as usize)
             .map(String::as_str)
             .or(initial_program_source.as_deref());
-        let content = task_evaluation_spec(
-            &values,
-            priorities,
-            editable_owner,
-            &td,
-            effective_initial,
-        )?;
+        let content =
+            task_evaluation_spec(&values, priorities, editable_owner, &td, effective_initial)?;
         let spec = content.bind(native_ctx);
         let _ = rule_library;
         let native_rule_lib = None;
@@ -1074,13 +1151,8 @@ impl PyDirectSemanticSession {
             .get(ctx_data.index as usize)
             .map(String::as_str)
             .or(initial_program_source.as_deref());
-        let content = task_evaluation_spec(
-            &values,
-            priorities,
-            editable_owner,
-            &td,
-            effective_initial,
-        )?;
+        let content =
+            task_evaluation_spec(&values, priorities, editable_owner, &td, effective_initial)?;
         let spec = content.bind(native_ctx);
         let _ = rule_library;
         let native_rule_lib = None;
@@ -1137,8 +1209,9 @@ impl PyDirectSemanticSession {
         let parsed_rows = parse_direct_training_rows(rows)?;
         let mut budget = 16 * 1024 * 1024;
         let cv = ColdValue::read(objective, &mut budget, 0)?;
-        let parsed_obj = read_training_objective(&cv)?
-            .ok_or_else(|| PyValueError::new_err("materialize_training_arena requires a non-null objective"))?;
+        let parsed_obj = read_training_objective(&cv)?.ok_or_else(|| {
+            PyValueError::new_err("materialize_training_arena requires a non-null objective")
+        })?;
         let state = self.with_session(|s| {
             s.materialize_training_arena(parsed_rows, parsed_obj)
                 .map_err(xlog_err)
@@ -1222,7 +1295,8 @@ impl PyDirectSemanticSession {
             let sb = s.slab_bytes() as u64;
             let cap = crate::dlpack_capsule_from_tensor(
                 py,
-                s.export_slab_dlpack(s.active_slab_index()).map_err(xlog_err)?,
+                s.export_slab_dlpack(s.active_slab_index())
+                    .map_err(xlog_err)?,
             )?;
             Ok((sb, cap))
         })?;
@@ -1294,9 +1368,8 @@ impl PyDirectSemanticSession {
                     },
                     |body| {
                         body.capture_on_stream(&stream, || -> PyResult<()> {
-                            let r = self.with_session(|s| {
-                                s.record_step_inputs(step_idx).map_err(xlog_err)
-                            });
+                            let r = self
+                                .with_session(|s| s.record_step_inputs(step_idx).map_err(xlog_err));
                             if let Err(e) = &r {
                                 *err_cell.borrow_mut() = Some(e.clone_ref(py));
                             }
@@ -1312,7 +1385,13 @@ impl PyDirectSemanticSession {
                 for bank in 0..2 {
                     let skip_dead_branch =
                         step_idx == 0 && required_initial_bank.is_some_and(|b| b != bank);
-                    if phased_update && matches!(kinds[step_idx], SemanticTransitionKind::Update | SemanticTransitionKind::Control) && !skip_dead_branch {
+                    if phased_update
+                        && matches!(
+                            kinds[step_idx],
+                            SemanticTransitionKind::Update | SemanticTransitionKind::Control
+                        )
+                        && !skip_dead_branch
+                    {
                         // Phased Update: split into sequential conditional IF bodies (each <=28K nodes)
                         // within the SAME single resident CUDA graph, all gated by the same bank gate.
                         let views = self.with_session(|s| {
@@ -1320,11 +1399,12 @@ impl PyDirectSemanticSession {
                         })?;
                         let py_views = step_input_views_to_py(py, views)?;
                         let phase_obj = step_callback.call1((step_idx, bank, py_views))?;
-                        let phase_fns: Vec<Bound<'_, PyAny>> = phase_obj
-                            .try_iter()?
-                            .collect::<PyResult<Vec<_>>>()?;
+                        let phase_fns: Vec<Bound<'_, PyAny>> =
+                            phase_obj.try_iter()?.collect::<PyResult<Vec<_>>>()?;
                         if phase_fns.is_empty() {
-                            return Err(invalid("phased Update callback returned empty phase list"));
+                            return Err(invalid(
+                                "phased Update callback returned empty phase list",
+                            ));
                         }
                         let total_phases = phase_fns.len();
                         for (p_idx, phase_fn) in phase_fns.into_iter().enumerate() {
@@ -1422,9 +1502,8 @@ impl PyDirectSemanticSession {
                     },
                     |body| {
                         body.capture_on_stream(&stream, || -> PyResult<()> {
-                            let r = self.with_session(|s| {
-                                s.record_step_drain(step_idx).map_err(xlog_err)
-                            });
+                            let r = self
+                                .with_session(|s| s.record_step_drain(step_idx).map_err(xlog_err));
                             if let Err(e) = &r {
                                 *d_err.borrow_mut() = Some(e.clone_ref(py));
                             }
@@ -1442,7 +1521,8 @@ impl PyDirectSemanticSession {
                     &stream,
                     |handle| -> PyResult<()> {
                         let r = self.with_session(|s| {
-                            s.record_step_active_gate(step_idx, handle).map_err(xlog_err)
+                            s.record_step_active_gate(step_idx, handle)
+                                .map_err(xlog_err)
                         });
                         if let Err(e) = &r {
                             *r_err.borrow_mut() = Some(e.clone_ref(py));
@@ -1530,7 +1610,9 @@ impl PyDirectSemanticSession {
             let item = item?;
             let tup = item.cast::<PyTuple>()?;
             if tup.len() != 3 {
-                return Err(invalid("continuation tensor entry must be (role, index, tensor)"));
+                return Err(invalid(
+                    "continuation tensor entry must be (role, index, tensor)",
+                ));
             }
             let role: u64 = tup.get_item(0)?.extract()?;
             let index: u64 = tup.get_item(1)?.extract()?;
@@ -1573,8 +1655,15 @@ impl PyDirectSemanticSession {
         block_positions: u64,
     ) -> PyResult<()> {
         self.with_session(|s| {
-            s.prepare_forward_stream(step_idx, bank, role, vocabulary, scalar_type, block_positions)
-                .map_err(xlog_err)
+            s.prepare_forward_stream(
+                step_idx,
+                bank,
+                role,
+                vocabulary,
+                scalar_type,
+                block_positions,
+            )
+            .map_err(xlog_err)
         })
     }
 
@@ -1681,12 +1770,30 @@ impl PyDirectSemanticSession {
                 .map_err(xlog_err)
         })?;
         let d = PyDict::new(py);
-        d.set_item("parameter_grads", crate::dlpack_capsule_from_tensor(py, grads.parameter_grads)?)?;
-        d.set_item("text_logit_grads", crate::dlpack_capsule_from_tensor(py, grads.text_logit_grads)?)?;
-        d.set_item("baseline_grads", crate::dlpack_capsule_from_tensor(py, grads.baseline_grads)?)?;
-        d.set_item("recurrent_grads", crate::dlpack_capsule_from_tensor(py, grads.recurrent_grads)?)?;
-        d.set_item("score_grads", crate::dlpack_capsule_from_tensor(py, grads.score_grads)?)?;
-        d.set_item("status", crate::dlpack_capsule_from_tensor(py, grads.status)?)?;
+        d.set_item(
+            "parameter_grads",
+            crate::dlpack_capsule_from_tensor(py, grads.parameter_grads)?,
+        )?;
+        d.set_item(
+            "text_logit_grads",
+            crate::dlpack_capsule_from_tensor(py, grads.text_logit_grads)?,
+        )?;
+        d.set_item(
+            "baseline_grads",
+            crate::dlpack_capsule_from_tensor(py, grads.baseline_grads)?,
+        )?;
+        d.set_item(
+            "recurrent_grads",
+            crate::dlpack_capsule_from_tensor(py, grads.recurrent_grads)?,
+        )?;
+        d.set_item(
+            "score_grads",
+            crate::dlpack_capsule_from_tensor(py, grads.score_grads)?,
+        )?;
+        d.set_item(
+            "status",
+            crate::dlpack_capsule_from_tensor(py, grads.status)?,
+        )?;
         Ok(d.unbind())
     }
 
@@ -1703,13 +1810,16 @@ impl PyDirectSemanticSession {
     ) -> PyResult<Py<PyDict>> {
         let observer = if observe_resources {
             let dev_id = self.with_session(|s| s.resource_device_identity().map_err(xlog_err))?;
-            Some(learning_phase::ResourceObserver::capture_registered(py, dev_id)?)
+            Some(learning_phase::ResourceObserver::capture_registered(
+                py, dev_id,
+            )?)
         } else {
             None
         };
         // Cold authority ingress and initial-bank verification run strictly before the CUPTI ZERO TRANSFER interval.
         self.with_session(|s| {
-            s.verify_segment_initial_bank(segment_id).map_err(xlog_err)?;
+            s.verify_segment_initial_bank(segment_id)
+                .map_err(xlog_err)?;
             s.upload_segment_authority(segment_id, authority_decisions.as_deref())
                 .map_err(xlog_err)
         })?;
@@ -1788,14 +1898,35 @@ impl PyDirectSemanticSession {
         let list = PyList::empty(py);
         for intent in &intents {
             let d = PyDict::new(py);
-            d.set_item("stable_identity", PyBytes::new(py, intent.stable_identity.as_bytes()))?;
+            d.set_item(
+                "stable_identity",
+                PyBytes::new(py, intent.stable_identity.as_bytes()),
+            )?;
             d.set_item("stable_identity_hex", id_hex(intent.stable_identity))?;
-            d.set_item("checkpoint_lineage", PyBytes::new(py, intent.checkpoint_lineage.as_bytes()))?;
-            d.set_item("base_logical", PyBytes::new(py, intent.base_logical.as_bytes()))?;
-            d.set_item("effective_delta", PyBytes::new(py, intent.effective_delta.as_bytes()))?;
-            d.set_item("result_logical", PyBytes::new(py, intent.result_logical.as_bytes()))?;
-            d.set_item("effect_digest", PyBytes::new(py, intent.effect_digest.as_bytes()))?;
-            d.set_item("payload_digest", PyBytes::new(py, intent.payload_digest.as_bytes()))?;
+            d.set_item(
+                "checkpoint_lineage",
+                PyBytes::new(py, intent.checkpoint_lineage.as_bytes()),
+            )?;
+            d.set_item(
+                "base_logical",
+                PyBytes::new(py, intent.base_logical.as_bytes()),
+            )?;
+            d.set_item(
+                "effective_delta",
+                PyBytes::new(py, intent.effective_delta.as_bytes()),
+            )?;
+            d.set_item(
+                "result_logical",
+                PyBytes::new(py, intent.result_logical.as_bytes()),
+            )?;
+            d.set_item(
+                "effect_digest",
+                PyBytes::new(py, intent.effect_digest.as_bytes()),
+            )?;
+            d.set_item(
+                "payload_digest",
+                PyBytes::new(py, intent.payload_digest.as_bytes()),
+            )?;
             d.set_item("effect_bytes", PyBytes::new(py, &intent.effect_bytes))?;
             d.set_item("payload_bytes", PyBytes::new(py, &intent.payload_bytes))?;
             list.append(d)?;
@@ -1843,20 +1974,45 @@ impl PyDirectSemanticSession {
             let item = item?;
             let d = item.cast::<PyDict>()?;
             parsed.push(DirectFoldAssignment {
-                target_role: d.get_item("target_role")?.ok_or_else(|| invalid("missing target_role"))?.extract()?,
-                target_index: d.get_item("target_index")?.ok_or_else(|| invalid("missing target_index"))?.extract()?,
-                source_role: d.get_item("source_role")?.ok_or_else(|| invalid("missing source_role"))?.extract()?,
-                source_index: d.get_item("source_index")?.ok_or_else(|| invalid("missing source_index"))?.extract()?,
+                target_role: d
+                    .get_item("target_role")?
+                    .ok_or_else(|| invalid("missing target_role"))?
+                    .extract()?,
+                target_index: d
+                    .get_item("target_index")?
+                    .ok_or_else(|| invalid("missing target_index"))?
+                    .extract()?,
+                source_role: d
+                    .get_item("source_role")?
+                    .ok_or_else(|| invalid("missing source_role"))?
+                    .extract()?,
+                source_index: d
+                    .get_item("source_index")?
+                    .ok_or_else(|| invalid("missing source_index"))?
+                    .extract()?,
                 up_role: d.get_item("up_role")?.and_then(|v| v.extract().ok()),
                 down_role: d.get_item("down_role")?.and_then(|v| v.extract().ok()),
-                mode: d.get_item("mode")?.ok_or_else(|| invalid("missing mode"))?.extract()?,
-                scale_bits: d.get_item("scale_bits")?.and_then(|v| v.extract().ok()).unwrap_or(0),
-                target_phase: d.get_item("target_phase")?.and_then(|v| v.extract().ok()).unwrap_or(target_phase),
+                mode: d
+                    .get_item("mode")?
+                    .ok_or_else(|| invalid("missing mode"))?
+                    .extract()?,
+                scale_bits: d
+                    .get_item("scale_bits")?
+                    .and_then(|v| v.extract().ok())
+                    .unwrap_or(0),
+                target_phase: d
+                    .get_item("target_phase")?
+                    .and_then(|v| v.extract().ok())
+                    .unwrap_or(target_phase),
             });
         }
         let st = self.with_session(|s| {
-            s.transition_learning_phase(target_phase, &parsed, copy_reset_record.as_deref().unwrap_or(&[]))
-                .map_err(xlog_err)
+            s.transition_learning_phase(
+                target_phase,
+                &parsed,
+                copy_reset_record.as_deref().unwrap_or(&[]),
+            )
+            .map_err(xlog_err)
         })?;
         published_state_to_py(py, &st)
     }
@@ -1871,7 +2027,11 @@ impl PyDirectSemanticSession {
         d.set_item("sha256", PyBytes::new(py, &summary.sha256))?;
         d.set_item(
             "sha256_hex",
-            summary.sha256.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            summary
+                .sha256
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
         )?;
         d.set_item("state", published_state_to_py(py, &summary.state)?)?;
         Ok(d.unbind())
@@ -1956,13 +2116,8 @@ impl PyDirectSemanticSession {
             .get(ctx_data.index as usize)
             .map(String::as_str)
             .or(initial_program_source.as_deref());
-        let content = task_evaluation_spec(
-            &values,
-            priorities,
-            editable_owner,
-            &td,
-            effective_initial,
-        )?;
+        let content =
+            task_evaluation_spec(&values, priorities, editable_owner, &td, effective_initial)?;
         let spec = content.bind(native_ctx.clone());
         let _ = program_image;
         let prog_admission = ctx_data

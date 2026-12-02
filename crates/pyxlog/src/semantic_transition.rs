@@ -51,10 +51,10 @@ use crate::types::{val_err, xlog_err};
 #[cfg(feature = "semantic-policy")]
 pub(crate) mod actor_refresh;
 #[cfg(feature = "semantic-policy")]
-pub(crate) mod direct_session;
-#[cfg(feature = "semantic-policy")]
 pub(crate) mod cancelled_checkpoint;
 pub(crate) mod cold_task;
+#[cfg(feature = "semantic-policy")]
+pub(crate) mod direct_session;
 mod evaluation_authority;
 #[cfg(feature = "semantic-policy")]
 pub(crate) mod evaluation_fork;

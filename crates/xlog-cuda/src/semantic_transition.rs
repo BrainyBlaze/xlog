@@ -11,10 +11,9 @@ use crate::semantic_work::{ExecutionWork, ModelWorkEvent, ModelWorkKind, ModelWo
 mod direct_session;
 #[cfg(feature = "semantic-policy")]
 pub use direct_session::{
-    DirectCheckpointSummary, DirectFeedbackIntervention, DirectFoldAssignment,
-    DirectHostIoDelta, DirectOutputIntent, DirectPolicyGradients, DirectPolicyInputs,
-    DirectPublishedState, DirectSemanticSession, DirectStepContinuationInput,
-    DirectStepInputViews, DirectStepOutcome,
+    DirectCheckpointSummary, DirectFeedbackIntervention, DirectFoldAssignment, DirectHostIoDelta,
+    DirectOutputIntent, DirectPolicyGradients, DirectPolicyInputs, DirectPublishedState,
+    DirectSemanticSession, DirectStepContinuationInput, DirectStepInputViews, DirectStepOutcome,
 };
 mod acknowledgement_archive;
 #[cfg(feature = "semantic-policy")]
@@ -27133,9 +27132,7 @@ impl SemanticTransitionSession {
     /// cold native work allowance is still open (after structural freeze and
     /// cold-plan admission, before closing cold work). Idempotent with
     /// `enter_segment_recording()`.
-    pub fn initialize_prepared_model_work_resets(
-        &mut self,
-    ) -> Result<(), SemanticTransitionError> {
+    pub fn initialize_prepared_model_work_resets(&mut self) -> Result<(), SemanticTransitionError> {
         if self
             .prepared_segment
             .as_ref()
@@ -38395,8 +38392,8 @@ impl SemanticTransitionSession {
         } else {
             None
         };
-        let selected_slots = storage
-            .selected_model_slots(&lease.directory, (lease.identity.word & 1) as usize)?;
+        let selected_slots =
+            storage.selected_model_slots(&lease.directory, (lease.identity.word & 1) as usize)?;
         for slot in selected_slots {
             let allocation = &storage.allocations[slot];
             if let Some(views) = &mut model_views {

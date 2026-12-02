@@ -464,8 +464,8 @@ impl SemanticTransitionSession {
         {
             return Err(SemanticTransitionError::ObservationMismatch);
         }
-        let selected_slots = storage
-            .selected_model_slots(&lease.directory, (lease.identity.word & 1) as usize)?;
+        let selected_slots =
+            storage.selected_model_slots(&lease.directory, (lease.identity.word & 1) as usize)?;
         for (index, slot) in selected_slots.into_iter().enumerate() {
             let allocation = storage
                 .allocations

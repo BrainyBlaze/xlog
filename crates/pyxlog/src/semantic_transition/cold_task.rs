@@ -58,9 +58,7 @@ pub(super) struct EditableProgramOwner {
 }
 
 impl EditableProgramOwner {
-    pub(super) fn from_program(
-        program: Arc<xlog_cuda::SemanticProgramAdmission>,
-    ) -> Arc<Self> {
+    pub(super) fn from_program(program: Arc<xlog_cuda::SemanticProgramAdmission>) -> Arc<Self> {
         Arc::new(Self {
             program,
             observer_record_offset: 0,

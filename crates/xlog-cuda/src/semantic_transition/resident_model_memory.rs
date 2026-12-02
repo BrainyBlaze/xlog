@@ -703,8 +703,8 @@ impl SemanticTransitionSession {
 
         let mut allocations = Vec::with_capacity(storage.model_slots.len());
         let mut exports = Vec::with_capacity(storage.model_slots.len());
-        let selected_slots = storage
-            .selected_model_slots(&lease.directory, (lease.identity.word & 1) as usize)?;
+        let selected_slots =
+            storage.selected_model_slots(&lease.directory, (lease.identity.word & 1) as usize)?;
         for (&bytes, slot) in storage
             .model_memory
             .allocation_bytes

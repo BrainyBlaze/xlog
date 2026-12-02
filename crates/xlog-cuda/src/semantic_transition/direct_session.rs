@@ -10,9 +10,7 @@
 //! contiguous GPU model bank.
 
 use super::*;
-use crate::cuda_graph::{
-    CapturedCudaGraph, ConditionalCudaGraphSequenceBuilder,
-};
+use crate::cuda_graph::{CapturedCudaGraph, ConditionalCudaGraphSequenceBuilder};
 use crate::dlpack::DlpackManagedTensor;
 use crate::semantic_hypergraph::{SemanticAdmissionLimits, SemanticRootMaterial};
 use crate::semantic_training_view::{
@@ -129,7 +127,9 @@ pub struct DirectCheckpointSummary {
 pub enum DirectFeedbackIntervention {
     Real,
     DetachedZero,
-    Shuffled { seed: u64 },
+    Shuffled {
+        seed: u64,
+    },
     Counterfactual {
         features: Vec<f32>,
         validity: Vec<u8>,
@@ -599,7 +599,6 @@ struct RetainedDirectPolicy {
 
 /// Cached handles for all direct scientific kernels (zero `.cu` edits).
 
-
 struct DirectKernelCache {
     step_admit: CudaFunction,
     step_kind_gate: CudaFunction,
@@ -792,7 +791,8 @@ impl DirectSemanticSession {
             None => SemanticReplayMaterialBudget::new(1024 * 1024 * 1024)?,
         });
         let kernels = DirectKernelCache::load(&inner.provider)?;
-        let native_work_sink = allocate_zeroed_publication::<u64>(&inner.provider, &inner.stream, 16)?;
+        let native_work_sink =
+            allocate_zeroed_publication::<u64>(&inner.provider, &inner.stream, 16)?;
         Ok(Self {
             inner,
             kernels,
@@ -894,8 +894,8 @@ impl DirectSemanticSession {
             .as_ref()
             .ok_or(SemanticTransitionError::NotBound)?;
         let view = owner.allocation.view();
-        let len = i64::try_from(view.len())
-            .map_err(|_| SemanticTransitionError::GenerationExhausted)?;
+        let len =
+            i64::try_from(view.len()).map_err(|_| SemanticTransitionError::GenerationExhausted)?;
         Ok(export_owned_allocation(
             view,
             vec![len],
@@ -914,14 +914,14 @@ impl DirectSemanticSession {
         &mut self,
         spec: &SemanticTaskEvaluationSpec,
         rule_library: Option<SemanticEvaluationRuleLibrary>,
-    ) -> Result<(SemanticTaskContentIdentity, Vec<crate::SemanticTruth>), SemanticTransitionError> {
+    ) -> Result<(SemanticTaskContentIdentity, Vec<crate::SemanticTruth>), SemanticTransitionError>
+    {
         if let Some(lib) = rule_library {
             self.inner.rule_library = Some(Arc::new(lib));
         }
         if self.inner.replay_material_budget.is_none() {
-            self.inner.replay_material_budget = Some(SemanticReplayMaterialBudget::new(
-                1024 * 1024 * 1024,
-            )?);
+            self.inner.replay_material_budget =
+                Some(SemanticReplayMaterialBudget::new(1024 * 1024 * 1024)?);
         }
         self.inner.observe_cold_task_content(
             &spec.statement_records,
@@ -958,9 +958,8 @@ impl DirectSemanticSession {
             self.inner.rule_library = Some(Arc::new(lib));
         }
         if self.inner.replay_material_budget.is_none() {
-            self.inner.replay_material_budget = Some(SemanticReplayMaterialBudget::new(
-                1024 * 1024 * 1024,
-            )?);
+            self.inner.replay_material_budget =
+                Some(SemanticReplayMaterialBudget::new(1024 * 1024 * 1024)?);
         }
         let observations = self.inner.task_observation_roots(&spec, None)?;
         let semantic_root = observations.roots().root_digest;
@@ -1005,9 +1004,13 @@ impl DirectSemanticSession {
     /// symbolic task observation (zero cold-task custody!).
     pub fn task_content(
         &self,
-    ) -> Result<(SemanticTaskContentIdentity, Vec<crate::SemanticTruth>), SemanticTransitionError> {
+    ) -> Result<(SemanticTaskContentIdentity, Vec<crate::SemanticTruth>), SemanticTransitionError>
+    {
         if let Some((task, _)) = self.inner.task.as_ref() {
-            return Ok((task.content_identity(), task.observation.actual_truths.clone()));
+            return Ok((
+                task.content_identity(),
+                task.observation.actual_truths.clone(),
+            ));
         }
         if let Some(cold) = self.inner.cold_content.as_ref() {
             return Ok(cold.clone());
@@ -1089,11 +1092,9 @@ impl DirectSemanticSession {
             .task_objective_law()
             .ok_or(SemanticTransitionError::NotBound)?
             .require_objective(&objective)?;
-        if let Some(edit_group) = objective
-            .groups
-            .iter()
-            .find(|g| g.kind == crate::semantic_training_view::SemanticTrainingObjectiveGroupKind::Edit)
-        {
+        if let Some(edit_group) = objective.groups.iter().find(|g| {
+            g.kind == crate::semantic_training_view::SemanticTrainingObjectiveGroupKind::Edit
+        }) {
             if self.inner.replay_material_budget.is_none() {
                 self.inner.replay_material_budget =
                     Some(SemanticReplayMaterialBudget::new(256 * 1024 * 1024)?);
@@ -1105,13 +1106,15 @@ impl DirectSemanticSession {
                 .ok_or(SemanticTransitionError::NotBound)?;
             for &ord in &edit_group.row_ordinals {
                 if let Some(row) = rows.get_mut(ord as usize) {
-                    if row.basis == crate::semantic_training_view::SemanticTrainingViewBasis::Episode
+                    if row.basis
+                        == crate::semantic_training_view::SemanticTrainingViewBasis::Episode
                         && row.edit_demonstration.is_none()
                     {
                         if let Some(origin) = row.origin {
-                            let res = budget.reserve_auxiliary(
-                                size_of::<crate::semantic_training_view::QualifiedEditDemonstration>() as u64,
-                            )?;
+                            let res = budget
+                                .reserve_auxiliary(size_of::<
+                                    crate::semantic_training_view::QualifiedEditDemonstration,
+                                >() as u64)?;
                             row.edit_demonstration = Some(Arc::new(
                                 crate::semantic_training_view::QualifiedEditDemonstration {
                                     roots: [
@@ -1177,13 +1180,10 @@ impl DirectSemanticSession {
         packed.extend_from_slice(&publication_abi_bytes(&prepared.protected_members));
 
         let destinations = arena.materialization_destinations();
-        let dest_bytes = destinations
-            .iter()
-            .take(7)
-            .try_fold(0usize, |sum, d| {
-                sum.checked_add(d.len())
-                    .ok_or(SemanticTransitionError::GenerationExhausted)
-            })?;
+        let dest_bytes = destinations.iter().take(7).try_fold(0usize, |sum, d| {
+            sum.checked_add(d.len())
+                .ok_or(SemanticTransitionError::GenerationExhausted)
+        })?;
         if packed.len() != dest_bytes {
             return Err(SemanticTransitionError::ObservationMismatch);
         }
@@ -1192,7 +1192,11 @@ impl DirectSemanticSession {
         if !packed.is_empty() {
             sync_htod_slice(&self.inner.stream, &packed, src_buf.device_ptr_value())?;
         }
-        let lease_buf = allocate_zeroed_publication::<PublicationLease>(&self.inner.provider, &self.inner.stream, 1)?;
+        let lease_buf = allocate_zeroed_publication::<PublicationLease>(
+            &self.inner.provider,
+            &self.inner.stream,
+            1,
+        )?;
         let input_buf = allocate_publication::<
             crate::semantic_training_view::TrainingOriginalMaterializationInput,
         >(&self.inner.provider, 1)?;
@@ -1812,7 +1816,11 @@ impl DirectSemanticSession {
             storage.contract.device_ptr_value(),
         )?;
         if !terminal_tokens.is_empty() {
-            async_htod_slice(&stream, terminal_tokens, storage.terminals.device_ptr_value())?;
+            async_htod_slice(
+                &stream,
+                terminal_tokens,
+                storage.terminals.device_ptr_value(),
+            )?;
         }
         let counts: Vec<PublicationRoleCount> = role_counts
             .iter()
@@ -1859,10 +1867,18 @@ impl DirectSemanticSession {
         let full_table_dev =
             allocate_publication::<u8>(&self.inner.provider, full_table_bytes.len().max(1))?;
         if !suffix_table_bytes.is_empty() {
-            async_htod_slice(&stream, &suffix_table_bytes, suffix_table_dev.device_ptr_value())?;
+            async_htod_slice(
+                &stream,
+                &suffix_table_bytes,
+                suffix_table_dev.device_ptr_value(),
+            )?;
         }
         if !full_table_bytes.is_empty() {
-            async_htod_slice(&stream, &full_table_bytes, full_table_dev.device_ptr_value())?;
+            async_htod_slice(
+                &stream,
+                &full_table_bytes,
+                full_table_dev.device_ptr_value(),
+            )?;
         }
         let mut dir_suffix_host = storage.continuation_templates.clone();
         let mut dir_full_host = storage.continuation_templates.clone();
@@ -1931,11 +1947,8 @@ impl DirectSemanticSession {
         self.inner.publication = Some(Arc::clone(&storage));
         self.inner.publication_uploads.clear();
         self.inner.publication_command(operation, None)?;
-        let ctrl_after = sync_dtoh_vec::<PublicationControl>(
-            &stream,
-            storage.control.device_ptr_value(),
-            1,
-        )?[0];
+        let ctrl_after =
+            sync_dtoh_vec::<PublicationControl>(&stream, storage.control.device_ptr_value(), 1)?[0];
         if ctrl_after.refusal != 0 {
             return Err(SemanticTransitionError::PublicationRefused {
                 status: ctrl_after.refusal,
@@ -1964,7 +1977,9 @@ impl DirectSemanticSession {
             1,
         )?[0];
         let active_slot = self.slab_slots[self.active_slab_index].unwrap_or(0);
-        let candidate_slot = self.candidate_slab_index().and_then(|idx| self.slab_slots[idx]);
+        let candidate_slot = self
+            .candidate_slab_index()
+            .and_then(|idx| self.slab_slots[idx]);
         Ok(DirectPublishedState {
             instance: bank.header.instance,
             original_instance: bank.header.original_instance,
@@ -2031,8 +2046,7 @@ impl DirectSemanticSession {
             .training_views
             .as_mut()
             .ok_or(SemanticTransitionError::NotBound)?;
-        let arena = Arc::get_mut(arena_arc)
-            .ok_or(SemanticTransitionError::ObservationMismatch)?;
+        let arena = Arc::get_mut(arena_arc).ok_or(SemanticTransitionError::ObservationMismatch)?;
         let control = unsafe { storage.control.view().cast::<u64>() }
             .ok_or(SemanticTransitionError::ObservationMismatch)?;
         let word = control
@@ -2103,7 +2117,9 @@ impl DirectSemanticSession {
                 .allocations
                 .iter()
                 .map(|a| match a {
-                    PublicationAllocation::Writable(s) => PublicationAllocation::Writable(s.retain()),
+                    PublicationAllocation::Writable(s) => {
+                        PublicationAllocation::Writable(s.retain())
+                    }
                     PublicationAllocation::Model { owner, entry } => PublicationAllocation::Model {
                         owner: owner.clone(),
                         entry: *entry,
@@ -2151,7 +2167,9 @@ impl DirectSemanticSession {
             &[ctrl],
             storage_cloned.control.device_ptr_value(),
         )?;
-        self.inner.model_owners.insert(slot, Arc::clone(&cand_owner));
+        self.inner
+            .model_owners
+            .insert(slot, Arc::clone(&cand_owner));
         self.inner.publication = Some(Arc::new(storage_cloned));
         self.slab_slots[1] = Some(slot);
         self.slab_owners[1] = Some(cand_owner);
@@ -2197,8 +2215,8 @@ impl DirectSemanticSession {
             1,
         )?[0];
         let base_bank = (ctrl.word & 1) as usize;
-        let active_slot = self.slab_slots[self.active_slab_index]
-            .ok_or(SemanticTransitionError::NotBound)?;
+        let active_slot =
+            self.slab_slots[self.active_slab_index].ok_or(SemanticTransitionError::NotBound)?;
         let candidate_slot = self.candidate_slab_index().and_then(|i| self.slab_slots[i]);
 
         let mut authority_slot = None;
@@ -2229,7 +2247,9 @@ impl DirectSemanticSession {
                 )?;
                 let auth_range = cur_ranges
                     .iter()
-                    .find(|r| r.role == SemanticStateRole::AuthorityDecisions as u64 && r.index == 0)
+                    .find(|r| {
+                        r.role == SemanticStateRole::AuthorityDecisions as u64 && r.index == 0
+                    })
                     .ok_or(SemanticTransitionError::ObservationMismatch)?;
                 let src_ptr = storage.allocations[auth_range.storage_slot as usize]
                     .slice()?
@@ -2265,8 +2285,16 @@ impl DirectSemanticSession {
                     [cand, active_slot]
                 }
             };
-            let reader = allocate_zeroed_publication::<PublicationLease>(&self.inner.provider, &self.inner.stream, 1)?;
-            let result = allocate_zeroed_publication::<PreparedStepResult>(&self.inner.provider, &self.inner.stream, 1)?;
+            let reader = allocate_zeroed_publication::<PublicationLease>(
+                &self.inner.provider,
+                &self.inner.stream,
+                1,
+            )?;
+            let result = allocate_zeroed_publication::<PreparedStepResult>(
+                &self.inner.provider,
+                &self.inner.stream,
+                1,
+            )?;
             let plans = PreparedStepInputs::plan(&storage)?;
             let mut step_res = self
                 .inner
@@ -2322,18 +2350,30 @@ impl DirectSemanticSession {
             let mut branches_vec = Vec::with_capacity(2);
             for bank in 0..2 {
                 let policy = shared_step_policy.as_ref().map(Arc::clone);
-                let skip_dead_step0 = step_index == 0 && kind.uses_pending_model() && bank != base_bank;
+                let skip_dead_step0 =
+                    step_index == 0 && kind.uses_pending_model() && bank != base_bank;
                 let update = if kind.uses_pending_model() && !skip_dead_step0 {
                     let cand = candidate_slot.ok_or(SemanticTransitionError::NotBound)?;
-                    let inv_counter = allocate_zeroed_publication::<u64>(&self.inner.provider, &self.inner.stream, 3)?;
-                    let fwd_receipts =
-                        allocate_zeroed_publication::<ModelForwardReceipt>(&self.inner.provider, &self.inner.stream, 2)?;
-                    let canary_results = allocate_zeroed_publication::<SemanticTrainingCanaryResultRecord>(
+                    let inv_counter = allocate_zeroed_publication::<u64>(
                         &self.inner.provider,
                         &self.inner.stream,
-                        5,
+                        3,
                     )?;
-                    let admissibility = allocate_zeroed_publication::<u8>(&self.inner.provider, &self.inner.stream, 1)?;
+                    let fwd_receipts = allocate_zeroed_publication::<ModelForwardReceipt>(
+                        &self.inner.provider,
+                        &self.inner.stream,
+                        2,
+                    )?;
+                    let canary_results = allocate_zeroed_publication::<
+                        SemanticTrainingCanaryResultRecord,
+                    >(
+                        &self.inner.provider, &self.inner.stream, 5
+                    )?;
+                    let admissibility = allocate_zeroed_publication::<u8>(
+                        &self.inner.provider,
+                        &self.inner.stream,
+                        1,
+                    )?;
                     let refusal = allocate_zeroed_publication::<SemanticTrainingCanaryRefusalRecord>(
                         &self.inner.provider,
                         &self.inner.stream,
@@ -2352,77 +2392,83 @@ impl DirectSemanticSession {
                         &[binding],
                         binding_slice.device_ptr_value(),
                     )?;
-                    let evidence =
-                        allocate_zeroed_publication::<ModelUpdateEvidenceSource>(&self.inner.provider, &self.inner.stream, 1)?;
-                    let (pre_fwd_streams, pre_canary_stream) = if let (Some(tv_ref), Some((vocab, scalar_type, block_positions))) =
-                        (training_view.as_ref(), forward_stream_spec)
-                    {
-                        let geometry = model_forward_stream::StreamGeometry::new(
-                            tv_ref.row_count(),
-                            tv_ref.capacity(),
-                            vocab,
-                            scalar_type,
-                            block_positions,
-                        )?;
-                        let row_cells = tv_ref.row_count() * 4;
-                        let leaf_cap = geometry.leaf_capacity()?;
-                        let mut fs_arr: [Option<DirectForwardStream>; 2] = [None, None];
-                        for role in 0..2 {
-                            let st = allocate_zeroed_publication::<model_forward_stream::ModelForwardStreamState>(
+                    let evidence = allocate_zeroed_publication::<ModelUpdateEvidenceSource>(
+                        &self.inner.provider,
+                        &self.inner.stream,
+                        1,
+                    )?;
+                    let (pre_fwd_streams, pre_canary_stream) =
+                        if let (Some(tv_ref), Some((vocab, scalar_type, block_positions))) =
+                            (training_view.as_ref(), forward_stream_spec)
+                        {
+                            let geometry = model_forward_stream::StreamGeometry::new(
+                                tv_ref.row_count(),
+                                tv_ref.capacity(),
+                                vocab,
+                                scalar_type,
+                                block_positions,
+                            )?;
+                            let row_cells = tv_ref.row_count() * 4;
+                            let leaf_cap = geometry.leaf_capacity()?;
+                            let mut fs_arr: [Option<DirectForwardStream>; 2] = [None, None];
+                            for role in 0..2 {
+                                let st = allocate_zeroed_publication::<
+                                    model_forward_stream::ModelForwardStreamState,
+                                >(
+                                    &self.inner.provider, &self.inner.stream, 1
+                                )?;
+                                let rs = allocate_zeroed_publication::<u64>(
+                                    &self.inner.provider,
+                                    &self.inner.stream,
+                                    row_cells,
+                                )?;
+                                let lv = allocate_zeroed_publication::<
+                                    model_forward_stream::ModelStreamLeaf,
+                                >(
+                                    &self.inner.provider, &self.inner.stream, leaf_cap
+                                )?;
+                                fs_arr[role] = Some(DirectForwardStream {
+                                    role,
+                                    geometry,
+                                    state: st,
+                                    row_seals: rs,
+                                    leaves: lv,
+                                    kernels: self.kernels.forward_stream.clone(),
+                                    finished: false,
+                                });
+                            }
+                            let c_st = allocate_zeroed_publication::<
+                                model_forward_stream::ModelCanaryStreamState,
+                            >(
+                                &self.inner.provider, &self.inner.stream, 1
+                            )?;
+                            let c_rcpt = allocate_zeroed_publication::<
+                                model_forward_stream::ModelCanaryStreamReceipt,
+                            >(
+                                &self.inner.provider, &self.inner.stream, 1
+                            )?;
+                            let c_pos = allocate_zeroed_publication::<
+                                model_forward_stream::ModelCanaryStreamPosition,
+                            >(
                                 &self.inner.provider,
                                 &self.inner.stream,
-                                1,
+                                usize::try_from(geometry.block_positions.min(geometry.capacity))
+                                    .map_err(|_| SemanticTransitionError::GenerationExhausted)?,
                             )?;
-                            let rs = allocate_zeroed_publication::<u64>(
-                                &self.inner.provider,
-                                &self.inner.stream,
-                                row_cells,
-                            )?;
-                            let lv = allocate_zeroed_publication::<model_forward_stream::ModelStreamLeaf>(
-                                &self.inner.provider,
-                                &self.inner.stream,
-                                leaf_cap,
-                            )?;
-                            fs_arr[role] = Some(DirectForwardStream {
-                                role,
-                                geometry,
-                                state: st,
-                                row_seals: rs,
-                                leaves: lv,
-                                kernels: self.kernels.forward_stream.clone(),
-                                finished: false,
-                            });
-                        }
-                        let c_st = allocate_zeroed_publication::<model_forward_stream::ModelCanaryStreamState>(
-                            &self.inner.provider,
-                            &self.inner.stream,
-                            1,
-                        )?;
-                        let c_rcpt = allocate_zeroed_publication::<model_forward_stream::ModelCanaryStreamReceipt>(
-                            &self.inner.provider,
-                            &self.inner.stream,
-                            1,
-                        )?;
-                        let c_pos = allocate_zeroed_publication::<model_forward_stream::ModelCanaryStreamPosition>(
-                            &self.inner.provider,
-                            &self.inner.stream,
-                            usize::try_from(geometry.block_positions.min(geometry.capacity))
-                                .map_err(|_| SemanticTransitionError::GenerationExhausted)?,
-                        )?;
-                        (
-                            fs_arr,
-                            Some(DirectCanaryStream {
-                                geometry,
-                                state: c_st,
-                                receipt: c_rcpt,
-                                position_scratch: c_pos,
-                                kernels: self.kernels.canary_stream.clone(),
-                                finished: false,
-                            }),
-                        )
-                    } else {
-                        ([None, None], None)
-                    };
+                            (
+                                fs_arr,
+                                Some(DirectCanaryStream {
+                                    geometry,
+                                    state: c_st,
+                                    receipt: c_rcpt,
+                                    position_scratch: c_pos,
+                                    kernels: self.kernels.canary_stream.clone(),
+                                    finished: false,
+                                }),
+                            )
+                        } else {
+                            ([None, None], None)
+                        };
                     Some(DirectUpdateBranch {
                         active_slot: model_slots[bank],
                         candidate_slot: cand,
@@ -2525,9 +2571,10 @@ impl DirectSemanticSession {
     }
 
     pub fn active_capture_initial_bank(&self) -> Option<usize> {
-        self.active_capture.as_ref().and_then(|c| c.required_initial_bank)
+        self.active_capture
+            .as_ref()
+            .and_then(|c| c.required_initial_bank)
     }
-
 
     pub fn verify_segment_initial_bank(
         &self,
@@ -2597,20 +2644,25 @@ impl DirectSemanticSession {
             prev_result_ptr,
         );
         let kernel = self.kernels.step_admit.clone();
-        enqueue_recorded(&self.inner.domain, &mut self.inner.poisoned, recorder, |enqueue| {
-            unsafe {
-                kernel.launch_in(
-                    enqueue,
-                    LaunchConfig {
-                        grid_dim: (1, 1, 1),
-                        block_dim: (1, 1, 1),
-                        shared_mem_bytes: 0,
-                    },
-                    args,
-                )
-            }
-            .map_err(|e| XlogError::Kernel(e.to_string()))
-        })
+        enqueue_recorded(
+            &self.inner.domain,
+            &mut self.inner.poisoned,
+            recorder,
+            |enqueue| {
+                unsafe {
+                    kernel.launch_in(
+                        enqueue,
+                        LaunchConfig {
+                            grid_dim: (1, 1, 1),
+                            block_dim: (1, 1, 1),
+                            shared_mem_bytes: 0,
+                        },
+                        args,
+                    )
+                }
+                .map_err(|e| XlogError::Kernel(e.to_string()))
+            },
+        )
     }
 
     pub fn record_step_inputs(&mut self, step_idx: usize) -> Result<(), SemanticTransitionError> {
@@ -2693,8 +2745,16 @@ impl DirectSemanticSession {
                     self.feedback_alt_validity =
                         Some(allocate_publication::<u8>(&self.inner.provider, slots)?);
                 }
-                let alt_f = self.feedback_alt_features.as_ref().unwrap().device_ptr_value();
-                let alt_v = self.feedback_alt_validity.as_ref().unwrap().device_ptr_value();
+                let alt_f = self
+                    .feedback_alt_features
+                    .as_ref()
+                    .unwrap()
+                    .device_ptr_value();
+                let alt_v = self
+                    .feedback_alt_validity
+                    .as_ref()
+                    .unwrap()
+                    .device_ptr_value();
                 let src_f = step.feedback.features.device_ptr_value();
                 let src_v = step.feedback.validity.device_ptr_value();
                 for (i, &dst_slot) in self.feedback_shuffle_perm.iter().take(slots).enumerate() {
@@ -2773,20 +2833,25 @@ impl DirectSemanticSession {
             conditional_handle,
         );
         let kernel = self.kernels.step_kind_bank_gate.clone();
-        enqueue_recorded(&self.inner.domain, &mut self.inner.poisoned, recorder, |enqueue| {
-            unsafe {
-                kernel.launch_in(
-                    enqueue,
-                    LaunchConfig {
-                        grid_dim: (1, 1, 1),
-                        block_dim: (1, 1, 1),
-                        shared_mem_bytes: 0,
-                    },
-                    args,
-                )
-            }
-            .map_err(|e| XlogError::Kernel(e.to_string()))
-        })
+        enqueue_recorded(
+            &self.inner.domain,
+            &mut self.inner.poisoned,
+            recorder,
+            |enqueue| {
+                unsafe {
+                    kernel.launch_in(
+                        enqueue,
+                        LaunchConfig {
+                            grid_dim: (1, 1, 1),
+                            block_dim: (1, 1, 1),
+                            shared_mem_bytes: 0,
+                        },
+                        args,
+                    )
+                }
+                .map_err(|e| XlogError::Kernel(e.to_string()))
+            },
+        )
     }
 
     pub fn step_bank_input_views(
@@ -2809,7 +2874,11 @@ impl DirectSemanticSession {
         let pub_arc = Some(Arc::clone(storage));
 
         let slot = step.model_slots[bank];
-        let model_slab_index = if self.slab_slots[1] == Some(slot) { 1 } else { 0 };
+        let model_slab_index = if self.slab_slots[1] == Some(slot) {
+            1
+        } else {
+            0
+        };
         let candidate_slab_index = if self.slab_owners[1].is_some() {
             Some(1 - model_slab_index)
         } else {
@@ -2842,7 +2911,8 @@ impl DirectSemanticSession {
             None,
             None,
         );
-        let prefix_extent = export_header_u64(std::mem::offset_of!(PublicationHeader, prefix_extent));
+        let prefix_extent =
+            export_header_u64(std::mem::offset_of!(PublicationHeader, prefix_extent));
         let ring_head = export_header_u64(std::mem::offset_of!(PublicationHeader, ring_head));
         let terminal = export_header_u64(std::mem::offset_of!(PublicationHeader, terminal));
 
@@ -3085,7 +3155,12 @@ impl DirectSemanticSession {
             .as_ref()
             .ok_or_else(|| publication_input_error("step branch has no PolicyBuffers"))?;
 
-        let checked_copy = |name: &str, dst: u64, src: u64, actual: usize, expected: usize| -> Result<(u64, u64, usize), SemanticTransitionError> {
+        let checked_copy = |name: &str,
+                            dst: u64,
+                            src: u64,
+                            actual: usize,
+                            expected: usize|
+         -> Result<(u64, u64, usize), SemanticTransitionError> {
             if actual != expected {
                 return Err(SemanticTransitionError::InvalidInput {
                     detail: format!(
@@ -3096,15 +3171,69 @@ impl DirectSemanticSession {
             Ok((dst, src, expected))
         };
         let copies: [(u64, u64, usize); 9] = [
-            checked_copy("text_logits", policy.text_logits.device_ptr_value(), tl_ptr, tl_bytes, policy.text_logits.len() * 4)?,
-            checked_copy("product_support", branch.support.device_ptr_value(), sup_ptr, sup_bytes, branch.support.len())?,
-            checked_copy("parameters", policy.parameters.device_ptr_value(), par_ptr, par_bytes, policy.parameters.len() * 4)?,
-            checked_copy("component_baselines", policy.component_baselines.device_ptr_value(), base_ptr, base_bytes, policy.component_baselines.len() * 4)?,
-            checked_copy("parameter_errors", policy.numerical.parameter_errors.device_ptr_value(), pe_ptr, pe_bytes, policy.numerical.parameter_errors.len() * 8)?,
-            checked_copy("baseline_errors", policy.numerical.baseline_errors.device_ptr_value(), be_ptr, be_bytes, policy.numerical.baseline_errors.len() * 8)?,
-            checked_copy("parameter_domains", policy.numerical.parameter_domains.device_ptr_value(), pd_ptr, pd_bytes, policy.numerical.parameter_domains.len() * 8)?,
-            checked_copy("text_domains", policy.numerical.text_domains.device_ptr_value(), td_ptr, td_bytes, policy.numerical.text_domains.len() * 8)?,
-            checked_copy("baseline_domains", policy.numerical.baseline_domains.device_ptr_value(), bd_ptr, bd_bytes, policy.numerical.baseline_domains.len() * 8)?,
+            checked_copy(
+                "text_logits",
+                policy.text_logits.device_ptr_value(),
+                tl_ptr,
+                tl_bytes,
+                policy.text_logits.len() * 4,
+            )?,
+            checked_copy(
+                "product_support",
+                branch.support.device_ptr_value(),
+                sup_ptr,
+                sup_bytes,
+                branch.support.len(),
+            )?,
+            checked_copy(
+                "parameters",
+                policy.parameters.device_ptr_value(),
+                par_ptr,
+                par_bytes,
+                policy.parameters.len() * 4,
+            )?,
+            checked_copy(
+                "component_baselines",
+                policy.component_baselines.device_ptr_value(),
+                base_ptr,
+                base_bytes,
+                policy.component_baselines.len() * 4,
+            )?,
+            checked_copy(
+                "parameter_errors",
+                policy.numerical.parameter_errors.device_ptr_value(),
+                pe_ptr,
+                pe_bytes,
+                policy.numerical.parameter_errors.len() * 8,
+            )?,
+            checked_copy(
+                "baseline_errors",
+                policy.numerical.baseline_errors.device_ptr_value(),
+                be_ptr,
+                be_bytes,
+                policy.numerical.baseline_errors.len() * 8,
+            )?,
+            checked_copy(
+                "parameter_domains",
+                policy.numerical.parameter_domains.device_ptr_value(),
+                pd_ptr,
+                pd_bytes,
+                policy.numerical.parameter_domains.len() * 8,
+            )?,
+            checked_copy(
+                "text_domains",
+                policy.numerical.text_domains.device_ptr_value(),
+                td_ptr,
+                td_bytes,
+                policy.numerical.text_domains.len() * 8,
+            )?,
+            checked_copy(
+                "baseline_domains",
+                policy.numerical.baseline_domains.device_ptr_value(),
+                bd_ptr,
+                bd_bytes,
+                policy.numerical.baseline_domains.len() * 8,
+            )?,
         ];
         for (dst, src, bytes) in copies {
             async_dtod(&stream, dst, src, bytes)?;
@@ -3125,20 +3254,25 @@ impl DirectSemanticSession {
         let components_ptr = self.inner.device_components.device_ptr_value();
         let support_ptr = branch.support.device_ptr_value();
         let kernel = self.kernels.policy_uniform_domains.clone();
-        enqueue_recorded(&self.inner.domain, &mut self.inner.poisoned, recorder, |enqueue| {
-            unsafe {
-                kernel.launch_in(
-                    enqueue,
-                    LaunchConfig {
-                        grid_dim: (1, 1, 1),
-                        block_dim: (256, 1, 1),
-                        shared_mem_bytes: 0,
-                    },
-                    (pol_desc, uniform, components_ptr, support_ptr, 0u64),
-                )
-            }
-            .map_err(|e| XlogError::Kernel(e.to_string()))
-        })?;
+        enqueue_recorded(
+            &self.inner.domain,
+            &mut self.inner.poisoned,
+            recorder,
+            |enqueue| {
+                unsafe {
+                    kernel.launch_in(
+                        enqueue,
+                        LaunchConfig {
+                            grid_dim: (1, 1, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        },
+                        (pol_desc, uniform, components_ptr, support_ptr, 0u64),
+                    )
+                }
+                .map_err(|e| XlogError::Kernel(e.to_string()))
+            },
+        )?;
 
         branch.policy_bound = true;
         step.retained_dlpacks.extend([
@@ -3259,28 +3393,37 @@ impl DirectSemanticSession {
             .update
             .as_ref()
             .ok_or_else(|| publication_input_error("step branch is not an Update/Control step"))?;
-        let src_ptr = storage.allocations[update.active_slot].slice()?.device_ptr_value();
-        let dst_ptr = storage.allocations[update.candidate_slot].slice()?.device_ptr_value();
+        let src_ptr = storage.allocations[update.active_slot]
+            .slice()?
+            .device_ptr_value();
+        let dst_ptr = storage.allocations[update.candidate_slot]
+            .slice()?
+            .device_ptr_value();
         async_dtod(&self.inner.stream, dst_ptr, src_ptr, self.slab_bytes)?;
 
         let mut recorder = self.inner.domain.new_strict_recorder();
         recorder.write(&update.invocation_counter);
         let counter_ptr = update.invocation_counter.device_ptr_value();
         let kernel = self.kernels.model_work_reset.clone();
-        enqueue_recorded(&self.inner.domain, &mut self.inner.poisoned, recorder, |enqueue| {
-            unsafe {
-                kernel.launch_in(
-                    enqueue,
-                    LaunchConfig {
-                        grid_dim: (1, 1, 1),
-                        block_dim: (32, 1, 1),
-                        shared_mem_bytes: 0,
-                    },
-                    (counter_ptr, 3u64, 0u64),
-                )
-            }
-            .map_err(|e| XlogError::Kernel(e.to_string()))
-        })
+        enqueue_recorded(
+            &self.inner.domain,
+            &mut self.inner.poisoned,
+            recorder,
+            |enqueue| {
+                unsafe {
+                    kernel.launch_in(
+                        enqueue,
+                        LaunchConfig {
+                            grid_dim: (1, 1, 1),
+                            block_dim: (32, 1, 1),
+                            shared_mem_bytes: 0,
+                        },
+                        (counter_ptr, 3u64, 0u64),
+                    )
+                }
+                .map_err(|e| XlogError::Kernel(e.to_string()))
+            },
+        )
     }
 
     pub fn prepare_forward_stream(
@@ -3293,7 +3436,9 @@ impl DirectSemanticSession {
         block_positions: u64,
     ) -> Result<(), SemanticTransitionError> {
         if role > 1 {
-            return Err(publication_input_error("forward stream role must be 0 or 1"));
+            return Err(publication_input_error(
+                "forward stream role must be 0 or 1",
+            ));
         }
         let cap = self
             .active_capture
@@ -3326,7 +3471,11 @@ impl DirectSemanticSession {
             &self.inner.stream,
             1,
         )?;
-        let row_seals = allocate_zeroed_publication::<u64>(&self.inner.provider, &self.inner.stream, row_cells)?;
+        let row_seals = allocate_zeroed_publication::<u64>(
+            &self.inner.provider,
+            &self.inner.stream,
+            row_cells,
+        )?;
         let leaves = allocate_zeroed_publication::<model_forward_stream::ModelStreamLeaf>(
             &self.inner.provider,
             &self.inner.stream,
@@ -3397,20 +3546,25 @@ impl DirectSemanticSession {
             inc_rec.read_write(&update.invocation_counter);
             let cnt_ptr = update.invocation_counter.device_ptr_value();
             let inv_k = self.kernels.model_invocation.clone();
-            enqueue_recorded(&self.inner.domain, &mut self.inner.poisoned, inc_rec, |enqueue| {
-                unsafe {
-                    inv_k.launch_in(
-                        enqueue,
-                        LaunchConfig {
-                            grid_dim: (1, 1, 1),
-                            block_dim: (1, 1, 1),
-                            shared_mem_bytes: 0,
-                        },
-                        (cnt_ptr, 0u64, 1u64),
-                    )
-                }
-                .map_err(|e| XlogError::Kernel(e.to_string()))
-            })?;
+            enqueue_recorded(
+                &self.inner.domain,
+                &mut self.inner.poisoned,
+                inc_rec,
+                |enqueue| {
+                    unsafe {
+                        inv_k.launch_in(
+                            enqueue,
+                            LaunchConfig {
+                                grid_dim: (1, 1, 1),
+                                block_dim: (1, 1, 1),
+                                shared_mem_bytes: 0,
+                            },
+                            (cnt_ptr, 0u64, 1u64),
+                        )
+                    }
+                    .map_err(|e| XlogError::Kernel(e.to_string()))
+                },
+            )?;
         }
 
         let work_seq = (role as u64) + 1;
@@ -3466,34 +3620,39 @@ impl DirectSemanticSession {
             1 => fs.kernels[2].clone(),
             _ => fs.kernels[3].clone(),
         };
-        enqueue_recorded(&self.inner.domain, &mut self.inner.poisoned, recorder, |enqueue| {
-            if phase == 1 {
+        enqueue_recorded(
+            &self.inner.domain,
+            &mut self.inner.poisoned,
+            recorder,
+            |enqueue| {
+                if phase == 1 {
+                    unsafe {
+                        k_leaves.launch_in(
+                            enqueue,
+                            LaunchConfig {
+                                grid_dim: (leaf_grid, 1, 1),
+                                block_dim: (128, 1, 1),
+                                shared_mem_bytes: 0,
+                            },
+                            (inputs,),
+                        )
+                    }
+                    .map_err(|e| XlogError::Kernel(e.to_string()))?;
+                }
                 unsafe {
-                    k_leaves.launch_in(
+                    k_main.launch_in(
                         enqueue,
                         LaunchConfig {
-                            grid_dim: (leaf_grid, 1, 1),
-                            block_dim: (128, 1, 1),
+                            grid_dim: (1, 1, 1),
+                            block_dim: (1, 1, 1),
                             shared_mem_bytes: 0,
                         },
                         (inputs,),
                     )
                 }
-                .map_err(|e| XlogError::Kernel(e.to_string()))?;
-            }
-            unsafe {
-                k_main.launch_in(
-                    enqueue,
-                    LaunchConfig {
-                        grid_dim: (1, 1, 1),
-                        block_dim: (1, 1, 1),
-                        shared_mem_bytes: 0,
-                    },
-                    (inputs,),
-                )
-            }
-            .map_err(|e| XlogError::Kernel(e.to_string()))
-        })?;
+                .map_err(|e| XlogError::Kernel(e.to_string()))
+            },
+        )?;
         if phase == 2 {
             fs.finished = true;
         }
@@ -3703,46 +3862,51 @@ impl DirectSemanticSession {
             1 => cs.kernels[3].clone(),
             _ => cs.kernels[4].clone(),
         };
-        enqueue_recorded(&self.inner.domain, &mut self.inner.poisoned, recorder, |enqueue| {
-            if phase == 1 {
+        enqueue_recorded(
+            &self.inner.domain,
+            &mut self.inner.poisoned,
+            recorder,
+            |enqueue| {
+                if phase == 1 {
+                    unsafe {
+                        k_leaves.launch_in(
+                            enqueue,
+                            LaunchConfig {
+                                grid_dim: (leaf_grid, 2, 1),
+                                block_dim: (128, 1, 1),
+                                shared_mem_bytes: 0,
+                            },
+                            (inputs,),
+                        )
+                    }
+                    .map_err(|e| XlogError::Kernel(e.to_string()))?;
+                    unsafe {
+                        k_pos.launch_in(
+                            enqueue,
+                            LaunchConfig {
+                                grid_dim: (pos_grid, 1, 1),
+                                block_dim: (128, 1, 1),
+                                shared_mem_bytes: 0,
+                            },
+                            (inputs,),
+                        )
+                    }
+                    .map_err(|e| XlogError::Kernel(e.to_string()))?;
+                }
                 unsafe {
-                    k_leaves.launch_in(
+                    k_main.launch_in(
                         enqueue,
                         LaunchConfig {
-                            grid_dim: (leaf_grid, 2, 1),
-                            block_dim: (128, 1, 1),
+                            grid_dim: (1, 1, 1),
+                            block_dim: (1, 1, 1),
                             shared_mem_bytes: 0,
                         },
                         (inputs,),
                     )
                 }
-                .map_err(|e| XlogError::Kernel(e.to_string()))?;
-                unsafe {
-                    k_pos.launch_in(
-                        enqueue,
-                        LaunchConfig {
-                            grid_dim: (pos_grid, 1, 1),
-                            block_dim: (128, 1, 1),
-                            shared_mem_bytes: 0,
-                        },
-                        (inputs,),
-                    )
-                }
-                .map_err(|e| XlogError::Kernel(e.to_string()))?;
-            }
-            unsafe {
-                k_main.launch_in(
-                    enqueue,
-                    LaunchConfig {
-                        grid_dim: (1, 1, 1),
-                        block_dim: (1, 1, 1),
-                        shared_mem_bytes: 0,
-                    },
-                    (inputs,),
-                )
-            }
-            .map_err(|e| XlogError::Kernel(e.to_string()))
-        })?;
+                .map_err(|e| XlogError::Kernel(e.to_string()))
+            },
+        )?;
         if phase == 2 {
             cs.finished = true;
         }
@@ -3803,26 +3967,31 @@ impl DirectSemanticSession {
         recorder.read_write(&self.native_work_sink);
         let work_ptr = self.native_work_sink.device_ptr_value();
         let kernel = self.kernels.group_critic_reduce.clone();
-        enqueue_recorded(&self.inner.domain, &mut self.inner.poisoned, recorder, |enqueue| {
-            unsafe {
-                kernel.launch_in(
-                    enqueue,
-                    LaunchConfig {
-                        grid_dim: (1, 1, 1),
-                        block_dim: (1, 1, 1),
-                        shared_mem_bytes: 0,
-                    },
-                    (
-                        *terms.device_ptr(),
-                        *total.device_ptr(),
-                        count,
-                        *objective.device_ptr(),
-                        work_ptr,
-                    ),
-                )
-            }
-            .map_err(|e| XlogError::Kernel(e.to_string()))
-        })
+        enqueue_recorded(
+            &self.inner.domain,
+            &mut self.inner.poisoned,
+            recorder,
+            |enqueue| {
+                unsafe {
+                    kernel.launch_in(
+                        enqueue,
+                        LaunchConfig {
+                            grid_dim: (1, 1, 1),
+                            block_dim: (1, 1, 1),
+                            shared_mem_bytes: 0,
+                        },
+                        (
+                            *terms.device_ptr(),
+                            *total.device_ptr(),
+                            count,
+                            *objective.device_ptr(),
+                            work_ptr,
+                        ),
+                    )
+                }
+                .map_err(|e| XlogError::Kernel(e.to_string()))
+            },
+        )
     }
 
     pub fn compute_policy_vjp(
@@ -3843,7 +4012,9 @@ impl DirectSemanticSession {
             .retained_policies
             .get(&(segment_id, step_idx, bank))
             .ok_or_else(|| {
-                publication_input_error("no retained Proposal policy tape for (segment, step, bank)")
+                publication_input_error(
+                    "no retained Proposal policy tape for (segment, step, bank)",
+                )
             })?;
         let policy = &retained.policy;
         let adjoint = &policy.temporal_adjoints;
@@ -3902,20 +4073,25 @@ impl DirectSemanticSession {
         }
 
         let execute = self.inner.execute_policy_backward.clone();
-        enqueue_recorded(&self.inner.domain, &mut self.inner.poisoned, recorder, |enqueue| {
-            unsafe {
-                execute.launch_in(
-                    enqueue,
-                    LaunchConfig {
-                        grid_dim: (1, 1, 1),
-                        block_dim: (256, 1, 1),
-                        shared_mem_bytes: 0,
-                    },
-                    (descriptor,),
-                )
-            }
-            .map_err(|e| XlogError::Kernel(e.to_string()))
-        })?;
+        enqueue_recorded(
+            &self.inner.domain,
+            &mut self.inner.poisoned,
+            recorder,
+            |enqueue| {
+                unsafe {
+                    execute.launch_in(
+                        enqueue,
+                        LaunchConfig {
+                            grid_dim: (1, 1, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        },
+                        (descriptor,),
+                    )
+                }
+                .map_err(|e| XlogError::Kernel(e.to_string()))
+            },
+        )?;
 
         if let Some(cap) = &mut self.active_capture {
             if let Some(step) = cap.steps.first_mut() {
@@ -4087,20 +4263,25 @@ impl DirectSemanticSession {
             adm_rec.write(&update.refusal);
             adm_rec.read_write(&self.native_work_sink);
             let adm_k = self.kernels.update_admissibility.clone();
-            enqueue_recorded(&self.inner.domain, &mut self.inner.poisoned, adm_rec, |enqueue| {
-                unsafe {
-                    adm_k.launch_in(
-                        enqueue,
-                        LaunchConfig {
-                            grid_dim: (1, 1, 1),
-                            block_dim: (1, 1, 1),
-                            shared_mem_bytes: 0,
-                        },
-                        (canary_inputs,),
-                    )
-                }
-                .map_err(|e| XlogError::Kernel(e.to_string()))
-            })?;
+            enqueue_recorded(
+                &self.inner.domain,
+                &mut self.inner.poisoned,
+                adm_rec,
+                |enqueue| {
+                    unsafe {
+                        adm_k.launch_in(
+                            enqueue,
+                            LaunchConfig {
+                                grid_dim: (1, 1, 1),
+                                block_dim: (1, 1, 1),
+                                shared_mem_bytes: 0,
+                            },
+                            (canary_inputs,),
+                        )
+                    }
+                    .map_err(|e| XlogError::Kernel(e.to_string()))
+                },
+            )?;
         }
 
         let (src_table, src_dir) = if cont.kind.uses_pending_model() {
@@ -4202,27 +4383,32 @@ impl DirectSemanticSession {
         }
         let prep_cont_k = self.kernels.prepare_continuation.clone();
         let copy_cmds = cont.copies.len() as u64;
-        enqueue_recorded(&self.inner.domain, &mut self.inner.poisoned, cont_rec, |enqueue| {
-            unsafe {
-                prep_cont_k.launch_in(
-                    enqueue,
-                    LaunchConfig {
-                        grid_dim: (1, 1, 1),
-                        block_dim: (1, 1, 1),
-                        shared_mem_bytes: 0,
-                    },
-                    (
-                        storage.control.device_ptr_value(),
-                        step.reader.device_ptr_value(),
-                        cont_inputs,
-                        sink_ptr,
-                        copied_bytes,
-                        copy_cmds,
-                    ),
-                )
-            }
-            .map_err(|e| XlogError::Kernel(e.to_string()))
-        })?;
+        enqueue_recorded(
+            &self.inner.domain,
+            &mut self.inner.poisoned,
+            cont_rec,
+            |enqueue| {
+                unsafe {
+                    prep_cont_k.launch_in(
+                        enqueue,
+                        LaunchConfig {
+                            grid_dim: (1, 1, 1),
+                            block_dim: (1, 1, 1),
+                            shared_mem_bytes: 0,
+                        },
+                        (
+                            storage.control.device_ptr_value(),
+                            step.reader.device_ptr_value(),
+                            cont_inputs,
+                            sink_ptr,
+                            copied_bytes,
+                            copy_cmds,
+                        ),
+                    )
+                }
+                .map_err(|e| XlogError::Kernel(e.to_string()))
+            },
+        )?;
 
         let policy_desc = if let Some(pol) = &branch.policy {
             if branch.policy_bound {
@@ -4242,16 +4428,19 @@ impl DirectSemanticSession {
         } else {
             branch.logits.device_ptr_value()
         };
-        let mut descriptor = self.inner.descriptor().with_transition(TransitionKernelPointers {
-            logits: logits_ptr,
-            support: branch.support.device_ptr_value(),
-            receipts: branch.receipts.device_ptr_value(),
-            state: branch.state.device_ptr_value(),
-            lease: step.reader.device_ptr_value(),
-            text: cont.text,
-            policy: policy_desc,
-            model_work: model_work_input,
-        });
+        let mut descriptor = self
+            .inner
+            .descriptor()
+            .with_transition(TransitionKernelPointers {
+                logits: logits_ptr,
+                support: branch.support.device_ptr_value(),
+                receipts: branch.receipts.device_ptr_value(),
+                state: branch.state.device_ptr_value(),
+                lease: step.reader.device_ptr_value(),
+                text: cont.text,
+                policy: policy_desc,
+                model_work: model_work_input,
+            });
         descriptor.publication.native_work = 0;
         descriptor.policy_work = 0;
         descriptor.policy_score = 0;
@@ -4287,20 +4476,25 @@ impl DirectSemanticSession {
             exec_rec.read(&update.canary_results);
         }
         let execute = self.inner.execute.clone();
-        enqueue_recorded(&self.inner.domain, &mut self.inner.poisoned, exec_rec, |enqueue| {
-            unsafe {
-                execute.launch_in(
-                    enqueue,
-                    LaunchConfig {
-                        grid_dim: (1, 1, 1),
-                        block_dim: (256, 1, 1),
-                        shared_mem_bytes: 0,
-                    },
-                    (descriptor,),
-                )
-            }
-            .map_err(|e| XlogError::Kernel(e.to_string()))
-        })?;
+        enqueue_recorded(
+            &self.inner.domain,
+            &mut self.inner.poisoned,
+            exec_rec,
+            |enqueue| {
+                unsafe {
+                    execute.launch_in(
+                        enqueue,
+                        LaunchConfig {
+                            grid_dim: (1, 1, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        },
+                        (descriptor,),
+                    )
+                }
+                .map_err(|e| XlogError::Kernel(e.to_string()))
+            },
+        )?;
         Ok(())
     }
 
@@ -4322,20 +4516,25 @@ impl DirectSemanticSession {
             conditional_handle,
         );
         let kernel = self.kernels.step_kind_gate.clone();
-        enqueue_recorded(&self.inner.domain, &mut self.inner.poisoned, recorder, |enqueue| {
-            unsafe {
-                kernel.launch_in(
-                    enqueue,
-                    LaunchConfig {
-                        grid_dim: (1, 1, 1),
-                        block_dim: (1, 1, 1),
-                        shared_mem_bytes: 0,
-                    },
-                    args,
-                )
-            }
-            .map_err(|e| XlogError::Kernel(e.to_string()))
-        })
+        enqueue_recorded(
+            &self.inner.domain,
+            &mut self.inner.poisoned,
+            recorder,
+            |enqueue| {
+                unsafe {
+                    kernel.launch_in(
+                        enqueue,
+                        LaunchConfig {
+                            grid_dim: (1, 1, 1),
+                            block_dim: (1, 1, 1),
+                            shared_mem_bytes: 0,
+                        },
+                        args,
+                    )
+                }
+                .map_err(|e| XlogError::Kernel(e.to_string()))
+            },
+        )
     }
 
     pub fn record_step_drain(&mut self, step_idx: usize) -> Result<(), SemanticTransitionError> {
@@ -4354,33 +4553,41 @@ impl DirectSemanticSession {
         storage.record(&mut rec1);
         rec1.read(&step.reader);
         let prep_drain = self.kernels.prepare_drain.clone();
-        enqueue_recorded(&self.inner.domain, &mut self.inner.poisoned, rec1, |enqueue| {
-            unsafe {
-                prep_drain.launch_in(
-                    enqueue,
-                    LaunchConfig {
-                        grid_dim: (1, 1, 1),
-                        block_dim: (1, 1, 1),
-                        shared_mem_bytes: 0,
-                    },
-                    (
-                        storage.control.device_ptr_value(),
-                        step.reader.device_ptr_value(),
-                    ),
-                )
-            }
-            .map_err(|e| XlogError::Kernel(e.to_string()))
-        })?;
-        let mut descriptor = self.inner.descriptor().with_transition(TransitionKernelPointers {
-            logits: self.inner.logits.device_ptr_value(),
-            support: self.inner.support.device_ptr_value(),
-            receipts: self.inner.receipts.device_ptr_value(),
-            state: self.inner.state.device_ptr_value(),
-            lease: step.reader.device_ptr_value(),
-            text: TextBinding::default(),
-            policy: PolicyDescriptor::default(),
-            model_work: ModelWorkInput::default(),
-        });
+        enqueue_recorded(
+            &self.inner.domain,
+            &mut self.inner.poisoned,
+            rec1,
+            |enqueue| {
+                unsafe {
+                    prep_drain.launch_in(
+                        enqueue,
+                        LaunchConfig {
+                            grid_dim: (1, 1, 1),
+                            block_dim: (1, 1, 1),
+                            shared_mem_bytes: 0,
+                        },
+                        (
+                            storage.control.device_ptr_value(),
+                            step.reader.device_ptr_value(),
+                        ),
+                    )
+                }
+                .map_err(|e| XlogError::Kernel(e.to_string()))
+            },
+        )?;
+        let mut descriptor = self
+            .inner
+            .descriptor()
+            .with_transition(TransitionKernelPointers {
+                logits: self.inner.logits.device_ptr_value(),
+                support: self.inner.support.device_ptr_value(),
+                receipts: self.inner.receipts.device_ptr_value(),
+                state: self.inner.state.device_ptr_value(),
+                lease: step.reader.device_ptr_value(),
+                text: TextBinding::default(),
+                policy: PolicyDescriptor::default(),
+                model_work: ModelWorkInput::default(),
+            });
         descriptor.publication.native_work = 0;
         descriptor.policy_work = 0;
         descriptor.policy_score = 0;
@@ -4388,20 +4595,25 @@ impl DirectSemanticSession {
         let mut rec2 = self.inner.kernel_recorder()?;
         rec2.read(&step.reader);
         let execute = self.inner.execute.clone();
-        enqueue_recorded(&self.inner.domain, &mut self.inner.poisoned, rec2, |enqueue| {
-            unsafe {
-                execute.launch_in(
-                    enqueue,
-                    LaunchConfig {
-                        grid_dim: (1, 1, 1),
-                        block_dim: (256, 1, 1),
-                        shared_mem_bytes: 0,
-                    },
-                    (descriptor,),
-                )
-            }
-            .map_err(|e| XlogError::Kernel(e.to_string()))
-        })
+        enqueue_recorded(
+            &self.inner.domain,
+            &mut self.inner.poisoned,
+            rec2,
+            |enqueue| {
+                unsafe {
+                    execute.launch_in(
+                        enqueue,
+                        LaunchConfig {
+                            grid_dim: (1, 1, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        },
+                        (descriptor,),
+                    )
+                }
+                .map_err(|e| XlogError::Kernel(e.to_string()))
+            },
+        )
     }
 
     pub fn record_step_active_gate(
@@ -4417,20 +4629,25 @@ impl DirectSemanticSession {
         let mut recorder = self.inner.domain.new_strict_recorder();
         recorder.read(&step.reader);
         let kernel = self.kernels.step_active_gate.clone();
-        enqueue_recorded(&self.inner.domain, &mut self.inner.poisoned, recorder, |enqueue| {
-            unsafe {
-                kernel.launch_in(
-                    enqueue,
-                    LaunchConfig {
-                        grid_dim: (1, 1, 1),
-                        block_dim: (1, 1, 1),
-                        shared_mem_bytes: 0,
-                    },
-                    (step.reader.device_ptr_value(), conditional_handle),
-                )
-            }
-            .map_err(|e| XlogError::Kernel(e.to_string()))
-        })
+        enqueue_recorded(
+            &self.inner.domain,
+            &mut self.inner.poisoned,
+            recorder,
+            |enqueue| {
+                unsafe {
+                    kernel.launch_in(
+                        enqueue,
+                        LaunchConfig {
+                            grid_dim: (1, 1, 1),
+                            block_dim: (1, 1, 1),
+                            shared_mem_bytes: 0,
+                        },
+                        (step.reader.device_ptr_value(), conditional_handle),
+                    )
+                }
+                .map_err(|e| XlogError::Kernel(e.to_string()))
+            },
+        )
     }
 
     pub fn record_step_release(&mut self, step_idx: usize) -> Result<(), SemanticTransitionError> {
@@ -4456,32 +4673,37 @@ impl DirectSemanticSession {
         let rdr_ptr = step.reader.device_ptr_value();
         let res_ptr = step.result.device_ptr_value();
         let hdr_ptr = step.step_inputs.header.device_ptr_value();
-        enqueue_recorded(&self.inner.domain, &mut self.inner.poisoned, recorder, |enqueue| {
-            unsafe {
-                res_k.launch_in(
-                    enqueue,
-                    LaunchConfig {
-                        grid_dim: (1, 1, 1),
-                        block_dim: (1, 1, 1),
-                        shared_mem_bytes: 0,
-                    },
-                    (ctrl_ptr, rdr_ptr, res_ptr, hdr_ptr, 0u64, 0u64, 0u64, 0u64),
-                )
-            }
-            .map_err(|e| XlogError::Kernel(e.to_string()))?;
-            unsafe {
-                rel_k.launch_in(
-                    enqueue,
-                    LaunchConfig {
-                        grid_dim: (1, 1, 1),
-                        block_dim: (1, 1, 1),
-                        shared_mem_bytes: 0,
-                    },
-                    (ctrl_ptr, rdr_ptr),
-                )
-            }
-            .map_err(|e| XlogError::Kernel(e.to_string()))
-        })?;
+        enqueue_recorded(
+            &self.inner.domain,
+            &mut self.inner.poisoned,
+            recorder,
+            |enqueue| {
+                unsafe {
+                    res_k.launch_in(
+                        enqueue,
+                        LaunchConfig {
+                            grid_dim: (1, 1, 1),
+                            block_dim: (1, 1, 1),
+                            shared_mem_bytes: 0,
+                        },
+                        (ctrl_ptr, rdr_ptr, res_ptr, hdr_ptr, 0u64, 0u64, 0u64, 0u64),
+                    )
+                }
+                .map_err(|e| XlogError::Kernel(e.to_string()))?;
+                unsafe {
+                    rel_k.launch_in(
+                        enqueue,
+                        LaunchConfig {
+                            grid_dim: (1, 1, 1),
+                            block_dim: (1, 1, 1),
+                            shared_mem_bytes: 0,
+                        },
+                        (ctrl_ptr, rdr_ptr),
+                    )
+                }
+                .map_err(|e| XlogError::Kernel(e.to_string()))
+            },
+        )?;
         Ok(())
     }
 
@@ -4597,23 +4819,14 @@ impl DirectSemanticSession {
             .ok_or(SemanticTransitionError::NotBound)?;
         let mut outcomes = Vec::with_capacity(seg.steps.len());
         for step in &mut seg.steps {
-            let lease = sync_dtoh_vec::<PublicationLease>(
-                &stream,
-                step.reader.device_ptr_value(),
-                1,
-            )?[0];
-            let res = sync_dtoh_vec::<PreparedStepResult>(
-                &stream,
-                step.result.device_ptr_value(),
-                1,
-            )?[0];
+            let lease =
+                sync_dtoh_vec::<PublicationLease>(&stream, step.reader.device_ptr_value(), 1)?[0];
+            let res =
+                sync_dtoh_vec::<PreparedStepResult>(&stream, step.result.device_ptr_value(), 1)?[0];
             let executed_bank = (lease.bank & 1) as usize;
             let branch = &mut step.branches[executed_bank];
-            let dev_state = sync_dtoh_vec::<DeviceState>(
-                &stream,
-                branch.state.device_ptr_value(),
-                1,
-            )?[0];
+            let dev_state =
+                sync_dtoh_vec::<DeviceState>(&stream, branch.state.device_ptr_value(), 1)?[0];
             let receipts = sync_dtoh_vec::<SemanticTransitionReceipt>(
                 &stream,
                 branch.receipts.device_ptr_value(),
@@ -4722,11 +4935,8 @@ impl DirectSemanticSession {
             .as_ref()
             .ok_or(SemanticTransitionError::NotBound)?;
         let stream = Arc::clone(&self.inner.stream);
-        let ctrl = sync_dtoh_vec::<PublicationControl>(
-            &stream,
-            storage.control.device_ptr_value(),
-            1,
-        )?[0];
+        let ctrl =
+            sync_dtoh_vec::<PublicationControl>(&stream, storage.control.device_ptr_value(), 1)?[0];
         let active_bank = (ctrl.word & 1) as usize;
         let ranges = sync_dtoh_vec::<PublicationRange>(
             &stream,
@@ -4843,22 +5053,27 @@ impl DirectSemanticSession {
         };
         let recorder = self.inner.kernel_recorder()?;
         let execute = self.inner.execute_publication_command.clone();
-        enqueue_recorded(&self.inner.domain, &mut self.inner.poisoned, recorder, |enqueue| {
-            let mut params = [(&mut descriptor as *mut Descriptor).cast()];
-            unsafe {
-                execute.launch_raw_in(
-                    enqueue,
-                    LaunchConfig {
-                        grid_dim: (1, 1, 1),
-                        block_dim: (256, 1, 1),
-                        shared_mem_bytes: 0,
-                    },
-                    &mut params,
-                    false,
-                )
-            }
-            .map_err(|e| XlogError::Kernel(e.to_string()))
-        })?;
+        enqueue_recorded(
+            &self.inner.domain,
+            &mut self.inner.poisoned,
+            recorder,
+            |enqueue| {
+                let mut params = [(&mut descriptor as *mut Descriptor).cast()];
+                unsafe {
+                    execute.launch_raw_in(
+                        enqueue,
+                        LaunchConfig {
+                            grid_dim: (1, 1, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        },
+                        &mut params,
+                        false,
+                    )
+                }
+                .map_err(|e| XlogError::Kernel(e.to_string()))
+            },
+        )?;
         self.inner
             .stream
             .synchronize()
@@ -4877,7 +5092,11 @@ impl DirectSemanticSession {
         receipt: &[u8],
         recipient_id: Identity256,
     ) -> Result<DirectPublishedState, SemanticTransitionError> {
-        let lease_buf = allocate_zeroed_publication::<PublicationLease>(&self.inner.provider, &self.inner.stream, 1)?;
+        let lease_buf = allocate_zeroed_publication::<PublicationLease>(
+            &self.inner.provider,
+            &self.inner.stream,
+            1,
+        )?;
         let receipt_buf = allocate_publication::<u8>(&self.inner.provider, receipt.len().max(1))?;
         if !receipt.is_empty() {
             sync_htod_slice(&self.inner.stream, receipt, receipt_buf.device_ptr_value())?;
@@ -4951,7 +5170,11 @@ impl DirectSemanticSession {
         unsafe impl DeviceRepr for DirectReplayDeliveryInput {}
         const _: () = assert!(size_of::<DirectReplayDeliveryInput>() == 232);
 
-        let lease_buf = allocate_zeroed_publication::<PublicationLease>(&self.inner.provider, &self.inner.stream, 1)?;
+        let lease_buf = allocate_zeroed_publication::<PublicationLease>(
+            &self.inner.provider,
+            &self.inner.stream,
+            1,
+        )?;
         let receipt_buf = allocate_publication::<u8>(&self.inner.provider, receipt.len().max(1))?;
         if !receipt.is_empty() {
             sync_htod_slice(&self.inner.stream, receipt, receipt_buf.device_ptr_value())?;
@@ -4965,8 +5188,7 @@ impl DirectSemanticSession {
                 outcome_buf.device_ptr_value(),
             )?;
         }
-        let input_buf =
-            allocate_publication::<DirectReplayDeliveryInput>(&self.inner.provider, 1)?;
+        let input_buf = allocate_publication::<DirectReplayDeliveryInput>(&self.inner.provider, 1)?;
         let sink_ptr = self.native_work_sink.device_ptr_value();
 
         let acq_refusal = self.run_pub_cmd_raw(2, lease_buf.device_ptr_value(), sink_ptr)?;
@@ -5026,8 +5248,8 @@ impl DirectSemanticSession {
                 .ok_or(SemanticTransitionError::NotBound)?,
         );
         let stream = Arc::clone(&self.inner.stream);
-        let src_slot = self.slab_slots[self.active_slab_index]
-            .ok_or(SemanticTransitionError::NotBound)?;
+        let src_slot =
+            self.slab_slots[self.active_slab_index].ok_or(SemanticTransitionError::NotBound)?;
         let dst_idx = 1 - self.active_slab_index;
         let dst_slot = self.slab_slots[dst_idx].ok_or(SemanticTransitionError::NotBound)?;
         let src_base = storage.allocations[src_slot].slice()?.device_ptr_value();
@@ -5039,7 +5261,8 @@ impl DirectSemanticSession {
         // 2. Run 4-stage `semantic_learning_fold` kernel directly on GPU if assignments given
         let has_fold = !assignments.is_empty();
         if has_fold {
-            let status_buf = allocate_zeroed_publication::<u64>(&self.inner.provider, &self.inner.stream, 1)?;
+            let status_buf =
+                allocate_zeroed_publication::<u64>(&self.inner.provider, &self.inner.stream, 1)?;
             sync_htod_slice(&stream, &[0u64], status_buf.device_ptr_value())?;
             let mut descriptors = Vec::with_capacity(assignments.len());
             for a in assignments {
@@ -5111,20 +5334,25 @@ impl DirectSemanticSession {
                     storage.record(&mut rec);
                     rec.read_write(&status_buf);
                     let d = *desc;
-                    enqueue_recorded(&self.inner.domain, &mut self.inner.poisoned, rec, |enqueue| {
-                        unsafe {
-                            fold_k.clone().launch_in(
-                                enqueue,
-                                LaunchConfig {
-                                    grid_dim: (grid_x, 1, 1),
-                                    block_dim: (256, 1, 1),
-                                    shared_mem_bytes: 0,
-                                },
-                                (d, stage, status_ptr),
-                            )
-                        }
-                        .map_err(|e| XlogError::Kernel(e.to_string()))
-                    })?;
+                    enqueue_recorded(
+                        &self.inner.domain,
+                        &mut self.inner.poisoned,
+                        rec,
+                        |enqueue| {
+                            unsafe {
+                                fold_k.clone().launch_in(
+                                    enqueue,
+                                    LaunchConfig {
+                                        grid_dim: (grid_x, 1, 1),
+                                        block_dim: (256, 1, 1),
+                                        shared_mem_bytes: 0,
+                                    },
+                                    (d, stage, status_ptr),
+                                )
+                            }
+                            .map_err(|e| XlogError::Kernel(e.to_string()))
+                        },
+                    )?;
                 }
             }
             stream
@@ -5140,11 +5368,8 @@ impl DirectSemanticSession {
 
         // 3. Re-initialize publication pointing all role 18..=25 entries at `dst_slot`,
         // updating LearningCopyReset (role 50) if provided, and running `publication_command(op = 7 | 5)`.
-        let ctrl = sync_dtoh_vec::<PublicationControl>(
-            &stream,
-            storage.control.device_ptr_value(),
-            1,
-        )?[0];
+        let ctrl =
+            sync_dtoh_vec::<PublicationControl>(&stream, storage.control.device_ptr_value(), 1)?[0];
         let old_bank_idx = (ctrl.word & 1) as usize;
         let mut bank = sync_dtoh_vec::<PublicationBank>(
             &stream,
@@ -5161,7 +5386,8 @@ impl DirectSemanticSession {
                 r.storage_slot = dst_slot as u64;
                 r.generation = 1;
             }
-            if r.role == SemanticStateRole::LearningCopyReset as u64 && !copy_reset_record.is_empty()
+            if r.role == SemanticStateRole::LearningCopyReset as u64
+                && !copy_reset_record.is_empty()
             {
                 let dst = storage.allocations[r.storage_slot as usize].slice()?;
                 let n = copy_reset_record.len().min(dst.len());
@@ -5186,7 +5412,11 @@ impl DirectSemanticSession {
         bank_inactive.header.abi = 0;
 
         sync_htod_slice(&stream, &[bank], storage.banks[0].device_ptr_value())?;
-        sync_htod_slice(&stream, &[bank_inactive], storage.banks[1].device_ptr_value())?;
+        sync_htod_slice(
+            &stream,
+            &[bank_inactive],
+            storage.banks[1].device_ptr_value(),
+        )?;
         sync_htod_slice(&stream, &ranges, storage.directories[0].device_ptr_value())?;
         sync_htod_slice(&stream, &ranges, storage.directories[1].device_ptr_value())?;
         let mut new_ctrl = ctrl;
@@ -5230,11 +5460,8 @@ impl DirectSemanticSession {
                 .ok_or(SemanticTransitionError::NotBound)?,
         );
         let stream = Arc::clone(&self.inner.stream);
-        let ctrl = sync_dtoh_vec::<PublicationControl>(
-            &stream,
-            storage.control.device_ptr_value(),
-            1,
-        )?[0];
+        let ctrl =
+            sync_dtoh_vec::<PublicationControl>(&stream, storage.control.device_ptr_value(), 1)?[0];
         let active_bank = (ctrl.word & 1) as usize;
         let bank = sync_dtoh_vec::<PublicationBank>(
             &stream,
@@ -5288,7 +5515,10 @@ impl DirectSemanticSession {
         push_bytes(&mut meta, &publication_abi_bytes(&[bank]));
         push_bytes(&mut meta, &publication_abi_bytes(&[storage.contract_value]));
         push_bytes(&mut meta, &publication_abi_bytes(&self.saved_role_counts));
-        push_bytes(&mut meta, &publication_abi_bytes(&self.saved_terminal_tokens));
+        push_bytes(
+            &mut meta,
+            &publication_abi_bytes(&self.saved_terminal_tokens),
+        );
         let layouts_vec: Vec<SemanticTensorLayout> = storage.layouts.values().copied().collect();
         push_bytes(&mut meta, &publication_abi_bytes(&layouts_vec));
         meta.extend_from_slice(&(slab_entries.len() as u64).to_le_bytes());
@@ -5307,8 +5537,8 @@ impl DirectSemanticSession {
         }
 
         let tmp_path = path.with_extension("bin.tmp");
-        let mut file = File::create(&tmp_path)
-            .map_err(|e| runtime_error("create checkpoint file", e))?;
+        let mut file =
+            File::create(&tmp_path).map_err(|e| runtime_error("create checkpoint file", e))?;
         let mut hasher = Sha256::new();
         let mut write_hashed = |buf: &[u8]| -> Result<(), SemanticTransitionError> {
             hasher.update(buf);
@@ -5326,11 +5556,14 @@ impl DirectSemanticSession {
         write_hashed(&meta)?;
 
         // Stream contiguous active model slab via 2 x 64 MB pinned host buffers!
-        let active_slot = self.slab_slots[self.active_slab_index]
-            .ok_or(SemanticTransitionError::NotBound)?;
+        let active_slot =
+            self.slab_slots[self.active_slab_index].ok_or(SemanticTransitionError::NotBound)?;
         let slab_ptr = storage.allocations[active_slot].slice()?.device_ptr_value();
         let chunk_cap = PINNED_CHUNK_BYTES.min(self.slab_bytes.max(1));
-        let pinned = [PinnedHostBuffer::new(chunk_cap)?, PinnedHostBuffer::new(chunk_cap)?];
+        let pinned = [
+            PinnedHostBuffer::new(chunk_cap)?,
+            PinnedHostBuffer::new(chunk_cap)?,
+        ];
         let mut offset = 0usize;
         let mut cur = 0usize;
         while offset < self.slab_bytes {
@@ -5400,11 +5633,15 @@ impl DirectSemanticSession {
             .map_err(|e| runtime_error("read checkpoint header", e))?;
         hasher.update(&hdr);
         if &hdr[0..8] != DIRECT_CKPT_MAGIC {
-            return Err(publication_input_error("invalid DirectSemanticSession checkpoint magic"));
+            return Err(publication_input_error(
+                "invalid DirectSemanticSession checkpoint magic",
+            ));
         }
         let version = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
         if version != DIRECT_CKPT_VERSION {
-            return Err(publication_input_error("unsupported DirectSemanticSession checkpoint version"));
+            return Err(publication_input_error(
+                "unsupported DirectSemanticSession checkpoint version",
+            ));
         }
         let meta_len = u64::from_le_bytes(hdr[12..20].try_into().unwrap()) as usize;
         let slab_bytes = u64::from_le_bytes(hdr[20..28].try_into().unwrap()) as usize;
@@ -5427,7 +5664,9 @@ impl DirectSemanticSession {
         fn read_bytes<'a>(m: &'a [u8], c: &mut usize) -> Result<&'a [u8], SemanticTransitionError> {
             let n = read_u64(m, c)? as usize;
             if *c + n > m.len() {
-                return Err(publication_input_error("truncated checkpoint metadata bytes"));
+                return Err(publication_input_error(
+                    "truncated checkpoint metadata bytes",
+                ));
             }
             let s = &m[*c..*c + n];
             *c += n;
@@ -5647,7 +5886,10 @@ impl DirectSemanticSession {
         // 4. Stream contiguous 13.81 GB slab from disk -> 64 MB pinned host -> slab[0] + SHA-256!
         let slab0_ptr = slab0_owner.allocation.device_ptr_value();
         let chunk_cap = PINNED_CHUNK_BYTES.min(slab_bytes.max(1));
-        let mut pinned = [PinnedHostBuffer::new(chunk_cap)?, PinnedHostBuffer::new(chunk_cap)?];
+        let mut pinned = [
+            PinnedHostBuffer::new(chunk_cap)?,
+            PinnedHostBuffer::new(chunk_cap)?,
+        ];
         let mut offset = 0usize;
         let mut p_idx = 0usize;
         while offset < slab_bytes {

@@ -25,10 +25,9 @@ mod semantic_transition;
 mod semantic_work;
 #[cfg(feature = "semantic-policy")]
 pub use semantic_transition::{
-    DirectCheckpointSummary, DirectFeedbackIntervention, DirectFoldAssignment,
-    DirectHostIoDelta, DirectOutputIntent, DirectPolicyGradients, DirectPolicyInputs,
-    DirectPublishedState, DirectSemanticSession, DirectStepContinuationInput,
-    DirectStepInputViews, DirectStepOutcome,
+    DirectCheckpointSummary, DirectFeedbackIntervention, DirectFoldAssignment, DirectHostIoDelta,
+    DirectOutputIntent, DirectPolicyGradients, DirectPolicyInputs, DirectPublishedState,
+    DirectSemanticSession, DirectStepContinuationInput, DirectStepInputViews, DirectStepOutcome,
 };
 pub use semantic_transition::{
     SemanticDetachedColdTaskContext, SemanticEvaluationForkOrigin,
