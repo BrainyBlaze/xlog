@@ -3135,7 +3135,7 @@ __device__ bool legal_category(const Component c,uint32_t category,const uint64_
         return false;
     }
     if(choices[0]==ACTION_NO_EDIT)return category==0;
-    if(c.field==1)return category<SEMANTIC_OPCODE_CARDINALITY && actions[category]!=0;
+    if(c.field==1)return category!=0 && category<SEMANTIC_OPCODE_CARDINALITY && actions[category]!=0;
     if(choices[1]==semantic_rule_cells::kReplaceWeight) {
         return bank.editable && bank.task.rule_control==semantic_task_ground::kStructuralRules &&
             semantic_program_image_action::weight_prefix_completes(books,components,support,start,
@@ -4512,8 +4512,19 @@ __device__ uint64_t publication_materialize_training(PublicationControl& control
         const auto& objective=*reinterpret_cast<const SemanticTrainingObjectiveRecord*>(source+input.lengths[0]+input.lengths[1]);
         if(objective.row_count!=input.original_count || objective.group_count!=8 || objective.canary_count!=5 ||
            !objective.capacity || objective.capacity>UINT64_MAX/8 ||
-           (input.lengths[6] && input.lengths[6]!=objective.capacity*8) ||
            !publication_identity_equal(objective.task_identity,contract.task_identity,work))break;
+        if(input.lengths[6]) {
+            if(objective.canary_source_words<13 || (objective.canary_source_words-13)%5 ||
+               objective.canary_source_offset>objective.protected_member_count ||
+               objective.canary_source_words>objective.protected_member_count-objective.canary_source_offset)break;
+            const uint64_t canary_statements=(objective.canary_source_words-13)/5;
+            if(canary_statements>(UINT64_MAX-13)/7)break;
+            const uint64_t protected_prefix=canary_statements*7+13;
+            if(protected_prefix>UINT64_MAX-objective.capacity)break;
+            const uint64_t protected_capacity=protected_prefix+objective.capacity;
+            if(protected_capacity>UINT64_MAX/8 || objective.protected_member_count>protected_capacity ||
+               input.lengths[6]!=protected_capacity*8)break;
+        }
         const PublicationRange target_template=*target;
         semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(PublicationRange));
         valid=true;
