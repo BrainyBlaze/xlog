@@ -414,6 +414,7 @@ impl TensorExecutor {
         head_dim: usize,
         bidirectional: bool,
         read_mass: Option<(usize, usize)>,
+        collect_probabilities: Option<&mut Vec<(usize, NativeTensor)>>,
     ) -> Result<Option<NativeTensor>> {
         let sequence = query.shape.rows;
         let packed_shape = TensorValueShape {
@@ -437,6 +438,9 @@ impl TensorExecutor {
         let probabilities =
             self.attention_probabilities(&scores, sequence, head_dim, bidirectional)?;
         drop(scores);
+        if let Some(collected) = collect_probabilities {
+            collected.push((heads, probabilities.clone()));
+        }
         let mass = if let Some((query_row, key_row)) = read_mass {
             if query_row >= sequence || key_row >= sequence {
                 return Err(failure("attention coordinate is outside the sequence"));
@@ -531,6 +535,7 @@ impl TensorExecutor {
             history_span,
             &[],
             attention_key,
+            None,
         )?;
         let value = values[program.output]
             .take()
@@ -545,6 +550,140 @@ impl TensorExecutor {
         Ok((value, mass))
     }
 
+    /// Diagnostic execution that retains BF16 post-softmax attention probability
+    /// matrices `[heads * sequence, sequence]` for every `Op::Attention` layer.
+    pub fn execute_inputs_with_attention_probs(
+        &self,
+        program: &TensorProgram,
+        parameters: &[NativeTensor],
+        inputs: TensorInputs<'_>,
+        prediction_position: usize,
+        history_span: Option<(usize, usize)>,
+    ) -> Result<(NativeTensor, Vec<(usize, NativeTensor)>)> {
+        let mut collected = Vec::new();
+        let (mut values, _) = self.execute_retaining(
+            program,
+            parameters,
+            inputs,
+            prediction_position,
+            history_span,
+            &[],
+            None,
+            Some(&mut collected),
+        )?;
+        let value = values[program.output]
+            .take()
+            .ok_or_else(|| failure("missing numerical output"))?;
+        self.require_finite(&value, "program output")?;
+        Ok((value, collected))
+    }
+
+    /// Mean per-query-row KL divergence `KL(p_on || p_off)` across `heads`.
+    pub fn attention_row_kl(
+        &self,
+        p_on: &NativeTensor,
+        p_off: &NativeTensor,
+        heads: usize,
+    ) -> Result<Vec<f32>> {
+        let sequence = p_on.shape.columns;
+        if p_on.device != self.provider.device().ordinal()
+            || p_off.device != self.provider.device().ordinal()
+            || p_on.shape != p_off.shape
+            || p_on.shape.float32
+            || heads == 0
+            || sequence == 0
+            || heads.checked_mul(sequence) != Some(p_on.shape.rows)
+        {
+            return Err(failure(
+                "invalid BF16 attention probability tensors for row KL",
+            ));
+        }
+        let output = self.workspace_buffer::<f32>(sequence)?;
+        let mut recorder = LaunchRecorder::new_strict(self.stream);
+        recorder
+            .read(p_on.storage.as_ref())
+            .read(p_off.storage.as_ref())
+            .write(&output);
+        self.launch(
+            recorder,
+            "tensor_attention_row_kl_f32",
+            grid(sequence)?,
+            (
+                p_on.pointer(),
+                p_off.pointer(),
+                output.device_ptr_value(),
+                dimension(sequence)?,
+                dimension(heads)?,
+            ),
+        )?;
+        let mut values = vec![0.0f32; sequence];
+        self.provider
+            .dtoh_sync_copy_into_tracked(&output, &mut values)?;
+        if values.iter().any(|x| !x.is_finite()) {
+            return Err(failure("nonfinite attention KL values"));
+        }
+        Ok(values)
+    }
+
+    /// Compute the L2 norm of each resident tensor on this device.
+    pub fn tensor_l2_norms(&self, tensors: &[&NativeTensor]) -> Result<Vec<f32>> {
+        if tensors.is_empty() {
+            return Ok(Vec::new());
+        }
+        let squares = self.workspace_buffer::<f32>(tensors.len())?;
+        for (slot, &tensor) in tensors.iter().enumerate() {
+            if tensor.device != self.provider.device().ordinal() {
+                return Err(failure("tensor norm requires this provider's device"));
+            }
+            let converted = (!tensor.shape.float32)
+                .then(|| self.as_float(tensor))
+                .transpose()?;
+            let source = converted.as_ref().unwrap_or(tensor);
+            let partials = self.float_shape(TensorValueShape {
+                rows: 1,
+                columns: source.elements().div_ceil(256),
+                float32: true,
+            })?;
+            self.launch(
+                self.recorder(&[source], &partials),
+                "tensor_sum_squares_f32",
+                grid(partials.elements())?,
+                (
+                    source.pointer(),
+                    partials.pointer(),
+                    source.elements() as u64,
+                ),
+            )?;
+            let square = squares.slice(slot..slot + 1);
+            let mut reduce = LaunchRecorder::new_strict(self.stream);
+            reduce.read(partials.storage.as_ref()).write(&square);
+            self.launch(
+                reduce,
+                "tensor_sum_f32",
+                grid(1)?,
+                (
+                    partials.pointer(),
+                    *square.device_ptr(),
+                    partials.elements() as u64,
+                ),
+            )?;
+        }
+        let mut host = vec![0.0f32; tensors.len()];
+        self.provider
+            .dtoh_sync_copy_into_tracked(&squares, &mut host)?;
+        let mut norms = Vec::with_capacity(host.len());
+        for (index, sq) in host.into_iter().enumerate() {
+            if !sq.is_finite() || sq < 0.0 {
+                return Err(failure(format!(
+                    "nonfinite or negative squared norm for tensor {index}"
+                )));
+            }
+            norms.push(sq.sqrt());
+        }
+        Ok(norms)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn execute_retaining(
         &self,
         program: &TensorProgram,
@@ -554,6 +693,7 @@ impl TensorExecutor {
         history_span: Option<(usize, usize)>,
         retained: &[bool],
         attention_key: Option<(usize, usize)>,
+        mut collect_attention: Option<&mut Vec<(usize, NativeTensor)>>,
     ) -> Result<(Vec<Option<NativeTensor>>, Option<NativeTensor>)> {
         let rows = inputs.rows();
         let shapes = program.shapes(rows, prediction_position)?;
@@ -699,21 +839,39 @@ impl TensorExecutor {
                     heads,
                     head_dim,
                     theta,
+                    spatial_grid_side,
                 } => {
                     let source = input(source)?;
-                    self.launch(
-                        self.recorder(&[source], &output),
-                        "tensor_rotary_bf16",
-                        vector_grid,
-                        (
-                            source.pointer(),
-                            output.pointer(),
-                            count,
-                            heads as u32,
-                            head_dim as u32,
-                            theta,
-                        ),
-                    )?;
+                    if let Some(grid_side) = spatial_grid_side {
+                        self.launch(
+                            self.recorder(&[source], &output),
+                            "tensor_rotary_2d_bf16",
+                            vector_grid,
+                            (
+                                source.pointer(),
+                                output.pointer(),
+                                count,
+                                heads as u32,
+                                head_dim as u32,
+                                grid_side as u32,
+                                theta,
+                            ),
+                        )?;
+                    } else {
+                        self.launch(
+                            self.recorder(&[source], &output),
+                            "tensor_rotary_bf16",
+                            vector_grid,
+                            (
+                                source.pointer(),
+                                output.pointer(),
+                                count,
+                                heads as u32,
+                                head_dim as u32,
+                                theta,
+                            ),
+                        )?;
+                    }
                 }
                 Op::Attention {
                     bidirectional,
@@ -737,6 +895,7 @@ impl TensorExecutor {
                         head_dim,
                         bidirectional,
                         read_mass,
+                        collect_attention.as_deref_mut(),
                     )?;
                     if mass.is_some() {
                         attention_mass = mass;

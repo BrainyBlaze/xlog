@@ -12,10 +12,33 @@ pub(super) const ENCODE: &str = "encode_grid_history";
 pub(super) const REFINE: &str = "predict_grid_transition";
 pub(super) const WORLD: &str = "grid_world";
 pub(super) const ACTION_ROLE_WEIGHT: &str = "grid.action_role.weight";
+pub(super) const EPISODE_IN_WEIGHT: &str = "grid.episode_in.weight";
 const HEAD: &str = "grid.outcome.weight";
 pub(super) const DEPTHS: usize = 4;
+pub(super) const MAX_EPISODE_STATE_SLOTS: usize = 4;
 const HEAD_DIM: usize = 64;
 const LOCAL_WIDTH: usize = 64;
+const PATCH_GRID_SIDE: usize = GRID_SIDE / 2;
+const SPATIAL_ROPE_THETA: f32 = 100.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct GridGraphOptions {
+    pub symbolic_attention_modulation: bool,
+    pub insertion_depth: usize,
+    pub spatial_rope_2d: bool,
+    pub episode_state_slots: usize,
+}
+
+impl Default for GridGraphOptions {
+    fn default() -> Self {
+        Self {
+            symbolic_attention_modulation: false,
+            insertion_depth: DEPTHS,
+            spatial_rope_2d: false,
+            episode_state_slots: 0,
+        }
+    }
+}
 
 fn spatial(widths: &[usize], width: usize) -> TensorProgram {
     TensorProgram {
@@ -334,6 +357,13 @@ impl SharedCellHead {
     }
 }
 
+struct SymbolicModulationWeights {
+    scale: usize,
+    shift: usize,
+    query: usize,
+    key: usize,
+}
+
 /// A physical parameter ID is reused on every invocation of a tied block.
 struct Block {
     heads: usize,
@@ -343,20 +373,39 @@ struct Block {
     projection: usize,
     expand: usize,
     contract: usize,
+    symbolic: Option<SymbolicModulationWeights>,
 }
 
 impl Block {
-    fn new(body: &mut TensorProgram, name: &str, width: usize) -> Self {
+    fn new(
+        body: &mut TensorProgram,
+        name: &str,
+        width: usize,
+        symbolic_role_width: Option<usize>,
+    ) -> Self {
         let mut matrix =
             |part, rows, columns| weight(body, format!("{name}.{part}.weight"), rows, columns);
+        let query = matrix("query", width, width);
+        let key = matrix("key", width, width);
+        let value = matrix("value", width, width);
+        let projection = matrix("attention", width, width);
+        let expand = matrix("expand", 4 * width, width);
+        let contract = matrix("contract", width, 4 * width);
+        let symbolic = symbolic_role_width.map(|role_width| SymbolicModulationWeights {
+            scale: matrix("sym_scale", width, role_width),
+            shift: matrix("sym_shift", width, role_width),
+            query: matrix("sym_query", width, role_width),
+            key: matrix("sym_key", width, role_width),
+        });
         Self {
             heads: width / HEAD_DIM,
-            query: matrix("query", width, width),
-            key: matrix("key", width, width),
-            value: matrix("value", width, width),
-            projection: matrix("attention", width, width),
-            expand: matrix("expand", 4 * width, width),
-            contract: matrix("contract", width, 4 * width),
+            query,
+            key,
+            value,
+            projection,
+            expand,
+            contract,
+            symbolic,
         }
     }
 
@@ -365,10 +414,26 @@ impl Block {
         body: &mut TensorProgram,
         state: usize,
         condition: Option<(usize, usize)>,
+        role_input: Option<usize>,
+        spatial_rope_2d: bool,
     ) -> usize {
+        let effective_condition = match (&self.symbolic, role_input) {
+            (Some(sym), Some(roles)) => {
+                let sym_scale = linear(body, roles, sym.scale);
+                let sym_shift = linear(body, roles, sym.shift);
+                match condition {
+                    Some((scale_delta, shift)) => Some((
+                        add(body, scale_delta, sym_scale),
+                        add(body, shift, sym_shift),
+                    )),
+                    None => Some((sym_scale, sym_shift)),
+                }
+            }
+            _ => condition,
+        };
         let normalize = |body: &mut TensorProgram, input| {
             let norm = layer_norm(body, input);
-            if let Some((scale_delta, shift)) = condition {
+            if let Some((scale_delta, shift)) = effective_condition {
                 let delta = append(
                     body,
                     Op::Multiply {
@@ -383,11 +448,40 @@ impl Block {
             }
         };
         let norm = normalize(body, state);
-        let mut project = |weight| {
-            let input = linear(body, norm, weight);
-            append(body, Op::Bfloat16 { input })
-        };
-        let (query, key, value) = (project(self.query), project(self.key), project(self.value));
+        let mut q_fp32 = linear(body, norm, self.query);
+        let mut k_fp32 = linear(body, norm, self.key);
+        let v_fp32 = linear(body, norm, self.value);
+        if let (Some(sym), Some(roles)) = (&self.symbolic, role_input) {
+            let q_delta = linear(body, roles, sym.query);
+            let k_delta = linear(body, roles, sym.key);
+            q_fp32 = add(body, q_fp32, q_delta);
+            k_fp32 = add(body, k_fp32, k_delta);
+        }
+        let mut query = append(body, Op::Bfloat16 { input: q_fp32 });
+        let mut key = append(body, Op::Bfloat16 { input: k_fp32 });
+        let value = append(body, Op::Bfloat16 { input: v_fp32 });
+        if spatial_rope_2d {
+            query = append(
+                body,
+                Op::Rotary {
+                    input: query,
+                    heads: self.heads,
+                    head_dim: HEAD_DIM,
+                    theta: SPATIAL_ROPE_THETA,
+                    spatial_grid_side: Some(PATCH_GRID_SIDE),
+                },
+            );
+            key = append(
+                body,
+                Op::Rotary {
+                    input: key,
+                    heads: self.heads,
+                    head_dim: HEAD_DIM,
+                    theta: SPATIAL_ROPE_THETA,
+                    spatial_grid_side: Some(PATCH_GRID_SIDE),
+                },
+            );
+        }
         let attended = append(
             body,
             Op::Attention {
@@ -416,18 +510,41 @@ pub(super) fn definitions(
     encoding: GridEncoding,
     role_width: Option<usize>,
 ) -> Result<FunctionRegistry> {
-    definitions_with_insertions(loops, encoding, role_width, &[], &[])
+    definitions_with_options(
+        loops,
+        encoding,
+        role_width,
+        &[],
+        &[],
+        GridGraphOptions::default(),
+    )
 }
 
-pub(super) fn definitions_with_insertions(
+pub(super) fn definitions_with_options(
     loops: usize,
     encoding: GridEncoding,
     role_width: Option<usize>,
     insertions: &[super::edits::SpatialInsertion],
     extra_parameters: &[TensorParameter],
+    options: GridGraphOptions,
 ) -> Result<FunctionRegistry> {
     if !matches!(loops, 1 | DEPTHS) {
         return Err(invalid("grid refinement loops must be one or four"));
+    }
+    if !(1..=DEPTHS).contains(&options.insertion_depth) {
+        return Err(invalid(format!(
+            "insertion_depth must be between 1 and {DEPTHS}"
+        )));
+    }
+    if options.symbolic_attention_modulation && role_width.is_none() {
+        return Err(invalid(
+            "symbolic_attention_modulation requires positive action_role_width",
+        ));
+    }
+    if options.episode_state_slots > MAX_EPISODE_STATE_SLOTS {
+        return Err(invalid(format!(
+            "episode_state_slots must be at most {MAX_EPISODE_STATE_SLOTS}"
+        )));
     }
     if role_width.is_some_and(|width| {
         width == 0
@@ -440,13 +557,19 @@ pub(super) fn definitions_with_insertions(
     }
     let width = encoding.width();
     let action_width = encoding.action_width();
+    let episode_width = options.episode_state_slots * width;
     let frames = [
         encoding.frame_width(),
         encoding.frame_width(),
         encoding.frame_width(),
         width,
     ];
-    let mut encoder = spatial(&frames, width);
+    let mut encoder_widths = frames.to_vec();
+    let encoder_episode_input = encoder_widths.len();
+    if episode_width > 0 {
+        encoder_widths.push(episode_width);
+    }
+    let mut encoder = spatial(&encoder_widths, width);
     let (outputs, inputs) = encoding.projection_shape();
     let name = match encoding {
         GridEncoding::PackedCells => "grid.patch.weight",
@@ -475,9 +598,27 @@ pub(super) fn definitions_with_insertions(
         state = append(&mut encoder, Op::Tanh { input: joined });
     }
     state = add(&mut encoder, state, 3);
+    if episode_width > 0 {
+        let ep_in = weight(&mut encoder, EPISODE_IN_WEIGHT.into(), width, episode_width);
+        let ep_row = append(
+            &mut encoder,
+            Op::Row {
+                input: encoder_episode_input,
+                row: 0,
+            },
+        );
+        let ep_projected = linear(&mut encoder, ep_row, ep_in);
+        let ep_broadcast = append(
+            &mut encoder,
+            Op::Broadcast {
+                input: ep_projected,
+            },
+        );
+        state = add(&mut encoder, state, ep_broadcast);
+    }
     for layer in 0..encoding.history_blocks() {
-        let block = Block::new(&mut encoder, &format!("grid.encoder.{layer}"), width);
-        state = block.apply(&mut encoder, state, None);
+        let block = Block::new(&mut encoder, &format!("grid.encoder.{layer}"), width, None);
+        state = block.apply(&mut encoder, state, None, None, options.spatial_rope_2d);
     }
     encoder.output = state;
 
@@ -494,7 +635,12 @@ pub(super) fn definitions_with_insertions(
     let mut decoder_widths = encoding.refinement_inputs(&decoder_inputs).to_vec();
     let role_input = decoder_widths.len();
     decoder_widths.extend(role_width);
-    let mut decoder = spatial(&decoder_widths, stages * GRID_READOUT);
+    let decoder_episode_input = decoder_widths.len();
+    if episode_width > 0 {
+        decoder_widths.push(episode_width);
+    }
+    let decoder_output_width = stages * GRID_READOUT + episode_width;
+    let mut decoder = spatial(&decoder_widths, decoder_output_width);
     let action = weight(
         &mut decoder,
         "grid.action.weight".into(),
@@ -527,8 +673,19 @@ pub(super) fn definitions_with_insertions(
         GRID_READOUT
     };
     let head = weight(&mut decoder, HEAD.into(), outputs, width);
+    let symbolic_role_width = options
+        .symbolic_attention_modulation
+        .then_some(role_width)
+        .flatten();
     let blocks: Vec<_> = (0..DEPTHS / loops)
-        .map(|layer| Block::new(&mut decoder, &format!("grid.refinement.{layer}"), width))
+        .map(|layer| {
+            Block::new(
+                &mut decoder,
+                &format!("grid.refinement.{layer}"),
+                width,
+                symbolic_role_width,
+            )
+        })
         .collect();
     // The local weights follow the refinement blocks in existing snapshots.
     let (prior, shared_head) = if encoding.has_local_readout() {
@@ -549,18 +706,41 @@ pub(super) fn definitions_with_insertions(
             context = add(&mut decoder, embedding, roles);
         }
     }
+    let episode_weights = if episode_width > 0 {
+        let state_w = weight(
+            &mut decoder,
+            "grid.episode_state.weight".into(),
+            episode_width,
+            width,
+        );
+        let prev_w = weight(
+            &mut decoder,
+            "grid.episode_prev.weight".into(),
+            episode_width,
+            episode_width,
+        );
+        Some((state_w, prev_w))
+    } else {
+        None
+    };
     decoder.parameters.extend_from_slice(extra_parameters);
     let enc_param_len = encoder.parameters.len();
-    let mut outputs = Vec::with_capacity(stages);
+    let mut outputs = Vec::with_capacity(stages + usize::from(episode_width > 0));
     if supervised_local {
         outputs.push(prior);
     }
     let mut step_idx = 0usize;
     for block in blocks {
         for _ in 0..loops {
-            state = block.apply(&mut decoder, state, condition);
+            state = block.apply(
+                &mut decoder,
+                state,
+                condition,
+                role_width.map(|_| role_input),
+                options.spatial_rope_2d,
+            );
             step_idx += 1;
-            if step_idx == DEPTHS && !insertions.is_empty() {
+            if step_idx == options.insertion_depth && !insertions.is_empty() {
                 let base_state = state;
                 for insertion in insertions {
                     let proj_local = insertion
@@ -601,6 +781,29 @@ pub(super) fn definitions_with_insertions(
             ));
         }
     }
+    if let Some((state_w, prev_w)) = episode_weights {
+        let cls_out = append(
+            &mut decoder,
+            Op::Row {
+                input: state,
+                row: 0,
+            },
+        );
+        let ep_prev = append(
+            &mut decoder,
+            Op::Row {
+                input: decoder_episode_input,
+                row: 0,
+            },
+        );
+        let from_cls = linear(&mut decoder, cls_out, state_w);
+        let from_prev = linear(&mut decoder, ep_prev, prev_w);
+        let joined = add(&mut decoder, from_cls, from_prev);
+        let delta = append(&mut decoder, Op::Tanh { input: joined });
+        let updated = add(&mut decoder, ep_prev, delta);
+        let normalized = layer_norm(&mut decoder, updated);
+        outputs.push(append(&mut decoder, Op::Broadcast { input: normalized }));
+    }
     decoder.output = append(&mut decoder, Op::ConcatColumns { inputs: outputs });
 
     let mut widths = frames.to_vec();
@@ -610,19 +813,30 @@ pub(super) fn definitions_with_insertions(
     }
     let full_role_input = widths.len();
     widths.extend(role_width);
-    let mut full = spatial(&widths, stages * GRID_READOUT);
+    let full_episode_input = widths.len();
+    if episode_width > 0 {
+        widths.push(episode_width);
+    }
+    let mut full = spatial(&widths, decoder_output_width);
     full.parameters.extend_from_slice(&encoder.parameters);
     full.parameters.extend_from_slice(&decoder.parameters);
+    let mut enc_args = vec![0, 1, 2, 3];
+    if episode_width > 0 {
+        enc_args.push(full_episode_input);
+    }
     let encoded = append(
         &mut full,
         Op::Call {
             function: ENCODE.into(),
-            arguments: vec![0, 1, 2, 3],
+            arguments: enc_args,
         },
     );
     let mut arguments = encoding.refinement_inputs(&[encoded, 4, 5, 2, 6]).to_vec();
     if role_width.is_some() {
         arguments.push(full_role_input);
+    }
+    if episode_width > 0 {
+        arguments.push(full_episode_input);
     }
     full.output = append(
         &mut full,
@@ -636,4 +850,288 @@ pub(super) fn definitions_with_insertions(
     register(&mut functions, REFINE, decoder)?;
     register(&mut functions, WORLD, full)?;
     Ok(functions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::causal_decoder::grid_world::edits::{SpatialInsertion, SPATIAL_EDIT_WIDTH};
+
+    #[test]
+    fn default_options_match_legacy_definitions_bit_for_bit() {
+        let legacy = definitions(1, GridEncoding::SharedCellHead, Some(16)).unwrap();
+        let explicit = definitions_with_options(
+            1,
+            GridEncoding::SharedCellHead,
+            Some(16),
+            &[],
+            &[],
+            GridGraphOptions::default(),
+        )
+        .unwrap();
+        for name in [ENCODE, REFINE, WORLD] {
+            assert_eq!(
+                serde_json::to_vec(legacy.numerical(name).unwrap()).unwrap(),
+                serde_json::to_vec(explicit.numerical(name).unwrap()).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn symbolic_attention_modulation_wires_role_projections_and_requires_role_width() {
+        let missing_roles = definitions_with_options(
+            1,
+            GridEncoding::SharedCellHead,
+            None,
+            &[],
+            &[],
+            GridGraphOptions {
+                symbolic_attention_modulation: true,
+                ..Default::default()
+            },
+        );
+        assert!(missing_roles.is_err());
+
+        for loops in [1usize, DEPTHS] {
+            let registry = definitions_with_options(
+                loops,
+                GridEncoding::SharedCellHead,
+                Some(16),
+                &[],
+                &[],
+                GridGraphOptions {
+                    symbolic_attention_modulation: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let world = registry.numerical(WORLD).unwrap();
+            let sym_params: Vec<_> = world
+                .parameters
+                .iter()
+                .filter(|p| p.name.contains(".sym_"))
+                .collect();
+            let expected_blocks = DEPTHS / loops;
+            assert_eq!(sym_params.len(), expected_blocks * 4);
+            for p in sym_params {
+                assert_eq!(p.shape, vec![GridEncoding::SharedCellHead.width(), 16]);
+            }
+            for name in [ENCODE, REFINE, WORLD] {
+                registry
+                    .compile_numerical(name, GRID_TOKENS, 0, None)
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn insertion_depth_places_spatial_call_at_requested_refinement_depth() {
+        let base = definitions(1, GridEncoding::SharedCellHead, Some(16)).unwrap();
+        let base_param_count = base.numerical(WORLD).unwrap().parameters.len();
+        let width = GridEncoding::SharedCellHead.width();
+        let extra = vec![TensorParameter {
+            name: "grid.spatial.feature_0.proj.weight".into(),
+            shape: vec![width, SPATIAL_EDIT_WIDTH],
+            float32: true,
+        }];
+        let insertions = vec![SpatialInsertion {
+            function: "grid::spatial_feature_0".into(),
+            readout_param: base_param_count,
+            projection_param: base_param_count,
+            readout_name: extra[0].name.clone(),
+            projection_name: extra[0].name.clone(),
+            is_control: false,
+        }];
+        // Reject out-of-range depths fail-closed.
+        for bad_depth in [0usize, DEPTHS + 1] {
+            assert!(definitions_with_options(
+                1,
+                GridEncoding::SharedCellHead,
+                Some(16),
+                &insertions,
+                &extra,
+                GridGraphOptions {
+                    insertion_depth: bad_depth,
+                    ..Default::default()
+                },
+            )
+            .is_err());
+        }
+
+        let reg_mid = definitions_with_options(
+            1,
+            GridEncoding::SharedCellHead,
+            Some(16),
+            &insertions,
+            &extra,
+            GridGraphOptions {
+                insertion_depth: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let decoder = reg_mid.numerical(REFINE).unwrap();
+        let attn_indices: Vec<usize> = decoder
+            .operations
+            .iter()
+            .enumerate()
+            .filter_map(|(i, op)| matches!(op, Op::Attention { .. }).then_some(i))
+            .collect();
+        let call_index = decoder
+            .operations
+            .iter()
+            .position(|op| matches!(op, Op::Call { function, .. } if function == "grid::spatial_feature_0"))
+            .expect("spatial insertion call must exist");
+        assert_eq!(attn_indices.len(), DEPTHS);
+        assert!(call_index > attn_indices[1]);
+        assert!(call_index < attn_indices[2]);
+    }
+
+    #[test]
+    fn spatial_rope_2d_and_episode_state_compose_with_insertions_and_compile() {
+        let encoding = GridEncoding::SharedCellHead;
+        let width = encoding.width();
+        let options = GridGraphOptions {
+            symbolic_attention_modulation: true,
+            insertion_depth: 2,
+            spatial_rope_2d: true,
+            episode_state_slots: 1,
+        };
+        // Reject slots > MAX_EPISODE_STATE_SLOTS.
+        assert!(definitions_with_options(
+            1,
+            encoding,
+            Some(16),
+            &[],
+            &[],
+            GridGraphOptions {
+                episode_state_slots: MAX_EPISODE_STATE_SLOTS + 1,
+                ..options
+            },
+        )
+        .is_err());
+
+        let base = definitions_with_options(1, encoding, Some(16), &[], &[], options).unwrap();
+        let base_param_count = base.numerical(WORLD).unwrap().parameters.len();
+        let extra = vec![TensorParameter {
+            name: "grid.spatial.feature_0.proj.weight".into(),
+            shape: vec![width, SPATIAL_EDIT_WIDTH],
+            float32: true,
+        }];
+        let insertions = vec![SpatialInsertion {
+            function: "grid::spatial_feature_0".into(),
+            readout_param: base_param_count,
+            projection_param: base_param_count,
+            readout_name: extra[0].name.clone(),
+            projection_name: extra[0].name.clone(),
+            is_control: false,
+        }];
+        let mut reg =
+            definitions_with_options(1, encoding, Some(16), &insertions, &extra, options).unwrap();
+
+        // Register a minimal pure spatial feature matching the insertion signature.
+        let feature_body = TensorProgram {
+            signature: TensorSignature::Spatial {
+                input_widths: vec![width, width],
+                output_width: SPATIAL_EDIT_WIDTH,
+            },
+            parameters: Vec::new(),
+            operations: vec![
+                Op::Argument { argument: 0 },
+                Op::Argument { argument: 1 },
+                Op::GatherColumns {
+                    input: 0,
+                    indices: (0..SPATIAL_EDIT_WIDTH).collect(),
+                },
+            ],
+            output: 2,
+            vocabulary: GRID_COLORS,
+            max_context: GRID_TOKENS,
+        };
+        register(&mut reg, "grid::spatial_feature_0", feature_body).unwrap();
+
+        let enc = reg.compile_numerical(ENCODE, GRID_TOKENS, 0, None).unwrap();
+        let dec = reg.compile_numerical(REFINE, GRID_TOKENS, 0, None).unwrap();
+        let world = reg.compile_numerical(WORLD, GRID_TOKENS, 0, None).unwrap();
+        // Match snapshot tensor-roster validation probe (`tokens = 1`).
+        reg.compile_numerical(WORLD, 1, 0, Some((0, 1))).unwrap();
+
+        // Encoder has 5 inputs (3 frames, positions, episode state) and 2D RoPE on every block.
+        assert_eq!(enc.signature.arguments(GRID_TOKENS).unwrap().len(), 5);
+        assert!(enc
+            .parameters
+            .iter()
+            .any(|p| p.name == EPISODE_IN_WEIGHT && p.shape == vec![width, width]));
+        let enc_rotaries = enc
+            .operations
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op,
+                    Op::Rotary {
+                        spatial_grid_side: Some(PATCH_GRID_SIDE),
+                        head_dim: HEAD_DIM,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(enc_rotaries, encoding.history_blocks() * 2);
+
+        // Refinement has 2D RoPE on all 4 attention blocks (Q + K = 8 ops) and appends episode state width.
+        let dec_rotaries = dec
+            .operations
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op,
+                    Op::Rotary {
+                        spatial_grid_side: Some(PATCH_GRID_SIDE),
+                        head_dim: HEAD_DIM,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(dec_rotaries, DEPTHS * 2);
+        let expected_out_width = (DEPTHS + 1) * GRID_READOUT + width;
+        assert_eq!(
+            dec.signature
+                .output(GRID_TOKENS, GRID_COLORS)
+                .unwrap()
+                .columns,
+            expected_out_width
+        );
+        assert_eq!(
+            world
+                .signature
+                .output(GRID_TOKENS, GRID_COLORS)
+                .unwrap()
+                .columns,
+            expected_out_width
+        );
+
+        // Verify causal intervention compilation works with all options active.
+        let (_, disabled_calls) = reg
+            .compile_numerical_with_intervention(
+                REFINE,
+                GRID_TOKENS,
+                0,
+                None,
+                Some("grid::spatial_feature_0"),
+            )
+            .unwrap();
+        assert_eq!(disabled_calls, 1);
+
+        // Verify exact parameter counts across tied/untied loops for SharedCellHead + role_width=16.
+        for (loops, expected_base, expected_ext) in [(1usize, 74usize, 93usize), (DEPTHS, 56, 63)] {
+            let baseline = definitions(loops, encoding, Some(16)).unwrap();
+            let extended =
+                definitions_with_options(loops, encoding, Some(16), &[], &[], options).unwrap();
+            let base_n = baseline.numerical(WORLD).unwrap().parameters.len();
+            let ext_n = extended.numerical(WORLD).unwrap().parameters.len();
+            assert_eq!(base_n, expected_base);
+            assert_eq!(ext_n, expected_ext);
+        }
+    }
 }
