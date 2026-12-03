@@ -197,6 +197,18 @@ pub struct SemanticFrozenModelContext {
 }
 
 impl SemanticFrozenModelContext {
+    pub fn for_member(&self, member: usize) -> Result<Self, SemanticTransitionError> {
+        if member >= self.catalogue.members.len() {
+            return Err(publication_input_error(
+                "frozen model context member index is out of range",
+            ));
+        }
+        Ok(Self {
+            catalogue: Arc::clone(&self.catalogue),
+            member,
+        })
+    }
+
     pub fn rule_library(&self) -> Option<Arc<SemanticEvaluationRuleLibrary>> {
         self.catalogue.member_rule_library(self.member)
     }

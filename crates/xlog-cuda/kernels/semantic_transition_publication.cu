@@ -706,7 +706,12 @@ extern "C" __global__ void semantic_publication_step_release(uint64_t control_pt
 extern "C" __global__ void semantic_publication_step_inputs(uint64_t control_ptr,uint64_t lease_ptr,
         uint64_t bindings0_ptr,uint64_t bindings1_ptr,uint64_t binding_count,uint64_t header_output_ptr,
         uint64_t source_output_ptr,uint64_t range_output_ptr,uint64_t cold_work_ptr) {
-    if(blockIdx.x || threadIdx.x)return;
+    if(blockIdx.x)return;
+    __shared__ PublicationCopyTeam copy_team;
+    if(threadIdx.x!=0) {
+        publication_copy_worker_loop(&copy_team);
+        return;
+    }
     auto* work=reinterpret_cast<semantic_graph::NativeWorkTally*>(cold_work_ptr);
     semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::Command,1);
     uint64_t binding_bytes=0,range_bytes=0;
@@ -885,7 +890,7 @@ extern "C" __global__ void semantic_publication_step_inputs(uint64_t control_ptr
     }
     semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(PublicationHeader));
     *reinterpret_cast<PublicationHeader*>(header_output_ptr)=bank->header;
-    publication_copy_bytes(reinterpret_cast<uint8_t*>(source_output_ptr),reinterpret_cast<const uint8_t*>(bank->source),sizeof(bank->source),work);
+    publication_copy_bytes(reinterpret_cast<uint8_t*>(source_output_ptr),reinterpret_cast<const uint8_t*>(bank->source),sizeof(bank->source),work,&copy_team);
     auto* output_ranges=reinterpret_cast<PublicationRange*>(range_output_ptr);
     for(uint64_t i=0;i<binding_count;++i) {
         semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
@@ -893,6 +898,7 @@ extern "C" __global__ void semantic_publication_step_inputs(uint64_t control_ptr
         semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(PublicationRange));
         output_ranges[i]=*range;
         if(binding.role==3 || (binding.role>=6 && (binding.role<18 || binding.role>25)))
-            publication_copy_bytes(reinterpret_cast<uint8_t*>(binding.destination),publication_range_bytes(control,*range),range->length_bytes,work);
+            publication_copy_bytes(reinterpret_cast<uint8_t*>(binding.destination),publication_range_bytes(control,*range),range->length_bytes,work,&copy_team);
     }
+    copy_team.finish();
 }

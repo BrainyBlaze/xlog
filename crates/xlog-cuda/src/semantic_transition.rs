@@ -15639,7 +15639,7 @@ impl PreparedStepInputs {
                             enqueue,
                             LaunchConfig {
                                 grid_dim: (1, 1, 1),
-                                block_dim: (1, 1, 1),
+                                block_dim: (256, 1, 1),
                                 shared_mem_bytes: 0,
                             },
                             &mut parameters,
@@ -15660,7 +15660,7 @@ impl PreparedStepInputs {
                     enqueue,
                     LaunchConfig {
                         grid_dim: (1, 1, 1),
-                        block_dim: (1, 1, 1),
+                        block_dim: (256, 1, 1),
                         shared_mem_bytes: 0,
                     },
                     arguments,

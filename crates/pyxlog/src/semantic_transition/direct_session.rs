@@ -901,6 +901,7 @@ impl PyDirectSemanticSession {
         context_source = None,
         share_provider_from = None,
         frozen_context_from = None,
+        frozen_member_index = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn new(
@@ -916,6 +917,7 @@ impl PyDirectSemanticSession {
         context_source: Option<&Bound<'_, PyAny>>,
         share_provider_from: Option<&PyDirectSemanticSession>,
         frozen_context_from: Option<&PyDirectSemanticSession>,
+        frozen_member_index: Option<usize>,
     ) -> PyResult<Self> {
         let admission_records = parse_admission(py, predicates, records, supports)?;
         let caps = SemanticHypergraphCapacities::try_new(
@@ -939,15 +941,23 @@ impl PyDirectSemanticSession {
             .and_then(|c| c.owner.declaration.programs.get(c.index as usize))
             .map(Arc::clone);
 
+        if frozen_context_from.is_none() && frozen_member_index.is_some() {
+            return Err(invalid("frozen_member_index requires frozen_context_from"));
+        }
+        let resolve_frozen = |base: Option<xlog_cuda::SemanticFrozenModelContext>| -> PyResult<_> {
+            let ctx = base.ok_or_else(|| {
+                invalid("frozen_context_from session has no frozen model context")
+            })?;
+            match frozen_member_index {
+                Some(member) => ctx.for_member(member).map_err(xlog_err),
+                None => Ok(ctx),
+            }
+        };
         let session = match (share_provider_from, frozen_context_from) {
             (Some(owner), Some(frozen_owner)) if std::ptr::eq(owner, frozen_owner) => owner
                 .with_session(|owner_s| {
-                    let frozen_ctx = owner_s
-                        .frozen_model_context()
-                        .map_err(xlog_err)?
-                        .ok_or_else(|| {
-                            invalid("frozen_context_from session has no frozen model context")
-                        })?;
+                    let frozen_ctx =
+                        resolve_frozen(owner_s.frozen_model_context().map_err(xlog_err)?)?;
                     DirectSemanticSession::open_fresh_sharing(
                         owner_s,
                         caps,
@@ -961,13 +971,11 @@ impl PyDirectSemanticSession {
                 })?,
             (Some(owner), frozen_opt) => {
                 let frozen_ctx = match frozen_opt {
-                    Some(frozen_owner) => Some(
-                        frozen_owner
-                            .with_session(|s| s.frozen_model_context().map_err(xlog_err))?
-                            .ok_or_else(|| {
-                                invalid("frozen_context_from session has no frozen model context")
-                            })?,
-                    ),
+                    Some(frozen_owner) => {
+                        Some(resolve_frozen(frozen_owner.with_session(|s| {
+                            s.frozen_model_context().map_err(xlog_err)
+                        })?)?)
+                    }
                     None => None,
                 };
                 owner.with_session(|owner_s| {
@@ -985,13 +993,11 @@ impl PyDirectSemanticSession {
             }
             (None, frozen_opt) => {
                 let frozen_ctx = match frozen_opt {
-                    Some(frozen_owner) => Some(
-                        frozen_owner
-                            .with_session(|s| s.frozen_model_context().map_err(xlog_err))?
-                            .ok_or_else(|| {
-                                invalid("frozen_context_from session has no frozen model context")
-                            })?,
-                    ),
+                    Some(frozen_owner) => {
+                        Some(resolve_frozen(frozen_owner.with_session(|s| {
+                            s.frozen_model_context().map_err(xlog_err)
+                        })?)?)
+                    }
                     None => None,
                 };
                 DirectSemanticSession::open_fresh(
@@ -2394,6 +2400,7 @@ impl PyDirectSemanticSession {
         rule_library = None,
         allocate_candidate_slab = true,
         frozen_context_from = None,
+        frozen_member_index = None,
         evaluation_intervention = None,
     ))]
     #[expect(clippy::too_many_arguments)]
@@ -2418,6 +2425,7 @@ impl PyDirectSemanticSession {
         rule_library: Option<&Bound<'_, PyAny>>,
         allocate_candidate_slab: bool,
         frozen_context_from: Option<&PyDirectSemanticSession>,
+        frozen_member_index: Option<usize>,
         evaluation_intervention: Option<String>,
     ) -> PyResult<Self> {
         let mut budget = 64 * 1024 * 1024;
@@ -2483,6 +2491,7 @@ impl PyDirectSemanticSession {
                     spec,
                     prog_admission.as_deref(),
                     Some(src_s),
+                    frozen_member_index,
                     Some(&native_ctx),
                     native_rule_lib,
                     allocate_candidate_slab,
@@ -2498,6 +2507,7 @@ impl PyDirectSemanticSession {
                 spec,
                 prog_admission.as_deref(),
                 None,
+                frozen_member_index,
                 Some(&native_ctx),
                 native_rule_lib,
                 allocate_candidate_slab,
