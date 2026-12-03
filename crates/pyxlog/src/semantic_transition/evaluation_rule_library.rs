@@ -41,7 +41,8 @@ pub(super) fn compile_direct_rule_library(
         return Err(invalid("rule library digest requires exact text"));
     }
     let expected_digest = replay_digest_identity(digest.cast::<PyString>()?.to_str()?)?;
-    let mut declaration_bytes = Vec::new();
+    let mut validated_records = Vec::with_capacity(32);
+    let mut total_len = 0usize;
     for record in records.iter() {
         if !record.is_exact_instance_of::<PyBytes>() {
             return Err(invalid(
@@ -61,7 +62,15 @@ pub(super) fn compile_direct_rule_library(
             &mut |_bytes| Ok(Arc::new(()) as Arc<dyn Send + Sync>),
         )
         .map_err(xlog_err)?;
-        declaration_bytes.extend_from_slice(bytes);
+        total_len = total_len
+            .checked_add(bytes.len())
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| invalid("rule library declaration length overflow"))?;
+        validated_records.push(bytes.to_vec());
+    }
+    let mut declaration_bytes = Vec::with_capacity(total_len);
+    for bytes in validated_records {
+        declaration_bytes.extend_from_slice(&bytes);
         declaration_bytes.push(b'\n');
     }
     if <[u8; 32]>::from(Sha256::digest(&declaration_bytes)) != *expected_digest.as_bytes() {
