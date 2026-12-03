@@ -707,12 +707,16 @@ extern "C" __global__ void semantic_publication_step_inputs(uint64_t control_ptr
         uint64_t bindings0_ptr,uint64_t bindings1_ptr,uint64_t binding_count,uint64_t header_output_ptr,
         uint64_t source_output_ptr,uint64_t range_output_ptr,uint64_t cold_work_ptr) {
     if(blockIdx.x)return;
-    __shared__ PublicationCopyTeam copy_team;
-    if(threadIdx.x!=0) {
-        publication_copy_worker_loop(&copy_team);
-        return;
-    }
+    __shared__ uint32_t s_ok;
+    __shared__ uint64_t s_count,s_copy_len;
+    __shared__ const PublicationControl* s_control;
+    __shared__ const PublicationRange* s_ranges;
+    __shared__ const PublicationStepInput* s_bindings;
+    __shared__ uint8_t* s_copy_dst;
+    __shared__ const uint8_t* s_copy_src;
     auto* work=reinterpret_cast<semantic_graph::NativeWorkTally*>(cold_work_ptr);
+    if(threadIdx.x==0) {
+        s_ok=[&]() -> uint32_t {
     semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::Command,1);
     uint64_t binding_bytes=0,range_bytes=0;
     if(!publication_pointer_span(control_ptr,sizeof(PublicationControl),alignof(PublicationControl)) ||
@@ -724,7 +728,7 @@ extern "C" __global__ void semantic_publication_step_inputs(uint64_t control_ptr
        !publication_pointer_span(header_output_ptr,sizeof(PublicationHeader),alignof(PublicationHeader)) ||
        !publication_pointer_span(source_output_ptr,32*sizeof(SourceSlot),alignof(SourceSlot)) ||
        !publication_pointer_span(range_output_ptr,range_bytes,alignof(PublicationRange))) {
-        semantic_content_integrity_trap();return;
+        semantic_content_integrity_trap();return 0u;
     }
     const auto& control=*reinterpret_cast<const PublicationControl*>(control_ptr);
     const auto& lease=*reinterpret_cast<const PublicationLease*>(lease_ptr);
@@ -733,51 +737,51 @@ extern "C" __global__ void semantic_publication_step_inputs(uint64_t control_ptr
     if(lease.bank>1 || !publication_pointer_span(control.contract,sizeof(PublicationContract),alignof(PublicationContract)) ||
        !semantic_graph::checked_mul(control.storage_count,sizeof(PublicationStorageEntry),&storage_bytes) ||
        !publication_pointer_span(control.storage,storage_bytes,alignof(PublicationStorageEntry))) {
-        semantic_content_integrity_trap();return;
+        semantic_content_integrity_trap();return 0u;
     }
     const auto& contract=*reinterpret_cast<const PublicationContract*>(control.contract);
     uint64_t directory_bytes=0;
     if(contract.abi!=1 || contract.role_count!=PUBLICATION_ROLE_COUNT ||
        !publication_pointer_span(contract.role_counts,PUBLICATION_ROLE_COUNT*sizeof(PublicationRoleCount),alignof(PublicationRoleCount)) ||
        !semantic_graph::checked_mul(contract.range_capacity,sizeof(PublicationRange),&directory_bytes)) {
-        semantic_content_integrity_trap();return;
+        semantic_content_integrity_trap();return 0u;
     }
     for(uint64_t bank=0;bank<2;++bank)
         if(!publication_pointer_span(control.banks[bank],sizeof(PublicationBank),alignof(PublicationBank)) ||
            !publication_pointer_span(control.directories[bank],directory_bytes,alignof(PublicationRange))) {
-            semantic_content_integrity_trap();return;
+            semantic_content_integrity_trap();return 0u;
         }
     const auto* bank=publication_acquired_bank(control,lease);
     if(!bank || bank->header.range_count>contract.range_capacity || publication_validate_storage(control,work)) {
-        semantic_content_integrity_trap();return;
+        semantic_content_integrity_trap();return 0u;
     }
     auto* ranges=reinterpret_cast<PublicationRange*>(control.directories[lease.bank]);
     const uint64_t count=bank->header.range_count;
-    if(publication_validate_selected_model(control,*bank,work)) { semantic_content_integrity_trap();return; }
+    if(publication_validate_selected_model(control,*bank,work)) { semantic_content_integrity_trap();return 0u; }
     if(publication_validate_directory(control,contract,ranges,count,work)) {
-        semantic_content_integrity_trap();return;
+        semantic_content_integrity_trap();return 0u;
     }
     const auto* roles=reinterpret_cast<const PublicationRoleCount*>(contract.role_counts);
     uint64_t expected=3;
     for(uint64_t role=4;role<=25;++role) {
         semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
         if(role!=14 && !semantic_graph::checked_add(expected,roles[role-1].count,&expected)) {
-            semantic_content_integrity_trap();return;
+            semantic_content_integrity_trap();return 0u;
         }
     }
-    if(roles[43].count!=1 || binding_count!=expected) { semantic_content_integrity_trap();return; }
+    if(roles[43].count!=1 || binding_count!=expected) { semantic_content_integrity_trap();return 0u; }
     const uint64_t output_pointers[]={header_output_ptr,source_output_ptr,range_output_ptr};
     const uint64_t output_bytes[]={sizeof(PublicationHeader),32*sizeof(SourceSlot),range_bytes};
     for(uint64_t i=0;i<3;++i) {
         semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
         if(!publication_step_output_span(control,lease_ptr,bindings0_ptr,binding_bytes,output_pointers[i],output_bytes[i],work) ||
            !publication_step_output_span(control,lease_ptr,bindings1_ptr,binding_bytes,output_pointers[i],output_bytes[i],work)) {
-            semantic_content_integrity_trap();return;
+            semantic_content_integrity_trap();return 0u;
         }
         for(uint64_t j=0;j<i;++j) {
             semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
             if(publication_spans_overlap(output_pointers[i],output_bytes[i],output_pointers[j],output_bytes[j])) {
-                semantic_content_integrity_trap();return;
+                semantic_content_integrity_trap();return 0u;
             }
         }
     }
@@ -796,7 +800,7 @@ extern "C" __global__ void semantic_publication_step_inputs(uint64_t control_ptr
             const auto* layout=publication_find_layout(control,ranges,count,role,index,work);
             if(!range || binding.role!=role || binding.index!=index ||
                ((!model || binding.capacity_bytes) && !publication_pointer_span(binding.destination,binding.capacity_bytes))) {
-                semantic_content_integrity_trap();return;
+                semantic_content_integrity_trap();return 0u;
             }
             const auto* original=publication_range_bytes(control,*range);
             const bool prefix_cache=role==4 || role==5;
@@ -808,7 +812,7 @@ extern "C" __global__ void semantic_publication_step_inputs(uint64_t control_ptr
                    !semantic_graph::checked_add(binding.backing,range->offset_bytes,&destination) ||
                    binding.destination!=destination ||
                    (binding.backing_bytes && !publication_pointer_span(binding.backing,binding.backing_bytes))) {
-                    semantic_content_integrity_trap();return;
+                    semantic_content_integrity_trap();return 0u;
                 }
                 // Every model binding proves its backing against the storage slot above.
                 // Earlier inputs outside the model have a separate backing contract.
@@ -817,26 +821,26 @@ extern "C" __global__ void semantic_publication_step_inputs(uint64_t control_ptr
                     const auto* previous=publication_find_range(ranges,count,bindings[i].role,bindings[i].index,work);
                     if(previous->storage_slot==range->storage_slot) {
                         if(bindings[i].backing!=binding.backing || bindings[i].backing_bytes!=binding.backing_bytes) {
-                            semantic_content_integrity_trap();return;
+                            semantic_content_integrity_trap();return 0u;
                         }
                         break;
                     }
                 }
             } else if(binding.backing!=binding.destination || binding.backing_bytes!=binding.capacity_bytes) {
-                semantic_content_integrity_trap();return;
+                semantic_content_integrity_trap();return 0u;
             }
             if(role==3 || (role>=15 && role<=17) || role==44) {
                 const auto* words=reinterpret_cast<const uint64_t*>(&binding.layout);
                 for(uint64_t word=0;word<sizeof(binding.layout)/8;++word) {
                     semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
-                    if(words[word]) { semantic_content_integrity_trap();return; }
+                    if(words[word]) { semantic_content_integrity_trap();return 0u; }
                 }
                 if(range->logical_begin || (role!=15 && range->logical_end) || binding.capacity_bytes!=range->length_bytes ||
                    (role==15 && (range->length_bytes%sizeof(RawFeedbackRecord) ||
                        range->logical_end>range->length_bytes/sizeof(RawFeedbackRecord))) ||
                    (role==3 && (range->length_bytes!=32 || binding.destination%alignof(uint64_t))) ||
                    (role==44 && !publication_model_contract_layout(contract.model_contract_layout,range->length_bytes))) {
-                    semantic_content_integrity_trap();return;
+                    semantic_content_integrity_trap();return 0u;
                 }
             } else {
                 PublicationTensorLayout original_layout{};
@@ -850,7 +854,7 @@ extern "C" __global__ void semantic_publication_step_inputs(uint64_t control_ptr
                 const auto* sealed=reinterpret_cast<const uint64_t*>(&original_layout);
                 for(uint64_t word=0;word<sizeof(original_layout)/8;++word) {
                     semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
-                    if(actual[word]!=sealed[word]) { semantic_content_integrity_trap();return; }
+                    if(actual[word]!=sealed[word]) { semantic_content_integrity_trap();return 0u; }
                 }
                 uint64_t capacity=0;
                 if(model)capacity=range->length_bytes;
@@ -858,47 +862,64 @@ extern "C" __global__ void semantic_publication_step_inputs(uint64_t control_ptr
                    binding.destination%original_layout.element_bytes ||
                    capacity>storage[range->storage_slot].bytes-range->offset_bytes ||
                    (!alias && (range->length_bytes!=capacity || range->logical_begin || range->logical_end))) {
-                    semantic_content_integrity_trap();return;
+                    semantic_content_integrity_trap();return 0u;
                 }
                 const uint64_t alias_logical_end=model ? 0 : bank->header.prefix_extent;
                 if(alias && (binding.destination!=reinterpret_cast<uint64_t>(original) || range->logical_begin ||
                    range->logical_end!=alias_logical_end ||
                    (role==1 && range->length_bytes!=bank->header.prefix_extent*sizeof(SourceSlot)) ||
                    (prefix_cache && (range->length_bytes!=capacity || original_layout.dimensions[2]!=contract.prefix_capacity)))) {
-                    semantic_content_integrity_trap();return;
+                    semantic_content_integrity_trap();return 0u;
                 }
             }
             if(alias)continue;
             if(binding.backing_bytes &&
                (!publication_step_output_span(control,lease_ptr,bindings0_ptr,binding_bytes,binding.backing,binding.backing_bytes,work) ||
                 !publication_step_output_span(control,lease_ptr,bindings1_ptr,binding_bytes,binding.backing,binding.backing_bytes,work))) {
-                semantic_content_integrity_trap();return;
+                semantic_content_integrity_trap();return 0u;
             }
             for(uint64_t i=0;i<3;++i) {
                 semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
                 if(publication_spans_overlap(binding.backing,binding.backing_bytes,output_pointers[i],output_bytes[i])) {
-                    semantic_content_integrity_trap();return;
+                    semantic_content_integrity_trap();return 0u;
                 }
             }
             for(uint64_t i=0;i+1<cursor;++i) {
                 semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
                 if(publication_spans_overlap(binding.backing,binding.backing_bytes,bindings[i].backing,bindings[i].backing_bytes)) {
-                    semantic_content_integrity_trap();return;
+                    semantic_content_integrity_trap();return 0u;
                 }
             }
         }
     }
     semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(PublicationHeader));
     *reinterpret_cast<PublicationHeader*>(header_output_ptr)=bank->header;
-    publication_copy_bytes(reinterpret_cast<uint8_t*>(source_output_ptr),reinterpret_cast<const uint8_t*>(bank->source),sizeof(bank->source),work,&copy_team);
+    publication_copy_bytes(reinterpret_cast<uint8_t*>(source_output_ptr),reinterpret_cast<const uint8_t*>(bank->source),sizeof(bank->source),work);
+    s_control=&control;s_ranges=ranges;s_count=count;s_bindings=bindings;
+    return 1u;
+        }();
+    }
+    __syncthreads();
+    if(!s_ok)return;
     auto* output_ranges=reinterpret_cast<PublicationRange*>(range_output_ptr);
     for(uint64_t i=0;i<binding_count;++i) {
-        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
-        const auto& binding=bindings[i];const auto* range=publication_find_range(ranges,count,binding.role,binding.index,work);
-        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(PublicationRange));
-        output_ranges[i]=*range;
-        if(binding.role==3 || (binding.role>=6 && (binding.role<18 || binding.role>25)))
-            publication_copy_bytes(reinterpret_cast<uint8_t*>(binding.destination),publication_range_bytes(control,*range),range->length_bytes,work,&copy_team);
+        if(threadIdx.x==0) {
+            s_copy_dst=nullptr;s_copy_src=nullptr;s_copy_len=0;
+            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
+            const auto& binding=s_bindings[i];
+            const auto* range=publication_find_range(s_ranges,s_count,binding.role,binding.index,work);
+            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(PublicationRange));
+            output_ranges[i]=*range;
+            if(binding.role==3 || (binding.role>=6 && (binding.role<18 || binding.role>25))) {
+                const uint64_t len=range->length_bytes;
+                if(len)semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,len);
+                s_copy_dst=reinterpret_cast<uint8_t*>(binding.destination);
+                s_copy_src=publication_range_bytes(*s_control,*range);
+                s_copy_len=len;
+            }
+        }
+        __syncthreads();
+        if(s_copy_len)publication_copy_bytes_strided(s_copy_dst,s_copy_src,s_copy_len,threadIdx.x,blockDim.x);
+        __syncthreads();
     }
-    copy_team.finish();
 }
