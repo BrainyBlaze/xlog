@@ -37,6 +37,13 @@ __device__ bool context_category(const uint64_t* books, uint32_t field,
     } else if (range == 1 && !row[0] && !row[1] && !row[2] &&
                (row[3] == 3 || row[3] == 4) && !row[5]) {
         role = row[3] == 3 ? 2 : 3; relative = row[4];
+    } else if (range == 1 && !row[0] && !row[1] && !row[2] && row[3] == 5 && !row[5]) {
+        charge(PrefixWorkEvent::TableSlot);
+        if (field != 3 || category < books[71] || category >= books[3]) return false;
+        const uint64_t local_count = books[72];
+        if (local_count == 0) return false;
+        if (local_count == 2) return row[4] == 1 || row[4] == 32769;
+        return row[4] >= 1 && row[4] <= local_count;
     } else if (range == 3 && row[0] == UINT64_MAX) {
         role = 4; relative = row[1];
         for (uint32_t i = 2; i < 18; ++i) {

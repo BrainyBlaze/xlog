@@ -1967,6 +1967,15 @@ impl SemanticPolicyLayout {
         })
     }
 
+    /// Derive the policy parameter layout directly from a validated codebook header.
+    pub fn from_codebook_header(
+        header: &[u64],
+        has_program: bool,
+    ) -> Result<Self, SemanticTransitionError> {
+        let (components, _) = ActionCodebooks::component_geometry(header, has_program)?;
+        Self::from_components(&components)
+    }
+
     /// Both lanes retain the initial state and all thirty-six field successors.
     pub const fn recurrent_cells(&self) -> usize {
         2 * 37 * 128
@@ -2220,6 +2229,18 @@ impl ActionCodebooks {
         let width = model_catalogue::ROW_WIDTHS[table];
         let offset = self.words[2 * table] as usize + category as usize * width;
         let row = self.words.get(offset..offset + width)?;
+        if table == 1 && value >= self.words[71] {
+            if field != 3 || row[0..3] != [0, 0, 0] || row[3] != 5 || row[5] != 0 {
+                return None;
+            }
+            let local_count = self.words[72];
+            let local_ordinal = model_catalogue::coefficient_ordinal(row[4], local_count)?;
+            let coeff_base = self
+                .operands
+                .len()
+                .checked_sub(usize::try_from(local_count).ok()?)?;
+            return coeff_base.checked_add(usize::try_from(local_ordinal).ok()?);
+        }
         if let Some((role, relative)) = model_catalogue::template_role(table, row) {
             if relative >= self.words[65 + role] {
                 return None;
@@ -2250,6 +2271,21 @@ impl ActionCodebooks {
 
     fn global_category(&self, field: u32, index: usize) -> Option<u32> {
         let table = Self::descriptor_table(field)?;
+        if table == 1 {
+            let local_count = usize::try_from(self.words[72]).ok()?;
+            let coeff_base = self.operands.len().checked_sub(local_count)?;
+            if index >= coeff_base {
+                if field != 3 {
+                    return None;
+                }
+                let local_ordinal = (index - coeff_base) as u64;
+                let code = model_catalogue::coefficient_code_at(local_ordinal, self.words[72])?;
+                let shared_count = self.words[3].checked_sub(self.words[71])?;
+                let shared_ordinal = model_catalogue::coefficient_ordinal(code, shared_count)?;
+                let category = u32::try_from(self.words[71].checked_add(shared_ordinal)?).ok()?;
+                return (self.local_category(field, category) == Some(index)).then_some(category);
+            }
+        }
         let local = u64::try_from(index).ok()?.checked_add(1)?;
         let begin = self.words[52 + 2 * table];
         let end = self.words[53 + 2 * table];
@@ -2878,6 +2914,8 @@ impl ActionCodebooks {
             })
             .collect();
         words[54] = operand_views.len() as u64 + 1;
+        let mut coeff_begin = operand_views.len() as u64 + 1;
+        let mut local_coeff_count = 0u64;
         if let Some(program) = program {
             for index in 0..program.image.guards.len() {
                 words.extend([0, 0, 0, 3, index as u64, 0]);
@@ -2901,6 +2939,8 @@ impl ActionCodebooks {
                 words.extend([0, 0, 0, 2, u64::from(index), 0]);
                 operand_views.push(SemanticActionDescriptor::RuleVariable { index });
             }
+            coeff_begin = operand_views.len() as u64 + 1;
+            local_coeff_count = coefficient_codes.len() as u64;
             for code in coefficient_codes {
                 words.extend([0, 0, 0, 5, u64::from(code), 0]);
                 operand_views.push(SemanticActionDescriptor::RuleCoefficient { code });
@@ -2976,7 +3016,10 @@ impl ActionCodebooks {
                 words[65 + role] = words[60 + role] - u64::from(begin);
             }
         }
-        words[70] = 1;
+        words[70] = model_catalogue::HEADER_VERSION;
+        words[71] = coeff_begin;
+        words[72] = local_coeff_count;
+        words[73] = 0;
         words[8] = words.len() as u64 * 8;
         words[9] = bytes.len() as u64;
         words[10..14].copy_from_slice(&identity_words(*admission.schema_generation().as_bytes()));
@@ -2995,7 +3038,7 @@ impl ActionCodebooks {
         let program_binding = program.map(Self::program_binding);
         for (range, count) in [1, 3, 5, 7].into_iter().enumerate() {
             words[29 + 2 * range] = 1;
-            words[30 + 2 * range] = words[count];
+            words[30 + 2 * range] = if range == 1 { words[71] } else { words[count] };
         }
         words[38] = u64::from(program.is_some());
         words[39] = u64::from(program.is_some());
@@ -3028,6 +3071,11 @@ impl ActionCodebooks {
         // acquired header. Full recipe validation belongs to the producers.
         if words.len() < model_catalogue::HEADER_WORDS
             || words[39] != u64::from(has_program)
+            || words[70] != model_catalogue::HEADER_VERSION
+            || words[71] == 0
+            || words[71] > words[3]
+            || words[73] != 0
+            || !model_catalogue::valid_coefficient_count(has_program, words[72])
             || [1, 3, 5, 7]
                 .into_iter()
                 .any(|index| words[index] == 0 || words[index] > SEMANTIC_CATEGORY_CAPACITY as u64)
@@ -3046,8 +3094,9 @@ impl ActionCodebooks {
             } else {
                 match component.field {
                     2 => words[1] as u32,
-                    3..=6 => words[3] as u32,
-                    7..=10 | 12..=16 if words[38] != 0 => words[3] as u32,
+                    3 => words[3] as u32,
+                    4..=6 => words[71] as u32,
+                    7..=10 | 12..=16 if words[38] != 0 => words[71] as u32,
                     1 if words[38] == 0 => 2,
                     11 => words[5] as u32,
                     17 => words[7] as u32,
@@ -9295,13 +9344,25 @@ fn publication_action_receipts_digest<B: PublicationByteStorage>(
     publication_action_receipts_digest_bytes(&codebook.bytes, receipts)
 }
 
+/// Validate a complete serialized action codebook frame (single-context or
+/// projected frozen model catalogue) on the host.
+pub fn validate_action_codebook_frame(words: &[u64]) -> Result<(), SemanticTransitionError> {
+    validate_frozen_codebook_frame(words.len(), |index| words[index]).map(|_| ())
+}
+
 fn validate_frozen_codebook_frame(
     word_count: usize,
     word: impl Fn(usize) -> u64,
 ) -> Result<Option<rule_control::FrozenRuleLibraryFrame>, SemanticTransitionError> {
     let invalid =
         || publication_input_error("action codebook changed its complete frozen context frame");
-    if word_count < model_catalogue::HEADER_WORDS || word(70) != 1 || word(71) != 0 {
+    if word_count < model_catalogue::HEADER_WORDS
+        || word(70) != model_catalogue::HEADER_VERSION
+        || word(71) == 0
+        || word(71) > word(3)
+        || word(73) != 0
+        || !model_catalogue::valid_coefficient_count(word(39) != 0, word(72))
+    {
         return Err(invalid());
     }
     let header_extent = |base: usize| -> Result<[u64; 5], SemanticTransitionError> {
@@ -9318,9 +9379,14 @@ fn validate_frozen_codebook_frame(
         for table in 0..4 {
             let begin = word(base + 52 + 2 * table);
             let end = word(base + 53 + 2 * table);
+            let limit = if table == 1 {
+                word(base + 71)
+            } else {
+                word(base + 2 * table + 1)
+            };
             if begin == 0
                 || end < begin
-                || end > word(base + 2 * table + 1)
+                || end > limit
                 || end - begin != model_catalogue::template_count(table, &extents)
             {
                 return Err(invalid());
@@ -9330,7 +9396,11 @@ fn validate_frozen_codebook_frame(
     };
     header_extent(0)?;
     if word(40) == 0 {
-        if (41..52).any(|index| word(index) != 0) {
+        if (41..52).any(|index| word(index) != 0)
+            || word(31) != 1
+            || word(32) != word(71)
+            || word(3).checked_sub(word(71)) != Some(word(72))
+        {
             return Err(invalid());
         }
         return Ok(None);
@@ -9343,7 +9413,7 @@ fn validate_frozen_codebook_frame(
         || start.checked_add(length) != Some(word_count)
         || start < model_catalogue::HEADER_WORDS
         || word(start) != 0x584c4f474d4f444c
-        || word(start + 1) != 5
+        || word(start + 1) != model_catalogue::FRAME_VERSION
         || word(start + 2) != word(37)
         || word(start + 3) != word(43)
     {
@@ -9372,6 +9442,7 @@ fn validate_frozen_codebook_frame(
     let mut counts = [1u64; 4];
     let mut owned = [(0u64, 0u64); 4];
     let mut maximum = [0; 5];
+    let mut max_coefficients = 0u64;
     let mut payload_offset = 0u64;
     let mut selected_library = None;
     for member in 0..members {
@@ -9392,11 +9463,19 @@ fn validate_frozen_codebook_frame(
             .checked_add(model_catalogue::HEADER_WORDS)
             .filter(|&end| end <= word_count)
             .ok_or_else(invalid)?;
+        let local_coeff_begin = word(cursor + 71);
+        let local_coeff_count = word(cursor + 72);
         if recipe_words < model_catalogue::HEADER_WORDS
             || has_program > 1
             || word(cursor + 39) != has_program
-            || word(cursor + 70) != 1
-            || word(cursor + 71) != 0
+            || word(cursor + 70) != model_catalogue::HEADER_VERSION
+            || local_coeff_begin == 0
+            || local_coeff_begin > word(cursor + 3)
+            || word(cursor + 73) != 0
+            || !model_catalogue::valid_coefficient_count(has_program != 0, local_coeff_count)
+            || word(cursor + 3).checked_sub(local_coeff_begin) != Some(local_coeff_count)
+            || word(cursor + 31) != 1
+            || word(cursor + 32) != local_coeff_begin
             || (40..52).any(|index| word(cursor + index) != 0)
             || [14, 15, 16, 21, 22, 23, 24]
                 .into_iter()
@@ -9408,7 +9487,11 @@ fn validate_frozen_codebook_frame(
         for role in 0..5 {
             maximum[role] = maximum[role].max(local_extents[role]);
         }
-        if member == selected && (52..72).any(|index| word(index) != word(cursor + index)) {
+        max_coefficients = max_coefficients.max(local_coeff_count);
+        if member == selected
+            && ((52..71).any(|index| word(index) != word(cursor + index))
+                || word(72) != local_coeff_count)
+        {
             return Err(invalid());
         }
         let base_counts = counts;
@@ -9434,8 +9517,9 @@ fn validate_frozen_codebook_frame(
             local_ends[table] = table_end;
             local_cursor = table_end;
             let templates = word(cursor + 53 + 2 * table) - word(cursor + 52 + 2 * table);
+            let coeffs = if table == 1 { local_coeff_count } else { 0 };
             counts[table] = count
-                .checked_sub(1 + templates)
+                .checked_sub(1 + templates + coeffs)
                 .and_then(|ordinary| counts[table].checked_add(ordinary))
                 .filter(|&count| count <= SEMANTIC_CATEGORY_CAPACITY as u64)
                 .ok_or_else(invalid)?;
@@ -9481,8 +9565,9 @@ fn validate_frozen_codebook_frame(
             .ok_or_else(invalid)?;
         // Recover the exact original local recipe without allocating its rows:
         // ordinary rows/payload live in the projected banks; relative address
-        // templates follow the original typed extents. The digest binds every
-        // original word, including the normalized header and all local slots.
+        // templates and rule coefficients follow their canonical typed extents.
+        // The digest binds every original word, including the normalized header
+        // and all local slots.
         let mut recipe_hash = Sha256::new();
         for index in 0..recipe_words {
             let value = if index < model_catalogue::HEADER_WORDS {
@@ -9503,6 +9588,12 @@ fn validate_frozen_codebook_frame(
                     0
                 } else if (begin..finish).contains(&category) {
                     model_catalogue::template_row(table, category - begin, &local_extents)[column]
+                } else if table == 1 && category >= local_coeff_begin {
+                    model_catalogue::coefficient_row(
+                        category - local_coeff_begin,
+                        local_coeff_count,
+                    )
+                    .ok_or_else(invalid)?[column]
                 } else {
                     let preceding_templates = if category >= finish {
                         finish - begin
@@ -9617,8 +9708,10 @@ fn validate_frozen_codebook_frame(
     for (table, width) in model_catalogue::ROW_WIDTHS.into_iter().enumerate() {
         let shared_begin = counts[table];
         let shared_count = model_catalogue::template_count(table, &extents);
-        let count = shared_begin
-            .checked_add(shared_count)
+        let shared_coeffs = if table == 1 { max_coefficients } else { 0 };
+        let template_end = shared_begin.checked_add(shared_count).ok_or_else(invalid)?;
+        let count = template_end
+            .checked_add(shared_coeffs)
             .filter(|&count| count <= SEMANTIC_CATEGORY_CAPACITY as u64)
             .ok_or_else(invalid)?;
         if word(2 * table) != table_cursor as u64
@@ -9626,7 +9719,8 @@ fn validate_frozen_codebook_frame(
             || word(29 + 2 * table) != owned[table].0
             || word(30 + 2 * table) != owned[table].1
             || word(44 + 2 * table) != shared_begin
-            || word(45 + 2 * table) != count
+            || word(45 + 2 * table) != template_end
+            || (table == 1 && word(71) != template_end)
         {
             return Err(invalid());
         }
@@ -9646,13 +9740,23 @@ fn validate_frozen_codebook_frame(
                 return Err(invalid());
             }
         }
+        if table == 1 {
+            for ordinal in 0..shared_coeffs {
+                let expected =
+                    model_catalogue::coefficient_row(ordinal, shared_coeffs).ok_or_else(invalid)?;
+                let row = table_cursor + (template_end + ordinal) as usize * width;
+                if (0..width).any(|index| word(row + index) != expected[index]) {
+                    return Err(invalid());
+                }
+            }
+        }
         table_cursor = table_end;
     }
     if table_cursor as u64 * 8 != word(8) {
         return Err(invalid());
     }
     let mut hash = Sha256::new();
-    hash.update(b"xlog.semantic.immutable-model-catalogue.v5\0");
+    hash.update(b"xlog.semantic.immutable-model-catalogue.v6\0");
     hash.update(CATALOGUE_DIGEST);
     for index in start..word_count {
         hash.update(word(index).to_le_bytes());
