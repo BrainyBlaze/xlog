@@ -25,7 +25,6 @@ extern "C" __global__ void semantic_transition_execute(Descriptor descriptor) {
     __shared__ uint32_t choices[18],actions[4][SEMANTIC_OPCODE_CARDINALITY],lane_live;
     __shared__ TaskProgramBank program_bank;
     __shared__ semantic_graph::Receipt candidate;
-    __shared__ PublicationCopyTeam copy_team;
     if(threadIdx.x==0) {
         state->execution_work=ExecutionWork{};
         // Initialize availability before any original bank or admission refusal.
@@ -378,8 +377,9 @@ extern "C" __global__ void semantic_transition_execute(Descriptor descriptor) {
         __syncthreads();
     }
     if(acquired_bank && transition_kind!=1) {
+        __shared__ uint32_t s_do_publish;
         if(threadIdx.x==0) {
-            auto& control=*reinterpret_cast<PublicationControl*>(descriptor.publication.control);
+            s_do_publish=0;
             if(!failed) {
                 publication_snapshot(descriptor,base,&state->semantic_receipts[0],&state->execution_work);
                 failed=state->semantic_receipts[0].words[0]!=0;
@@ -389,11 +389,23 @@ extern "C" __global__ void semantic_transition_execute(Descriptor descriptor) {
             }
             if(!failed) {
                 state->importance_weight=1.0;
-                control.refusal=transition_kind==5 ?
-                    publication_discard_control(descriptor,*acquired_bank,acquired_word,structural_end,state,&copy_team) :
-                    publication_publish(descriptor,*acquired_bank,acquired_word,structural_end,base,state,receipts,true,transition_kind==3,&copy_team);
+                s_do_publish=1;
+            }
+        }
+        __syncthreads();
+        if(s_do_publish) {
+            const uint64_t refusal=transition_kind==5 ?
+                publication_discard_control(descriptor,*acquired_bank,acquired_word,structural_end,state) :
+                publication_publish(descriptor,*acquired_bank,acquired_word,structural_end,base,state,receipts,true,transition_kind==3);
+            if(threadIdx.x==0) {
+                auto& control=*reinterpret_cast<PublicationControl*>(descriptor.publication.control);
+                control.refusal=refusal;
                 if(control.refusal){failed=1;state->status=state->execution_work.overflow ? 11 : 10;}
             }
+        }
+        __syncthreads();
+        if(threadIdx.x==0) {
+            auto& control=*reinterpret_cast<PublicationControl*>(descriptor.publication.control);
             if(failed && publication_staged) {
                 publication_bank(control,acquired_word^1)->header.abi=0;
                 semantic_graph::NativeWorkTally invalidation{};
@@ -403,9 +415,6 @@ extern "C" __global__ void semantic_transition_execute(Descriptor descriptor) {
             if(failed && publication_pending_model(transition_kind))publication_finish_unpublished_model_work(
                 *reinterpret_cast<const PendingContinuation*>(control.continuation),state->execution_work);
             if(publication_held)publication_store(control.reader_gate,0);
-            copy_team.finish();
-        } else {
-            publication_copy_worker_loop(&copy_team);
         }
         return;
     }
@@ -802,7 +811,9 @@ extern "C" __global__ void semantic_transition_execute(Descriptor descriptor) {
         }
         return;
     }
+    __shared__ uint32_t s_publish_tail;
     if(threadIdx.x==0) {
+        s_publish_tail=0;
         if(failed && lane_live) {
             auto cleanup=&state->cleanup_receipts[0];
             semantic_call(descriptor,semantic_graph::kResidentDiscardAdmission,nullptr,&candidate,cleanup,nullptr,nullptr,&state->execution_work);
@@ -839,13 +850,22 @@ extern "C" __global__ void semantic_transition_execute(Descriptor descriptor) {
                     }
                 }
                 state->importance_weight=weight;
-                if(!failed && acquired_bank) {
-                    auto& control=*reinterpret_cast<PublicationControl*>(descriptor.publication.control);
-                    control.refusal=publication_publish(descriptor,*acquired_bank,acquired_word,structural_end,base,state,receipts,false,false,&copy_team);
-                    if(control.refusal){failed=1;state->status=state->execution_work.overflow ? 11 : 10;}
-                } else if(!failed)state->next_proposal=state->proposal+1;
+                if(!failed && acquired_bank)s_publish_tail=1;
+                else if(!failed)state->next_proposal=state->proposal+1;
             }
         }
+    }
+    __syncthreads();
+    if(s_publish_tail) {
+        const uint64_t refusal=publication_publish(descriptor,*acquired_bank,acquired_word,structural_end,base,state,receipts);
+        if(threadIdx.x==0) {
+            auto& control=*reinterpret_cast<PublicationControl*>(descriptor.publication.control);
+            control.refusal=refusal;
+            if(control.refusal){failed=1;state->status=state->execution_work.overflow ? 11 : 10;}
+        }
+    }
+    __syncthreads();
+    if(threadIdx.x==0) {
         if(failed && !retire_pending_roots(descriptor,base,state))state->status=6;
         if(state->execution_work.overflow)state->status=11;
         if(state->status==2 || state->status==5)
@@ -860,8 +880,5 @@ extern "C" __global__ void semantic_transition_execute(Descriptor descriptor) {
             publication_finish_unpublished_model_work(
                 *reinterpret_cast<const PendingContinuation*>(control.continuation),state->execution_work);
         }
-        copy_team.finish();
-    } else {
-        publication_copy_worker_loop(&copy_team);
     }
 }

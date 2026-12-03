@@ -223,13 +223,14 @@ __device__ semantic_graph::NativeWorkTally native_work_reduce_parallel(semantic_
     return actual;
 }
 struct PublicationAttemptWork {
-    ExecutionWork& execution;
+    ExecutionWork* execution;
     semantic_graph::NativeWorkTally actual{};
-    __device__ explicit PublicationAttemptWork(ExecutionWork& original):execution(original) {}
-    __device__ void flush() { execution_work_merge_native(execution,actual);actual={}; }
+    __device__ explicit PublicationAttemptWork(ExecutionWork& original):execution(&original) {}
+    __device__ explicit PublicationAttemptWork(ExecutionWork* original):execution(original) {}
+    __device__ void flush() { if(execution){execution_work_merge_native(*execution,actual);actual={};} }
     __device__ ~PublicationAttemptWork() { flush(); }
     __device__ ExecutionWork completed(const semantic_graph::NativeWorkTally* suffix=nullptr) const {
-        ExecutionWork result=execution;execution_work_merge_native(result,actual);
+        ExecutionWork result=*execution;execution_work_merge_native(result,actual);
         if(suffix)execution_work_merge_native(result,*suffix);
         return result;
     }
@@ -1104,63 +1105,9 @@ __device__ void publication_copy_tensor_strided(
     }
 }
 
-// Trivial shared-memory coordinator allowing thread 0 to dispatch large byte/tensor
-// copies across all threads of a single-block launch without altering control flow.
-struct PublicationCopyTeam {
-    uint8_t* to;
-    const uint8_t* from;
-    uint64_t count;
-    PublicationTensorCopyDesc tensor;
-    uint32_t cmd;
-
-    __device__ void dispatch_flat(uint8_t* dst,const uint8_t* src,uint64_t n) {
-        if(blockDim.x<=1) {
-            publication_copy_bytes_strided(dst,src,n,0,1);
-            return;
-        }
-        to=dst;from=src;count=n;cmd=1u;
-        __syncthreads();
-        publication_copy_bytes_strided(dst,src,n,0,blockDim.x);
-        __syncthreads();
-    }
-
-    __device__ void dispatch_tensor(const PublicationTensorCopyDesc& desc) {
-        if(blockDim.x<=1) {
-            publication_copy_tensor_strided(desc,0,1);
-            return;
-        }
-        tensor=desc;cmd=2u;
-        __syncthreads();
-        publication_copy_tensor_strided(tensor,0,blockDim.x);
-        __syncthreads();
-    }
-
-    __device__ void finish() {
-        if(blockDim.x<=1)return;
-        cmd=0u;
-        __syncthreads();
-    }
-};
-
-__device__ void publication_copy_worker_loop(PublicationCopyTeam* team) {
-    if(blockDim.x<=1)return;
-    for(;;) {
-        __syncthreads();
-        const uint32_t command=team->cmd;
-        if(command==0u)break;
-        if(command==1u) {
-            publication_copy_bytes_strided(team->to,team->from,team->count,threadIdx.x,blockDim.x);
-        } else if(command==2u) {
-            publication_copy_tensor_strided(team->tensor,threadIdx.x,blockDim.x);
-        }
-        __syncthreads();
-    }
-}
-
 __device__ void replay_copy_snapshot(const PublicationControl& control,
         const PublicationBank& bank,const ReplayCopyDescriptor& copy,uint64_t source_arena,
-        uint64_t first,uint64_t stride,semantic_graph::NativeWorkTally* work=nullptr,
-        PublicationCopyTeam* team=nullptr) {
+        uint64_t first,uint64_t stride,semantic_graph::NativeWorkTally* work=nullptr) {
     __shared__ uint64_t resolved_source,resolved_count,resolved_borrowed;
     const auto* rows=reinterpret_cast<const ReplayCopyRow*>(copy.rows);
     for(uint64_t row=0;row<copy.count;++row) {
@@ -1179,21 +1126,16 @@ __device__ void replay_copy_snapshot(const PublicationControl& control,
         if(!borrowed) {
             const auto* source=reinterpret_cast<const uint8_t*>(pointer);
             auto* destination=reinterpret_cast<uint8_t*>(rows[row].destination);
-            if(stride==1 && team && blockDim.x>1 && count>=4096)team->dispatch_flat(destination,source,count);
-            else publication_copy_bytes_strided(destination,source,count,uint32_t(first),uint32_t(stride));
+            publication_copy_bytes_strided(destination,source,count,uint32_t(first),uint32_t(stride));
         }
         if(stride>1)__syncthreads();
     }
     const auto* source=reinterpret_cast<const uint8_t*>(&bank);
     auto* destination=reinterpret_cast<uint8_t*>(copy.bank);
-    if(stride==1 && team && blockDim.x>1 && sizeof(PublicationBank)>=4096)
-        team->dispatch_flat(destination,source,sizeof(PublicationBank));
-    else publication_copy_bytes_strided(destination,source,sizeof(PublicationBank),uint32_t(first),uint32_t(stride));
+    publication_copy_bytes_strided(destination,source,sizeof(PublicationBank),uint32_t(first),uint32_t(stride));
     source=reinterpret_cast<const uint8_t*>(control.directories[bank.header.publication_word&1]);
     destination=reinterpret_cast<uint8_t*>(copy.directory);
-    const uint64_t dir_bytes=copy.directory_count*sizeof(PublicationRange);
-    if(stride==1 && team && blockDim.x>1 && dir_bytes>=4096)team->dispatch_flat(destination,source,dir_bytes);
-    else publication_copy_bytes_strided(destination,source,dir_bytes,uint32_t(first),uint32_t(stride));
+    publication_copy_bytes_strided(destination,source,copy.directory_count*sizeof(PublicationRange),uint32_t(first),uint32_t(stride));
     if(copy.arena_words) {
         if(!source_arena) { semantic_content_integrity_trap();return; }
         const auto* arena=reinterpret_cast<const uint64_t*>(source_arena);
@@ -2616,17 +2558,16 @@ __device__ bool semantic_canary_log_normalizer(const ModelCanaryLogitLayout& inp
 
 #include "semantic_model_forward_stream.cuh"
 __device__ void publication_copy_bytes(uint8_t* to,const uint8_t* from,uint64_t count,
-        semantic_graph::NativeWorkTally* work=nullptr,PublicationCopyTeam* team=nullptr) {
+        semantic_graph::NativeWorkTally* work=nullptr) {
     if(!count)return;
     semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,count);
-    if(to==from)return;
-    if(team && blockDim.x>1 && count>=4096)team->dispatch_flat(to,from,count);
-    else publication_copy_bytes_strided(to,from,count,0,1);
+    publication_copy_bytes_strided(to,from,count,0,1);
 }
-__device__ uint64_t publication_preserve_range(const PublicationControl& control,
+__device__ uint64_t publication_preserve_range_plan(const PublicationControl& control,
         const PublicationRange* original,uint64_t range_count,
         const PublicationRange& source,PublicationRange& destination,
-        semantic_graph::NativeWorkTally* work=nullptr,PublicationCopyTeam* team=nullptr) {
+        uint8_t** out_dst,const uint8_t** out_src,uint64_t* out_len,
+        semantic_graph::NativeWorkTally* work=nullptr) {
     if(source.role!=destination.role || source.index!=destination.index ||
        source.storage_slot>=control.storage_count || destination.storage_slot>=control.storage_count ||
        source.storage_slot==destination.storage_slot || source.offset_bytes!=destination.offset_bytes)return 1;
@@ -2649,165 +2590,231 @@ __device__ uint64_t publication_preserve_range(const PublicationControl& control
        !publication_resolve_range(control,destination,&destination_bytes))return 1;
     // Retain padding and unused capacity as well as the visible logical bytes;
     // future native producers own the same frozen backing, not a short prefix.
-    publication_copy_bytes(destination_bytes,source_bytes,from.bytes-source.offset_bytes,work,team);
+    const uint64_t len=from.bytes-source.offset_bytes;
+    if(len)semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,len);
+    *out_dst=destination_bytes;*out_src=source_bytes;*out_len=len;
     return 0;
 }
+__device__ uint64_t publication_preserve_range(const PublicationControl& control,
+        const PublicationRange* original,uint64_t range_count,
+        const PublicationRange& source,PublicationRange& destination,
+        semantic_graph::NativeWorkTally* work=nullptr) {
+    uint8_t* dst=nullptr;const uint8_t* src=nullptr;uint64_t len=0;
+    if(publication_preserve_range_plan(control,original,range_count,source,destination,&dst,&src,&len,work))return 1;
+    publication_copy_bytes_strided(dst,src,len,0,1);
+    return 0;
+}
+// Convergent across all threads in the launch block (works for blockDim.x == 1 and 256).
 __device__ uint64_t publication_apply_continuation(const PublicationControl& control,
         const PublicationBank& base,PublicationBank& next,const PendingContinuation& pending,
-        semantic_graph::NativeWorkTally* work=nullptr,PublicationCopyTeam* team=nullptr) {
-    const auto* from=reinterpret_cast<const PublicationRange*>(pending.ranges);
-    const auto* old=reinterpret_cast<const PublicationRange*>(control.directories[pending.base_word&1]);
-    auto* to=reinterpret_cast<PublicationRange*>(control.directories[(pending.base_word&1)^1]);
-    if(publication_validate_model_update(control,base,pending,work))return 1;
-    TensorLayoutTableView pending_table{};
-    if(!publication_tensor_table(control,from,pending.range_count,&pending_table,work))return 1;
-    for(uint64_t i=0;i<next.header.range_count;++i) {
-        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
-        if(!publication_mutable_role(old[i].role)) {
-            to[i]=old[i];semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(PublicationRange));
-        }
-        if(old[i].role==1 || old[i].role==2 || old[i].role==31) {
-            to[i]=old[i];semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(PublicationRange));
-        }
-        if((old[i].role==4 || old[i].role==5) && !publication_pending_model(pending.transition_kind)) {
-            const auto* storage=reinterpret_cast<const PublicationStorageEntry*>(control.storage);
-            if(old[i].storage_slot>=control.storage_count || to[i].storage_slot>=control.storage_count ||
-               old[i].storage_slot==to[i].storage_slot)return 1;
-            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,2);
-            const auto& source=storage[old[i].storage_slot];
-            const auto& destination=storage[to[i].storage_slot];
-            if(source.bytes!=destination.bytes || (source.bytes && source.pointer==destination.pointer))return 1;
-            publication_copy_bytes(reinterpret_cast<uint8_t*>(destination.pointer),
-                reinterpret_cast<const uint8_t*>(source.pointer),source.bytes,work,team);
-        }
-        if(old[i].role==32 || old[i].role==44 || old[i].role==56 || old[i].role==57 ||
-           old[i].role==semantic_task_ground::kPublicationRole || old[i].role==SEMANTIC_WORLD_STATE_ROLE)
-            if(publication_preserve_range(control,old,base.header.range_count,old[i],to[i],work,team))return 1;
-        if(old[i].role>=18 && old[i].role<=25) {
-            if(!publication_pending_model(pending.transition_kind)) {
-                to[i]=old[i];
-                semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(PublicationRange));
-                continue;
-            }
-            const auto* bindings=reinterpret_cast<const ModelUpdateBinding*>(pending.model_update_bindings);
-            const auto* storage=reinterpret_cast<const PublicationStorageEntry*>(control.storage);
-            bool found=false;
-            for(uint64_t item=0;item<pending.model_update_binding_count;++item) {
+        semantic_graph::NativeWorkTally* work=nullptr) {
+    __shared__ uint32_t s_err,s_mode;
+    __shared__ uint64_t s_range_count,s_pending_count,s_copy_len;
+    __shared__ const PublicationRange *s_from,*s_old;
+    __shared__ PublicationRange *s_to;
+    __shared__ TensorLayoutTableView s_pending_table;
+    __shared__ uint8_t* s_copy_dst;
+    __shared__ const uint8_t* s_copy_src;
+    __shared__ PublicationTensorCopyDesc s_tensor_desc;
+    if(threadIdx.x==0) {
+        s_err=0;
+        s_from=reinterpret_cast<const PublicationRange*>(pending.ranges);
+        s_old=reinterpret_cast<const PublicationRange*>(control.directories[pending.base_word&1]);
+        s_to=reinterpret_cast<PublicationRange*>(control.directories[(pending.base_word&1)^1]);
+        s_range_count=next.header.range_count;
+        s_pending_count=pending.range_count;
+        s_pending_table=TensorLayoutTableView{};
+        if(publication_validate_model_update(control,base,pending,work) ||
+           !publication_tensor_table(control,s_from,pending.range_count,&s_pending_table,work))s_err=1;
+    }
+    __syncthreads();
+    if(s_err)return 1;
+    for(uint64_t i=0;i<s_range_count;++i) {
+        if(threadIdx.x==0) {
+            s_copy_dst=nullptr;s_copy_src=nullptr;s_copy_len=0;
+            const PublicationRange* old=s_old;
+            PublicationRange* to=s_to;
+            do {
                 semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
-                if(bindings[item].slots[0]==old[i].storage_slot) {
-                    const uint64_t destination_slot=bindings[item].slots[1];
-                    if(destination_slot>=control.storage_count)return 1;
-                    to[i]=old[i];
-                    to[i].storage_slot=destination_slot;
-                    to[i].generation=storage[destination_slot].generation;
-                    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
-                    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(PublicationRange)+2*sizeof(uint64_t));
-                    found=true;
-                    break;
+                if(!publication_mutable_role(old[i].role)) {
+                    to[i]=old[i];semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(PublicationRange));
                 }
-            }
-            if(!found)return 1;
+                if(old[i].role==1 || old[i].role==2 || old[i].role==31) {
+                    to[i]=old[i];semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(PublicationRange));
+                }
+                if((old[i].role==4 || old[i].role==5) && !publication_pending_model(pending.transition_kind)) {
+                    const auto* storage=reinterpret_cast<const PublicationStorageEntry*>(control.storage);
+                    if(old[i].storage_slot>=control.storage_count || to[i].storage_slot>=control.storage_count ||
+                       old[i].storage_slot==to[i].storage_slot) { s_err=1;break; }
+                    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,2);
+                    const auto& source=storage[old[i].storage_slot];
+                    const auto& destination=storage[to[i].storage_slot];
+                    if(source.bytes!=destination.bytes || (source.bytes && source.pointer==destination.pointer)) { s_err=1;break; }
+                    if(source.bytes)semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,source.bytes);
+                    s_copy_dst=reinterpret_cast<uint8_t*>(destination.pointer);
+                    s_copy_src=reinterpret_cast<const uint8_t*>(source.pointer);
+                    s_copy_len=source.bytes;
+                }
+                if(old[i].role==32 || old[i].role==44 || old[i].role==56 || old[i].role==57 ||
+                   old[i].role==semantic_task_ground::kPublicationRole || old[i].role==SEMANTIC_WORLD_STATE_ROLE) {
+                    uint8_t* dst=nullptr;const uint8_t* src=nullptr;uint64_t len=0;
+                    if(publication_preserve_range_plan(control,old,base.header.range_count,old[i],to[i],&dst,&src,&len,work)) { s_err=1;break; }
+                    s_copy_dst=dst;s_copy_src=src;s_copy_len=len;
+                }
+                if(old[i].role>=18 && old[i].role<=25) {
+                    if(!publication_pending_model(pending.transition_kind)) {
+                        to[i]=old[i];
+                        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(PublicationRange));
+                        break;
+                    }
+                    const auto* bindings=reinterpret_cast<const ModelUpdateBinding*>(pending.model_update_bindings);
+                    const auto* storage=reinterpret_cast<const PublicationStorageEntry*>(control.storage);
+                    bool found=false;
+                    for(uint64_t item=0;item<pending.model_update_binding_count;++item) {
+                        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
+                        if(bindings[item].slots[0]==old[i].storage_slot) {
+                            const uint64_t destination_slot=bindings[item].slots[1];
+                            if(destination_slot>=control.storage_count) { s_err=1;break; }
+                            to[i]=old[i];
+                            to[i].storage_slot=destination_slot;
+                            to[i].generation=storage[destination_slot].generation;
+                            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
+                            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(PublicationRange)+2*sizeof(uint64_t));
+                            found=true;
+                            break;
+                        }
+                    }
+                    if(s_err || !found) { s_err=1;break; }
+                }
+            } while(false);
         }
+        __syncthreads();
+        if(s_err)return 1;
+        if(s_copy_len)publication_copy_bytes_strided(s_copy_dst,s_copy_src,s_copy_len,threadIdx.x,blockDim.x);
+        __syncthreads();
     }
-    for(uint64_t i=0;i<pending.range_count;++i) {
-        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
-        const PublicationRange& source=from[i];if(source.role==55)continue;
-        auto* destination=const_cast<PublicationRange*>(publication_find_range(to,next.header.range_count,source.role,source.index,work));
-        if(!destination)return 1;
-        const uint8_t* bytes=publication_range_bytes(control,source);
-        if(source.role==1) {
-            destination->length_bytes=next.header.prefix_extent*sizeof(SourceSlot);
-            destination->logical_begin=0;destination->logical_end=next.header.prefix_extent;
-            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,3*sizeof(uint64_t));
-            uint8_t* output=publication_range_bytes(control,*destination);if(!output)return 1;
-            publication_copy_bytes(output+base.header.prefix_extent*sizeof(SourceSlot),bytes,source.length_bytes,work,team);
-        } else if(source.role==39) {
-            destination->length_bytes=source.length_bytes;
-            destination->logical_begin=source.logical_begin;destination->logical_end=source.logical_end;
-            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,3*sizeof(uint64_t));
-            uint8_t* output=publication_range_bytes(control,*destination);if(!output)return 1;
-            publication_copy_bytes(output,bytes,source.length_bytes,work,team);
-        } else {
-            const auto* source_layout=publication_find_layout(control,from,pending.range_count,source.role,source.index,work);
-            const auto* destination_layout=publication_find_layout(control,to,next.header.range_count,source.role,source.index,work);
-            PublicationTensorView view{};uint64_t byte_count=0;
-            if(publication_tensor_view(control,source,source_layout,&view,&byte_count,&pending_table,work))return 1;
-            if(source.role>=51 && source.role<=54) {
-                destination->length_bytes=byte_count ?
-                    reinterpret_cast<const PublicationStorageEntry*>(control.storage)[destination->storage_slot].bytes-destination->offset_bytes : 0;
-                semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(uint64_t));
-                if(byte_count)semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
-            }
-            uint8_t* output=publication_range_bytes(control,*destination);if(!output)return 1;
-            if(byte_count) {
-                semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,byte_count);
-                const bool remap_active_axis=source.role>=51 && source.role<=54;
-                const bool shift_prefix_axis=(source.role==4 || source.role==5) &&
-                    !publication_pending_model(pending.transition_kind);
-                uint64_t contiguous_bytes=source_layout->element_bytes;
-                uint64_t base_dst_offset=0;
-                int split_axis=int(source_layout->rank);
-                for(int axis=int(source_layout->rank)-1;axis>=0;--axis) {
-                    const bool is_logical=uint64_t(axis)==source_layout->logical_axis;
-                    if(remap_active_axis && is_logical)break;
-                    if(source_layout->strides_bytes[axis]!=contiguous_bytes ||
-                       destination_layout->strides_bytes[axis]!=contiguous_bytes)break;
-                    if(shift_prefix_axis && is_logical)
-                        base_dst_offset+=base.header.prefix_extent*destination_layout->strides_bytes[axis];
-                    contiguous_bytes*=view.dimensions[axis];
-                    split_axis=axis;
-                }
-                if(split_axis==0) {
-                    if(team && blockDim.x>1 && byte_count>=4096)team->dispatch_flat(output+base_dst_offset,bytes,byte_count);
-                    else publication_copy_bytes_strided(output+base_dst_offset,bytes,byte_count,0,1);
+    for(uint64_t i=0;i<s_pending_count;++i) {
+        if(threadIdx.x==0) {
+            s_mode=0;s_copy_dst=nullptr;s_copy_src=nullptr;s_copy_len=0;
+            const PublicationRange* from=s_from;
+            PublicationRange* to=s_to;
+            do {
+                semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
+                const PublicationRange& source=from[i];if(source.role==55)break;
+                auto* destination=const_cast<PublicationRange*>(publication_find_range(to,next.header.range_count,source.role,source.index,work));
+                if(!destination) { s_err=1;break; }
+                const uint8_t* bytes=publication_range_bytes(control,source);
+                if(source.role==1) {
+                    destination->length_bytes=next.header.prefix_extent*sizeof(SourceSlot);
+                    destination->logical_begin=0;destination->logical_end=next.header.prefix_extent;
+                    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,3*sizeof(uint64_t));
+                    uint8_t* output=publication_range_bytes(control,*destination);if(!output) { s_err=1;break; }
+                    if(source.length_bytes) {
+                        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,source.length_bytes);
+                        s_mode=1;s_copy_dst=output+base.header.prefix_extent*sizeof(SourceSlot);s_copy_src=bytes;s_copy_len=source.length_bytes;
+                    }
+                } else if(source.role==39) {
+                    destination->length_bytes=source.length_bytes;
+                    destination->logical_begin=source.logical_begin;destination->logical_end=source.logical_end;
+                    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,3*sizeof(uint64_t));
+                    uint8_t* output=publication_range_bytes(control,*destination);if(!output) { s_err=1;break; }
+                    if(source.length_bytes) {
+                        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,source.length_bytes);
+                        s_mode=1;s_copy_dst=output;s_copy_src=bytes;s_copy_len=source.length_bytes;
+                    }
                 } else {
-                    PublicationTensorCopyDesc desc{};
-                    desc.output=output;
-                    desc.bytes=bytes;
-                    desc.source_layout=source_layout;
-                    desc.destination_layout=destination_layout;
-                    desc.rows=pending_table.rows;
-                    for(int a=0;a<4;++a)desc.dimensions[a]=view.dimensions[a];
-                    desc.base_dst_offset=base_dst_offset;
-                    desc.contiguous_bytes=contiguous_bytes;
-                    desc.outer_count=byte_count/contiguous_bytes;
-                    desc.prefix_shift=shift_prefix_axis ? base.header.prefix_extent : 0;
-                    desc.split_axis=split_axis;
-                    desc.remap_active_axis=remap_active_axis;
-                    desc.shift_prefix_axis=shift_prefix_axis;
-                    if(team && blockDim.x>1 && byte_count>=4096)team->dispatch_tensor(desc);
-                    else publication_copy_tensor_strided(desc,0,1);
+                    const auto* source_layout=publication_find_layout(control,from,pending.range_count,source.role,source.index,work);
+                    const auto* destination_layout=publication_find_layout(control,to,next.header.range_count,source.role,source.index,work);
+                    PublicationTensorView view{};uint64_t byte_count=0;
+                    if(publication_tensor_view(control,source,source_layout,&view,&byte_count,&s_pending_table,work)) { s_err=1;break; }
+                    if(source.role>=51 && source.role<=54) {
+                        destination->length_bytes=byte_count ?
+                            reinterpret_cast<const PublicationStorageEntry*>(control.storage)[destination->storage_slot].bytes-destination->offset_bytes : 0;
+                        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(uint64_t));
+                        if(byte_count)semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
+                    }
+                    uint8_t* output=publication_range_bytes(control,*destination);if(!output) { s_err=1;break; }
+                    if(byte_count) {
+                        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,byte_count);
+                        const bool remap_active_axis=source.role>=51 && source.role<=54;
+                        const bool shift_prefix_axis=(source.role==4 || source.role==5) &&
+                            !publication_pending_model(pending.transition_kind);
+                        uint64_t contiguous_bytes=source_layout->element_bytes;
+                        uint64_t base_dst_offset=0;
+                        int split_axis=int(source_layout->rank);
+                        for(int axis=int(source_layout->rank)-1;axis>=0;--axis) {
+                            const bool is_logical=uint64_t(axis)==source_layout->logical_axis;
+                            if(remap_active_axis && is_logical)break;
+                            if(source_layout->strides_bytes[axis]!=contiguous_bytes ||
+                               destination_layout->strides_bytes[axis]!=contiguous_bytes)break;
+                            if(shift_prefix_axis && is_logical)
+                                base_dst_offset+=base.header.prefix_extent*destination_layout->strides_bytes[axis];
+                            contiguous_bytes*=view.dimensions[axis];
+                            split_axis=axis;
+                        }
+                        if(split_axis==0) {
+                            s_mode=1;s_copy_dst=output+base_dst_offset;s_copy_src=bytes;s_copy_len=byte_count;
+                        } else {
+                            PublicationTensorCopyDesc desc{};
+                            desc.output=output;
+                            desc.bytes=bytes;
+                            desc.source_layout=source_layout;
+                            desc.destination_layout=destination_layout;
+                            desc.rows=s_pending_table.rows;
+                            for(int a=0;a<4;++a)desc.dimensions[a]=view.dimensions[a];
+                            desc.base_dst_offset=base_dst_offset;
+                            desc.contiguous_bytes=contiguous_bytes;
+                            desc.outer_count=byte_count/contiguous_bytes;
+                            desc.prefix_shift=shift_prefix_axis ? base.header.prefix_extent : 0;
+                            desc.split_axis=split_axis;
+                            desc.remap_active_axis=remap_active_axis;
+                            desc.shift_prefix_axis=shift_prefix_axis;
+                            s_mode=2;s_tensor_desc=desc;
+                        }
+                    }
+                    destination->logical_begin=(source.role==4 || source.role==5) ? 0 : source.logical_begin;
+                    destination->logical_end=source.logical_end;
+                    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,2*sizeof(uint64_t));
                 }
-            }
-            destination->logical_begin=(source.role==4 || source.role==5) ? 0 : source.logical_begin;
-            destination->logical_end=source.logical_end;
-            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,2*sizeof(uint64_t));
+            } while(false);
         }
+        __syncthreads();
+        if(s_err)return 1;
+        if(s_mode==1)publication_copy_bytes_strided(s_copy_dst,s_copy_src,s_copy_len,threadIdx.x,blockDim.x);
+        else if(s_mode==2)publication_copy_tensor_strided(s_tensor_desc,threadIdx.x,blockDim.x);
+        __syncthreads();
     }
-    TensorLayoutTableView original{};
-    if(!publication_tensor_table(control,old,base.header.range_count,&original,work))return 1;
-    auto* destination=const_cast<PublicationRange*>(publication_find_range(to,next.header.range_count,55,0,work));
-    const auto* original_range=publication_find_range(old,base.header.range_count,55,0,work);
-    if(!destination || !original_range || destination->storage_slot==original_range->storage_slot)return 1;
-    uint64_t layout_bytes=0,row_bytes=0,length=0;
-    if(!semantic_graph::checked_mul(original.header->layout_count,sizeof(PublicationTensorLayout),&layout_bytes) ||
-       !semantic_graph::checked_mul(pending_table.header->active_row_count,sizeof(ActiveRow),&row_bytes) ||
-       !semantic_graph::checked_add(sizeof(TensorLayoutTableHeader),layout_bytes,&length) ||
-       !semantic_graph::checked_add(length,row_bytes,&length))return 1;
-    destination->length_bytes=length;destination->logical_begin=0;destination->logical_end=0;
-    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,3*sizeof(uint64_t));
-    auto* output=publication_range_bytes(control,*destination);if(!output)return 1;
-    // The pending layout roster contains only outputs. Preserve the full cold
-    // destination roster (and its capacity strides) in the inaccessible bank.
-    auto* header=reinterpret_cast<TensorLayoutTableHeader*>(output);
-    *header=*original.header;
-    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(*header));
-    header->active_computed=pending_table.header->active_computed;
-    header->active_row_count=pending_table.header->active_row_count;
-    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,2*sizeof(uint64_t));
-    publication_copy_bytes(output+sizeof(TensorLayoutTableHeader),reinterpret_cast<const uint8_t*>(original.layouts),layout_bytes,work,team);
-    publication_copy_bytes(output+sizeof(TensorLayoutTableHeader)+layout_bytes,reinterpret_cast<const uint8_t*>(pending_table.rows),row_bytes,work,team);
-    return 0;
+    if(threadIdx.x==0) {
+        const PublicationRange* old=s_old;
+        PublicationRange* to=s_to;
+        do {
+            TensorLayoutTableView original{};
+            if(!publication_tensor_table(control,old,base.header.range_count,&original,work)) { s_err=1;break; }
+            auto* destination=const_cast<PublicationRange*>(publication_find_range(to,next.header.range_count,55,0,work));
+            const auto* original_range=publication_find_range(old,base.header.range_count,55,0,work);
+            if(!destination || !original_range || destination->storage_slot==original_range->storage_slot) { s_err=1;break; }
+            uint64_t layout_bytes=0,row_bytes=0,length=0;
+            if(!semantic_graph::checked_mul(original.header->layout_count,sizeof(PublicationTensorLayout),&layout_bytes) ||
+               !semantic_graph::checked_mul(s_pending_table.header->active_row_count,sizeof(ActiveRow),&row_bytes) ||
+               !semantic_graph::checked_add(sizeof(TensorLayoutTableHeader),layout_bytes,&length) ||
+               !semantic_graph::checked_add(length,row_bytes,&length)) { s_err=1;break; }
+            destination->length_bytes=length;destination->logical_begin=0;destination->logical_end=0;
+            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,3*sizeof(uint64_t));
+            auto* output=publication_range_bytes(control,*destination);if(!output) { s_err=1;break; }
+            // The pending layout roster contains only outputs. Preserve the full cold
+            // destination roster (and its capacity strides) in the inaccessible bank.
+            auto* header=reinterpret_cast<TensorLayoutTableHeader*>(output);
+            *header=*original.header;
+            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(*header));
+            header->active_computed=s_pending_table.header->active_computed;
+            header->active_row_count=s_pending_table.header->active_row_count;
+            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,2*sizeof(uint64_t));
+            publication_copy_bytes(output+sizeof(TensorLayoutTableHeader),reinterpret_cast<const uint8_t*>(original.layouts),layout_bytes,work);
+            publication_copy_bytes(output+sizeof(TensorLayoutTableHeader)+layout_bytes,reinterpret_cast<const uint8_t*>(s_pending_table.rows),row_bytes,work);
+        } while(false);
+    }
+    __syncthreads();
+    return s_err;
 }
 __device__ bool publication_receipt_runtime_word(uint64_t word) {
     // Owner receipt 3..12 are root/fork/statement/support/version slot+generation
@@ -5712,30 +5719,46 @@ __device__ bool publication_predict_attempt(const PublicationControl& control,co
 }
 
 
+// Convergent across all threads in the launch block.
 __device__ uint64_t publication_discard_control(const Descriptor& descriptor,PublicationBank& base,
-        uint64_t word,uint64_t end,State* state,PublicationCopyTeam* team=nullptr) {
-    PublicationAttemptWork attempt(state->execution_work);
+        uint64_t word,uint64_t end,State* state) {
+    PublicationAttemptWork attempt(threadIdx.x==0 ? &state->execution_work : nullptr);
     auto* work=&attempt.actual;
-    auto& control=*reinterpret_cast<PublicationControl*>(descriptor.publication.control);
-    const auto& pending=*reinterpret_cast<const PendingContinuation*>(control.continuation);
-    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(uint64_t));
-    if(pending.transition_kind!=5 || state->blocks || end!=base.header.prefix_extent ||
-       publication_load(control.word)!=word)return 1;
-    auto& scratch=*publication_bank(control,word^1);
-    scratch=base;scratch.header.abi=0;
-    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,
-        sizeof(PublicationBank)+sizeof(uint64_t));
-    if(publication_apply_continuation(control,base,scratch,pending,work,team))return 1;
-    // No selector CAS, origin, RNG or learning counter is written. Invalidate
-    // the unreachable bank before the original terminal join can expose it.
-    scratch.header.abi=0;
-    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(uint64_t));
-    attempt.flush();
-    publication_finish_unpublished_model_work(pending,state->execution_work);
-    if(state->execution_work.overflow)state->status=11;
-    else if(*reinterpret_cast<const uint8_t*>(pending.model_update_admissibility)!=1)
-        state->status=18;
-    if(state->status)state->importance_weight=0.0;
+    __shared__ uint32_t s_err;
+    __shared__ PublicationControl* s_control;
+    __shared__ const PendingContinuation* s_pending;
+    __shared__ PublicationBank* s_scratch;
+    if(threadIdx.x==0) {
+        s_err=0;
+        s_control=reinterpret_cast<PublicationControl*>(descriptor.publication.control);
+        s_pending=reinterpret_cast<const PendingContinuation*>(s_control->continuation);
+        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(uint64_t));
+        if(s_pending->transition_kind!=5 || state->blocks || end!=base.header.prefix_extent ||
+           publication_load(s_control->word)!=word) {
+            s_err=1;
+        } else {
+            s_scratch=publication_bank(*s_control,word^1);
+            *s_scratch=base;s_scratch->header.abi=0;
+            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,
+                sizeof(PublicationBank)+sizeof(uint64_t));
+        }
+    }
+    __syncthreads();
+    if(s_err)return 1;
+    if(publication_apply_continuation(*s_control,base,*s_scratch,*s_pending,threadIdx.x==0 ? work : nullptr))return 1;
+    if(threadIdx.x==0) {
+        // No selector CAS, origin, RNG or learning counter is written. Invalidate
+        // the unreachable bank before the original terminal join can expose it.
+        s_scratch->header.abi=0;
+        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(uint64_t));
+        attempt.flush();
+        publication_finish_unpublished_model_work(*s_pending,state->execution_work);
+        if(state->execution_work.overflow)state->status=11;
+        else if(*reinterpret_cast<const uint8_t*>(s_pending->model_update_admissibility)!=1)
+            state->status=18;
+        if(state->status)state->importance_weight=0.0;
+    }
+    __syncthreads();
     return 0;
 }
 
@@ -5882,174 +5905,220 @@ __device__ bool publication_apply_rule_cells(const PublicationControl& control,
     return true;
 }
 
+// Convergent across all threads in the launch block.
 __device__ uint64_t publication_publish(const Descriptor& descriptor,PublicationBank& base,uint64_t word,uint64_t end,
-        const semantic_graph::ResidentHandle& base_root,State* state,const Receipt* receipts,bool no_draw=false,bool drain=false,
-        PublicationCopyTeam* team=nullptr) {
-    PublicationAttemptWork attempt(state->execution_work);
+        const semantic_graph::ResidentHandle& base_root,State* state,const Receipt* receipts,bool no_draw=false,bool drain=false) {
+    PublicationAttemptWork attempt(threadIdx.x==0 ? &state->execution_work : nullptr);
     auto* work=&attempt.actual;
-    // Both callers unconditionally write this publication's returned refusal.
-    // Admission already charged its guaranteed release of the original gate.
-    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(uint64_t));
-    if(state->execution_work.overflow) { state->status=11;return 1; }
-    auto& control=*reinterpret_cast<PublicationControl*>(descriptor.publication.control);
-    const auto& contract=*reinterpret_cast<const PublicationContract*>(control.contract);
-    const auto& pending=*reinterpret_cast<const PendingContinuation*>(control.continuation);
-    auto& next=*publication_bank(control,word^1);
-    const uint64_t winner=no_draw ? 0 : state->task_evaluation.winner;
-    if(state->blocks!=(no_draw ? 0 : 136) || winner>2 || publication_prepare_text(base,next,contract,receipts,winner,end,descriptor.text,work))return 1;
+    __shared__ uint64_t s_ret;
+    __shared__ uint32_t s_has_replay;
+    __shared__ PublicationControl* s_control;
+    __shared__ const PublicationContract* s_contract;
+    __shared__ const PendingContinuation* s_pending;
+    __shared__ PublicationBank* s_next;
+    // Per-thread state used solely by thread 0 across convergent phases.
+    uint64_t winner=0,replay_bytes=0;
     semantic_graph::ResidentHandle root=base_root;
-    const semantic_graph::Receipt* seal=&state->semantic_receipts[0];
-    if(winner) {
-        seal=&state->semantic_receipts[3+(winner-1)*3];
-        if(seal->words[0]!=semantic_graph::kOk || seal->words[33]!=semantic_graph::kRootKind)return 6;
-        root={seal->words[39],semantic_graph::kRootKind,seal->words[34],seal->words[35]};
-    }
     SemanticRuleCellPublication rule_cells{};
-    if(!publication_plan_rule_cells(control,base,winner,*state,&rule_cells,work))return 1;
-    if(!retire_pending_roots(descriptor,base_root,state,winner,&root))return 6;
-    next.header.abi=1;next.header.sealed_epoch=(word>>1)+1;next.header.base_word=word;
-    next.header.publication_word=(next.header.sealed_epoch<<1)|((word&1)^1);
-    next.header.semantic_owner=root.owner;next.header.semantic_slot=root.slot;next.header.semantic_generation=root.generation;
-    semantic_graph::copy_identity(next.header.semantic_digest,seal->words+16);
-    for(uint32_t i=0;i<3;++i)next.header.semantic_extents[i]=seal->words[13+i];
-    next.header.proposal=state->proposal+uint64_t(!no_draw);next.header.cache_generation=base.header.cache_generation+1;
-    next.header.fuel=base.header.fuel-1;
-    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,13*sizeof(uint64_t)+32);
-    if(pending.transition_kind==4) {
-        if(base.header.model_generation>=UINT32_MAX || base.header.neural_bank>1 ||
-           base.header.neural_generation==UINT64_MAX || base.header.training_cursor==UINT64_MAX)return 1;
-        next.header.model_generation=base.header.model_generation+1;
-        next.header.neural_bank=base.header.neural_bank^1;
-        next.header.neural_generation=base.header.neural_generation+1;
-        next.header.training_cursor=base.header.training_cursor+1;
-        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,4*sizeof(uint64_t));
+    ExecutionWork completed{};
+    semantic_graph::NativeWorkTally predicted_work{};
+    if(threadIdx.x==0) {
+        s_ret=0;s_has_replay=0;
+        do {
+            // Both callers unconditionally write this publication's returned refusal.
+            // Admission already charged its guaranteed release of the original gate.
+            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(uint64_t));
+            if(state->execution_work.overflow) { state->status=11;s_ret=1;break; }
+            s_control=reinterpret_cast<PublicationControl*>(descriptor.publication.control);
+            auto& control=*s_control;
+            s_contract=reinterpret_cast<const PublicationContract*>(control.contract);
+            const auto& contract=*s_contract;
+            s_pending=reinterpret_cast<const PendingContinuation*>(control.continuation);
+            const auto& pending=*s_pending;
+            s_next=publication_bank(control,word^1);
+            auto& next=*s_next;
+            winner=no_draw ? 0 : state->task_evaluation.winner;
+            if(state->blocks!=(no_draw ? 0 : 136) || winner>2 || publication_prepare_text(base,next,contract,receipts,winner,end,descriptor.text,work)) { s_ret=1;break; }
+            const semantic_graph::Receipt* seal=&state->semantic_receipts[0];
+            if(winner) {
+                seal=&state->semantic_receipts[3+(winner-1)*3];
+                if(seal->words[0]!=semantic_graph::kOk || seal->words[33]!=semantic_graph::kRootKind) { s_ret=6;break; }
+                root={seal->words[39],semantic_graph::kRootKind,seal->words[34],seal->words[35]};
+            }
+            if(!publication_plan_rule_cells(control,base,winner,*state,&rule_cells,work)) { s_ret=1;break; }
+            if(!retire_pending_roots(descriptor,base_root,state,winner,&root)) { s_ret=6;break; }
+            next.header.abi=1;next.header.sealed_epoch=(word>>1)+1;next.header.base_word=word;
+            next.header.publication_word=(next.header.sealed_epoch<<1)|((word&1)^1);
+            next.header.semantic_owner=root.owner;next.header.semantic_slot=root.slot;next.header.semantic_generation=root.generation;
+            semantic_graph::copy_identity(next.header.semantic_digest,seal->words+16);
+            for(uint32_t i=0;i<3;++i)next.header.semantic_extents[i]=seal->words[13+i];
+            next.header.proposal=state->proposal+uint64_t(!no_draw);next.header.cache_generation=base.header.cache_generation+1;
+            next.header.fuel=base.header.fuel-1;
+            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,13*sizeof(uint64_t)+32);
+            if(pending.transition_kind==4) {
+                if(base.header.model_generation>=UINT32_MAX || base.header.neural_bank>1 ||
+                   base.header.neural_generation==UINT64_MAX || base.header.training_cursor==UINT64_MAX) { s_ret=1;break; }
+                next.header.model_generation=base.header.model_generation+1;
+                next.header.neural_bank=base.header.neural_bank^1;
+                next.header.neural_generation=base.header.neural_generation+1;
+                next.header.training_cursor=base.header.training_cursor+1;
+                semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,4*sizeof(uint64_t));
+            }
+            if(drain)next.header.terminal=semantic_graph::written_word(2,work);
+            next.state=*state;next.state.next_proposal=next.header.proposal;
+            if(no_draw)next.state.task_evaluation=base.state.task_evaluation;
+            for(uint32_t i=0;i<136;++i)next.receipts[i]=no_draw ? base.receipts[i] : receipts[i];
+            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,
+                sizeof(State)+sizeof(uint64_t)+sizeof(next.receipts));
+        } while(false);
     }
-    if(drain)next.header.terminal=semantic_graph::written_word(2,work);
-    next.state=*state;next.state.next_proposal=next.header.proposal;
-    if(no_draw)next.state.task_evaluation=base.state.task_evaluation;
-    for(uint32_t i=0;i<136;++i)next.receipts[i]=no_draw ? base.receipts[i] : receipts[i];
-    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,
-        sizeof(State)+sizeof(uint64_t)+sizeof(next.receipts));
+    __syncthreads();
+    if(s_ret)return s_ret;
     semantic_graph::NativeWorkTally preserved_work{};
-    const uint64_t preservation_status=publication_apply_continuation(control,base,next,pending,&preserved_work,team);
-    execution_work_merge_native(state->execution_work,preserved_work);
-    if(preservation_status ||
-       !publication_apply_rule_cells(control,next,rule_cells,work) ||
-       publication_append_provenance(control,base,next,receipts,winner,descriptor.text,work))return 1;
-    auto* ranges=reinterpret_cast<PublicationRange*>(control.directories[next.header.publication_word&1]);
-    const auto* previous=reinterpret_cast<const PublicationRange*>(control.directories[word&1]);
-    auto* ground=const_cast<PublicationRange*>(publication_find_range(ranges,next.header.range_count,semantic_task_ground::kPublicationRole,0,work));
-    if(!ground || ground->length_bytes!=descriptor.task_ground_bytes)return 1;
-    auto* ground_bytes=publication_range_bytes(control,*ground);if(!ground_bytes)return 1;
-    semantic_graph::NativeWorkTally ground_work{};
-    publication_copy_bytes(ground_bytes,reinterpret_cast<const uint8_t*>(descriptor.task_ground),ground->length_bytes,&ground_work,team);
-    execution_work_merge_native(state->execution_work,ground_work);
-    if(state->execution_work.overflow)return 1;
-    auto* intent=const_cast<PublicationRange*>(publication_find_range(ranges,next.header.range_count,30,0,work));
-    const auto* old_intent=publication_find_range(previous,base.header.range_count,30,0,work);
-    if(!intent || !old_intent)return 1;
-    intent->length_bytes=old_intent->length_bytes;intent->logical_begin=old_intent->logical_begin;intent->logical_end=old_intent->logical_end;
-    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,3*sizeof(uint64_t));
-    uint8_t* intent_bytes=publication_range_bytes(control,*intent);
-    if(!intent_bytes)return 1;
-    publication_copy_bytes(intent_bytes,publication_range_bytes(control,*old_intent),old_intent->length_bytes,work,team);
-    const auto* prefix=publication_find_range(ranges,next.header.range_count,3,0,work);
-    const auto* source=publication_find_range(ranges,next.header.range_count,1,0,work);
-    if(!prefix || !source || prefix->length_bytes!=32)return 1;
-    if(no_draw) {
-        auto* feedback=const_cast<PublicationRange*>(publication_find_range(ranges,next.header.range_count,15,0,work));
-        const auto* old_feedback=publication_find_range(previous,base.header.range_count,15,0,work);
-        if(!feedback || !old_feedback || feedback->length_bytes!=old_feedback->length_bytes)return 1;
-        publication_copy_bytes(publication_range_bytes(control,*feedback),publication_range_bytes(control,*old_feedback),feedback->length_bytes,work,team);
-        feedback->logical_begin=old_feedback->logical_begin;feedback->logical_end=old_feedback->logical_end;
-        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,2*sizeof(uint64_t));
-    } else if(publication_write_feedback(descriptor,control,next,root,false,&state->execution_work,work))return 1;
-    // Derive this operation's origin before the bounded action and provenance
-    // receipt suffix; no numerical payload contributes to the origin.
-    publication_derive_origin(next,base.header,static_cast<PublicationOriginKind>(pending.transition_kind),work);
-    semantic_graph::copy_identity(reinterpret_cast<uint64_t*>(publication_range_bytes(control,*prefix)),next.header.logical_digest,work);
-    if(publication_write_coverage(control,contract,next,drain ? nullptr : &pending,work) ||
-       publication_finalize_model_origin(control,next,false,work))return 1;
-    attempt.flush();
-    PublicationSealPrediction prediction(state->execution_work);PublicationIntentPrediction intent_prediction{};
-    prediction.bytes(sizeof(ExecutionWork));
-    if(!no_draw) {
-        if(!prediction.action_batch(control,next))return 1;
-        prediction.bytes(sizeof(ActionBatchReceipt)+32);
+    const uint64_t preservation_status=publication_apply_continuation(
+        *s_control,base,*s_next,*s_pending,threadIdx.x==0 ? &preserved_work : nullptr);
+    if(threadIdx.x==0) {
+        auto& control=*s_control;
+        const auto& contract=*s_contract;
+        const auto& pending=*s_pending;
+        auto& next=*s_next;
+        do {
+            execution_work_merge_native(state->execution_work,preserved_work);
+            if(preservation_status ||
+               !publication_apply_rule_cells(control,next,rule_cells,work) ||
+               publication_append_provenance(control,base,next,receipts,winner,descriptor.text,work)) { s_ret=1;break; }
+            auto* ranges=reinterpret_cast<PublicationRange*>(control.directories[next.header.publication_word&1]);
+            const auto* previous=reinterpret_cast<const PublicationRange*>(control.directories[word&1]);
+            auto* ground=const_cast<PublicationRange*>(publication_find_range(ranges,next.header.range_count,semantic_task_ground::kPublicationRole,0,work));
+            if(!ground || ground->length_bytes!=descriptor.task_ground_bytes) { s_ret=1;break; }
+            auto* ground_bytes=publication_range_bytes(control,*ground);if(!ground_bytes) { s_ret=1;break; }
+            semantic_graph::NativeWorkTally ground_work{};
+            publication_copy_bytes(ground_bytes,reinterpret_cast<const uint8_t*>(descriptor.task_ground),ground->length_bytes,&ground_work);
+            execution_work_merge_native(state->execution_work,ground_work);
+            if(state->execution_work.overflow) { s_ret=1;break; }
+            auto* intent=const_cast<PublicationRange*>(publication_find_range(ranges,next.header.range_count,30,0,work));
+            const auto* old_intent=publication_find_range(previous,base.header.range_count,30,0,work);
+            if(!intent || !old_intent) { s_ret=1;break; }
+            intent->length_bytes=old_intent->length_bytes;intent->logical_begin=old_intent->logical_begin;intent->logical_end=old_intent->logical_end;
+            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,3*sizeof(uint64_t));
+            uint8_t* intent_bytes=publication_range_bytes(control,*intent);
+            if(!intent_bytes) { s_ret=1;break; }
+            publication_copy_bytes(intent_bytes,publication_range_bytes(control,*old_intent),old_intent->length_bytes,work);
+            const auto* prefix=publication_find_range(ranges,next.header.range_count,3,0,work);
+            const auto* source=publication_find_range(ranges,next.header.range_count,1,0,work);
+            if(!prefix || !source || prefix->length_bytes!=32) { s_ret=1;break; }
+            if(no_draw) {
+                auto* feedback=const_cast<PublicationRange*>(publication_find_range(ranges,next.header.range_count,15,0,work));
+                const auto* old_feedback=publication_find_range(previous,base.header.range_count,15,0,work);
+                if(!feedback || !old_feedback || feedback->length_bytes!=old_feedback->length_bytes) { s_ret=1;break; }
+                publication_copy_bytes(publication_range_bytes(control,*feedback),publication_range_bytes(control,*old_feedback),feedback->length_bytes,work);
+                feedback->logical_begin=old_feedback->logical_begin;feedback->logical_end=old_feedback->logical_end;
+                semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,2*sizeof(uint64_t));
+            } else if(publication_write_feedback(descriptor,control,next,root,false,&state->execution_work,work)) { s_ret=1;break; }
+            // Derive this operation's origin before the bounded action and provenance
+            // receipt suffix; no numerical payload contributes to the origin.
+            publication_derive_origin(next,base.header,static_cast<PublicationOriginKind>(pending.transition_kind),work);
+            semantic_graph::copy_identity(reinterpret_cast<uint64_t*>(publication_range_bytes(control,*prefix)),next.header.logical_digest,work);
+            if(publication_write_coverage(control,contract,next,drain ? nullptr : &pending,work) ||
+               publication_finalize_model_origin(control,next,false,work)) { s_ret=1;break; }
+            attempt.flush();
+            PublicationSealPrediction prediction(state->execution_work);PublicationIntentPrediction intent_prediction{};
+            prediction.bytes(sizeof(ExecutionWork));
+            if(!no_draw) {
+                if(!prediction.action_batch(control,next)) { s_ret=1;break; }
+                prediction.bytes(sizeof(ActionBatchReceipt)+32);
+            }
+            replay_bytes=descriptor.replay.successor.rows ?
+                replay_copy_extent(control,next,descriptor.replay.successor,&prediction.overhead) : 0;
+            if(!publication_predict_provenance_annotation(control,base,next,prediction) ||
+               !publication_predict_intent(control,next,drain,prediction,intent_prediction) ||
+               !publication_predict_attempt(control,base,next,pending.transition_kind,intent_prediction,prediction)) { s_ret=1;break; }
+            if(!prediction.find(ranges,next.header.range_count,33)) { s_ret=1;break; }
+            if(descriptor.replay.successor.rows) {
+                prediction.bytes(replay_bytes);
+                uint64_t replay_visits=0;
+                if(!semantic_graph::checked_add(next.header.range_count,2,&replay_visits) ||
+                   !semantic_graph::checked_mul(descriptor.replay.successor.count,replay_visits,&replay_visits)) { s_ret=1;break; }
+                prediction.slots(replay_visits);
+            }
+            if(pending.transition_kind==4) { prediction.slots(10);prediction.bytes(publication_update_work_record_bytes(false)); }
+            prediction.slots(sizeof(semantic_graph::NativeWorkTally)/sizeof(uint64_t));
+            prediction.bytes(2*sizeof(uint64_t)); // original next-proposal write and the one selector CAS
+            if(prediction.work.overflow) { s_ret=1;break; }
+            prediction.flush();
+            completed=attempt.completed(&prediction.work);
+            if(completed.overflow) { s_ret=1;break; }
+            predicted_work=prediction.work;
+            next.state.execution_work=completed;
+            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(ExecutionWork));
+            if(!no_draw) {
+                if(publication_seal_action_batch(control,base,next,*state,work,&completed)) { s_ret=1;break; }
+                next.state.action_batch=state->action_batch;
+                semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(ActionBatchReceipt));
+                semantic_graph::copy_identity(next.state.action_batch_root,state->action_batch_root,work);
+            }
+            if(publication_annotate_provenance(control,base,next,work)) { s_ret=1;break; }
+            if(drain && publication_append_final_intent(control,base,next,work)) { s_ret=1;break; }
+            if(publication_write_attempt(control,next,base,pending.transition_kind,work)) { s_ret=1;break; }
+            auto* attempt_range=const_cast<PublicationRange*>(publication_find_range(ranges,next.header.range_count,33,0,work));
+            if(!attempt_range) { s_ret=1;break; }
+            // No host selector, retry, rebase, or secondary canonical success flag. All
+            // winning text, caches, semantics, receipts and RNG become visible together.
+            if(state->execution_work.overflow) { state->status=11;s_ret=1;break; }
+            s_has_replay=descriptor.replay.successor.rows ? 1u : 0u;
+        } while(false);
     }
-    const uint64_t replay_bytes=descriptor.replay.successor.rows ?
-        replay_copy_extent(control,next,descriptor.replay.successor,&prediction.overhead) : 0;
-    if(!publication_predict_provenance_annotation(control,base,next,prediction) ||
-       !publication_predict_intent(control,next,drain,prediction,intent_prediction) ||
-       !publication_predict_attempt(control,base,next,pending.transition_kind,intent_prediction,prediction))return 1;
-    if(!prediction.find(ranges,next.header.range_count,33))return 1;
-    if(descriptor.replay.successor.rows) {
-        prediction.bytes(replay_bytes);
-        uint64_t replay_visits=0;
-        if(!semantic_graph::checked_add(next.header.range_count,2,&replay_visits) ||
-           !semantic_graph::checked_mul(descriptor.replay.successor.count,replay_visits,&replay_visits))return 1;
-        prediction.slots(replay_visits);
+    __syncthreads();
+    if(s_ret)return s_ret;
+    if(s_has_replay) {
+        replay_copy_snapshot(*s_control,*s_next,descriptor.replay.successor,0,threadIdx.x,blockDim.x,
+            threadIdx.x==0 ? work : nullptr);
+        __syncthreads();
     }
-    if(pending.transition_kind==4) { prediction.slots(10);prediction.bytes(publication_update_work_record_bytes(false)); }
-    prediction.slots(sizeof(semantic_graph::NativeWorkTally)/sizeof(uint64_t));
-    prediction.bytes(2*sizeof(uint64_t)); // original next-proposal write and the one selector CAS
-    if(prediction.work.overflow)return 1;
-    prediction.flush();
-    const ExecutionWork completed=attempt.completed(&prediction.work);
-    if(completed.overflow)return 1;
-    next.state.execution_work=completed;
-    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(ExecutionWork));
-    if(!no_draw) {
-        if(publication_seal_action_batch(control,base,next,*state,work,&completed))return 1;
-        next.state.action_batch=state->action_batch;
-        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(ActionBatchReceipt));
-        semantic_graph::copy_identity(next.state.action_batch_root,state->action_batch_root,work);
+    if(threadIdx.x==0) {
+        auto& control=*s_control;
+        const auto& pending=*s_pending;
+        auto& next=*s_next;
+        do {
+            if(s_has_replay) {
+                semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,replay_bytes);
+                auto* actual=reinterpret_cast<uint64_t*>(descriptor.replay.successor.actual);
+                actual[0]=replay_bytes;actual[1]=next.header.publication_word;actual[2]=1;
+            }
+            if(!publication_update_work_admits(pending,completed,work)) {
+                // The reached refusal writes replace the unexecuted selector tail.
+                // The returned record contains actual refusal work, never its prediction.
+                next.header.abi=0;state->status=10;
+                semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,2*sizeof(uint64_t));
+                s_ret=1;break;
+            }
+            if(pending.transition_kind==4) {
+                semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,publication_update_work_record_bytes(false));
+                publication_write_update_work(pending,completed,work);
+            }
+            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,
+                sizeof(semantic_graph::NativeWorkTally)/sizeof(uint64_t));
+            auto closed_actual=attempt.actual;
+            // Only the two straight-line, bounds-checked publication writes remain.
+            // They are included in the comparison and every resource limit; only their
+            // actual call sites charge the original counter, including a failed CAS.
+            semantic_graph::charge_native(&closed_actual,semantic_graph::NativeWorkEvent::CanonicalByte,2*sizeof(uint64_t));
+            const auto* reached=reinterpret_cast<const uint64_t*>(&closed_actual);
+            const auto* expected=reinterpret_cast<const uint64_t*>(&predicted_work);
+            bool exact=true;
+            for(uint32_t i=0;i<sizeof(closed_actual)/sizeof(uint64_t);++i)exact&=reached[i]==expected[i];
+            if(!exact || attempt.actual.overflow) { s_ret=1;break; }
+            const uint64_t old_proposal=state->next_proposal;
+            state->next_proposal=next.header.proposal;
+            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(uint64_t));
+            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(uint64_t));
+            if(!publication_compare_exchange(control.word,word,next.header.publication_word)) {
+                state->next_proposal=old_proposal;
+                semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(uint64_t));
+                s_ret=3;break;
+            }
+        } while(false);
     }
-    if(publication_annotate_provenance(control,base,next,work))return 1;
-    if(drain && publication_append_final_intent(control,base,next,work))return 1;
-    if(publication_write_attempt(control,next,base,pending.transition_kind,work))return 1;
-    auto* attempt_range=const_cast<PublicationRange*>(publication_find_range(ranges,next.header.range_count,33,0,work));
-    if(!attempt_range)return 1;
-    // No host selector, retry, rebase, or secondary canonical success flag. All
-    // winning text, caches, semantics, receipts and RNG become visible together.
-    if(state->execution_work.overflow) { state->status=11;return 1; }
-    if(descriptor.replay.successor.rows) {
-        replay_copy_snapshot(control,next,descriptor.replay.successor,0,0,1,work,team);
-        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,replay_bytes);
-        auto* actual=reinterpret_cast<uint64_t*>(descriptor.replay.successor.actual);
-        actual[0]=replay_bytes;actual[1]=next.header.publication_word;actual[2]=1;
-    }
-    if(!publication_update_work_admits(pending,completed,work)) {
-        // The reached refusal writes replace the unexecuted selector tail.
-        // The returned record contains actual refusal work, never its prediction.
-        next.header.abi=0;state->status=10;
-        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,2*sizeof(uint64_t));
-        return 1;
-    }
-    if(pending.transition_kind==4) {
-        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,publication_update_work_record_bytes(false));
-        publication_write_update_work(pending,completed,work);
-    }
-    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,
-        sizeof(semantic_graph::NativeWorkTally)/sizeof(uint64_t));
-    auto closed_actual=attempt.actual;
-    // Only the two straight-line, bounds-checked publication writes remain.
-    // They are included in the comparison and every resource limit; only their
-    // actual call sites charge the original counter, including a failed CAS.
-    semantic_graph::charge_native(&closed_actual,semantic_graph::NativeWorkEvent::CanonicalByte,2*sizeof(uint64_t));
-    const auto* reached=reinterpret_cast<const uint64_t*>(&closed_actual);
-    const auto* expected=reinterpret_cast<const uint64_t*>(&prediction.work);
-    bool exact=true;
-    for(uint32_t i=0;i<sizeof(closed_actual)/sizeof(uint64_t);++i)exact&=reached[i]==expected[i];
-    if(!exact || attempt.actual.overflow)return 1;
-    const uint64_t old_proposal=state->next_proposal;
-    state->next_proposal=next.header.proposal;
-    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(uint64_t));
-    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(uint64_t));
-    if(!publication_compare_exchange(control.word,word,next.header.publication_word)) {
-        state->next_proposal=old_proposal;
-        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(uint64_t));
-        return 3;
-    }
-    return 0;
+    __syncthreads();
+    return s_ret;
 }
