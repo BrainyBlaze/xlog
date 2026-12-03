@@ -6190,6 +6190,7 @@ impl DirectSemanticSession {
         task_spec: SemanticTaskEvaluationSpec,
         program: Option<&crate::SemanticProgramAdmission>,
         frozen_source: Option<&DirectSemanticSession>,
+        frozen_member_index: Option<usize>,
         semantic_context: Option<&SemanticWorldContext>,
         rule_library: Option<DirectRuleLibraryInput>,
         allocate_candidate_slab: bool,
@@ -6329,7 +6330,15 @@ impl DirectSemanticSession {
         let root_material = SemanticRootMaterial::decode(graph_bytes, admission_limits)
             .map_err(SemanticTransitionError::Semantic)?;
         let (provider, domain, frozen_ctx, shared_budget) = if let Some(src) = frozen_source {
-            let ctx = src.frozen_model_context()?;
+            let ctx = match (src.frozen_model_context()?, frozen_member_index) {
+                (Some(base), Some(member)) => Some(base.for_member(member)?),
+                (None, Some(_)) => {
+                    return Err(publication_input_error(
+                        "frozen_member_index requires a frozen model context on frozen_source",
+                    ));
+                }
+                (ctx, None) => ctx,
+            };
             (
                 Arc::clone(&src.inner.provider),
                 src.inner.domain.clone(),
@@ -6337,6 +6346,11 @@ impl DirectSemanticSession {
                 src.inner.replay_material_budget.clone(),
             )
         } else {
+            if frozen_member_index.is_some() {
+                return Err(publication_input_error(
+                    "frozen_member_index requires frozen_source",
+                ));
+            }
             let mut budget = xlog_core::MemoryBudget::default();
             budget.device_bytes = memory_bytes;
             let provider = Arc::new(
