@@ -34,6 +34,7 @@ __device__ void semantic_policy_backward(const Descriptor& descriptor,
     };
     const auto p=descriptor.policy;
     const auto b=descriptor.backward;
+    const bool track_adjoint_numerical=!(b.mode==0 && b.numerical.parameter_cotangents==0);
     auto status=reinterpret_cast<uint64_t*>(b.status);
     auto coefficients=reinterpret_cast<double*>(b.cotangents);
     auto gradients=reinterpret_cast<float*>(b.parameters);
@@ -63,7 +64,18 @@ __device__ void semantic_policy_backward(const Descriptor& descriptor,
     __shared__ model_policy::BoundedValue bounded_reward_f32,bounded_critic_scale;
     if(threadIdx.x==0) {
         *status=0;
-        if(b.mode==4 || b.mode==5) {
+        const bool any_adjoint_numerical=
+            b.numerical.parameter_errors || b.numerical.text_errors || b.numerical.baseline_errors ||
+            b.numerical.parameter_domains || b.numerical.text_domains || b.numerical.baseline_domains ||
+            b.numerical.recurrent_errors || b.numerical.score_errors || b.numerical.coefficient_errors ||
+            b.numerical.parameter_cotangents || b.numerical.text_cotangents || b.numerical.baseline_cotangents;
+        const bool all_adjoint_numerical=
+            b.numerical.parameter_errors && b.numerical.text_errors && b.numerical.baseline_errors &&
+            b.numerical.parameter_domains && b.numerical.text_domains && b.numerical.baseline_domains &&
+            b.numerical.recurrent_errors && b.numerical.score_errors && b.numerical.coefficient_errors &&
+            b.numerical.parameter_cotangents && b.numerical.text_cotangents && b.numerical.baseline_cotangents;
+        if(track_adjoint_numerical ? !all_adjoint_numerical : any_adjoint_numerical)*status=1;
+        if(!*status && (b.mode==4 || b.mode==5)) {
             const uint64_t address=descriptor.publication.native_work;
             if(!publication_pointer_span(address,sizeof(ActorRefreshWorkEntry),alignof(ActorRefreshWorkEntry)) ||
                !publication_pointer_span(b.objective,sizeof(SemanticTrainingObjectiveRecord),alignof(SemanticTrainingObjectiveRecord)) ||
@@ -415,25 +427,31 @@ __device__ void semantic_policy_backward(const Descriptor& descriptor,
     __syncthreads();
     if(*status)return;
     for(uint64_t i=threadIdx.x;i<b.parameter_cells;i+=blockDim.x) {
-        slot(2);
-        gradients[i]=0.0f;parameter_cotangents[i]=model_policy::zero_cotangent();
+        slot(track_adjoint_numerical ? 2 : 1);
+        gradients[i]=0.0f;
+        if(track_adjoint_numerical)parameter_cotangents[i]=model_policy::zero_cotangent();
     }
     for(uint64_t i=threadIdx.x;i<b.text_cells;i+=blockDim.x) {
-        slot(2);
-        text_gradients[i]=0.0f;text_cotangents[i]=model_policy::zero_cotangent();
+        slot(track_adjoint_numerical ? 2 : 1);
+        text_gradients[i]=0.0f;
+        if(track_adjoint_numerical)text_cotangents[i]=model_policy::zero_cotangent();
     }
     for(uint32_t i=threadIdx.x;i<2*37*128;i+=blockDim.x) {
-        slot(2);
-        recurrent_gradients[i]=0.0f;recurrent_cotangents[i]=model_policy::zero_cotangent();
+        slot(track_adjoint_numerical ? 2 : 1);
+        recurrent_gradients[i]=0.0f;
+        if(track_adjoint_numerical)recurrent_cotangents[i]=model_policy::zero_cotangent();
     }
     for(uint32_t i=threadIdx.x;i<COMPONENT_COUNT;i+=blockDim.x) {
-        slot(2);
-        baseline_cotangents[i]=model_policy::zero_cotangent();
-        coefficient_cotangents[i]=model_policy::zero_cotangent();
+        slot(track_adjoint_numerical ? 2 : 1);
+        if(track_adjoint_numerical) {
+            baseline_cotangents[i]=model_policy::zero_cotangent();
+            coefficient_cotangents[i]=model_policy::zero_cotangent();
+        }
         if(b.mode==0) {
-            slot(3);
+            slot(track_adjoint_numerical ? 3 : 1);
             baseline_gradients[i]=0.0f;
-            coefficient_cotangents[i]=policy_cotangent_seed(policy_exact_scalar(coefficients[i]),false).envelope;
+            if(track_adjoint_numerical)
+                coefficient_cotangents[i]=policy_cotangent_seed(policy_exact_scalar(coefficients[i]),false).envelope;
         } else {
             slot(3);
             const float baseline=baseline_gradients[i];
@@ -514,7 +532,8 @@ __device__ void semantic_policy_backward(const Descriptor& descriptor,
         const float* row=structural ? nullptr : reinterpret_cast<const float*>(descriptor.logits)+text_index*TEXT_CARDINALITY;
         float* score_gradients=structural ? reinterpret_cast<float*>(b.scores)
             : text_gradients+text_index*TEXT_CARDINALITY;
-        auto* score_cotangents=structural ? reinterpret_cast<model_policy::CoherentCotangent*>(b.numerical.score_errors)
+        auto* score_cotangents=!track_adjoint_numerical ? nullptr
+            : structural ? reinterpret_cast<model_policy::CoherentCotangent*>(b.numerical.score_errors)
             : text_cotangents+text_index*TEXT_CARDINALITY;
         model_policy::FieldView field={};
         model_policy::FieldAdjoint field_gradients={};
@@ -572,7 +591,7 @@ __device__ void semantic_policy_backward(const Descriptor& descriptor,
                     divisor.ideal_magnitude=ldexp(divisor.ideal_magnitude,-149);
                     divisor.ideal_minimum=ldexp(divisor.ideal_minimum,-149);
                     bounded_scale=policy_cotangent_divide(
-                        {coefficients[ordinal],coefficient_cotangents[ordinal]},divisor);
+                        {coefficients[ordinal],track_adjoint_numerical ? coefficient_cotangents[ordinal] : model_policy::zero_cotangent()},divisor);
                 }
             }
         }
@@ -587,16 +606,28 @@ __device__ void semantic_policy_backward(const Descriptor& descriptor,
                     actions[edit],&work)
                 && compare(multiply(distance_scaled(maximum,(slot(),row[j])),receipt.active_count),threshold)<0;
             if(active)atomicAdd(&active_count,1U);
-            const auto contribution=active ? policy_cotangent_narrow(policy_cotangent_multiply(bounded_scale,
-                policy_exact_scalar(j==receipt.choice ? double(receipt.active_count-1) : -1.0)))
-                : model_policy::BoundedCotangent{0.0f,model_policy::zero_cotangent()};
-            if(structural) {
-                score_gradients[j]=contribution.value;score_cotangents[j]=contribution.envelope;
+            if(track_adjoint_numerical) {
+                const auto contribution=active ? policy_cotangent_narrow(policy_cotangent_multiply(bounded_scale,
+                    policy_exact_scalar(j==receipt.choice ? double(receipt.active_count-1) : -1.0)))
+                    : model_policy::BoundedCotangent{0.0f,model_policy::zero_cotangent()};
+                if(structural) {
+                    score_gradients[j]=contribution.value;score_cotangents[j]=contribution.envelope;
+                } else {
+                    slot(2);
+                    model_policy::store_cotangent(model_policy::cotangent_add(
+                        model_policy::cotangent_bound(score_gradients[j],score_cotangents,j),contribution),
+                        score_gradients,score_cotangents,j);
+                }
             } else {
-                slot(2);
-                model_policy::store_cotangent(model_policy::cotangent_add(
-                    model_policy::cotangent_bound(score_gradients[j],score_cotangents,j),contribution),
-                    score_gradients,score_cotangents,j);
+                const float contribution=active
+                    ? __double2float_rn(__dmul_rn(bounded_scale.value,j==receipt.choice ? double(receipt.active_count-1) : -1.0))
+                    : 0.0f;
+                if(structural) {
+                    score_gradients[j]=contribution;
+                } else {
+                    slot(2);
+                    score_gradients[j]=model_policy::add(score_gradients[j],contribution);
+                }
             }
         }
         __syncthreads();
@@ -605,53 +636,78 @@ __device__ void semantic_policy_backward(const Descriptor& descriptor,
         if(*status)return;
         if(structural) {
             float* position_gradient=gradients+(p.positions-p.z)/4+c.field*128;
-            auto* position_cotangent=parameter_cotangents+(p.positions-p.z)/4+c.field*128;
             const auto f=p.fields[c.field];
-            const model_policy::FieldCotangentAdjoint field_cotangent_adjoint{
-                f.embeddings ? parameter_cotangents+(f.embeddings-p.z)/4 : nullptr,
-                f.biases ? parameter_cotangents+(f.biases-p.z)/4 : nullptr};
-            const auto* forward_recurrent_errors=reinterpret_cast<const model_policy::PrimalEnvelope*>(p.numerical.recurrent_errors);
-            const model_policy::AdvanceVjpErrors advance_errors{
-                forward_recurrent_errors+(lane*37+step)*128,policy_parameter_errors(p,p.recurrence),
-                forward_recurrent_errors+(lane*37+step+1)*128,policy_field_errors(p,f),
-                recurrent_cotangents+(lane*37+step+1)*128,recurrent_cotangents+(lane*37+step)*128,
-                parameter_cotangents+(p.recurrence-p.z)/4,position_cotangent,field_cotangent_adjoint,&scalar_work};
-            model_policy::advance_vjp(reinterpret_cast<const float*>(p.recurrent)+(lane*37+step)*128,
-                reinterpret_cast<const float*>(p.recurrence),
-                reinterpret_cast<const float*>(p.recurrent)+(lane*37+step+1)*128,
-                field,receipt.choice,recurrent_gradients+(lane*37+step+1)*128,
-                recurrent_gradients+(lane*37+step)*128,gradients+(p.recurrence-p.z)/4,
-                position_gradient,field_gradients,threadIdx.x,blockDim.x,&advance_errors);
-            __syncthreads();
-            const model_policy::ReadoutVjpErrors readout_errors{
-                reinterpret_cast<const model_policy::PrimalEnvelope*>(p.numerical.hidden_errors),
-                policy_field_errors(p,f),score_cotangents,parameter_cotangents+(lane*2+c.slot)*128,
-                recurrent_cotangents+(lane*37+step)*128,position_cotangent,field_cotangent_adjoint,&scalar_work};
-            model_policy::readout_vjp(reinterpret_cast<const float*>(p.hidden),field,score_gradients,
-                gradients+(lane*2+c.slot)*128,recurrent_gradients+(lane*37+step)*128,
-                position_gradient,field_gradients,threadIdx.x,blockDim.x,&readout_errors);
+            if(track_adjoint_numerical) {
+                auto* position_cotangent=parameter_cotangents+(p.positions-p.z)/4+c.field*128;
+                const model_policy::FieldCotangentAdjoint field_cotangent_adjoint{
+                    f.embeddings ? parameter_cotangents+(f.embeddings-p.z)/4 : nullptr,
+                    f.biases ? parameter_cotangents+(f.biases-p.z)/4 : nullptr};
+                const auto* forward_recurrent_errors=reinterpret_cast<const model_policy::PrimalEnvelope*>(p.numerical.recurrent_errors);
+                const model_policy::AdvanceVjpErrors advance_errors{
+                    forward_recurrent_errors+(lane*37+step)*128,policy_parameter_errors(p,p.recurrence),
+                    forward_recurrent_errors+(lane*37+step+1)*128,policy_field_errors(p,f),
+                    recurrent_cotangents+(lane*37+step+1)*128,recurrent_cotangents+(lane*37+step)*128,
+                    parameter_cotangents+(p.recurrence-p.z)/4,position_cotangent,field_cotangent_adjoint,&scalar_work};
+                model_policy::advance_vjp(reinterpret_cast<const float*>(p.recurrent)+(lane*37+step)*128,
+                    reinterpret_cast<const float*>(p.recurrence),
+                    reinterpret_cast<const float*>(p.recurrent)+(lane*37+step+1)*128,
+                    field,receipt.choice,recurrent_gradients+(lane*37+step+1)*128,
+                    recurrent_gradients+(lane*37+step)*128,gradients+(p.recurrence-p.z)/4,
+                    position_gradient,field_gradients,threadIdx.x,blockDim.x,&advance_errors);
+                __syncthreads();
+                const model_policy::ReadoutVjpErrors readout_errors{
+                    reinterpret_cast<const model_policy::PrimalEnvelope*>(p.numerical.hidden_errors),
+                    policy_field_errors(p,f),score_cotangents,parameter_cotangents+(lane*2+c.slot)*128,
+                    recurrent_cotangents+(lane*37+step)*128,position_cotangent,field_cotangent_adjoint,&scalar_work};
+                model_policy::readout_vjp(reinterpret_cast<const float*>(p.hidden),field,score_gradients,
+                    gradients+(lane*2+c.slot)*128,recurrent_gradients+(lane*37+step)*128,
+                    position_gradient,field_gradients,threadIdx.x,blockDim.x,&readout_errors);
+            } else {
+                model_policy::AdvanceVjpErrors advance_errors{};
+                advance_errors.work=&scalar_work;
+                model_policy::advance_vjp(reinterpret_cast<const float*>(p.recurrent)+(lane*37+step)*128,
+                    reinterpret_cast<const float*>(p.recurrence),
+                    reinterpret_cast<const float*>(p.recurrent)+(lane*37+step+1)*128,
+                    field,receipt.choice,recurrent_gradients+(lane*37+step+1)*128,
+                    recurrent_gradients+(lane*37+step)*128,gradients+(p.recurrence-p.z)/4,
+                    position_gradient,field_gradients,threadIdx.x,blockDim.x,&advance_errors);
+                __syncthreads();
+                model_policy::ReadoutVjpErrors readout_errors{};
+                readout_errors.work=&scalar_work;
+                model_policy::readout_vjp(reinterpret_cast<const float*>(p.hidden),field,score_gradients,
+                    gradients+(lane*2+c.slot)*128,recurrent_gradients+(lane*37+step)*128,
+                    position_gradient,field_gradients,threadIdx.x,blockDim.x,&readout_errors);
+            }
             __syncthreads();
         }
     }
     for(uint32_t root=0;root<3;++root) {
         const auto* values=root==0 ? gradients : root==1 ? text_gradients : baseline_gradients;
-        const auto* cotangents=root==0 ? parameter_cotangents : root==1 ? text_cotangents : baseline_cotangents;
         const uint64_t count=root==0 ? b.parameter_cells : root==1 ? b.text_cells : COMPONENT_COUNT;
-        auto* domains=reinterpret_cast<model_policy::DomainValue*>(root==0 ? b.numerical.parameter_domains
-            : root==1 ? b.numerical.text_domains : b.numerical.baseline_domains);
-        auto* errors=reinterpret_cast<model_policy::ErrorEnvelope*>(root==0 ? b.numerical.parameter_errors
-            : root==1 ? b.numerical.text_errors : b.numerical.baseline_errors);
-        for(uint64_t i=threadIdx.x;i<count;i+=blockDim.x) {
-            slot(5);
-            const auto envelope=cotangents[i];
-            if(!isfinite(values[i]) || !policy_cotangent_finite(envelope) ||
-               envelope.full.magnitude<fabs(double(values[i])))
-                atomicExch(reinterpret_cast<unsigned long long*>(status),3ULL);
-            // Internal [N,2,4] is NOT the external [2,...,4] layout. Pack
-            // explicitly and derive full E from this SAME coherent result.
-            domains[i]=envelope.actor;
-            domains[count+i]=envelope.full;
-            errors[i]=envelope.full.error;
+        if(track_adjoint_numerical) {
+            const auto* cotangents=root==0 ? parameter_cotangents : root==1 ? text_cotangents : baseline_cotangents;
+            auto* domains=reinterpret_cast<model_policy::DomainValue*>(root==0 ? b.numerical.parameter_domains
+                : root==1 ? b.numerical.text_domains : b.numerical.baseline_domains);
+            auto* errors=reinterpret_cast<model_policy::ErrorEnvelope*>(root==0 ? b.numerical.parameter_errors
+                : root==1 ? b.numerical.text_errors : b.numerical.baseline_errors);
+            for(uint64_t i=threadIdx.x;i<count;i+=blockDim.x) {
+                slot(5);
+                const auto envelope=cotangents[i];
+                if(!isfinite(values[i]) || !policy_cotangent_finite(envelope) ||
+                   envelope.full.magnitude<fabs(double(values[i])))
+                    atomicExch(reinterpret_cast<unsigned long long*>(status),3ULL);
+                // Internal [N,2,4] is NOT the external [2,...,4] layout. Pack
+                // explicitly and derive full E from this SAME coherent result.
+                domains[i]=envelope.actor;
+                domains[count+i]=envelope.full;
+                errors[i]=envelope.full.error;
+            }
+        } else {
+            for(uint64_t i=threadIdx.x;i<count;i+=blockDim.x) {
+                slot();
+                if(!isfinite(values[i]))
+                    atomicExch(reinterpret_cast<unsigned long long*>(status),3ULL);
+            }
         }
     }
 }

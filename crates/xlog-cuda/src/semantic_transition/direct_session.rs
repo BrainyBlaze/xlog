@@ -69,6 +69,14 @@ pub struct DirectHostIoDelta {
     pub observation_calls: u64,
 }
 
+/// Canonical fixed rule library payload compiled from ordered authored rules.
+#[derive(Clone, Debug)]
+pub struct DirectRuleLibraryInput {
+    pub declaration_bytes: Vec<u8>,
+    pub digest: Identity256,
+    pub rules: Vec<crate::SemanticProgramRule>,
+}
+
 /// One step outcome read back OUTSIDE the resident CUDA graph interval.
 #[derive(Clone, Debug)]
 pub struct DirectStepOutcome {
@@ -818,6 +826,7 @@ impl DirectKernelCache {
 /// Direct trusted-process GPU session over XLOG's 17.3K-LOC scientific kernels.
 pub struct DirectSemanticSession {
     pub(crate) inner: SemanticTransitionSession,
+    program: Option<Arc<crate::SemanticProgramAdmission>>,
     kernels: DirectKernelCache,
     native_work_sink: TrackedCudaSlice<u64>,
     slab_slots: [Option<usize>; 2],
@@ -831,6 +840,7 @@ pub struct DirectSemanticSession {
     segments: BTreeMap<u64, DirectCapturedSegment>,
     active_capture: Option<DirectCaptureState>,
     retained_policies: BTreeMap<(u64, usize, usize), RetainedDirectPolicy>,
+    direct_vjp_adjoint: Option<Arc<PolicyAdjointBuffers>>,
     next_segment_id: u64,
     saved_terminal_tokens: Vec<u64>,
     saved_role_counts: [u64; PUBLICATION_ROLE_COUNT],
@@ -941,6 +951,7 @@ impl DirectSemanticSession {
             allocate_zeroed_publication::<u64>(&inner.provider, &inner.stream, 16)?;
         Ok(Self {
             inner,
+            program: program.cloned().map(Arc::new),
             kernels,
             native_work_sink,
             slab_slots: [None, None],
@@ -954,6 +965,7 @@ impl DirectSemanticSession {
             segments: BTreeMap::new(),
             active_capture: None,
             retained_policies: BTreeMap::new(),
+            direct_vjp_adjoint: None,
             next_segment_id: 1,
             saved_terminal_tokens: Vec::new(),
             saved_role_counts: [0; PUBLICATION_ROLE_COUNT],
@@ -1056,19 +1068,184 @@ impl DirectSemanticSession {
         ))
     }
 
-    /// Bind task evaluation specification directly on GPU.
-    pub fn observe_cold_task_content(
+    fn bind_rule_library_input(
         &mut self,
-        spec: &SemanticTaskEvaluationSpec,
-        rule_library: Option<SemanticEvaluationRuleLibrary>,
-    ) -> Result<(SemanticTaskContentIdentity, Vec<crate::SemanticTruth>), SemanticTransitionError>
-    {
-        if let Some(lib) = rule_library {
-            self.inner.rule_library = Some(Arc::new(lib));
+        input: DirectRuleLibraryInput,
+    ) -> Result<Arc<SemanticEvaluationRuleLibrary>, SemanticTransitionError> {
+        if let Some(existing) = self.inner.evaluation_rule_library() {
+            if existing.digest() != input.digest
+                || existing.declaration() != input.declaration_bytes.as_slice()
+                || existing.rules() != input.rules.as_slice()
+            {
+                return Err(publication_input_error(
+                    "task rule library differs from its original frozen context",
+                ));
+            }
+            return Ok(existing);
         }
         if self.inner.replay_material_budget.is_none() {
             self.inner.replay_material_budget =
                 Some(SemanticReplayMaterialBudget::new(1024 * 1024 * 1024)?);
+        }
+        let budget = self
+            .inner
+            .replay_material_budget
+            .as_ref()
+            .expect("initialized replay material budget")
+            .clone();
+        let extent = u64::try_from(input.declaration_bytes.len())
+            .map_err(|_| SemanticTransitionError::GenerationExhausted)?;
+        let reservation = budget.reserve(extent)?;
+        let owner_metadata = budget.reserve_owned_payload_metadata()?;
+        let material = reservation
+            .retain_owned_payload_with_metadata(input.declaration_bytes, owner_metadata)?;
+        self.inner
+            .bind_evaluation_rule_library(material, input.digest, input.rules)
+    }
+
+    /// Encode a canonical two-body `INSERT_RULE` action into the session's active
+    /// global codebook categories (`[u64; 18]`), verified via `decoded_rule_insertion`.
+    #[expect(clippy::too_many_arguments)]
+    pub fn encode_rule_insertion(
+        &self,
+        head_pred: u32,
+        head_vars: &[u32],
+        body0_pred: u32,
+        body0_vars: &[u32],
+        body1_pred: u32,
+        body1_vars: &[u32],
+        block_ordinal: u32,
+    ) -> Result<[u64; 18], SemanticTransitionError> {
+        let program = self
+            .inner
+            .task
+            .as_ref()
+            .and_then(|(task, _)| task.spec.program.editable_program())
+            .or(self.program.as_deref())
+            .ok_or_else(|| {
+                publication_input_error(
+                    "encode_rule_insertion requires a session with an editable program",
+                )
+            })?;
+        let codebooks = &self.inner.codebooks;
+        let mut choices = [0u32; 18];
+        choices[0] = 1;
+        choices[1] = 2;
+        for (atom_index, (predicate, vars)) in [
+            (head_pred, head_vars),
+            (body0_pred, body0_vars),
+            (body1_pred, body1_vars),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if !(1..=2).contains(&vars.len()) {
+                return Err(publication_input_error(
+                    "rule insertion atoms require arity 1 or 2",
+                ));
+            }
+            let arity = vars.len() as u32;
+            if program.predicate_arities.get(predicate as usize) != Some(&arity) {
+                return Err(publication_input_error(
+                    "rule insertion predicate or arity is not in the bound program",
+                ));
+            }
+            let pred_field = (2 + atom_index) as u32;
+            let entries = if atom_index == 0 {
+                &codebooks.targets
+            } else {
+                &codebooks.operands
+            };
+            let entry = entries
+                .iter()
+                .position(|descriptor| {
+                    matches!(
+                        descriptor,
+                        SemanticActionDescriptor::RulePredicate {
+                            predicate: p,
+                            arity: a
+                        } if *p == predicate && *a == arity
+                    )
+                })
+                .ok_or(SemanticTransitionError::ObservationMismatch)?;
+            choices[pred_field as usize] = codebooks
+                .global_category(pred_field, entry)
+                .ok_or(SemanticTransitionError::ObservationMismatch)?;
+            for (argument, &var_index) in vars.iter().enumerate() {
+                if var_index >= 4 {
+                    return Err(publication_input_error(
+                        "rule insertion variables must be in 0..4",
+                    ));
+                }
+                let var_field = (5 + 2 * atom_index + argument) as u32;
+                let entry = codebooks
+                    .operands
+                    .iter()
+                    .position(|descriptor| {
+                        matches!(
+                            descriptor,
+                            SemanticActionDescriptor::RuleVariable { index } if *index == var_index
+                        )
+                    })
+                    .ok_or(SemanticTransitionError::ObservationMismatch)?;
+                choices[var_field as usize] = codebooks
+                    .global_category(var_field, entry)
+                    .ok_or(SemanticTransitionError::ObservationMismatch)?;
+            }
+        }
+        let target_block = program
+            .image
+            .local_block_begin
+            .checked_add(block_ordinal)
+            .ok_or_else(|| publication_input_error("rule insertion block_ordinal overflow"))?;
+        let local_leaf_begin = program.image.local_leaf_begin as usize;
+        let local_effect = program
+            .image
+            .leaves
+            .get(local_leaf_begin..)
+            .and_then(|leaves| {
+                leaves
+                    .iter()
+                    .position(|leaf| *leaf == crate::SemanticProgramLeaf::RuleBlock(target_block))
+            })
+            .ok_or_else(|| {
+                publication_input_error(
+                    "rule insertion block_ordinal has no local RuleBlock leaf in program image",
+                )
+            })?;
+        let leaf_entry = codebooks
+            .leaves
+            .iter()
+            .position(|descriptor| {
+                matches!(
+                    descriptor,
+                    SemanticActionDescriptor::ProgramLeaf { effect } if *effect == local_effect as u32
+                )
+            })
+            .ok_or(SemanticTransitionError::ObservationMismatch)?;
+        choices[17] = codebooks
+            .global_category(17, leaf_entry)
+            .ok_or(SemanticTransitionError::ObservationMismatch)?;
+        let decoded = codebooks.decoded_rule_insertion(program, &choices)?;
+        if decoded.block != target_block {
+            return Err(SemanticTransitionError::ObservationMismatch);
+        }
+        Ok(choices.map(u64::from))
+    }
+
+    /// Bind task evaluation specification directly on GPU.
+    pub fn observe_cold_task_content(
+        &mut self,
+        spec: &SemanticTaskEvaluationSpec,
+        rule_library: Option<DirectRuleLibraryInput>,
+    ) -> Result<(SemanticTaskContentIdentity, Vec<crate::SemanticTruth>), SemanticTransitionError>
+    {
+        if self.inner.replay_material_budget.is_none() {
+            self.inner.replay_material_budget =
+                Some(SemanticReplayMaterialBudget::new(1024 * 1024 * 1024)?);
+        }
+        if let Some(lib_input) = rule_library {
+            self.bind_rule_library_input(lib_input)?;
         }
         self.inner.observe_cold_task_content(
             &spec.statement_records,
@@ -1098,15 +1275,23 @@ impl DirectSemanticSession {
 
     pub fn bind_task(
         &mut self,
-        spec: SemanticTaskEvaluationSpec,
-        rule_library: Option<SemanticEvaluationRuleLibrary>,
+        mut spec: SemanticTaskEvaluationSpec,
+        rule_library: Option<DirectRuleLibraryInput>,
     ) -> Result<Identity256, SemanticTransitionError> {
-        if let Some(lib) = rule_library {
-            self.inner.rule_library = Some(Arc::new(lib));
-        }
         if self.inner.replay_material_budget.is_none() {
             self.inner.replay_material_budget =
                 Some(SemanticReplayMaterialBudget::new(1024 * 1024 * 1024)?);
+        }
+        if self.program.is_none() {
+            if let Some(program) = spec.program.editable_program() {
+                self.program = Some(Arc::new(program.clone()));
+            }
+        }
+        if let Some(lib_input) = rule_library {
+            let lib = self.bind_rule_library_input(lib_input)?;
+            spec.rule_library = Some(lib);
+        } else if spec.rule_library.is_none() {
+            spec.rule_library = self.inner.evaluation_rule_library();
         }
         let observations = self.inner.task_observation_roots(&spec, None)?;
         let semantic_root = observations.roots().root_digest;
@@ -1485,6 +1670,54 @@ impl DirectSemanticSession {
         self.published_state()
     }
 
+    fn build_feedback_shuffle_perm(slots: usize, seed: u64) -> Vec<usize> {
+        let mut perm: Vec<usize> = (0..slots).collect();
+        let mut x = seed ^ 0x9E37_79B9_7F4A_7C15u64;
+        for i in (1..slots).rev() {
+            x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = x;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            let j = (z as usize) % (i + 1);
+            perm.swap(i, j);
+        }
+        perm
+    }
+
+    fn ensure_shuffled_feedback_scratch(
+        &mut self,
+        slots: usize,
+        width: usize,
+        seed: u64,
+    ) -> Result<(), SemanticTransitionError> {
+        if self.feedback_shuffle_perm.len() != slots {
+            self.feedback_shuffle_perm = Self::build_feedback_shuffle_perm(slots, seed);
+        }
+        let needed_features = slots
+            .checked_mul(width)
+            .ok_or(SemanticTransitionError::GenerationExhausted)?;
+        if self
+            .feedback_alt_features
+            .as_ref()
+            .is_none_or(|buf| buf.len() < needed_features)
+        {
+            self.feedback_alt_features = Some(allocate_publication::<f32>(
+                &self.inner.provider,
+                needed_features,
+            )?);
+        }
+        if self
+            .feedback_alt_validity
+            .as_ref()
+            .is_none_or(|buf| buf.len() < slots)
+        {
+            self.feedback_alt_validity =
+                Some(allocate_publication::<u8>(&self.inner.provider, slots)?);
+        }
+        Ok(())
+    }
+
     /// Configure scientific feedback ablation mode (`docs/design.md` §11).
     pub fn set_feedback_intervention(
         &mut self,
@@ -1508,18 +1741,18 @@ impl DirectSemanticSession {
                     .publication
                     .as_ref()
                     .map_or(64usize, |s| s.contract_value.feedback_capacity as usize);
-                let mut perm: Vec<usize> = (0..slots).collect();
-                let mut x = *seed ^ 0x9E37_79B9_7F4A_7C15u64;
-                for i in (1..slots).rev() {
-                    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-                    let mut z = x;
-                    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-                    z ^= z >> 31;
-                    let j = (z as usize) % (i + 1);
-                    perm.swap(i, j);
+                self.feedback_shuffle_perm = Self::build_feedback_shuffle_perm(slots, *seed);
+                if self.inner.publication.is_some() {
+                    if let Ok(statement_bytes) = self.inner.feedback_statement_bytes() {
+                        if let Ok(schema) = SemanticFeedbackSchema::new(statement_bytes) {
+                            self.ensure_shuffled_feedback_scratch(
+                                slots,
+                                schema.feature_width,
+                                *seed,
+                            )?;
+                        }
+                    }
                 }
-                self.feedback_shuffle_perm = perm;
             }
             DirectFeedbackIntervention::Real | DirectFeedbackIntervention::DetachedZero => {}
         }
@@ -2606,6 +2839,13 @@ impl DirectSemanticSession {
             }
             let local_feedback_schema =
                 SemanticFeedbackSchema::new(self.inner.feedback_statement_bytes()?)?;
+            if let DirectFeedbackIntervention::Shuffled { seed } = self.feedback_intervention {
+                self.ensure_shuffled_feedback_scratch(
+                    storage.contract_value.feedback_capacity as usize,
+                    local_feedback_schema.feature_width,
+                    seed,
+                )?;
+            }
             let feedback = FeedbackBuffers::allocate(
                 &self.inner.provider,
                 local_feedback_schema,
@@ -2630,7 +2870,7 @@ impl DirectSemanticSession {
                 None
             };
             let shared_step_policy = if kind == SemanticTransitionKind::Proposal {
-                Some(Arc::new(self.inner.allocate_policy_buffers()?))
+                Some(Arc::new(self.inner.allocate_policy_buffers_direct(false)?))
             } else {
                 None
             };
@@ -3022,26 +3262,18 @@ impl DirectSemanticSession {
                 let slots = step.feedback.slots;
                 let width = step.feedback.schema.feature_width;
                 let row_bytes = width * size_of::<f32>();
-                if self.feedback_alt_features.is_none() {
-                    self.feedback_alt_features = Some(allocate_publication::<f32>(
-                        &self.inner.provider,
-                        slots * width,
-                    )?);
-                }
-                if self.feedback_alt_validity.is_none() {
-                    self.feedback_alt_validity =
-                        Some(allocate_publication::<u8>(&self.inner.provider, slots)?);
-                }
-                let alt_f = self
+                let alt_f_buf = self
                     .feedback_alt_features
                     .as_ref()
-                    .unwrap()
-                    .device_ptr_value();
-                let alt_v = self
+                    .filter(|buf| buf.len() >= slots * width)
+                    .ok_or(SemanticTransitionError::NotBound)?;
+                let alt_v_buf = self
                     .feedback_alt_validity
                     .as_ref()
-                    .unwrap()
-                    .device_ptr_value();
+                    .filter(|buf| buf.len() >= slots)
+                    .ok_or(SemanticTransitionError::NotBound)?;
+                let alt_f = alt_f_buf.device_ptr_value();
+                let alt_v = alt_v_buf.device_ptr_value();
                 let src_f = step.feedback.features.device_ptr_value();
                 let src_v = step.feedback.validity.device_ptr_value();
                 for (i, &dst_slot) in self.feedback_shuffle_perm.iter().take(slots).enumerate() {
@@ -4295,6 +4527,20 @@ impl DirectSemanticSession {
                 "score_cotangents must be FP64[136]",
             ));
         }
+        let needs_lazy_adjoint = self
+            .retained_policies
+            .get(&(segment_id, step_idx, bank))
+            .ok_or_else(|| {
+                publication_input_error(
+                    "no retained Proposal policy tape for (segment, step, bank)",
+                )
+            })?
+            .policy
+            .temporal_adjoints
+            .is_none();
+        if needs_lazy_adjoint && self.direct_vjp_adjoint.is_none() {
+            self.direct_vjp_adjoint = Some(self.inner.allocate_fp32_policy_adjoint()?);
+        }
         let retained = self
             .retained_policies
             .get(&(segment_id, step_idx, bank))
@@ -4304,7 +4550,11 @@ impl DirectSemanticSession {
                 )
             })?;
         let policy = &retained.policy;
-        let adjoint = &policy.temporal_adjoints;
+        let adjoint = policy
+            .temporal_adjoints
+            .as_ref()
+            .or(self.direct_vjp_adjoint.as_ref())
+            .ok_or(SemanticTransitionError::NotBound)?;
 
         let mut descriptor = self.inner.descriptor();
         descriptor.support = retained.support.device_ptr_value();
@@ -4324,7 +4574,12 @@ impl DirectSemanticSession {
             parameter_cells: policy.parameters.len() as u64,
             text_cells: policy.text_logits.len() as u64,
             work: adjoint.work.device_ptr_value(),
-            numerical: adjoint.numerical.descriptor(),
+            numerical: adjoint
+                .numerical
+                .as_ref()
+                .map_or_else(PolicyAdjointNumericalDescriptor::default, |n| {
+                    n.descriptor()
+                }),
             ..PolicyBackward::default()
         };
 
@@ -4355,8 +4610,10 @@ impl DirectSemanticSession {
         recorder.write(&adjoint.coefficients);
         recorder.write(&adjoint.status);
         recorder.write(&adjoint.work);
-        for buf in adjoint.numerical.buffers() {
-            recorder.write(buf);
+        if let Some(num) = &adjoint.numerical {
+            for buf in num.buffers() {
+                recorder.write(buf);
+            }
         }
 
         let execute = self.inner.execute_policy_backward.clone();
@@ -5910,7 +6167,7 @@ impl DirectSemanticSession {
         program: Option<&crate::SemanticProgramAdmission>,
         frozen_source: Option<&DirectSemanticSession>,
         semantic_context: Option<&SemanticWorldContext>,
-        rule_library: Option<SemanticEvaluationRuleLibrary>,
+        rule_library: Option<DirectRuleLibraryInput>,
         allocate_candidate_slab: bool,
     ) -> Result<Self, SemanticTransitionError> {
         let mut file = File::open(path).map_err(|e| runtime_error("open checkpoint", e))?;
@@ -6732,7 +6989,7 @@ impl DirectSemanticSession {
         };
 
         if self.standalone_policy.is_none() {
-            let policy = Arc::new(self.inner.allocate_policy_buffers()?);
+            let policy = Arc::new(self.inner.allocate_policy_buffers_direct(true)?);
             let codebooks = allocate_publication::<u64>(&provider, patched_codebooks.len())?;
             let support = allocate_zeroed_publication::<u8>(&provider, &stream, input_cells)?;
             let receipts = allocate_zeroed_publication::<SemanticTransitionReceipt>(
@@ -7035,7 +7292,10 @@ impl DirectSemanticSession {
             .get(row_idx)
             .ok_or_else(|| publication_input_error("standalone policy row_idx out of range"))?;
         let policy = &work.policy;
-        let adjoint = &policy.temporal_adjoints;
+        let adjoint = policy
+            .temporal_adjoints
+            .as_ref()
+            .ok_or(SemanticTransitionError::NotBound)?;
 
         let checked_copy = |name: &str,
                             dst: u64,
@@ -7310,7 +7570,12 @@ impl DirectSemanticSession {
             parameter_cells: policy.parameters.len() as u64,
             text_cells: policy.text_logits.len() as u64,
             work: adjoint.work.device_ptr_value(),
-            numerical: adjoint.numerical.descriptor(),
+            numerical: adjoint
+                .numerical
+                .as_ref()
+                .map_or_else(PolicyAdjointNumericalDescriptor::default, |n| {
+                    n.descriptor()
+                }),
             ..PolicyBackward::default()
         };
         {
@@ -7359,8 +7624,10 @@ impl DirectSemanticSession {
             bwd_rec.write(&adjoint.coefficients);
             bwd_rec.write(&adjoint.status);
             bwd_rec.write(&adjoint.work);
-            for buf in adjoint.numerical.buffers() {
-                bwd_rec.write(buf);
+            if let Some(num) = &adjoint.numerical {
+                for buf in num.buffers() {
+                    bwd_rec.write(buf);
+                }
             }
             let bwd_k = self.inner.execute_policy_backward.clone();
             enqueue_recorded(
