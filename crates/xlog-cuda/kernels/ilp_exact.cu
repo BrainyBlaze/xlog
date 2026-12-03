@@ -11,6 +11,15 @@
 // Design note: docs/plans/2026-04-17-m8-ilp-exact-kernel-design.md.
 
 #define ILP_EXACT_BLOCK_SIZE 256u
+#define ILP_CHAIN_HT_SIZE 1024u
+#define ILP_CHAIN_HT_MASK (ILP_CHAIN_HT_SIZE - 1u)
+#define ILP_CHAIN_HT_MAX_PROBE 64u
+#define ILP_CHAIN_BLOOM_WORDS 512u
+#define ILP_CHAIN_BLOOM_BITS (ILP_CHAIN_BLOOM_WORDS * 32u)
+#define ILP_CHAIN_BLOOM_MASK (ILP_CHAIN_BLOOM_BITS - 1u)
+#define ILP_CHAIN_SCAN_CHUNK 4096u
+#define ILP_CHAIN_FALLBACK_TILE 256u
+#define ILP_CHAIN_SERIAL_R_CACHE 32u
 
 // Topology IDs — must match `xlog_induce::Topology::ALL` ordering
 // (chain, star, fanout, fanin).
@@ -18,6 +27,142 @@
 #define ILP_EXACT_TOPO_STAR   1u
 #define ILP_EXACT_TOPO_FANOUT 2u
 #define ILP_EXACT_TOPO_FANIN  3u
+
+__device__ inline uint64_t ilp_mix64(uint64_t x) {
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    x *= 0xc4ceb9fe1a85ec53ULL;
+    x ^= x >> 33;
+    return x;
+}
+
+__device__ inline uint32_t ilp_mix32(uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x7feb352dU;
+    x ^= x >> 15;
+    x *= 0x846ca68bU;
+    x ^= x >> 16;
+    return x;
+}
+
+__device__ inline uint32_t ilp_hash_low(uint64_t key) {
+    return static_cast<uint32_t>(ilp_mix64(key));
+}
+
+__device__ inline uint32_t ilp_hash_low(uint32_t key) {
+    return ilp_mix32(key);
+}
+
+__device__ inline void ilp_bloom_bits(uint64_t key, uint32_t* b1, uint32_t* b2) {
+    uint64_t h = ilp_mix64(key);
+    *b1 = static_cast<uint32_t>(h) & ILP_CHAIN_BLOOM_MASK;
+    *b2 = static_cast<uint32_t>(h >> 32) & ILP_CHAIN_BLOOM_MASK;
+}
+
+__device__ inline void ilp_bloom_bits(uint32_t key, uint32_t* b1, uint32_t* b2) {
+    uint32_t h = ilp_mix32(key);
+    *b1 = h & ILP_CHAIN_BLOOM_MASK;
+    *b2 = (h >> 14) & ILP_CHAIN_BLOOM_MASK;
+}
+
+template <typename PairT>
+__device__ inline void ilp_bloom_insert(uint32_t* bloom, PairT key) {
+    uint32_t b1, b2;
+    ilp_bloom_bits(key, &b1, &b2);
+    atomicOr(&bloom[b1 >> 5], 1u << (b1 & 31u));
+    atomicOr(&bloom[b2 >> 5], 1u << (b2 & 31u));
+}
+
+template <typename PairT>
+__device__ inline uint32_t ilp_bloom_may_contain(const uint32_t* bloom, PairT key) {
+    uint32_t b1, b2;
+    ilp_bloom_bits(key, &b1, &b2);
+    uint32_t ok1 = (bloom[b1 >> 5] >> (b1 & 31u)) & 1u;
+    uint32_t ok2 = (bloom[b2 >> 5] >> (b2 & 31u)) & 1u;
+    return ok1 & ok2;
+}
+
+// Convergent across all threads in the launch block.
+template <typename PairT>
+__device__ inline void ilp_bloom_build_pair(
+    const PairT* L_arg0, uint32_t L_rows,
+    const PairT* R_arg1, uint32_t R_rows,
+    uint32_t* bloom_L0, uint32_t* bloom_R1
+) {
+    uint32_t tid = threadIdx.x;
+    for (uint32_t w = tid; w < ILP_CHAIN_BLOOM_WORDS; w += blockDim.x) {
+        bloom_L0[w] = 0u;
+        bloom_R1[w] = 0u;
+    }
+    __syncthreads();
+    for (uint32_t i = tid; i < L_rows; i += blockDim.x) {
+        ilp_bloom_insert<PairT>(bloom_L0, L_arg0[i]);
+    }
+    for (uint32_t j = tid; j < R_rows; j += blockDim.x) {
+        ilp_bloom_insert<PairT>(bloom_R1, R_arg1[j]);
+    }
+    __syncthreads();
+}
+
+__device__ inline uint32_t ilp_atomic_cas_shared(uint32_t* addr, uint32_t expected, uint32_t desired) {
+    return static_cast<uint32_t>(
+        atomicCAS(
+            reinterpret_cast<unsigned int*>(addr),
+            static_cast<unsigned int>(expected),
+            static_cast<unsigned int>(desired)));
+}
+
+__device__ inline uint64_t ilp_atomic_cas_shared(uint64_t* addr, uint64_t expected, uint64_t desired) {
+    return static_cast<uint64_t>(
+        atomicCAS(
+            reinterpret_cast<unsigned long long*>(addr),
+            static_cast<unsigned long long>(expected),
+            static_cast<unsigned long long>(desired)));
+}
+
+// Lock-free open-addressing insertion into shared_ht[ILP_CHAIN_HT_SIZE].
+// Returns 1u on table probe overflow, 0u otherwise. Handles EMPTY_KEY (~0) via
+// a dedicated flag so the entire PairT domain is representable without loss.
+template <typename PairT>
+__device__ inline uint32_t ilp_ht_insert(
+    PairT* ht,
+    uint32_t* s_has_empty_key,
+    uint32_t* s_overflow,
+    PairT key
+) {
+    const PairT empty_key = ~static_cast<PairT>(0);
+    if (key == empty_key) {
+        atomicOr(s_has_empty_key, 1u);
+        return 0u;
+    }
+    uint32_t slot = ilp_hash_low(key) & ILP_CHAIN_HT_MASK;
+    for (uint32_t probe = 0u; probe < ILP_CHAIN_HT_MAX_PROBE; ++probe) {
+        PairT prev = ilp_atomic_cas_shared(&ht[slot], empty_key, key);
+        if (prev == empty_key || prev == key) return 0u;
+        slot = (slot + 1u) & ILP_CHAIN_HT_MASK;
+    }
+    atomicOr(s_overflow, 1u);
+    return 1u;
+}
+
+template <typename PairT>
+__device__ inline uint32_t ilp_ht_contains(
+    const PairT* ht,
+    uint32_t has_empty_key,
+    PairT key
+) {
+    const PairT empty_key = ~static_cast<PairT>(0);
+    if (key == empty_key) return has_empty_key;
+    uint32_t slot = ilp_hash_low(key) & ILP_CHAIN_HT_MASK;
+    for (uint32_t probe = 0u; probe < ILP_CHAIN_HT_MAX_PROBE; ++probe) {
+        PairT cur = ht[slot];
+        if (cur == key) return 1u;
+        if (cur == empty_key) return 0u;
+        slot = (slot + 1u) & ILP_CHAIN_HT_MASK;
+    }
+    return 0u;
+}
 
 // Coverage predicate for a single (topology, query_pair) against a
 // left/right candidate relation. Returns 1u if the head rule covers the
@@ -35,12 +180,38 @@ __device__ inline uint32_t ilp_exact_matches_t(
     const PairT* R_arg0, const PairT* R_arg1, uint32_t R_rows,
     PairT qx, PairT qy
 ) {
+    if (L_rows == 0u || R_rows == 0u) return 0u;
     if (topology == ILP_EXACT_TOPO_CHAIN) {
-        for (uint32_t i = 0; i < L_rows; i++) {
+        // Early-exit scan of R for qy: skip L entirely if no R row ends at qy,
+        // cache up to ILP_CHAIN_SERIAL_R_CACHE join keys in registers/local mem,
+        // and restrict fallback scans to [r_first, r_last].
+        PairT r_z[ILP_CHAIN_SERIAL_R_CACHE];
+        uint32_t r_count = 0u;
+        uint32_t r_first = R_rows;
+        uint32_t r_last = 0u;
+        for (uint32_t j = 0u; j < R_rows; j++) {
+            if (R_arg1[j] != qy) continue;
+            if (r_count == 0u) r_first = j;
+            r_last = j;
+            if (r_count < ILP_CHAIN_SERIAL_R_CACHE) r_z[r_count] = R_arg0[j];
+            r_count++;
+        }
+        if (r_count == 0u) return 0u;
+        if (r_count <= ILP_CHAIN_SERIAL_R_CACHE) {
+            for (uint32_t i = 0u; i < L_rows; i++) {
+                if (L_arg0[i] != qx) continue;
+                PairT z = L_arg1[i];
+                for (uint32_t k = 0u; k < r_count; k++) {
+                    if (r_z[k] == z) return 1u;
+                }
+            }
+            return 0u;
+        }
+        for (uint32_t i = 0u; i < L_rows; i++) {
             if (L_arg0[i] != qx) continue;
             PairT z = L_arg1[i];
-            for (uint32_t j = 0; j < R_rows; j++) {
-                if (R_arg0[j] == z && R_arg1[j] == qy) return 1u;
+            for (uint32_t j = r_first; j <= r_last; j++) {
+                if (R_arg1[j] == qy && R_arg0[j] == z) return 1u;
             }
         }
         return 0u;
@@ -79,59 +250,172 @@ __device__ inline uint32_t ilp_exact_matches_t(
     return 0u;
 }
 
+// Convergent block-cooperative exact CHAIN counter.
+//
+// Every __syncthreads() is reached uniformly by all threads in the launch block.
+// Four-tier bit-exact pipeline per query (qx, qy):
+//   0. O(1) shared Bloom filter precheck on L_arg0(qx) and R_arg1(qy) (0 false negatives).
+//   1. Coalesced scan of R building shared open-addressing hash set Z_R(qy);
+//      if Z_R(qy) is empty, skip L completely; otherwise probe L in coalesced
+//      chunks with O(1) shared lookup and block-wide early exit.
+//   2. If Z_R(qy) overflows the 1024-slot hash set, symmetrically build Z_L(qx)
+//      and probe R in coalesced chunks with O(1) lookup.
+//   3. If both Z_R(qy) and Z_L(qx) overflow, fall back to a coalesced tiled
+//      exact join with empty-tile skipping and block-wide early exit.
 template <typename PairT>
 __device__ inline uint32_t ilp_exact_count_chain_smem(
     const PairT* L_arg0, const PairT* L_arg1, uint32_t L_rows,
     const PairT* R_arg0, const PairT* R_arg1, uint32_t R_rows,
     const PairT* query_arg0, const PairT* query_arg1, uint32_t num_queries,
-    PairT* shared_L_arg0, PairT* shared_L_arg1, uint32_t* shared_match
+    PairT* shared_ht,
+    const uint32_t* bloom_L0,
+    const uint32_t* bloom_R1
 ) {
+    if (L_rows == 0u || R_rows == 0u || num_queries == 0u) return 0u;
+
     uint32_t tid = threadIdx.x;
     uint32_t local_count = 0u;
-    uint32_t tile_capacity = blockDim.x;
+    const PairT empty_key = ~static_cast<PairT>(0);
 
-    for (uint32_t q = 0; q < num_queries; q++) {
+    __shared__ uint32_t s_r_found;
+    __shared__ uint32_t s_r_has_empty;
+    __shared__ uint32_t s_r_overflow;
+    __shared__ uint32_t s_l_found;
+    __shared__ uint32_t s_l_has_empty;
+    __shared__ uint32_t s_l_overflow;
+    __shared__ uint32_t s_matched;
+    __shared__ uint32_t s_tile_count;
+
+    for (uint32_t q = 0u; q < num_queries; q++) {
         PairT qx = query_arg0[q];
         PairT qy = query_arg1[q];
-        uint32_t matched = 0u;
 
-        for (uint32_t tile = 0; tile < L_rows; tile += tile_capacity) {
-            uint32_t tile_rows = L_rows - tile;
-            if (tile_rows > tile_capacity) tile_rows = tile_capacity;
+        // Tier 0: uniform O(1) Bloom precheck (zero global reads and zero barriers on miss).
+        if (!ilp_bloom_may_contain<PairT>(bloom_R1, qy) ||
+            !ilp_bloom_may_contain<PairT>(bloom_L0, qx)) {
+            continue;
+        }
 
-            for (uint32_t i = tid; i < tile_rows; i += blockDim.x) {
-                shared_L_arg0[i] = L_arg0[tile + i];
-                shared_L_arg1[i] = L_arg1[tile + i];
+        // Tier 1: build deduplicated Z_R(qy) hash set in shared memory.
+        for (uint32_t k = tid; k < ILP_CHAIN_HT_SIZE; k += blockDim.x) {
+            shared_ht[k] = empty_key;
+        }
+        if (tid == 0u) {
+            s_r_found = 0u;
+            s_r_has_empty = 0u;
+            s_r_overflow = 0u;
+            s_l_found = 0u;
+            s_l_has_empty = 0u;
+            s_l_overflow = 0u;
+            s_matched = 0u;
+            s_tile_count = 0u;
+        }
+        __syncthreads();
+
+        uint32_t found_local = 0u;
+        for (uint32_t j = tid; j < R_rows; j += blockDim.x) {
+            if (R_arg1[j] != qy) continue;
+            found_local = 1u;
+            if (ilp_ht_insert<PairT>(shared_ht, &s_r_has_empty, &s_r_overflow, R_arg0[j])) {
+                break;
             }
-            __syncthreads();
+        }
+        if (found_local) atomicOr(&s_r_found, 1u);
+        __syncthreads();
 
-            uint32_t thread_match = 0u;
-            if (!matched) {
-                for (uint32_t i = tid; i < tile_rows && !thread_match; i += blockDim.x) {
-                    if (shared_L_arg0[i] != qx) continue;
-                    PairT z = shared_L_arg1[i];
-                    for (uint32_t j = 0; j < R_rows; j++) {
-                        if (R_arg0[j] == z && R_arg1[j] == qy) {
-                            thread_match = 1u;
+        if (s_r_found) {
+            if (!s_r_overflow) {
+                // Coalesced scan of L with O(1) shared lookup and early block exit.
+                const uint32_t has_empty = s_r_has_empty;
+                for (uint32_t base = 0u; base < L_rows; base += ILP_CHAIN_SCAN_CHUNK) {
+                    uint32_t end = base + ILP_CHAIN_SCAN_CHUNK;
+                    if (end > L_rows) end = L_rows;
+                    uint32_t local_match = 0u;
+                    for (uint32_t i = base + tid; i < end; i += blockDim.x) {
+                        if (L_arg0[i] == qx && ilp_ht_contains<PairT>(shared_ht, has_empty, L_arg1[i])) {
+                            local_match = 1u;
                             break;
+                        }
+                    }
+                    if (local_match) atomicOr(&s_matched, 1u);
+                    __syncthreads();
+                    if (s_matched) break;
+                }
+            } else {
+                // Tier 2: Z_R(qy) overflowed -> symmetrically build Z_L(qx) in shared memory.
+                for (uint32_t k = tid; k < ILP_CHAIN_HT_SIZE; k += blockDim.x) {
+                    shared_ht[k] = empty_key;
+                }
+                __syncthreads();
+
+                found_local = 0u;
+                for (uint32_t i = tid; i < L_rows; i += blockDim.x) {
+                    if (L_arg0[i] != qx) continue;
+                    found_local = 1u;
+                    if (ilp_ht_insert<PairT>(shared_ht, &s_l_has_empty, &s_l_overflow, L_arg1[i])) {
+                        break;
+                    }
+                }
+                if (found_local) atomicOr(&s_l_found, 1u);
+                __syncthreads();
+
+                if (s_l_found) {
+                    if (!s_l_overflow) {
+                        const uint32_t has_empty = s_l_has_empty;
+                        for (uint32_t base = 0u; base < R_rows; base += ILP_CHAIN_SCAN_CHUNK) {
+                            uint32_t end = base + ILP_CHAIN_SCAN_CHUNK;
+                            if (end > R_rows) end = R_rows;
+                            uint32_t local_match = 0u;
+                            for (uint32_t j = base + tid; j < end; j += blockDim.x) {
+                                if (R_arg1[j] == qy && ilp_ht_contains<PairT>(shared_ht, has_empty, R_arg0[j])) {
+                                    local_match = 1u;
+                                    break;
+                                }
+                            }
+                            if (local_match) atomicOr(&s_matched, 1u);
+                            __syncthreads();
+                            if (s_matched) break;
+                        }
+                    } else {
+                        // Tier 3: both Z_R(qy) and Z_L(qx) overflowed -> coalesced exact tile fallback.
+                        for (uint32_t tile = 0u; tile < L_rows; tile += ILP_CHAIN_FALLBACK_TILE) {
+                            if (tid == 0u) s_tile_count = 0u;
+                            __syncthreads();
+                            uint32_t tile_end = tile + ILP_CHAIN_FALLBACK_TILE;
+                            if (tile_end > L_rows) tile_end = L_rows;
+                            for (uint32_t i = tile + tid; i < tile_end; i += blockDim.x) {
+                                if (L_arg0[i] == qx) {
+                                    uint32_t pos = atomicAdd(&s_tile_count, 1u);
+                                    shared_ht[pos] = L_arg1[i];
+                                }
+                            }
+                            __syncthreads();
+                            uint32_t tile_count = s_tile_count;
+                            if (tile_count > 0u) {
+                                uint32_t local_match = 0u;
+                                for (uint32_t j = tid; j < R_rows && !local_match; j += blockDim.x) {
+                                    if (R_arg1[j] != qy) continue;
+                                    PairT rz = R_arg0[j];
+                                    for (uint32_t k = 0u; k < tile_count; ++k) {
+                                        if (shared_ht[k] == rz) {
+                                            local_match = 1u;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (local_match) atomicOr(&s_matched, 1u);
+                            }
+                            __syncthreads();
+                            if (s_matched) break;
                         }
                     }
                 }
             }
-            shared_match[tid] = thread_match;
-            __syncthreads();
-
-            for (uint32_t s = blockDim.x / 2u; s > 0u; s >>= 1u) {
-                if (tid < s) {
-                    shared_match[tid] |= shared_match[tid + s];
-                }
-                __syncthreads();
-            }
-            if (shared_match[0]) matched = 1u;
-            __syncthreads();
         }
 
-        if (tid == 0u) local_count += matched;
+        if (tid == 0u) local_count += s_matched;
+        // Convergent end-of-query barrier before next query resets shared state.
+        __syncthreads();
     }
 
     return local_count;
@@ -183,18 +467,40 @@ extern "C" __global__ void ilp_exact_score(
     const uint64_t* R_a0 = cand_arg0 + R_off;
     const uint64_t* R_a1 = cand_arg1 + R_off;
 
+    __shared__ uint32_t bloom_L0[ILP_CHAIN_BLOOM_WORDS];
+    __shared__ uint32_t bloom_R1[ILP_CHAIN_BLOOM_WORDS];
+    const bool use_chain_bloom = (topology == ILP_EXACT_TOPO_CHAIN) &&
+        (L_rows > 0u) && (R_rows > 0u) && ((num_pos > 0u) || (num_neg > 0u));
+    if (use_chain_bloom) {
+        ilp_bloom_build_pair<uint64_t>(L_a0, L_rows, R_a1, R_rows, bloom_L0, bloom_R1);
+    }
+
     // Per-thread stripe over queries (positives then negatives).
     uint32_t local_pos = 0u;
-    for (uint32_t q = tid; q < num_pos; q += blockDim.x) {
-        local_pos += ilp_exact_matches_t<uint64_t>(
-            topology, L_a0, L_a1, L_rows, R_a0, R_a1, R_rows,
-            pos_arg0[q], pos_arg1[q]);
-    }
     uint32_t local_neg = 0u;
-    for (uint32_t q = tid; q < num_neg; q += blockDim.x) {
-        local_neg += ilp_exact_matches_t<uint64_t>(
-            topology, L_a0, L_a1, L_rows, R_a0, R_a1, R_rows,
-            neg_arg0[q], neg_arg1[q]);
+    if (L_rows > 0u && R_rows > 0u) {
+        for (uint32_t q = tid; q < num_pos; q += blockDim.x) {
+            uint64_t qx = pos_arg0[q];
+            uint64_t qy = pos_arg1[q];
+            if (use_chain_bloom &&
+                (!ilp_bloom_may_contain<uint64_t>(bloom_R1, qy) ||
+                 !ilp_bloom_may_contain<uint64_t>(bloom_L0, qx))) {
+                continue;
+            }
+            local_pos += ilp_exact_matches_t<uint64_t>(
+                topology, L_a0, L_a1, L_rows, R_a0, R_a1, R_rows, qx, qy);
+        }
+        for (uint32_t q = tid; q < num_neg; q += blockDim.x) {
+            uint64_t qx = neg_arg0[q];
+            uint64_t qy = neg_arg1[q];
+            if (use_chain_bloom &&
+                (!ilp_bloom_may_contain<uint64_t>(bloom_R1, qy) ||
+                 !ilp_bloom_may_contain<uint64_t>(bloom_L0, qx))) {
+                continue;
+            }
+            local_neg += ilp_exact_matches_t<uint64_t>(
+                topology, L_a0, L_a1, L_rows, R_a0, R_a1, R_rows, qx, qy);
+        }
     }
 
     // Block reduction (pair-halving, sequential — deterministic by
@@ -249,17 +555,39 @@ extern "C" __global__ void ilp_exact_score_u32(
     const uint32_t* R_a0 = cand_arg0 + R_off;
     const uint32_t* R_a1 = cand_arg1 + R_off;
 
-    uint32_t local_pos = 0u;
-    for (uint32_t q = tid; q < num_pos; q += blockDim.x) {
-        local_pos += ilp_exact_matches_t<uint32_t>(
-            topology, L_a0, L_a1, L_rows, R_a0, R_a1, R_rows,
-            pos_arg0[q], pos_arg1[q]);
+    __shared__ uint32_t bloom_L0[ILP_CHAIN_BLOOM_WORDS];
+    __shared__ uint32_t bloom_R1[ILP_CHAIN_BLOOM_WORDS];
+    const bool use_chain_bloom = (topology == ILP_EXACT_TOPO_CHAIN) &&
+        (L_rows > 0u) && (R_rows > 0u) && ((num_pos > 0u) || (num_neg > 0u));
+    if (use_chain_bloom) {
+        ilp_bloom_build_pair<uint32_t>(L_a0, L_rows, R_a1, R_rows, bloom_L0, bloom_R1);
     }
+
+    uint32_t local_pos = 0u;
     uint32_t local_neg = 0u;
-    for (uint32_t q = tid; q < num_neg; q += blockDim.x) {
-        local_neg += ilp_exact_matches_t<uint32_t>(
-            topology, L_a0, L_a1, L_rows, R_a0, R_a1, R_rows,
-            neg_arg0[q], neg_arg1[q]);
+    if (L_rows > 0u && R_rows > 0u) {
+        for (uint32_t q = tid; q < num_pos; q += blockDim.x) {
+            uint32_t qx = pos_arg0[q];
+            uint32_t qy = pos_arg1[q];
+            if (use_chain_bloom &&
+                (!ilp_bloom_may_contain<uint32_t>(bloom_R1, qy) ||
+                 !ilp_bloom_may_contain<uint32_t>(bloom_L0, qx))) {
+                continue;
+            }
+            local_pos += ilp_exact_matches_t<uint32_t>(
+                topology, L_a0, L_a1, L_rows, R_a0, R_a1, R_rows, qx, qy);
+        }
+        for (uint32_t q = tid; q < num_neg; q += blockDim.x) {
+            uint32_t qx = neg_arg0[q];
+            uint32_t qy = neg_arg1[q];
+            if (use_chain_bloom &&
+                (!ilp_bloom_may_contain<uint32_t>(bloom_R1, qy) ||
+                 !ilp_bloom_may_contain<uint32_t>(bloom_L0, qx))) {
+                continue;
+            }
+            local_neg += ilp_exact_matches_t<uint32_t>(
+                topology, L_a0, L_a1, L_rows, R_a0, R_a1, R_rows, qx, qy);
+        }
     }
 
     __shared__ uint32_t pos_scratch[ILP_EXACT_BLOCK_SIZE];
@@ -313,29 +641,34 @@ extern "C" __global__ void ilp_exact_score_chain_smem(
     const uint64_t* R_a1 = cand_arg1 + R_off;
 
     extern __shared__ unsigned char ilp_exact_chain_smem_bytes[];
-    uint64_t* shared_L_arg0 = reinterpret_cast<uint64_t*>(ilp_exact_chain_smem_bytes);
-    uint64_t* shared_L_arg1 = shared_L_arg0 + blockDim.x;
-    uint32_t* shared_match = reinterpret_cast<uint32_t*>(shared_L_arg1 + blockDim.x);
+    uint64_t* shared_ht = reinterpret_cast<uint64_t*>(ilp_exact_chain_smem_bytes);
+    uint32_t* bloom_L0 = reinterpret_cast<uint32_t*>(shared_ht + ILP_CHAIN_HT_SIZE);
+    uint32_t* bloom_R1 = bloom_L0 + ILP_CHAIN_BLOOM_WORDS;
 
     uint32_t local_pos = 0u;
     uint32_t local_neg = 0u;
-    if (topology == ILP_EXACT_TOPO_CHAIN) {
-        local_pos = ilp_exact_count_chain_smem<uint64_t>(
-            L_a0, L_a1, L_rows, R_a0, R_a1, R_rows,
-            pos_arg0, pos_arg1, num_pos, shared_L_arg0, shared_L_arg1, shared_match);
-        local_neg = ilp_exact_count_chain_smem<uint64_t>(
-            L_a0, L_a1, L_rows, R_a0, R_a1, R_rows,
-            neg_arg0, neg_arg1, num_neg, shared_L_arg0, shared_L_arg1, shared_match);
-    } else {
-        for (uint32_t q = tid; q < num_pos; q += blockDim.x) {
-            local_pos += ilp_exact_matches_t<uint64_t>(
-                topology, L_a0, L_a1, L_rows, R_a0, R_a1, R_rows,
-                pos_arg0[q], pos_arg1[q]);
-        }
-        for (uint32_t q = tid; q < num_neg; q += blockDim.x) {
-            local_neg += ilp_exact_matches_t<uint64_t>(
-                topology, L_a0, L_a1, L_rows, R_a0, R_a1, R_rows,
-                neg_arg0[q], neg_arg1[q]);
+    if (L_rows > 0u && R_rows > 0u) {
+        if (topology == ILP_EXACT_TOPO_CHAIN) {
+            if (num_pos > 0u || num_neg > 0u) {
+                ilp_bloom_build_pair<uint64_t>(L_a0, L_rows, R_a1, R_rows, bloom_L0, bloom_R1);
+            }
+            local_pos = ilp_exact_count_chain_smem<uint64_t>(
+                L_a0, L_a1, L_rows, R_a0, R_a1, R_rows,
+                pos_arg0, pos_arg1, num_pos, shared_ht, bloom_L0, bloom_R1);
+            local_neg = ilp_exact_count_chain_smem<uint64_t>(
+                L_a0, L_a1, L_rows, R_a0, R_a1, R_rows,
+                neg_arg0, neg_arg1, num_neg, shared_ht, bloom_L0, bloom_R1);
+        } else {
+            for (uint32_t q = tid; q < num_pos; q += blockDim.x) {
+                local_pos += ilp_exact_matches_t<uint64_t>(
+                    topology, L_a0, L_a1, L_rows, R_a0, R_a1, R_rows,
+                    pos_arg0[q], pos_arg1[q]);
+            }
+            for (uint32_t q = tid; q < num_neg; q += blockDim.x) {
+                local_neg += ilp_exact_matches_t<uint64_t>(
+                    topology, L_a0, L_a1, L_rows, R_a0, R_a1, R_rows,
+                    neg_arg0[q], neg_arg1[q]);
+            }
         }
     }
 
@@ -390,29 +723,34 @@ extern "C" __global__ void ilp_exact_score_chain_smem_u32(
     const uint32_t* R_a1 = cand_arg1 + R_off;
 
     extern __shared__ unsigned char ilp_exact_chain_smem_bytes[];
-    uint32_t* shared_L_arg0 = reinterpret_cast<uint32_t*>(ilp_exact_chain_smem_bytes);
-    uint32_t* shared_L_arg1 = shared_L_arg0 + blockDim.x;
-    uint32_t* shared_match = shared_L_arg1 + blockDim.x;
+    uint32_t* shared_ht = reinterpret_cast<uint32_t*>(ilp_exact_chain_smem_bytes);
+    uint32_t* bloom_L0 = shared_ht + ILP_CHAIN_HT_SIZE;
+    uint32_t* bloom_R1 = bloom_L0 + ILP_CHAIN_BLOOM_WORDS;
 
     uint32_t local_pos = 0u;
     uint32_t local_neg = 0u;
-    if (topology == ILP_EXACT_TOPO_CHAIN) {
-        local_pos = ilp_exact_count_chain_smem<uint32_t>(
-            L_a0, L_a1, L_rows, R_a0, R_a1, R_rows,
-            pos_arg0, pos_arg1, num_pos, shared_L_arg0, shared_L_arg1, shared_match);
-        local_neg = ilp_exact_count_chain_smem<uint32_t>(
-            L_a0, L_a1, L_rows, R_a0, R_a1, R_rows,
-            neg_arg0, neg_arg1, num_neg, shared_L_arg0, shared_L_arg1, shared_match);
-    } else {
-        for (uint32_t q = tid; q < num_pos; q += blockDim.x) {
-            local_pos += ilp_exact_matches_t<uint32_t>(
-                topology, L_a0, L_a1, L_rows, R_a0, R_a1, R_rows,
-                pos_arg0[q], pos_arg1[q]);
-        }
-        for (uint32_t q = tid; q < num_neg; q += blockDim.x) {
-            local_neg += ilp_exact_matches_t<uint32_t>(
-                topology, L_a0, L_a1, L_rows, R_a0, R_a1, R_rows,
-                neg_arg0[q], neg_arg1[q]);
+    if (L_rows > 0u && R_rows > 0u) {
+        if (topology == ILP_EXACT_TOPO_CHAIN) {
+            if (num_pos > 0u || num_neg > 0u) {
+                ilp_bloom_build_pair<uint32_t>(L_a0, L_rows, R_a1, R_rows, bloom_L0, bloom_R1);
+            }
+            local_pos = ilp_exact_count_chain_smem<uint32_t>(
+                L_a0, L_a1, L_rows, R_a0, R_a1, R_rows,
+                pos_arg0, pos_arg1, num_pos, shared_ht, bloom_L0, bloom_R1);
+            local_neg = ilp_exact_count_chain_smem<uint32_t>(
+                L_a0, L_a1, L_rows, R_a0, R_a1, R_rows,
+                neg_arg0, neg_arg1, num_neg, shared_ht, bloom_L0, bloom_R1);
+        } else {
+            for (uint32_t q = tid; q < num_pos; q += blockDim.x) {
+                local_pos += ilp_exact_matches_t<uint32_t>(
+                    topology, L_a0, L_a1, L_rows, R_a0, R_a1, R_rows,
+                    pos_arg0[q], pos_arg1[q]);
+            }
+            for (uint32_t q = tid; q < num_neg; q += blockDim.x) {
+                local_neg += ilp_exact_matches_t<uint32_t>(
+                    topology, L_a0, L_a1, L_rows, R_a0, R_a1, R_rows,
+                    neg_arg0[q], neg_arg1[q]);
+            }
         }
     }
 
@@ -661,16 +999,49 @@ __device__ inline double ilp_soft_eval_query_f64(
     uint32_t semantics,
     double beta
 ) {
+    if (L_rows == 0u || R_rows == 0u) {
+        return 0.0;
+    }
     if (topology == ILP_EXACT_TOPO_CHAIN) {
+        // Early-exit scan of R for qy preserving exact ascending j order
+        // (0-ULP IEEE-754 parity across all three soft semantics).
+        uint32_t r_idx[ILP_CHAIN_SERIAL_R_CACHE];
+        uint32_t r_count = 0u;
+        uint32_t r_first = R_rows;
+        uint32_t r_last = 0u;
+        for (uint32_t j = 0u; j < R_rows; j++) {
+            if (R_a1[j] != qy) continue;
+            if (r_count == 0u) r_first = j;
+            r_last = j;
+            if (r_count < ILP_CHAIN_SERIAL_R_CACHE) r_idx[r_count] = j;
+            r_count++;
+        }
+        if (r_count == 0u) {
+            return 0.0;
+        }
         if (semantics == ILP_SOFT_SEMANTICS_NOISY_OR) {
             double prod_not = 1.0;
-            for (uint32_t i = 0; i < L_rows; i++) {
-                if (L_a0[i] != qx) continue;
-                uint64_t z = L_a1[i];
-                double pl = L_p[i];
-                for (uint32_t j = 0; j < R_rows; j++) {
-                    if (R_a0[j] == z && R_a1[j] == qy) {
-                        prod_not *= (1.0 - (pl * R_p[j]));
+            if (r_count <= ILP_CHAIN_SERIAL_R_CACHE) {
+                for (uint32_t i = 0u; i < L_rows; i++) {
+                    if (L_a0[i] != qx) continue;
+                    uint64_t z = L_a1[i];
+                    double pl = L_p[i];
+                    for (uint32_t k = 0u; k < r_count; k++) {
+                        uint32_t j = r_idx[k];
+                        if (R_a0[j] == z) {
+                            prod_not *= (1.0 - (pl * R_p[j]));
+                        }
+                    }
+                }
+            } else {
+                for (uint32_t i = 0u; i < L_rows; i++) {
+                    if (L_a0[i] != qx) continue;
+                    uint64_t z = L_a1[i];
+                    double pl = L_p[i];
+                    for (uint32_t j = r_first; j <= r_last; j++) {
+                        if (R_a1[j] == qy && R_a0[j] == z) {
+                            prod_not *= (1.0 - (pl * R_p[j]));
+                        }
                     }
                 }
             }
@@ -678,13 +1049,27 @@ __device__ inline double ilp_soft_eval_query_f64(
         }
         if (semantics == ILP_SOFT_SEMANTICS_GODEL_MAX_MIN) {
             double best = 0.0;
-            for (uint32_t i = 0; i < L_rows; i++) {
-                if (L_a0[i] != qx) continue;
-                uint64_t z = L_a1[i];
-                double pl = L_p[i];
-                for (uint32_t j = 0; j < R_rows; j++) {
-                    if (R_a0[j] == z && R_a1[j] == qy) {
-                        best = fmax(best, fmin(pl, R_p[j]));
+            if (r_count <= ILP_CHAIN_SERIAL_R_CACHE) {
+                for (uint32_t i = 0u; i < L_rows; i++) {
+                    if (L_a0[i] != qx) continue;
+                    uint64_t z = L_a1[i];
+                    double pl = L_p[i];
+                    for (uint32_t k = 0u; k < r_count; k++) {
+                        uint32_t j = r_idx[k];
+                        if (R_a0[j] == z) {
+                            best = fmax(best, fmin(pl, R_p[j]));
+                        }
+                    }
+                }
+            } else {
+                for (uint32_t i = 0u; i < L_rows; i++) {
+                    if (L_a0[i] != qx) continue;
+                    uint64_t z = L_a1[i];
+                    double pl = L_p[i];
+                    for (uint32_t j = r_first; j <= r_last; j++) {
+                        if (R_a1[j] == qy && R_a0[j] == z) {
+                            best = fmax(best, fmin(pl, R_p[j]));
+                        }
                     }
                 }
             }
@@ -693,16 +1078,34 @@ __device__ inline double ilp_soft_eval_query_f64(
         // SmoothMaxProduct over join witnesses.
         double max_s = -1.0;
         uint32_t has_any = 0u;
-        for (uint32_t i = 0; i < L_rows; i++) {
-            if (L_a0[i] != qx) continue;
-            uint64_t z = L_a1[i];
-            double pl = L_p[i];
-            for (uint32_t j = 0; j < R_rows; j++) {
-                if (R_a0[j] == z && R_a1[j] == qy) {
-                    double s = pl * R_p[j];
-                    if (!has_any || s > max_s) {
-                        max_s = s;
-                        has_any = 1u;
+        if (r_count <= ILP_CHAIN_SERIAL_R_CACHE) {
+            for (uint32_t i = 0u; i < L_rows; i++) {
+                if (L_a0[i] != qx) continue;
+                uint64_t z = L_a1[i];
+                double pl = L_p[i];
+                for (uint32_t k = 0u; k < r_count; k++) {
+                    uint32_t j = r_idx[k];
+                    if (R_a0[j] == z) {
+                        double s = pl * R_p[j];
+                        if (!has_any || s > max_s) {
+                            max_s = s;
+                            has_any = 1u;
+                        }
+                    }
+                }
+            }
+        } else {
+            for (uint32_t i = 0u; i < L_rows; i++) {
+                if (L_a0[i] != qx) continue;
+                uint64_t z = L_a1[i];
+                double pl = L_p[i];
+                for (uint32_t j = r_first; j <= r_last; j++) {
+                    if (R_a1[j] == qy && R_a0[j] == z) {
+                        double s = pl * R_p[j];
+                        if (!has_any || s > max_s) {
+                            max_s = s;
+                            has_any = 1u;
+                        }
                     }
                 }
             }
@@ -712,16 +1115,33 @@ __device__ inline double ilp_soft_eval_query_f64(
         }
         double z_sum = 0.0;
         double num = 0.0;
-        for (uint32_t i = 0; i < L_rows; i++) {
-            if (L_a0[i] != qx) continue;
-            uint64_t z = L_a1[i];
-            double pl = L_p[i];
-            for (uint32_t j = 0; j < R_rows; j++) {
-                if (R_a0[j] == z && R_a1[j] == qy) {
-                    double s = pl * R_p[j];
-                    double w = exp(beta * (s - max_s));
-                    z_sum += w;
-                    num += w * s;
+        if (r_count <= ILP_CHAIN_SERIAL_R_CACHE) {
+            for (uint32_t i = 0u; i < L_rows; i++) {
+                if (L_a0[i] != qx) continue;
+                uint64_t z = L_a1[i];
+                double pl = L_p[i];
+                for (uint32_t k = 0u; k < r_count; k++) {
+                    uint32_t j = r_idx[k];
+                    if (R_a0[j] == z) {
+                        double s = pl * R_p[j];
+                        double w = exp(beta * (s - max_s));
+                        z_sum += w;
+                        num += w * s;
+                    }
+                }
+            }
+        } else {
+            for (uint32_t i = 0u; i < L_rows; i++) {
+                if (L_a0[i] != qx) continue;
+                uint64_t z = L_a1[i];
+                double pl = L_p[i];
+                for (uint32_t j = r_first; j <= r_last; j++) {
+                    if (R_a1[j] == qy && R_a0[j] == z) {
+                        double s = pl * R_p[j];
+                        double w = exp(beta * (s - max_s));
+                        z_sum += w;
+                        num += w * s;
+                    }
                 }
             }
         }
@@ -791,21 +1211,45 @@ extern "C" __global__ void ilp_soft_score_f64(
     const uint64_t* R_a1 = cand_arg1 + R_off;
     const double* R_p = cand_probs + R_off;
 
+    __shared__ uint32_t bloom_L0[ILP_CHAIN_BLOOM_WORDS];
+    __shared__ uint32_t bloom_R1[ILP_CHAIN_BLOOM_WORDS];
+    const bool use_chain_bloom = (topology == ILP_EXACT_TOPO_CHAIN) &&
+        (L_rows > 0u) && (R_rows > 0u) && ((num_pos > 0u) || (num_neg > 0u));
+    if (use_chain_bloom) {
+        ilp_bloom_build_pair<uint64_t>(L_a0, L_rows, R_a1, R_rows, bloom_L0, bloom_R1);
+    }
+
     double local_pos = 0.0;
     double local_neg = 0.0;
     double local_bce = 0.0;
 
     for (uint32_t q = tid; q < num_pos; q += blockDim.x) {
-        double p = ilp_soft_eval_query_f64(
-            topology, L_a0, L_a1, L_p, L_rows, R_a0, R_a1, R_p, R_rows,
-            pos_arg0[q], pos_arg1[q], semantics, beta);
+        uint64_t qx = pos_arg0[q];
+        uint64_t qy = pos_arg1[q];
+        double p = 0.0;
+        if (L_rows > 0u && R_rows > 0u &&
+            (!use_chain_bloom ||
+             (ilp_bloom_may_contain<uint64_t>(bloom_R1, qy) &&
+              ilp_bloom_may_contain<uint64_t>(bloom_L0, qx)))) {
+            p = ilp_soft_eval_query_f64(
+                topology, L_a0, L_a1, L_p, L_rows, R_a0, R_a1, R_p, R_rows,
+                qx, qy, semantics, beta);
+        }
         local_pos += p;
         local_bce += ilp_soft_bce_term_f64(p, 1.0);
     }
     for (uint32_t q = tid; q < num_neg; q += blockDim.x) {
-        double p = ilp_soft_eval_query_f64(
-            topology, L_a0, L_a1, L_p, L_rows, R_a0, R_a1, R_p, R_rows,
-            neg_arg0[q], neg_arg1[q], semantics, beta);
+        uint64_t qx = neg_arg0[q];
+        uint64_t qy = neg_arg1[q];
+        double p = 0.0;
+        if (L_rows > 0u && R_rows > 0u &&
+            (!use_chain_bloom ||
+             (ilp_bloom_may_contain<uint64_t>(bloom_R1, qy) &&
+              ilp_bloom_may_contain<uint64_t>(bloom_L0, qx)))) {
+            p = ilp_soft_eval_query_f64(
+                topology, L_a0, L_a1, L_p, L_rows, R_a0, R_a1, R_p, R_rows,
+                qx, qy, semantics, beta);
+        }
         local_neg += p;
         local_bce += ilp_soft_bce_term_f64(p, 0.0);
     }

@@ -17,6 +17,8 @@ use super::{ilp_exact_kernels, ILP_EXACT_MODULE};
 use crate::memory::{CudaBuffer, TrackedCudaSlice};
 
 const ILP_EXACT_BLOCK_SIZE: u32 = 256;
+const ILP_EXACT_CHAIN_HT_SIZE: usize = 1024;
+const ILP_EXACT_CHAIN_BLOOM_WORDS: usize = 512;
 const ILP_EXACT_TOPK_FIELDS: usize = 9;
 const ILP_SOFT_METRIC_FIELDS: usize = 3;
 const ENV_ILP_EXACT_CHAIN_SMEM: &str = "XLOG_ILP_EXACT_CHAIN_SMEM";
@@ -122,8 +124,8 @@ fn ilp_exact_chain_smem_enabled() -> Result<bool> {
 }
 
 fn chain_smem_shared_bytes(layout: ExactPairLayout) -> u32 {
-    let block = ILP_EXACT_BLOCK_SIZE as usize;
-    let bytes = (2usize * block * layout.elem_size()) + (block * std::mem::size_of::<u32>());
+    let bytes = (ILP_EXACT_CHAIN_HT_SIZE * layout.elem_size())
+        + (2usize * ILP_EXACT_CHAIN_BLOOM_WORDS * std::mem::size_of::<u32>());
     u32::try_from(bytes).expect("chain smem byte count fits in u32")
 }
 
