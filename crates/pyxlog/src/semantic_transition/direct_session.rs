@@ -4,11 +4,147 @@
 use super::*;
 use std::path::PathBuf;
 use xlog_cuda::{
-    DirectFeedbackIntervention, DirectFoldAssignment, DirectPolicyInputs, DirectPublishedState,
-    DirectSemanticSession, DirectStepContinuationInput, DirectStepInputViews, DirectStepOutcome,
-    SemanticCleanConditioningLaw, SemanticMaskWeightingLaw, SemanticTaskPriorityGoal,
+    DirectFeedbackIntervention, DirectFoldAssignment, DirectPolicyInputs,
+    DirectProposalStepDiagnostics, DirectPublishedState, DirectSemanticSession,
+    DirectStandalonePolicyRow, DirectStandalonePolicyRowOutcome, DirectStepContinuationInput,
+    DirectStepInputViews, DirectStepOutcome, SemanticCleanConditioningLaw,
+    SemanticEvaluationIntervention, SemanticMaskWeightingLaw, SemanticTaskPriorityGoal,
     SemanticTaskPriorityLevel, SemanticTrainingViewOrigin,
 };
+
+fn parse_evaluation_intervention(
+    raw: Option<&str>,
+) -> PyResult<Option<SemanticEvaluationIntervention>> {
+    match raw {
+        None | Some("") | Some("v3") | Some("v3_insert_rule") | Some("structural") => Ok(None),
+        Some("v1") | Some("v1_fixed_library") | Some("fixed_rule_activation") => {
+            Ok(Some(SemanticEvaluationIntervention::FixedRuleActivation))
+        }
+        Some("v0") | Some("v0_no_edit") | Some("no_edit") => {
+            Ok(Some(SemanticEvaluationIntervention::NoEdit))
+        }
+        Some(other) => Err(PyValueError::new_err(format!(
+            "invalid evaluation_intervention {other:?}; expected v0_no_edit, v1_fixed_library, or v3_insert_rule"
+        ))),
+    }
+}
+
+fn proposal_diag_to_py(
+    py: Python<'_>,
+    diag: &DirectProposalStepDiagnostics,
+) -> PyResult<Py<PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("step_index", diag.step_index)?;
+    d.set_item("executed_bank", diag.executed_bank)?;
+    d.set_item("advanced", diag.advanced)?;
+    d.set_item("status", diag.status)?;
+    d.set_item("winner_lane", diag.winner_lane)?;
+    d.set_item("return_value", diag.return_value)?;
+    d.set_item("importance_weight", diag.importance_weight)?;
+    d.set_item("actor_eligible", diag.actor_eligible)?;
+    d.set_item("cost_cap", diag.cost_cap)?;
+    d.set_item("lane_refusal", diag.lane_refusal.to_vec())?;
+    d.set_item(
+        "edit_work",
+        diag.edit_work
+            .iter()
+            .map(|&(ec, asup, dtc)| (ec, asup, dtc))
+            .collect::<Vec<_>>(),
+    )?;
+    d.set_item("facts", diag.facts.to_vec())?;
+    d.set_item(
+        "edit_tuples",
+        diag.edit_tuples
+            .iter()
+            .map(|t| t.to_vec())
+            .collect::<Vec<_>>(),
+    )?;
+    d.set_item(
+        "query_truths",
+        diag.query_truths
+            .iter()
+            .map(|v| v.clone())
+            .collect::<Vec<_>>(),
+    )?;
+    d.set_item(
+        "query_attainments",
+        diag.query_attainments
+            .iter()
+            .map(|v| v.clone())
+            .collect::<Vec<_>>(),
+    )?;
+    d.set_item("choices", &diag.choices)?;
+    d.set_item("legal_counts", &diag.legal_counts)?;
+    d.set_item("active_counts", &diag.active_counts)?;
+    d.set_item("selected_active", &diag.selected_active)?;
+    d.set_item("selected_ranks", &diag.selected_ranks)?;
+    d.set_item("log_probs", &diag.log_probs)?;
+    d.set_item("component_baselines", &diag.component_baselines)?;
+    d.set_item("text_margins", &diag.text_margins)?;
+    d.set_item("edit_margins", &diag.edit_margins)?;
+    let details = PyList::empty(py);
+    for det in &diag.edit_details {
+        let ed = PyDict::new(py);
+        ed.set_item("ordinal", det.ordinal)?;
+        ed.set_item("lane", det.lane)?;
+        ed.set_item("slot", det.slot)?;
+        ed.set_item("field", det.field)?;
+        ed.set_item("choice", det.choice)?;
+        ed.set_item("legal_count", det.legal_count)?;
+        ed.set_item("active_count", det.active_count)?;
+        ed.set_item("selected_active", det.selected_active)?;
+        ed.set_item("selected_rank", det.selected_rank)?;
+        ed.set_item("log_prob", det.log_prob)?;
+        ed.set_item("top2_margin", det.top2_margin)?;
+        ed.set_item("max_score", det.max_score)?;
+        ed.set_item("selected_score", det.selected_score)?;
+        details.append(ed)?;
+    }
+    d.set_item("edit_details", details)?;
+    d.set_item("pre_source_u64", &diag.pre_source_u64)?;
+    d.set_item("pre_prefix_u64", &diag.pre_prefix_u64)?;
+    d.set_item("pre_prefix_extent", diag.pre_prefix_extent)?;
+    d.set_item("pre_terminal", diag.pre_terminal)?;
+    d.set_item("pre_feedback_features", &diag.pre_feedback_features)?;
+    d.set_item("pre_feedback_validity", &diag.pre_feedback_validity)?;
+    d.set_item("pre_feedback_slots", diag.pre_feedback_slots)?;
+    d.set_item("pre_feedback_width", diag.pre_feedback_width)?;
+    d.set_item(
+        "pre_task_ground_bytes",
+        PyBytes::new(py, &diag.pre_task_ground_bytes),
+    )?;
+    d.set_item(
+        "pre_world_source_bytes",
+        PyBytes::new(py, &diag.pre_world_source_bytes),
+    )?;
+    d.set_item(
+        "pre_world_state_bytes",
+        PyBytes::new(py, &diag.pre_world_state_bytes),
+    )?;
+    d.set_item(
+        "pre_product_support",
+        PyBytes::new(py, &diag.pre_product_support),
+    )?;
+    d.set_item("pre_text_rows_u64", &diag.pre_text_rows_u64)?;
+    d.set_item("pre_text_count", diag.pre_text_count)?;
+    d.set_item("pre_text_selected", &diag.pre_text_selected)?;
+    Ok(d.unbind())
+}
+
+fn standalone_outcome_to_py(
+    py: Python<'_>,
+    o: &DirectStandalonePolicyRowOutcome,
+) -> PyResult<Py<PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("row_index", o.row_index)?;
+    d.set_item("forward_status", o.forward_status)?;
+    d.set_item("backward_status", o.backward_status)?;
+    d.set_item("legal_counts", &o.legal_counts)?;
+    d.set_item("active_counts", &o.active_counts)?;
+    d.set_item("selected_active", &o.selected_active)?;
+    d.set_item("log_probs", &o.log_probs)?;
+    Ok(d.unbind())
+}
 
 fn parse_kind(kind: &str) -> PyResult<SemanticTransitionKind> {
     match kind {
@@ -991,6 +1127,7 @@ impl PyDirectSemanticSession {
         training_domain = None,
         initial_program_source = None,
         rule_library = None,
+        evaluation_intervention = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn observe_cold_task_content(
@@ -1009,6 +1146,7 @@ impl PyDirectSemanticSession {
         training_domain: Option<&Bound<'_, PyAny>>,
         initial_program_source: Option<String>,
         rule_library: Option<&Bound<'_, PyAny>>,
+        evaluation_intervention: Option<String>,
     ) -> PyResult<TaskContentRead> {
         let mut budget = 64 * 1024 * 1024;
         let values = read_task_evaluation_values(
@@ -1044,7 +1182,9 @@ impl PyDirectSemanticSession {
             .or(initial_program_source.as_deref());
         let content =
             task_evaluation_spec(&values, priorities, editable_owner, &td, effective_initial)?;
-        let spec = content.bind(native_ctx);
+        let mut spec = content.bind(native_ctx);
+        spec.evaluation_intervention =
+            parse_evaluation_intervention(evaluation_intervention.as_deref())?;
         let _ = rule_library;
         let native_rule_lib = None;
         let obs = self.with_session(|s| {
@@ -1100,6 +1240,7 @@ impl PyDirectSemanticSession {
         training_domain = None,
         initial_program_source = None,
         rule_library = None,
+        evaluation_intervention = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn bind_task(
@@ -1118,6 +1259,7 @@ impl PyDirectSemanticSession {
         training_domain: Option<&Bound<'_, PyAny>>,
         initial_program_source: Option<String>,
         rule_library: Option<&Bound<'_, PyAny>>,
+        evaluation_intervention: Option<String>,
     ) -> PyResult<Py<PyBytes>> {
         let mut budget = 64 * 1024 * 1024;
         let values = read_task_evaluation_values(
@@ -1153,7 +1295,9 @@ impl PyDirectSemanticSession {
             .or(initial_program_source.as_deref());
         let content =
             task_evaluation_spec(&values, priorities, editable_owner, &td, effective_initial)?;
-        let spec = content.bind(native_ctx);
+        let mut spec = content.bind(native_ctx);
+        spec.evaluation_intervention =
+            parse_evaluation_intervention(evaluation_intervention.as_deref())?;
         let _ = rule_library;
         let native_rule_lib = None;
         let (id, epoch) = self.with_session(|s| {
@@ -1797,6 +1941,125 @@ impl PyDirectSemanticSession {
         Ok(d.unbind())
     }
 
+    fn export_segment_proposal_diagnostics(
+        &self,
+        py: Python<'_>,
+        segment_id: u64,
+    ) -> PyResult<Vec<Py<PyDict>>> {
+        let diags = self.with_session(|s| {
+            s.export_segment_proposal_diagnostics(segment_id)
+                .map_err(xlog_err)
+        })?;
+        diags.iter().map(|d| proposal_diag_to_py(py, d)).collect()
+    }
+
+    fn stage_standalone_policy_rows(&self, rows: &Bound<'_, PyAny>) -> PyResult<usize> {
+        let mut parsed = Vec::new();
+        for item in rows.try_iter()? {
+            let item = item?;
+            let d = item.cast::<PyDict>()?;
+            let choices_vec: Vec<u64> = d
+                .get_item("demonstrated_choices")?
+                .ok_or_else(|| invalid("standalone row missing demonstrated_choices"))?
+                .extract()?;
+            let demonstrated_choices: [u64; 136] = choices_vec
+                .try_into()
+                .map_err(|_| invalid("demonstrated_choices must have 136 entries"))?;
+            let product_support: Vec<u8> = d
+                .get_item("product_support")?
+                .ok_or_else(|| invalid("standalone row missing product_support"))?
+                .extract()?;
+            let task_ground_bytes: Vec<u8> = match d.get_item("task_ground_bytes")? {
+                Some(v) if !v.is_none() => v.extract()?,
+                _ => Vec::new(),
+            };
+            let world_source_bytes: Vec<u8> = match d.get_item("world_source_bytes")? {
+                Some(v) if !v.is_none() => v.extract()?,
+                _ => Vec::new(),
+            };
+            let world_state_bytes: Vec<u8> = match d.get_item("world_state_bytes")? {
+                Some(v) if !v.is_none() => v.extract()?,
+                _ => Vec::new(),
+            };
+            let text_rows_u64: Vec<u64> = d
+                .get_item("text_rows_u64")?
+                .ok_or_else(|| invalid("standalone row missing text_rows_u64"))?
+                .extract()?;
+            let text_count: u64 = d
+                .get_item("text_count")?
+                .ok_or_else(|| invalid("standalone row missing text_count"))?
+                .extract()?;
+            let text_selected: Vec<u8> = d
+                .get_item("text_selected")?
+                .ok_or_else(|| invalid("standalone row missing text_selected"))?
+                .extract()?;
+            parsed.push(DirectStandalonePolicyRow {
+                demonstrated_choices,
+                product_support,
+                task_ground_bytes,
+                world_source_bytes,
+                world_state_bytes,
+                text_rows_u64,
+                text_count,
+                text_selected,
+            });
+        }
+        self.with_session(|s| s.stage_standalone_policy_rows(parsed).map_err(xlog_err))
+    }
+
+    fn release_standalone_policy_work(&self) -> PyResult<()> {
+        self.with_session(|s| s.release_standalone_policy_work().map_err(xlog_err))
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn record_standalone_policy_backward(
+        &self,
+        row_idx: usize,
+        text_logits: &Bound<'_, PyAny>,
+        product_support: &Bound<'_, PyAny>,
+        parameters: &Bound<'_, PyAny>,
+        component_baselines: &Bound<'_, PyAny>,
+        parameter_errors: &Bound<'_, PyAny>,
+        baseline_errors: &Bound<'_, PyAny>,
+        parameter_domains: &Bound<'_, PyAny>,
+        text_domains: &Bound<'_, PyAny>,
+        baseline_domains: &Bound<'_, PyAny>,
+        score_cotangents: &Bound<'_, PyAny>,
+        d_params_out: &Bound<'_, PyAny>,
+        d_text_out: &Bound<'_, PyAny>,
+        status_out: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let stream = self.with_session(|s| Ok(s.stream_ptr() as i64))?;
+        let inputs = DirectPolicyInputs {
+            text_logits: crate::dlpack_from_py_for_stream(text_logits, stream)?,
+            product_support: crate::dlpack_from_py_for_stream(product_support, stream)?,
+            parameters: crate::dlpack_from_py_for_stream(parameters, stream)?,
+            component_baselines: crate::dlpack_from_py_for_stream(component_baselines, stream)?,
+            parameter_errors: crate::dlpack_from_py_for_stream(parameter_errors, stream)?,
+            baseline_errors: crate::dlpack_from_py_for_stream(baseline_errors, stream)?,
+            parameter_domains: crate::dlpack_from_py_for_stream(parameter_domains, stream)?,
+            text_domains: crate::dlpack_from_py_for_stream(text_domains, stream)?,
+            baseline_domains: crate::dlpack_from_py_for_stream(baseline_domains, stream)?,
+        };
+        let cot = crate::dlpack_from_py_for_stream(score_cotangents, stream)?;
+        let dp = crate::dlpack_from_py_for_stream(d_params_out, stream)?;
+        let dt = crate::dlpack_from_py_for_stream(d_text_out, stream)?;
+        let st = crate::dlpack_from_py_for_stream(status_out, stream)?;
+        self.with_session(|s| {
+            s.record_standalone_policy_backward(row_idx, inputs, cot, dp, dt, st)
+                .map_err(xlog_err)
+        })
+    }
+
+    fn observe_standalone_policy_rows(&self, py: Python<'_>) -> PyResult<Vec<Py<PyDict>>> {
+        let outcomes =
+            self.with_session(|s| s.observe_standalone_policy_rows().map_err(xlog_err))?;
+        outcomes
+            .iter()
+            .map(|o| standalone_outcome_to_py(py, o))
+            .collect()
+    }
+
     /// Launch a captured CUDA graph bracketed by CUPTI 12.9 `ResourceObserver`
     /// and XLOG internal host-I/O counters! Returns both `host_io` and `cupti_interval`.
     #[pyo3(signature = (segment_id, authority_decisions = None, observe_resources = true, operation_ordinal = 0))]
@@ -2060,6 +2323,7 @@ impl PyDirectSemanticSession {
         rule_library = None,
         allocate_candidate_slab = true,
         frozen_context_from = None,
+        evaluation_intervention = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn restore_checkpoint(
@@ -2083,6 +2347,7 @@ impl PyDirectSemanticSession {
         rule_library: Option<&Bound<'_, PyAny>>,
         allocate_candidate_slab: bool,
         frozen_context_from: Option<&PyDirectSemanticSession>,
+        evaluation_intervention: Option<String>,
     ) -> PyResult<Self> {
         let mut budget = 64 * 1024 * 1024;
         let values = read_task_evaluation_values(
@@ -2118,7 +2383,9 @@ impl PyDirectSemanticSession {
             .or(initial_program_source.as_deref());
         let content =
             task_evaluation_spec(&values, priorities, editable_owner, &td, effective_initial)?;
-        let spec = content.bind(native_ctx.clone());
+        let mut spec = content.bind(native_ctx.clone());
+        spec.evaluation_intervention =
+            parse_evaluation_intervention(evaluation_intervention.as_deref())?;
         let _ = program_image;
         let prog_admission = ctx_data
             .owner

@@ -446,15 +446,6 @@ pub(crate) fn resource_observer_device_certificate(
         .unbind())
 }
 
-pub(in crate::semantic_transition) fn require_restore_memory_admission(
-    py: Python<'_>,
-    device_ordinal: usize,
-    program: &[u8],
-) -> PyResult<()> {
-    let certificate = registered_device_certificate(py, device_ordinal)?;
-    cold_restore::require_program_memory(&cold_restore::json(program)?, &certificate.value())
-}
-
 /// Scalar facts copied only from an authenticated original completed read.
 /// The observer's event pointers and borrowed arrays never leave its owner.
 fn trace_metadata(view: &TraceView) -> serde_json::Value {
@@ -668,68 +659,6 @@ impl ResourceObserver {
             ));
         }
         Ok(())
-    }
-
-    pub(super) fn require_memory_admission(&self, program: &[u8]) -> PyResult<()> {
-        if self.original_context == 0 {
-            return Err(invalid(
-                "phase memory admission lost its original CUDA context",
-            ));
-        }
-        cold_restore::require_program_memory(
-            &cold_restore::json(program)?,
-            &self.certificate.value(),
-        )
-    }
-
-    pub(super) fn require_observed_history(&self, program: &[u8], history: &[u8]) -> PyResult<()> {
-        let history = cold_restore::json(history)?;
-        cold_restore::require_memory_history(
-            &cold_restore::json(program)?,
-            &history,
-            Some(&self.certificate.value()),
-        )?;
-        let current = self
-            .interval()?
-            .as_ref()
-            .filter(|interval| interval.backing_peak.is_some())
-            .map(|interval| interval.ordinal);
-        let latest = history
-            .get("terminal_cleanup")
-            .filter(|record| !record.is_null())
-            .or_else(|| {
-                history["records"]
-                    .as_array()
-                    .and_then(|records| records.last())
-            });
-        // Before append, the original prefix ends earlier. Once this operation
-        // is recorded, its full interval must equal the native-retained facts.
-        if let (Some(ordinal), Some(record)) = (current, latest) {
-            if record["operation_ordinal"]
-                .as_u64()
-                .is_some_and(|recorded| recorded >= ordinal)
-                && record["resource_interval"] != self.original_interval_projection()?
-            {
-                return Err(invalid(
-                    "history changed its original native resource interval",
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    pub(in crate::semantic_transition) fn observation_arguments(
-        &self,
-        py: Python<'_>,
-        arguments: &Bound<'_, PyDict>,
-    ) -> PyResult<()> {
-        self.require_original(py)?;
-        arguments.set_item("memory_unit", MEMORY_UNIT)?;
-        arguments.set_item("memory_admission", MEMORY_ADMISSION)?;
-        arguments.set_item("device_certificate", self.certificate.python_value(py)?)?;
-        let value = self.original_interval_projection()?;
-        let interval = crate::semantic_transition::native_observation_report(py, value)?;
-        arguments.set_item("resource_interval", interval)
     }
 
     /// Export retained original scalars without another producer read or join.

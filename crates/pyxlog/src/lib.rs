@@ -1299,183 +1299,35 @@ fn pyxlog(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<CompiledLogicProgram>()?;
     m.add_class::<CompiledConditionedProgram>()?;
     m.add_class::<LogicRelationSession>()?;
-    m.add_class::<semantic_transition::PySemanticTransitionSession>()?;
     #[cfg(feature = "semantic-policy")]
     m.add_class::<semantic_transition::direct_session::PyDirectSemanticSession>()?;
-    m.add_class::<semantic_transition::PySemanticTransitionController>()?;
-    m.add(
-        "SemanticReplayDeliveryPending",
-        m.py()
-            .get_type::<semantic_transition::SemanticReplayDeliveryPending>(),
-    )?;
-    m.add(
-        "SemanticDeliveryAcknowledgementPending",
-        m.py()
-            .get_type::<semantic_transition::SemanticDeliveryAcknowledgementPending>(),
-    )?;
-    m.add(
-        "SemanticTrainingArenaPending",
-        m.py()
-            .get_type::<semantic_transition::SemanticTrainingArenaPending>(),
-    )?;
     m.add_class::<semantic_transition::program_image::PySemanticProgramImage>()?;
     m.add_class::<semantic_transition::world::PySemanticWorldDeclaration>()?;
     m.add_class::<semantic_transition::world::PySemanticWorldOwner>()?;
     m.add_class::<semantic_transition::world::PySemanticContextSource>()?;
-    m.add_class::<semantic_transition::cold_task::PySemanticTransitionColdTask>()?;
-    m.add_class::<semantic_transition::cold_task::PySemanticTransitionFreshParent>()?;
-    m.add_class::<semantic_transition::PySemanticTransitionTaskUse>()?;
-    m.add_class::<semantic_transition::PySemanticInitialPrefillStage>()?;
-    m.add_class::<semantic_transition::PySemanticInitialPrefillReceipt>()?;
-    m.add_class::<semantic_transition::PySemanticPublishedParent>()?;
     m.add_class::<semantic_transition::material_bytes::PySemanticMaterialBytes>()?;
     m.add_class::<semantic_transition::material_bytes::PySemanticMaterialWriter>()?;
-    m.add_class::<semantic_transition::publication_material::PySemanticPublicationMaterialProjection>()?;
     m.add_class::<semantic_transition::material_owner::PySemanticMaterialSource>()?;
     m.add_class::<semantic_transition::material_owner::PySemanticMaterialReadWorkspace>()?;
     m.add_function(wrap_pyfunction!(
         semantic_transition::material_owner::prepare_material_source,
         m
     )?)?;
-    m.add_class::<semantic_transition::resident_model_memory::PySemanticPreparedResidentModelMemory>()?;
-    #[cfg(feature = "semantic-policy")]
-    m.add_class::<semantic_transition::resident_model_memory::PySemanticResidentModelRead>()?;
-    #[cfg(feature = "semantic-policy")]
-    m.add_class::<semantic_transition::resident_model_memory::PySemanticPreparedResidentModelRestoration>()?;
-    m.add_class::<semantic_transition::PySemanticTransitionRestoredCheckpoint>()?;
     m.add_class::<semantic_transition::learning_phase::PySemanticLearningPhaseRecipe>()?;
-    m.add_class::<semantic_transition::learning_phase::PySemanticLearningPhaseTransition>()?;
-    m.add_class::<semantic_transition::PyNativeTensorAllocation>()?;
-    m.add_class::<semantic_transition::PySemanticPreparedStep>()?;
-    m.add(
-        "SemanticModelContextFreezePending",
-        m.py()
-            .get_type::<semantic_transition::SemanticModelContextFreezePending>(),
-    )?;
-    m.add(
-        "SemanticTaskReleasePending",
-        m.py()
-            .get_type::<semantic_transition::SemanticTaskReleasePending>(),
-    )?;
-    #[cfg(feature = "semantic-policy")]
-    m.add(
-        "SemanticInitialPrefillPending",
-        m.py()
-            .get_type::<semantic_transition::SemanticInitialPrefillPending>(),
-    )?;
-    m.add_class::<semantic_transition::model_work_port::PySemanticModelWorkBufferPort>()?;
     #[cfg(feature = "semantic-policy")]
     {
-        m.add_class::<semantic_transition::learning_phase::PySemanticPrivateExecutionContinuation>(
-        )?;
-        m.add_class::<semantic_transition::actor_refresh::PySemanticPreparedActorRefresh>()?;
-        m.add_class::<semantic_transition::PySemanticSegmentInstructionAdmission>()?;
-        m.add_class::<semantic_transition::model_context_continuation::PySemanticModelContextContinuation>()?;
-        m.add_class::<semantic_transition::model_context_continuation::restored_prefill::PySemanticRestoredModelContextPrefill>()?;
-        m.add_class::<semantic_transition::model_context_continuation::declaration::PySemanticModelContextPrefillRestoreDeclaration>()?;
-        m.add(
-            "SemanticModelContextContinuationPending",
-            m.py().get_type::<semantic_transition::model_context_continuation::SemanticModelContextContinuationPending>(),
-        )?;
-        m.add_class::<semantic_transition::prepared_import::PySemanticPreparedTaskImport>()?;
-        m.add_class::<semantic_transition::prepared_import::PySemanticPreparedSourceContent>()?;
-        m.add_class::<semantic_transition::source_content_geometry::PySemanticPreparedSourceContentGeometry>()?;
-        m.add_class::<semantic_transition::source_content_geometry::PySemanticSourceGeometryAllocation>()?;
-        m.add_class::<semantic_transition::source_content_geometry::PySemanticModelInputGenerationPort>()?;
-        m.add(
-            "SemanticTransitionCheckpointCancelled",
-            m.py().get_type::<semantic_transition::cancelled_checkpoint::SemanticTransitionCheckpointCancelled>(),
-        )?;
-        m.add_function(wrap_pyfunction!(
-            semantic_transition::cancelled_checkpoint::restore_cancelled_checkpoint,
-            m
-        )?)?;
-        m.add_class::<semantic_transition::learning_phase::cold_model_work::PySemanticColdModelWork>()?;
-        m.add_class::<semantic_transition::learning_phase::cold_model_work::PySemanticColdModelWorkOperation>()?;
-        m.add(
-            "SemanticCompletedSegmentPending",
-            m.py()
-                .get_type::<semantic_transition::SemanticCompletedSegmentPending>(),
-        )?;
-        m.add(
-            "SemanticPreparedSegmentPending",
-            m.py()
-                .get_type::<semantic_transition::SemanticPreparedSegmentPending>(),
-        )?;
-        m.add(
-            "SemanticPreparedSegmentCancelled",
-            m.py()
-                .get_type::<semantic_transition::SemanticPreparedSegmentCancelled>(),
-        )?;
-        m.add(
-            "SemanticRetainedFinalUsePending",
-            m.py()
-                .get_type::<semantic_transition::SemanticRetainedFinalUsePending>(),
-        )?;
-        m.add(
-            "SemanticModelEvaluationPending",
-            m.py()
-                .get_type::<semantic_transition::model_evaluation::SemanticModelEvaluationPending>(
-                ),
-        )?;
-        m.add_class::<semantic_transition::model_evaluation::PySemanticEvaluationCohort>()?;
-        m.add_class::<semantic_transition::model_evaluation::PySemanticModelEvaluation>()?;
-        m.add_class::<semantic_transition::evaluation_instruction::PySemanticEvaluationInstructionAdmission>()?;
-        m.add_class::<semantic_transition::segment_resource_observation::PySemanticSegmentResourceRetirement>()?;
-        m.add("SemanticSegmentRetirementPending",
-            _py.get_type::<semantic_transition::segment_resource_observation::SemanticSegmentRetirementPending>())?;
-        m.add_class::<semantic_transition::evaluation_fork::PySemanticEvaluationFork>()?;
-        m.add(
-            "SemanticEvaluationForkPending",
-            m.py()
-                .get_type::<semantic_transition::evaluation_fork::SemanticEvaluationForkPending>(),
-        )?;
-        m.add_class::<semantic_transition::selected_task_facts::PySemanticSelectedTaskFactsObservation>()?;
-        m.add("SemanticSelectedTaskFactsPending", m.py().get_type::<semantic_transition::selected_task_facts::SemanticSelectedTaskFactsPending>())?;
-        m.add_class::<semantic_transition::PySemanticCompletedExecutionObservation>()?;
-        m.add_class::<semantic_transition::model_evaluation::PySemanticCompletedModelEvaluation>()?;
-        m.add_class::<semantic_transition::model_evaluation::PySemanticCancelledModelEvaluation>()?;
+        m.add_class::<semantic_transition::PySemanticCompletedMaterial>()?;
+        m.add_class::<semantic_transition::PySemanticCompletedActionComponent>()?;
+        m.add_class::<semantic_transition::PySemanticCompletedTextAction>()?;
+        m.add_class::<semantic_transition::PySemanticCompletedDecodedEdit>()?;
+        m.add_class::<semantic_transition::PySemanticCompletedActionLane>()?;
+        m.add_class::<semantic_transition::PySemanticCompletedTheoryDelta>()?;
+        m.add_class::<semantic_transition::PySemanticCompletedTaskFacts>()?;
+        m.add_class::<semantic_transition::PySemanticCompletedLaneOutcome>()?;
+        m.add_class::<semantic_transition::PySemanticCompletedTaskGround>()?;
+        m.add_class::<semantic_transition::PySemanticCompletedEditSolution>()?;
+        m.add_class::<semantic_transition::PySemanticCompletedActionProjection>()?;
     }
-    #[cfg(feature = "semantic-policy")]
-    m.add_class::<semantic_transition::PySemanticCompletedModelCarrier>()?;
-    #[cfg(feature = "semantic-policy")]
-    m.add_class::<semantic_transition::PySemanticCompletedMaterial>()?;
-    #[cfg(feature = "semantic-policy")]
-    m.add_class::<semantic_transition::PySemanticCompletedActionComponent>()?;
-    #[cfg(feature = "semantic-policy")]
-    m.add_class::<semantic_transition::PySemanticCompletedTextAction>()?;
-    #[cfg(feature = "semantic-policy")]
-    m.add_class::<semantic_transition::PySemanticCompletedDecodedEdit>()?;
-    #[cfg(feature = "semantic-policy")]
-    m.add_class::<semantic_transition::PySemanticCompletedActionLane>()?;
-    #[cfg(feature = "semantic-policy")]
-    m.add_class::<semantic_transition::PySemanticCompletedTheoryDelta>()?;
-    #[cfg(feature = "semantic-policy")]
-    m.add_class::<semantic_transition::PySemanticCompletedTaskFacts>()?;
-    #[cfg(feature = "semantic-policy")]
-    m.add_class::<semantic_transition::PySemanticCompletedLaneOutcome>()?;
-    #[cfg(feature = "semantic-policy")]
-    m.add_class::<semantic_transition::PySemanticCompletedTaskGround>()?;
-    #[cfg(feature = "semantic-policy")]
-    m.add_class::<semantic_transition::PySemanticCompletedEditSolution>()?;
-    #[cfg(feature = "semantic-policy")]
-    m.add_class::<semantic_transition::PySemanticCompletedActionProjection>()?;
-    m.add_class::<semantic_transition::PySemanticGradientDelivery>()?;
-    m.add_class::<semantic_transition::PySemanticTensorOwner>()?;
-    #[cfg(feature = "semantic-policy")]
-    m.add_class::<semantic_transition::PySemanticModelForwardWitness>()?;
-    #[cfg(feature = "semantic-policy")]
-    m.add_class::<semantic_transition::model_forward_stream::PySemanticModelForwardStream>()?;
-    #[cfg(feature = "semantic-policy")]
-    m.add_class::<semantic_transition::model_forward_stream::PySemanticModelCanaryStream>()?;
-    #[cfg(feature = "semantic-policy")]
-    m.add_class::<semantic_transition::model_forward_stream::PySemanticModelCanaryWitness>()?;
-    #[cfg(feature = "semantic-policy")]
-    m.add_class::<semantic_transition::PySemanticPolicyInvocation>()?;
-    #[cfg(feature = "semantic-policy")]
-    m.add_class::<semantic_transition::PySemanticRetainedReplayMember>()?;
-    #[cfg(feature = "semantic-policy")]
-    m.add_class::<semantic_transition::learning_phase::PySemanticPrivateReplayChild>()?;
     m.add_class::<relation_metadata::RelationEvidence>()?;
     m.add_class::<LogicQueryResult>()?;
     m.add_class::<LogicEvalResult>()?;
