@@ -14,7 +14,7 @@ xlog-core.workspace = true
 xlog-cuda.workspace = true
 xlog-ir.workspace = true
 xlog-logic.workspace = true
-safetensors = "0.7"
+safetensors = "0.8"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json.workspace = true
 sha2 = "0.11"
