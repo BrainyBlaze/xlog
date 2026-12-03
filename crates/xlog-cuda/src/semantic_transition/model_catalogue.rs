@@ -1432,6 +1432,23 @@ impl SemanticTransitionSession {
     pub fn freeze_model_contexts(
         contexts: &mut [&mut Self],
     ) -> Result<SemanticCatalogueBinding, SemanticTransitionError> {
+        Self::freeze_model_contexts_inner(contexts, true)
+    }
+
+    /// Freeze an arbitrary ordered cold roster (`N >= 2`) for direct sessions
+    /// without requiring legacy evaluation forks or mandatory rule libraries
+    /// on members at indices `>= 2`.
+    #[cfg(feature = "semantic-policy")]
+    pub(crate) fn freeze_direct_model_contexts(
+        contexts: &mut [&mut Self],
+    ) -> Result<SemanticCatalogueBinding, SemanticTransitionError> {
+        Self::freeze_model_contexts_inner(contexts, false)
+    }
+
+    fn freeze_model_contexts_inner(
+        contexts: &mut [&mut Self],
+        require_legacy_eval_fork: bool,
+    ) -> Result<SemanticCatalogueBinding, SemanticTransitionError> {
         Self::begin_model_contexts(contexts)?;
         if contexts
             .iter()
@@ -1489,12 +1506,14 @@ impl SemanticTransitionSession {
             return Ok(binding);
         }
         let budget = Self::require_cold_model_contexts(contexts)?;
-        for context in contexts.iter().skip(2) {
-            context.require_prepared_evaluation_model_context(contexts[1])?;
-            if context.rule_library.is_none() {
-                return Err(publication_input_error(
-                    "evaluation model context requires its complete frozen rule library",
-                ));
+        if require_legacy_eval_fork {
+            for context in contexts.iter().skip(2) {
+                context.require_prepared_evaluation_model_context(contexts[1])?;
+                if context.rule_library.is_none() {
+                    return Err(publication_input_error(
+                        "evaluation model context requires its complete frozen rule library",
+                    ));
+                }
             }
         }
         let common_library = contexts

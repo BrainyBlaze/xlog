@@ -77,6 +77,35 @@ pub struct DirectRuleLibraryInput {
     pub rules: Vec<crate::SemanticProgramRule>,
 }
 
+impl DirectRuleLibraryInput {
+    /// Retain `declaration_bytes` inside `budget` while charging the actual
+    /// `Vec` allocation capacity after shrinking to fit.
+    pub fn into_retained_declaration(
+        mut self,
+        budget: &SemanticReplayMaterialBudget,
+    ) -> Result<
+        (
+            SemanticReplayLoadedMaterial,
+            Identity256,
+            Vec<crate::SemanticProgramRule>,
+        ),
+        SemanticTransitionError,
+    > {
+        self.declaration_bytes.shrink_to_fit();
+        let extent = u64::try_from(
+            self.declaration_bytes
+                .capacity()
+                .max(self.declaration_bytes.len()),
+        )
+        .map_err(|_| SemanticTransitionError::GenerationExhausted)?;
+        let reservation = budget.reserve(extent)?;
+        let owner_metadata = budget.reserve_owned_payload_metadata()?;
+        let material = reservation
+            .retain_owned_payload_with_metadata(self.declaration_bytes, owner_metadata)?;
+        Ok((material, self.digest, self.rules))
+    }
+}
+
 /// One step outcome read back OUTSIDE the resident CUDA graph interval.
 #[derive(Clone, Debug)]
 pub struct DirectStepOutcome {
@@ -1093,14 +1122,9 @@ impl DirectSemanticSession {
             .as_ref()
             .expect("initialized replay material budget")
             .clone();
-        let extent = u64::try_from(input.declaration_bytes.len())
-            .map_err(|_| SemanticTransitionError::GenerationExhausted)?;
-        let reservation = budget.reserve(extent)?;
-        let owner_metadata = budget.reserve_owned_payload_metadata()?;
-        let material = reservation
-            .retain_owned_payload_with_metadata(input.declaration_bytes, owner_metadata)?;
+        let (material, digest, rules) = input.into_retained_declaration(&budget)?;
         self.inner
-            .bind_evaluation_rule_library(material, input.digest, input.rules)
+            .bind_evaluation_rule_library(material, digest, rules)
     }
 
     /// Encode a canonical two-body `INSERT_RULE` action into the session's active
@@ -1260,7 +1284,7 @@ impl DirectSemanticSession {
     ) -> Result<SemanticCatalogueBinding, SemanticTransitionError> {
         let mut inners: Vec<&mut SemanticTransitionSession> =
             sessions.iter_mut().map(|s| &mut s.inner).collect();
-        SemanticTransitionSession::freeze_model_contexts(&mut inners)
+        SemanticTransitionSession::freeze_direct_model_contexts(&mut inners)
     }
 
     pub fn frozen_model_context(
@@ -1326,7 +1350,7 @@ impl DirectSemanticSession {
             mandatory_link_count,
             constraint_count,
         };
-        let _eval_id = self.inner.bind_task_evaluation(spec)?;
+        let _eval_id = self.inner.bind_task_evaluation_direct(spec)?;
         self.inner.bind_task_goal_witness(goal_witness)
     }
 

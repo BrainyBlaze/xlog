@@ -900,6 +900,7 @@ impl PyDirectSemanticSession {
         program_image = None,
         context_source = None,
         share_provider_from = None,
+        frozen_context_from = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn new(
@@ -914,6 +915,7 @@ impl PyDirectSemanticSession {
         program_image: Option<&Bound<'_, PyAny>>,
         context_source: Option<&Bound<'_, PyAny>>,
         share_provider_from: Option<&PyDirectSemanticSession>,
+        frozen_context_from: Option<&PyDirectSemanticSession>,
     ) -> PyResult<Self> {
         let admission_records = parse_admission(py, predicates, records, supports)?;
         let caps = SemanticHypergraphCapacities::try_new(
@@ -937,31 +939,73 @@ impl PyDirectSemanticSession {
             .and_then(|c| c.owner.declaration.programs.get(c.index as usize))
             .map(Arc::clone);
 
-        let session = if let Some(owner) = share_provider_from {
-            owner.with_session(|owner_s| {
-                DirectSemanticSession::open_fresh_sharing(
-                    owner_s,
+        let session = match (share_provider_from, frozen_context_from) {
+            (Some(owner), Some(frozen_owner)) if std::ptr::eq(owner, frozen_owner) => owner
+                .with_session(|owner_s| {
+                    let frozen_ctx = owner_s
+                        .frozen_model_context()
+                        .map_err(xlog_err)?
+                        .ok_or_else(|| {
+                            invalid("frozen_context_from session has no frozen model context")
+                        })?;
+                    DirectSemanticSession::open_fresh_sharing(
+                        owner_s,
+                        caps,
+                        admission_records,
+                        limits,
+                        prog_admission.as_deref(),
+                        Some(&frozen_ctx),
+                        native_ctx.as_ref(),
+                    )
+                    .map_err(xlog_err)
+                })?,
+            (Some(owner), frozen_opt) => {
+                let frozen_ctx = match frozen_opt {
+                    Some(frozen_owner) => Some(
+                        frozen_owner
+                            .with_session(|s| s.frozen_model_context().map_err(xlog_err))?
+                            .ok_or_else(|| {
+                                invalid("frozen_context_from session has no frozen model context")
+                            })?,
+                    ),
+                    None => None,
+                };
+                owner.with_session(|owner_s| {
+                    DirectSemanticSession::open_fresh_sharing(
+                        owner_s,
+                        caps,
+                        admission_records,
+                        limits,
+                        prog_admission.as_deref(),
+                        frozen_ctx.as_ref(),
+                        native_ctx.as_ref(),
+                    )
+                    .map_err(xlog_err)
+                })?
+            }
+            (None, frozen_opt) => {
+                let frozen_ctx = match frozen_opt {
+                    Some(frozen_owner) => Some(
+                        frozen_owner
+                            .with_session(|s| s.frozen_model_context().map_err(xlog_err))?
+                            .ok_or_else(|| {
+                                invalid("frozen_context_from session has no frozen model context")
+                            })?,
+                    ),
+                    None => None,
+                };
+                DirectSemanticSession::open_fresh(
+                    device,
+                    memory_bytes,
                     caps,
                     admission_records,
                     limits,
                     prog_admission.as_deref(),
-                    None,
+                    frozen_ctx.as_ref(),
                     native_ctx.as_ref(),
                 )
-                .map_err(xlog_err)
-            })?
-        } else {
-            DirectSemanticSession::open_fresh(
-                device,
-                memory_bytes,
-                caps,
-                admission_records,
-                limits,
-                prog_admission.as_deref(),
-                None,
-                native_ctx.as_ref(),
-            )
-            .map_err(xlog_err)?
+                .map_err(xlog_err)?
+            }
         };
         Ok(Self {
             inner: Mutex::new(Some(session)),

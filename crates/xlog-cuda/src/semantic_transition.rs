@@ -42097,6 +42097,24 @@ impl SemanticTransitionSession {
         &mut self,
         spec: SemanticTaskEvaluationSpec,
     ) -> Result<Identity256, SemanticTransitionError> {
+        self.bind_task_evaluation_inner(spec, false)
+    }
+
+    /// Bind task evaluation for direct sessions, allowing rule interventions on
+    /// single-context and training members whenever a matching rule library is bound.
+    #[cfg(feature = "semantic-policy")]
+    pub(crate) fn bind_task_evaluation_direct(
+        &mut self,
+        spec: SemanticTaskEvaluationSpec,
+    ) -> Result<Identity256, SemanticTransitionError> {
+        self.bind_task_evaluation_inner(spec, true)
+    }
+
+    fn bind_task_evaluation_inner(
+        &mut self,
+        spec: SemanticTaskEvaluationSpec,
+        allow_direct_intervention: bool,
+    ) -> Result<Identity256, SemanticTransitionError> {
         self.ensure_rebindable()?;
         if self.publication.is_some() {
             return Err(publication_input_error(
@@ -42173,7 +42191,20 @@ impl SemanticTransitionSession {
                 "task rule library differs from its original frozen context",
             ));
         }
-        if spec.evaluation_intervention.is_some()
+        if allow_direct_intervention {
+            if matches!(
+                spec.evaluation_intervention,
+                Some(
+                    SemanticEvaluationIntervention::NoEdit
+                        | SemanticEvaluationIntervention::FixedRuleActivation
+                )
+            ) && library.is_none()
+            {
+                return Err(publication_input_error(
+                    "evaluation intervention requires a bound rule library",
+                ));
+            }
+        } else if spec.evaluation_intervention.is_some()
             && (spec.training_domain.is_some()
                 || self
                     .codebooks
