@@ -72,7 +72,7 @@ __device__ bool prefix_completes(const uint64_t* books,const Component* componen
     for(uint32_t position=12;position<18;++position) {
         if(!(active&(uint32_t(1)<<position)))continue;
         bool found=false;
-        const uint32_t count=position==17 ? uint32_t(books[7]) : uint32_t(books[3]);
+        const uint32_t count=components[start+position].cardinality;
         const uint32_t begin=position<=field ? (position==field ? category : choices[position]) : 1;
         const uint32_t end=position<=field ? begin+uint32_t(begin<count) : count;
         for(uint32_t value=begin;value<end;++value) {
@@ -136,7 +136,7 @@ __device__ bool weight_prefix_completes(const uint64_t* books,const Component* c
     for(uint32_t position=4;position<18;++position)if(!admitted(position,0))return false;
     bool zero=false,unit=false;
     uint32_t first=0,other=0;
-    const uint32_t code_begin=field>=3 ? (field==3 ? category : choices[3]) : 1;
+    const uint32_t code_begin=field>=3 ? (field==3 ? category : choices[3]) : uint32_t(books[71]);
     const uint32_t code_end=field>=3 ? code_begin+uint32_t(code_begin<books[3]) : uint32_t(books[3]);
     for(uint32_t value=code_begin;value<code_end;++value) {
         uint32_t code=0;

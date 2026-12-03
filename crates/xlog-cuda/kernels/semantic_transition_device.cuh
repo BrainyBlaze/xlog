@@ -3066,9 +3066,10 @@ __device__ bool target_completes(const uint64_t* books,const Component* componen
         semantic_graph::NativeWorkTally* work=nullptr) {
     if(!target || !supported(books,components,support,start,2,target,work))return false;
     if((books+books[0]+10*target)[1]>4)return false;
+    const uint32_t operand_limit=uint32_t(books[71]);
     for(uint32_t position=0;position<4;++position) {
         bool found=false;
-        for(uint32_t operand=0;operand<books[3];++operand)
+        for(uint32_t operand=0;operand<operand_limit;++operand)
             if(supported(books,components,support,start,3+position,operand,work) && operand_matches(books,target,position,operand,work)){found=true;break;}
         if(!found)return false;
     }

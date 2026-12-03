@@ -1,12 +1,59 @@
 use super::*;
 
 // The first 25 words still identify the context's actual semantic bytes. The
-// remaining header binds model rows, owned category ranges and the cold frame.
-pub(super) const HEADER_WORDS: usize = 72;
+// remaining header binds model rows, owned category ranges, the shared rule
+// coefficient tail band in table 1 (words[71..73]), and the cold frame.
+pub(super) const HEADER_WORDS: usize = 74;
+pub(super) const HEADER_VERSION: u64 = 2;
+pub(super) const FRAME_VERSION: u64 = 6;
 const FRAME_MAGIC: u64 = 0x584c4f474d4f444c;
 pub(super) const FRAME_MEMBER_WORDS: usize = 33;
 pub(super) const ROW_WIDTHS: [usize; 4] = [10, 6, 3, 18];
 pub(super) const FRAME_HEADER_WORDS: usize = 9;
+
+pub(super) fn valid_coefficient_count(has_program: bool, count: u64) -> bool {
+    let unit = u64::from(xlog_ir::semantic_world::UNIT_RULE_COEFFICIENT_CODE);
+    if !has_program {
+        count == 0
+    } else {
+        count == 2 || count == unit
+    }
+}
+
+pub(super) fn coefficient_code_at(ordinal: u64, count: u64) -> Option<u64> {
+    let unit = u64::from(xlog_ir::semantic_world::UNIT_RULE_COEFFICIENT_CODE);
+    if count == 2 {
+        match ordinal {
+            0 => Some(1),
+            1 => Some(unit),
+            _ => None,
+        }
+    } else if count == unit && ordinal < unit {
+        Some(ordinal + 1)
+    } else {
+        None
+    }
+}
+
+pub(super) fn coefficient_ordinal(code: u64, count: u64) -> Option<u64> {
+    let unit = u64::from(xlog_ir::semantic_world::UNIT_RULE_COEFFICIENT_CODE);
+    if count == 2 {
+        match code {
+            1 => Some(0),
+            c if c == unit => Some(1),
+            _ => None,
+        }
+    } else if count == unit && (1..=unit).contains(&code) {
+        Some(code - 1)
+    } else {
+        None
+    }
+}
+
+pub(super) fn coefficient_row(ordinal: u64, count: u64) -> Option<[u64; 6]> {
+    let code = coefficient_code_at(ordinal, count)?;
+    Some([0, 0, 0, 5, code, 0])
+}
 
 /// One immutable address-template bank, sized from every real composed context.
 pub(super) fn template_count(table: usize, extents: &[u64; 5]) -> u64 {
@@ -163,6 +210,7 @@ pub(super) struct FrozenModelCatalogue {
     members: Vec<CatalogueMember>,
     frame: Vec<u64>,
     pub(super) template_extents: [u64; 5],
+    pub(super) shared_coefficient_count: u64,
     binding: SemanticCatalogueBinding,
     statement_bytes: usize,
     _reservation: Arc<SemanticReplayMaterialReservation>,
@@ -225,16 +273,23 @@ impl FrozenModelCatalogue {
                 begin = total;
             }
             let templates = context.words[53 + 2 * table] - context.words[52 + 2 * table];
+            let coeffs = if table == 1 { context.words[72] } else { 0 };
             total = context.words[count_word]
-                .checked_sub(1 + templates)
+                .checked_sub(1 + templates + coeffs)
                 .and_then(|count| total.checked_add(count))
                 .ok_or(SemanticTransitionError::GenerationExhausted)?;
             if ordinal == member {
                 end = total;
             }
         }
+        let shared_coeffs = if table == 1 {
+            self.shared_coefficient_count
+        } else {
+            0
+        };
         total = total
             .checked_add(template_count(table, &self.template_extents))
+            .and_then(|count| count.checked_add(shared_coeffs))
             .filter(|&count| count <= SEMANTIC_CATEGORY_CAPACITY as u64)
             .ok_or_else(|| {
                 publication_input_error(
@@ -257,16 +312,25 @@ impl FrozenModelCatalogue {
             && header[42] == member as u64 + 1
             && header[43] == self.members.len() as u64
             && header[10..14] == selected.words[10..14]
-            && header[52..72] == selected.words[52..72]
+            && header[52..71] == selected.words[52..71]
+            && header[72] == selected.words[72]
+            && header[73] == 0
             && (0..ROW_WIDTHS.len()).all(|table| {
                 self.category_range(table, member)
                     .is_ok_and(|(count, begin, end)| {
+                        let shared_coeffs = if table == 1 {
+                            self.shared_coefficient_count
+                        } else {
+                            0
+                        };
+                        let template_end = count - shared_coeffs;
                         header[2 * table + 1] == count
                             && header[29 + 2 * table] == begin
                             && header[30 + 2 * table] == end
                             && header[44 + 2 * table]
-                                == count - template_count(table, &self.template_extents)
-                            && header[45 + 2 * table] == count
+                                == template_end - template_count(table, &self.template_extents)
+                            && header[45 + 2 * table] == template_end
+                            && (table != 1 || header[71] == template_end)
                     })
             })
     }
@@ -302,6 +366,7 @@ impl FrozenModelCatalogue {
             .map_err(|error| runtime_error("model context roster allocation", error))?;
         let mut frame_words = FRAME_HEADER_WORDS;
         let mut template_extents = [0; 5];
+        let mut shared_coefficient_count = 0u64;
         for session in sessions {
             let mut words = Vec::new();
             words
@@ -311,6 +376,7 @@ impl FrozenModelCatalogue {
             for (role, extent) in template_extents.iter_mut().enumerate() {
                 *extent = (*extent).max(words[60 + role]);
             }
+            shared_coefficient_count = shared_coefficient_count.max(words[72]);
             frame_words = frame_words
                 .checked_add(FRAME_MEMBER_WORDS)
                 .and_then(|size| size.checked_add(HEADER_WORDS))
@@ -347,7 +413,12 @@ impl FrozenModelCatalogue {
         frame
             .try_reserve_exact(frame_words)
             .map_err(|error| runtime_error("model context frame allocation", error))?;
-        frame.extend([FRAME_MAGIC, 5, statement_bytes as u64, members.len() as u64]);
+        frame.extend([
+            FRAME_MAGIC,
+            FRAME_VERSION,
+            statement_bytes as u64,
+            members.len() as u64,
+        ]);
         frame.extend(template_extents);
         for member in &members {
             for identity in [
@@ -410,7 +481,7 @@ impl FrozenModelCatalogue {
             }
         }
         let mut hash = Sha256::new();
-        hash.update(b"xlog.semantic.immutable-model-catalogue.v5\0");
+        hash.update(b"xlog.semantic.immutable-model-catalogue.v6\0");
         hash.update(CATALOGUE_DIGEST);
         for &word in &frame {
             hash.update(word.to_le_bytes());
@@ -423,6 +494,7 @@ impl FrozenModelCatalogue {
             members,
             frame,
             template_extents,
+            shared_coefficient_count,
             binding,
             statement_bytes,
             _reservation: Arc::new(reservation),
@@ -478,7 +550,9 @@ impl FrozenModelCatalogue {
             .map_err(|error| runtime_error("model context projection allocation", error))?;
         words.resize(HEADER_WORDS, 0);
         words[..25].copy_from_slice(&original_words[..25]);
-        words[52..72].copy_from_slice(&original_words[52..72]);
+        words[52..71].copy_from_slice(&original_words[52..71]);
+        words[72] = original_words[72];
+        words[73] = 0;
         words[21..25].fill(0);
         words[25..29].copy_from_slice(&identity_words(*self.binding.digest.as_bytes()));
         words[37] = self.statement_bytes as u64;
@@ -489,18 +563,32 @@ impl FrozenModelCatalogue {
         for (table, width) in ROW_WIDTHS.into_iter().enumerate() {
             let count_word = 2 * table + 1;
             let (count, begin, end) = self.category_range(table, member)?;
+            let shared_coeffs = if table == 1 {
+                self.shared_coefficient_count
+            } else {
+                0
+            };
+            let template_end = count - shared_coeffs;
             words[2 * table] = words.len() as u64;
             words[count_word] = count;
             words[29 + 2 * table] = begin;
             words[30 + 2 * table] = end;
-            words[44 + 2 * table] = count - template_count(table, &self.template_extents);
-            words[45 + 2 * table] = count;
+            words[44 + 2 * table] = template_end - template_count(table, &self.template_extents);
+            words[45 + 2 * table] = template_end;
+            if table == 1 {
+                words[71] = template_end;
+            }
             // One intrinsic NULL, followed by every ordered occurrence roster.
             words.extend(std::iter::repeat_n(0, width));
             let mut payload_offset = 0u64;
             for context in &self.members {
                 let start = context.words[2 * table] as usize;
-                for category in 1..context.words[count_word] as usize {
+                let ordinary_end = if table == 1 {
+                    context.words[71] as usize
+                } else {
+                    context.words[count_word] as usize
+                };
+                for category in 1..ordinary_end {
                     if (context.words[52 + 2 * table]..context.words[53 + 2 * table])
                         .contains(&(category as u64))
                     {
@@ -526,6 +614,13 @@ impl FrozenModelCatalogue {
                 words.extend_from_slice(
                     &template_row(table, ordinal, &self.template_extents)[..width],
                 );
+            }
+            if table == 1 {
+                for ordinal in 0..self.shared_coefficient_count {
+                    let row = coefficient_row(ordinal, self.shared_coefficient_count)
+                        .ok_or(SemanticTransitionError::ObservationMismatch)?;
+                    words.extend_from_slice(&row);
+                }
             }
         }
         words[8] = (words.len() * 8) as u64;
@@ -1417,18 +1512,26 @@ impl SemanticTransitionSession {
             ));
         }
         let mut template_extents = [0; 5];
+        let mut shared_coefficient_count = 0u64;
         for context in contexts.iter() {
             for (role, extent) in template_extents.iter_mut().enumerate() {
                 *extent = (*extent).max(context.codebooks.words[60 + role]);
             }
+            shared_coefficient_count = shared_coefficient_count.max(context.codebooks.words[72]);
         }
         for table in 0..4 {
+            let shared_coeffs = if table == 1 {
+                shared_coefficient_count
+            } else {
+                0
+            };
             contexts.iter().try_fold(
-                1 + template_count(table, &template_extents),
+                1 + template_count(table, &template_extents) + shared_coeffs,
                 |total, context| {
                     let words = &context.codebooks.words;
+                    let coeffs = if table == 1 { words[72] } else { 0 };
                     words[2 * table + 1]
-                        .checked_sub(1 + words[53 + 2 * table] - words[52 + 2 * table])
+                        .checked_sub(1 + (words[53 + 2 * table] - words[52 + 2 * table]) + coeffs)
                         .and_then(|count| total.checked_add(count))
                         .filter(|&count| count <= SEMANTIC_CATEGORY_CAPACITY as u64)
                         .ok_or_else(|| {
@@ -1461,12 +1564,18 @@ impl SemanticTransitionSession {
             .checked_add(HEADER_WORDS)
             .ok_or(SemanticTransitionError::GenerationExhausted)?;
         for (table, width) in ROW_WIDTHS.into_iter().enumerate() {
+            let shared_coeffs = if table == 1 {
+                shared_coefficient_count
+            } else {
+                0
+            };
             let count = contexts.iter().try_fold(
-                1 + template_count(table, &template_extents),
+                1 + template_count(table, &template_extents) + shared_coeffs,
                 |count, context| {
                     let words = &context.codebooks.words;
+                    let coeffs = if table == 1 { words[72] } else { 0 };
                     words[2 * table + 1]
-                        .checked_sub(1 + words[53 + 2 * table] - words[52 + 2 * table])
+                        .checked_sub(1 + (words[53 + 2 * table] - words[52 + 2 * table]) + coeffs)
                         .and_then(|ordinary| count.checked_add(ordinary))
                         .ok_or(SemanticTransitionError::GenerationExhausted)
                 },
