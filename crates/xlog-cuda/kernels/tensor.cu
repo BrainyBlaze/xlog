@@ -59,6 +59,34 @@ extern "C" __global__ void tensor_attention_mass_f32(
     if (threadIdx.x == 0) output[0] = sum / static_cast<float>(heads);
 }
 
+extern "C" __global__ void tensor_attention_row_kl_f32(
+    const uint16_t* p_on, const uint16_t* p_off, float* output,
+    uint32_t sequence, uint32_t heads
+) {
+    const uint32_t query = blockIdx.x;
+    if (query >= sequence) return;
+    float total_kl = 0.0f;
+    for (uint32_t head = 0; head < heads; ++head) {
+        const uint64_t start = (static_cast<uint64_t>(head) * sequence + query) * sequence;
+        float head_kl = 0.0f;
+        for (uint32_t key = threadIdx.x; key < sequence; key += blockDim.x) {
+            const float p = from_bf16(p_on[start + key]);
+            const float q = from_bf16(p_off[start + key]);
+            if (!(p <= 0.0f) || !isfinite(q)) {
+                head_kl += p * logf((p + 1.0e-8f) / (q + 1.0e-8f));
+            }
+        }
+        head_kl = block_sum(head_kl);
+        if (threadIdx.x == 0) {
+            total_kl += head_kl < 0.0f ? 0.0f : head_kl;
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        output[query] = total_kl / static_cast<float>(heads);
+    }
+}
+
 extern "C" __global__ void tensor_embedding_bf16(
     const uint32_t* tokens, const uint16_t* weight, uint16_t* output,
     uint64_t elements, uint32_t width
@@ -159,6 +187,36 @@ extern "C" __global__ void tensor_rotary_bf16(
     const float sine = from_bf16(to_bf16(sinf(angle)));
     const uint64_t partner = column < half ? i + half : i - half;
     const float rotated = (column < half ? -1.0f : 1.0f) * from_bf16(input[partner]);
+    const float left = from_bf16(to_bf16(from_bf16(input[i]) * cosine));
+    const float right = from_bf16(to_bf16(rotated * sine));
+    output[i] = to_bf16(left + right);
+}
+
+extern "C" __global__ void tensor_rotary_2d_bf16(
+    const uint16_t* input, uint16_t* output, uint64_t elements,
+    uint32_t heads, uint32_t head_dim, uint32_t grid_side, float theta
+) {
+    const uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= elements) return;
+    const uint64_t position = i / (static_cast<uint64_t>(heads) * head_dim);
+    if (position == 0) {
+        output[i] = input[i];
+        return;
+    }
+    const uint32_t column = i % head_dim;
+    const uint32_t axis_dim = head_dim / 2;
+    const uint32_t quarter = head_dim / 4;
+    const bool is_col = column >= axis_dim;
+    const uint32_t local = is_col ? (column - axis_dim) : column;
+    const uint64_t patch = position - 1;
+    const uint64_t coord = is_col ? (patch % grid_side) : (patch / grid_side);
+    const float inverse = 1.0f / powf(theta, static_cast<float>(2 * (local % quarter)) / static_cast<float>(axis_dim));
+    const float angle = static_cast<float>(coord) * inverse;
+    const float cosine = from_bf16(to_bf16(cosf(angle)));
+    const float sine = from_bf16(to_bf16(sinf(angle)));
+    const bool first_half = local < quarter;
+    const uint64_t partner = first_half ? (i + quarter) : (i - quarter);
+    const float rotated = (first_half ? -1.0f : 1.0f) * from_bf16(input[partner]);
     const float left = from_bf16(to_bf16(from_bf16(input[i]) * cosine));
     const float right = from_bf16(to_bf16(rotated * sine));
     output[i] = to_bf16(left + right);
@@ -488,6 +546,33 @@ extern "C" __global__ void tensor_rotary_vjp_f32(
     const float sine = from_bf16(to_bf16(sinf(angle)));
     const uint64_t partner = column < half ? i + half : i - half;
     output[i] = cosine * cotangent[i] + (column < half ? sine : -sine) * cotangent[partner];
+}
+
+extern "C" __global__ void tensor_rotary_2d_vjp_f32(
+    const float* cotangent, float* output, uint64_t elements,
+    uint32_t heads, uint32_t head_dim, uint32_t grid_side, float theta
+) {
+    const uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= elements) return;
+    const uint64_t position = i / (static_cast<uint64_t>(heads) * head_dim);
+    if (position == 0) {
+        output[i] = cotangent[i];
+        return;
+    }
+    const uint32_t column = i % head_dim;
+    const uint32_t axis_dim = head_dim / 2;
+    const uint32_t quarter = head_dim / 4;
+    const bool is_col = column >= axis_dim;
+    const uint32_t local = is_col ? (column - axis_dim) : column;
+    const uint64_t patch = position - 1;
+    const uint64_t coord = is_col ? (patch % grid_side) : (patch / grid_side);
+    const float inverse = 1.0f / powf(theta, static_cast<float>(2 * (local % quarter)) / static_cast<float>(axis_dim));
+    const float angle = static_cast<float>(coord) * inverse;
+    const float cosine = from_bf16(to_bf16(cosf(angle)));
+    const float sine = from_bf16(to_bf16(sinf(angle)));
+    const bool first_half = local < quarter;
+    const uint64_t partner = first_half ? (i + quarter) : (i - quarter);
+    output[i] = cosine * cotangent[i] + (first_half ? sine : -sine) * cotangent[partner];
 }
 
 extern "C" __global__ void tensor_silu_gate_vjp_f32(

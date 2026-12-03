@@ -96,6 +96,13 @@ class _GridWorldPrediction(TypedDict, total=False):
     color_log_probs: list[list[float]]
     expected_progress: float
     disabled_calls: int
+    episode_state: bytes
+
+class _GridWorldAttentionKl(TypedDict):
+    attn_kl_fired: float
+    attn_kl_other: float
+    per_layer_fired: list[float]
+    per_layer_other: list[float]
 
 _GridWorldFit = tuple[float, Optional[float], Optional[float], float, int]
 
@@ -105,6 +112,8 @@ class NativeGridWorldModel:
         *, device: int, seed: int, loops: Literal[1, 4], prior_counts: Optional[Sequence[Sequence[int]]] = None,
         symmetric_prior: bool = False, local_residual: bool = False, neighbor_copy: bool = False,
         supervised_local: bool = False, shared_cell_head: bool = False, action_role_width: int = 0,
+        symbolic_attention_modulation: bool = False, insertion_depth: Optional[int] = None,
+        spatial_rope_2d: bool = False, episode_state_slots: int = 0,
         memory_budget_bytes: int = 8589934592,
     ) -> NativeGridWorldModel: ...
     def predict_batch(
@@ -112,16 +121,22 @@ class NativeGridWorldModel:
         *, role_features: Optional[Sequence[Sequence[float]]] = None,
         prior_log_probs: Optional[Sequence[Optional[bytes]]] = None,
         action_role_features: Optional[Sequence[Optional[bytes]]] = None, enable_role_features: bool = True,
-        disabled_definition: Optional[str] = None,
+        episode_state: Optional[bytes] = None, disabled_definition: Optional[str] = None,
     ) -> list[_GridWorldPrediction]: ...
     def predict(
         self, frames: Sequence[bytes], available_actions: Sequence[int], action: dict[str, int],
         *, role_features: Optional[Sequence[Sequence[float]]] = None,
         prior_log_probs: Optional[bytes] = None, action_role_features: Optional[bytes] = None,
-        enable_role_features: bool = True, disabled_definition: Optional[str] = None,
+        enable_role_features: bool = True, episode_state: Optional[bytes] = None,
+        disabled_definition: Optional[str] = None,
     ) -> _GridWorldPrediction: ...
     def fit_batch(
         self, examples: Sequence[_GridWorldExample], *, learning_rate: float,
+        changed_weight: Optional[float] = None, change_loss_scale: float = 1.0, weight_decay: float = 0.01,
+        enable_role_features: bool = True, trainable_only: bool = False,
+    ) -> _GridWorldFit: ...
+    def fit_sequence(
+        self, chunks: Sequence[Sequence[_GridWorldExample]], *, learning_rate: float,
         changed_weight: Optional[float] = None, change_loss_scale: float = 1.0, weight_decay: float = 0.01,
         enable_role_features: bool = True, trainable_only: bool = False,
     ) -> _GridWorldFit: ...
@@ -162,6 +177,14 @@ class NativeGridWorldModel:
     ) -> Optional[dict[str, Any]]: ...
     @property
     def last_gradient_norms(self) -> dict[str, float]: ...
+    def parameter_norms(self) -> dict[str, float]: ...
+    def attention_kl(
+        self, frames: Sequence[bytes], available_actions: Sequence[int], action: dict[str, int],
+        *, fired_patch_mask: Sequence[bool], role_features: Optional[Sequence[Sequence[float]]] = None,
+        prior_log_probs: Optional[bytes] = None, action_role_features: Optional[bytes] = None,
+        baseline_action_role_features: Optional[bytes] = None,
+        episode_state: Optional[bytes] = None, disabled_definition: Optional[str] = None,
+    ) -> _GridWorldAttentionKl: ...
     def fork(self, *, reset_optimizer: bool = False) -> NativeGridWorldModel: ...
     def save(self, path: Union[str, PathLike[str]]) -> str: ...
     @staticmethod

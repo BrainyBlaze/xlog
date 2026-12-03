@@ -236,17 +236,20 @@ pub enum TensorOperation {
         #[serde(deserialize_with = "deserialize_f32")]
         epsilon: f32,
     },
-    /// Rotate each attention head using absolute causal token positions.
+    /// Rotate each attention head using absolute 1D or 2D spatial token positions.
     Rotary {
         /// Preceding query or key value in token/head/coordinate order.
         input: usize,
         /// Number of heads in this value.
         heads: usize,
-        /// Even number of coordinates per head.
+        /// Even number of coordinates per head (multiple of 4 when `spatial_grid_side` is set).
         head_dim: usize,
         /// Positive rotary frequency base.
         #[serde(deserialize_with = "deserialize_f32")]
         theta: f32,
+        /// Optional 2D patch-grid side length (`tokens = 1 + side * side`), leaving token 0 unrotated.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spatial_grid_side: Option<usize>,
     },
     /// Grouped-query attention with causal visibility by default.
     Attention {
@@ -495,6 +498,7 @@ impl TensorProgram {
                 heads,
                 head_dim,
                 theta,
+                spatial_grid_side,
             } => {
                 let source = input(id)?;
                 if head_dim == 0
@@ -507,6 +511,19 @@ impl TensorProgram {
                     return Err(invalid(
                         "invalid rotary embedding geometry or frequency base",
                     ));
+                }
+                if let Some(side) = spatial_grid_side {
+                    let max_tokens = side
+                        .checked_mul(side)
+                        .and_then(|patches| patches.checked_add(1));
+                    if side == 0
+                        || head_dim % 4 != 0
+                        || max_tokens.is_none_or(|limit| tokens > limit)
+                    {
+                        return Err(invalid(
+                            "invalid 2D spatial rotary grid side or head dimension",
+                        ));
+                    }
                 }
                 source
             }
@@ -577,4 +594,84 @@ impl TensorProgram {
 
 fn invalid(message: &str) -> XlogError {
     XlogError::Compilation(message.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spatial_rotary_program(
+        tokens: usize,
+        heads: usize,
+        head_dim: usize,
+        spatial_grid_side: Option<usize>,
+    ) -> TensorProgram {
+        let width = heads * head_dim;
+        TensorProgram {
+            signature: TensorSignature::Spatial {
+                input_widths: vec![width],
+                output_width: width,
+            },
+            parameters: Vec::new(),
+            operations: vec![
+                TensorOperation::Argument { argument: 0 },
+                TensorOperation::Bfloat16 { input: 0 },
+                TensorOperation::Rotary {
+                    input: 1,
+                    heads,
+                    head_dim,
+                    theta: 100.0,
+                    spatial_grid_side,
+                },
+                TensorOperation::Float32 { input: 2 },
+            ],
+            output: 3,
+            vocabulary: 16,
+            max_context: tokens,
+        }
+    }
+
+    #[test]
+    fn rotary_1d_json_omits_spatial_grid_side_and_deserializes_legacy() {
+        let op = TensorOperation::Rotary {
+            input: 1,
+            heads: 4,
+            head_dim: 64,
+            theta: 10_000.0,
+            spatial_grid_side: None,
+        };
+        let encoded = serde_json::to_string(&op).expect("serialize 1D rotary");
+        assert!(
+            !encoded.contains("spatial_grid_side"),
+            "1D rotary JSON must omit spatial_grid_side: {encoded}"
+        );
+        let decoded: TensorOperation = serde_json::from_str(&encoded).expect("deserialize legacy");
+        assert_eq!(decoded, op);
+    }
+
+    #[test]
+    fn rotary_2d_shape_validation_and_fail_closed_checks() {
+        let valid = spatial_rotary_program(1025, 4, 64, Some(32));
+        assert!(valid.shapes(1025, 0).is_ok());
+        // Single-token probe validation (used during registry/snapshot validation) must pass.
+        assert!(valid.shapes(1, 0).is_ok());
+
+        let encoded = serde_json::to_string(&valid).expect("serialize 2D rotary");
+        assert!(encoded.contains("\"spatial_grid_side\":32"));
+        let decoded: TensorProgram = serde_json::from_str(&encoded).expect("deserialize 2D rotary");
+        assert_eq!(decoded, valid);
+
+        // head_dim must be a multiple of 4 for 2D rotary.
+        assert!(spatial_rotary_program(1025, 4, 62, Some(32))
+            .shapes(1025, 0)
+            .is_err());
+        // grid_side must be positive.
+        assert!(spatial_rotary_program(1, 4, 64, Some(0))
+            .shapes(1, 0)
+            .is_err());
+        // tokens must not exceed 1 + grid_side * grid_side (CLS + 2D patch grid).
+        assert!(spatial_rotary_program(1026, 4, 64, Some(32))
+            .shapes(1026, 0)
+            .is_err());
+    }
 }

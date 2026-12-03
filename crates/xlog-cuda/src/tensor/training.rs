@@ -457,6 +457,7 @@ impl TensorExecutor {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn gradients(
         &self,
         program: &TensorProgram,
@@ -468,14 +469,56 @@ impl TensorExecutor {
         loss: TensorLoss<'_>,
         scalars: &DeviceMemoryView<f32>,
     ) -> Result<Vec<NativeTensor>> {
+        self.gradients_with_io(
+            program,
+            parameters,
+            trainable,
+            inputs,
+            prediction_position,
+            history_span,
+            loss,
+            scalars,
+            0,
+            None,
+            None,
+        )
+        .map(|(grads, _)| grads)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gradients_with_io(
+        &self,
+        program: &TensorProgram,
+        parameters: &[NativeTensor],
+        trainable: &[usize],
+        inputs: TensorInputs<'_>,
+        prediction_position: usize,
+        history_span: Option<(usize, usize)>,
+        loss: TensorLoss<'_>,
+        scalars: &DeviceMemoryView<f32>,
+        trailing_state_columns: usize,
+        extra_output_cotangent: Option<&NativeTensor>,
+        input_cotangent_arg: Option<usize>,
+    ) -> Result<(Vec<NativeTensor>, Option<NativeTensor>)> {
+        let mut trainable_active = vec![false; program.operations.len()];
         let mut active = vec![false; program.operations.len()];
         for (id, operation) in program.operations.iter().enumerate() {
-            active[id] = operation
+            let is_trainable = operation
                 .parameter()
-                .is_some_and(|parameter| trainable.contains(&parameter))
+                .is_some_and(|parameter| trainable.contains(&parameter));
+            let is_tracked_arg = input_cotangent_arg.is_some_and(
+                |arg| matches!(operation, Op::Argument { argument } if *argument == arg),
+            );
+            trainable_active[id] = is_trainable
+                || operation
+                    .inputs()
+                    .iter()
+                    .any(|&input| trainable_active[input]);
+            active[id] = is_trainable
+                || is_tracked_arg
                 || operation.inputs().iter().any(|&input| active[input]);
         }
-        if !active[program.output] {
+        if !trainable_active[program.output] {
             return Err(failure("trainable parameter does not reach the output"));
         }
         let mut retained = vec![false; program.operations.len()];
@@ -494,6 +537,7 @@ impl TensorExecutor {
             history_span,
             &retained,
             None,
+            None,
         )?;
         let logits = values[program.output]
             .as_ref()
@@ -501,8 +545,48 @@ impl TensorExecutor {
         self.flag_nonfinite(logits, &scalars.slice(3..4))?;
         let losses = scalars.slice(..3);
         let seed = if let TensorLoss::DenseGrid(target) = loss {
-            self.dense_grid_loss(logits, target, &losses)?
+            if trailing_state_columns > 0 {
+                let logits_columns = logits
+                    .shape
+                    .columns
+                    .checked_sub(trailing_state_columns)
+                    .filter(|&cols| cols > 0)
+                    .ok_or_else(|| failure("trailing state columns exceed output width"))?;
+                let logits_slice = self.slice_columns(logits, 0, logits_columns)?;
+                let loss_seed = self.dense_grid_loss(&logits_slice, target, &losses)?;
+                let full_seed = self.zeros(logits.shape)?;
+                self.copy_columns(&loss_seed, 0, &full_seed, 0, logits_columns)?;
+                if let Some(extra) = extra_output_cotangent {
+                    if extra.shape.rows != logits.shape.rows
+                        || extra.shape.columns != trailing_state_columns
+                        || !extra.shape.float32
+                        || extra.device != self.provider.device().ordinal()
+                    {
+                        return Err(failure("trailing state cotangent shape or device differs"));
+                    }
+                    self.copy_columns(
+                        extra,
+                        0,
+                        &full_seed,
+                        logits_columns,
+                        trailing_state_columns,
+                    )?;
+                }
+                full_seed
+            } else {
+                if extra_output_cotangent.is_some() {
+                    return Err(failure(
+                        "trailing state cotangent supplied without trailing state columns",
+                    ));
+                }
+                self.dense_grid_loss(logits, target, &losses)?
+            }
         } else {
+            if trailing_state_columns > 0 || extra_output_cotangent.is_some() {
+                return Err(failure(
+                    "trailing state cotangents are only supported with dense grid targets",
+                ));
+            }
             let seed = self.float_shape(logits.shape)?;
             let width = logits.elements();
             let (kind, target, negative, positive, regression) = loss.arguments(width)?;
@@ -531,6 +615,7 @@ impl TensorExecutor {
         let mut cotangents: Vec<Option<NativeTensor>> = vec![None; program.operations.len()];
         cotangents[program.output] = Some(seed);
         let mut parameter_gradients: Vec<Option<NativeTensor>> = vec![None; trainable.len()];
+        let mut input_cotangent: Option<NativeTensor> = None;
         for id in (0..program.operations.len()).rev() {
             // Later consumers have finished. This VJP reads the operation's inputs.
             values[id] = None;
@@ -610,21 +695,39 @@ impl TensorExecutor {
                     heads,
                     head_dim,
                     theta,
+                    spatial_grid_side,
                 } => {
                     let dx = self.float_shape(dy.shape)?;
-                    self.launch(
-                        self.recorder(&[&dy], &dx),
-                        "tensor_rotary_vjp_f32",
-                        grid(dx.elements().div_ceil(256))?,
-                        (
-                            dy.pointer(),
-                            dx.pointer(),
-                            dx.elements() as u64,
-                            heads as u32,
-                            head_dim as u32,
-                            theta,
-                        ),
-                    )?;
+                    if let Some(grid_side) = spatial_grid_side {
+                        self.launch(
+                            self.recorder(&[&dy], &dx),
+                            "tensor_rotary_2d_vjp_f32",
+                            grid(dx.elements().div_ceil(256))?,
+                            (
+                                dy.pointer(),
+                                dx.pointer(),
+                                dx.elements() as u64,
+                                heads as u32,
+                                head_dim as u32,
+                                grid_side as u32,
+                                theta,
+                            ),
+                        )?;
+                    } else {
+                        self.launch(
+                            self.recorder(&[&dy], &dx),
+                            "tensor_rotary_vjp_f32",
+                            grid(dx.elements().div_ceil(256))?,
+                            (
+                                dy.pointer(),
+                                dx.pointer(),
+                                dx.elements() as u64,
+                                heads as u32,
+                                head_dim as u32,
+                                theta,
+                            ),
+                        )?;
+                    }
                     contributions.push((source, dx));
                 }
                 Op::Attention {
@@ -691,6 +794,11 @@ impl TensorExecutor {
                         self.accumulate(&mut parameter_gradients[slot], dy)?;
                     }
                 }
+                Op::Argument { argument } => {
+                    if input_cotangent_arg == Some(argument) {
+                        self.accumulate(&mut input_cotangent, dy)?;
+                    }
+                }
                 Op::Embedding { .. } => {
                     return Err(failure(
                         "linear training reached an unsupported embedding gradient",
@@ -708,11 +816,12 @@ impl TensorExecutor {
                 }
             }
         }
-        parameter_gradients
+        let grads = parameter_gradients
             .into_iter()
             .zip(trainable)
             .map(|(gradient, &id)| gradient.map_or_else(|| self.zeros(parameters[id].shape), Ok))
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        Ok((grads, input_cotangent))
     }
 
     /// Initialize an FP32 master and zero moments from the actual physical parameter.
@@ -777,46 +886,20 @@ impl TensorExecutor {
         self.train_inputs_with_weight_decay(parameters, states, batch, 0.0)
     }
 
-    /// Apply one AdamW update after accumulating and clipping the whole batch gradient.
-    pub fn train_inputs_with_weight_decay(
-        &self,
+    fn validate_optimizer_states(
         parameters: &[NativeTensor],
         states: &[(&TensorAdamState, f32)],
-        batch: &[(
-            &TensorProgram,
-            TensorInputs<'_>,
-            usize,
-            Option<(usize, usize)>,
-            TensorLoss<'_>,
-        )],
         weight_decay: f32,
-    ) -> Result<(
-        Vec<(usize, NativeTensor, TensorAdamState)>,
-        TensorTrainingResult,
-    )> {
+    ) -> Result<Vec<usize>> {
         if !weight_decay.is_finite() || weight_decay < 0.0 {
             return Err(failure("weight decay must be finite and nonnegative"));
         }
-        if batch.is_empty() || states.is_empty() {
+        if states.is_empty() {
             return Err(failure("training requires data and selected parameters"));
         }
         // The shared Adam status encodes four possible failing fields per parameter.
         if states.len() > u32::MAX as usize / 4 {
             return Err(failure("too many optimizer states for a minibatch"));
-        }
-        let mut mass = 0.0f64;
-        for (_, _, _, _, loss) in batch {
-            let weight = loss.normalization_weight();
-            if !weight.is_finite() || weight < 0.0 {
-                return Err(failure("categorical weight must be finite and nonnegative"));
-            }
-            mass += f64::from(weight);
-        }
-        let inverse_mass = mass.recip() as f32;
-        if !inverse_mass.is_finite() || inverse_mass <= 0.0 {
-            return Err(failure(
-                "training requires positive representable normalization",
-            ));
         }
         let ids = states
             .iter()
@@ -841,39 +924,24 @@ impl TensorExecutor {
                 .checked_add(1)
                 .ok_or_else(|| failure("optimizer step overflow"))?;
         }
-        let loss_slots = batch
-            .len()
-            .checked_mul(EXAMPLE_SCALARS)
-            .ok_or_else(|| failure("minibatch scalar count overflow"))?;
-        let slots = loss_slots
-            .checked_add(ids.len())
-            .ok_or_else(|| failure("minibatch scalar count overflow"))?;
-        let scalars = self.workspace_buffer::<f32>(slots)?;
-        let mut clear = LaunchRecorder::new_strict(self.stream);
-        clear.write(&scalars);
-        self.launch(
-            clear,
-            "tensor_fill_f32",
-            grid(slots.div_ceil(256))?,
-            (scalars.device_ptr_value(), slots as u64),
-        )?;
+        Ok(ids)
+    }
 
-        let mut sums: Vec<Option<NativeTensor>> = vec![None; ids.len()];
-        for (i, &(program, tokens, position, history_span, loss)) in batch.iter().enumerate() {
-            let gradients = self.gradients(
-                program,
-                parameters,
-                &ids,
-                tokens,
-                position,
-                history_span,
-                loss,
-                &scalars.slice(i * EXAMPLE_SCALARS..(i + 1) * EXAMPLE_SCALARS),
-            )?;
-            for (sum, gradient) in sums.iter_mut().zip(gradients) {
-                self.accumulate(sum, gradient)?;
-            }
-        }
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_adam_update(
+        &self,
+        parameters: &[NativeTensor],
+        states: &[(&TensorAdamState, f32)],
+        ids: &[usize],
+        sums: Vec<Option<NativeTensor>>,
+        scalars: &TrackedCudaSlice<f32>,
+        loss_slots: usize,
+        inverse_mass: f32,
+        weight_decay: f32,
+    ) -> Result<(
+        Vec<(usize, NativeTensor, TensorAdamState)>,
+        TensorTrainingResult,
+    )> {
         let mut gradients = Vec::with_capacity(ids.len());
         for (slot, sum) in sums.into_iter().enumerate() {
             let sum = sum.ok_or_else(|| failure("empty gradient accumulation"))?;
@@ -922,9 +990,10 @@ impl TensorExecutor {
 
         // A nonfinite contribution remains nonfinite through gradient addition, scaling
         // and the sum of squares. Check it together with the losses before clipping.
+        let slots = loss_slots + ids.len();
         let mut host = vec![0.0f32; slots];
         self.provider
-            .dtoh_sync_copy_into_tracked(&scalars, &mut host)?;
+            .dtoh_sync_copy_into_tracked(scalars, &mut host)?;
         let (losses, squares) = host.split_at(loss_slots);
         let mut mean_loss = 0.0f32;
         let mut grid_nll_sums = [0.0f64; 2];
@@ -1042,5 +1111,226 @@ impl TensorExecutor {
                     .unwrap_or(0),
             },
         ))
+    }
+
+    /// Apply one AdamW update after accumulating and clipping the whole batch gradient.
+    pub fn train_inputs_with_weight_decay(
+        &self,
+        parameters: &[NativeTensor],
+        states: &[(&TensorAdamState, f32)],
+        batch: &[(
+            &TensorProgram,
+            TensorInputs<'_>,
+            usize,
+            Option<(usize, usize)>,
+            TensorLoss<'_>,
+        )],
+        weight_decay: f32,
+    ) -> Result<(
+        Vec<(usize, NativeTensor, TensorAdamState)>,
+        TensorTrainingResult,
+    )> {
+        if batch.is_empty() {
+            return Err(failure("training requires data and selected parameters"));
+        }
+        let ids = Self::validate_optimizer_states(parameters, states, weight_decay)?;
+        let mut mass = 0.0f64;
+        for (_, _, _, _, loss) in batch {
+            let weight = loss.normalization_weight();
+            if !weight.is_finite() || weight < 0.0 {
+                return Err(failure("categorical weight must be finite and nonnegative"));
+            }
+            mass += f64::from(weight);
+        }
+        let inverse_mass = mass.recip() as f32;
+        if !inverse_mass.is_finite() || inverse_mass <= 0.0 {
+            return Err(failure(
+                "training requires positive representable normalization",
+            ));
+        }
+        let loss_slots = batch
+            .len()
+            .checked_mul(EXAMPLE_SCALARS)
+            .ok_or_else(|| failure("minibatch scalar count overflow"))?;
+        let slots = loss_slots
+            .checked_add(ids.len())
+            .ok_or_else(|| failure("minibatch scalar count overflow"))?;
+        let scalars = self.workspace_buffer::<f32>(slots)?;
+        let mut clear = LaunchRecorder::new_strict(self.stream);
+        clear.write(&scalars);
+        self.launch(
+            clear,
+            "tensor_fill_f32",
+            grid(slots.div_ceil(256))?,
+            (scalars.device_ptr_value(), slots as u64),
+        )?;
+
+        let mut sums: Vec<Option<NativeTensor>> = vec![None; ids.len()];
+        for (i, &(program, tokens, position, history_span, loss)) in batch.iter().enumerate() {
+            let gradients = self.gradients(
+                program,
+                parameters,
+                &ids,
+                tokens,
+                position,
+                history_span,
+                loss,
+                &scalars.slice(i * EXAMPLE_SCALARS..(i + 1) * EXAMPLE_SCALARS),
+            )?;
+            for (sum, gradient) in sums.iter_mut().zip(gradients) {
+                self.accumulate(sum, gradient)?;
+            }
+        }
+        self.finalize_adam_update(
+            parameters,
+            states,
+            &ids,
+            sums,
+            &scalars,
+            loss_slots,
+            inverse_mass,
+            weight_decay,
+        )
+    }
+
+    /// Apply one AdamW update using exact checkpointed truncated-BPTT across chunks.
+    /// Each step carries its recurrent state row `[1, state_columns]` into row 0 of
+    /// argument `state_argument`, reading the next state from the trailing `state_columns`
+    /// of the program output. State resets to zero at the start of every chunk.
+    #[allow(clippy::too_many_arguments)]
+    pub fn train_sequences_with_weight_decay(
+        &self,
+        program: &TensorProgram,
+        parameters: &[NativeTensor],
+        states: &[(&TensorAdamState, f32)],
+        chunks: &[Vec<(Vec<NativeTensor>, DenseGridTarget<'_>)>],
+        state_argument: usize,
+        state_columns: usize,
+        weight_decay: f32,
+    ) -> Result<(
+        Vec<(usize, NativeTensor, TensorAdamState)>,
+        TensorTrainingResult,
+    )> {
+        if chunks.is_empty() || chunks.iter().any(Vec::is_empty) {
+            return Err(failure("sequence training requires nonempty chunks"));
+        }
+        if state_columns == 0 {
+            return Err(failure(
+                "sequence training with recurrent state requires positive state_columns",
+            ));
+        }
+        let ids = Self::validate_optimizer_states(parameters, states, weight_decay)?;
+        let total_steps = chunks
+            .iter()
+            .try_fold(0usize, |acc, chunk| acc.checked_add(chunk.len()))
+            .ok_or_else(|| failure("sequence step count overflow"))?;
+        let inverse_mass = (total_steps as f64).recip() as f32;
+        if !inverse_mass.is_finite() || inverse_mass <= 0.0 {
+            return Err(failure(
+                "training requires positive representable normalization",
+            ));
+        }
+        let loss_slots = total_steps
+            .checked_mul(EXAMPLE_SCALARS)
+            .ok_or_else(|| failure("minibatch scalar count overflow"))?;
+        let slots = loss_slots
+            .checked_add(ids.len())
+            .ok_or_else(|| failure("minibatch scalar count overflow"))?;
+        let scalars = self.workspace_buffer::<f32>(slots)?;
+        let mut clear = LaunchRecorder::new_strict(self.stream);
+        clear.write(&scalars);
+        self.launch(
+            clear,
+            "tensor_fill_f32",
+            grid(slots.div_ceil(256))?,
+            (scalars.device_ptr_value(), slots as u64),
+        )?;
+
+        let mut sums: Vec<Option<NativeTensor>> = vec![None; ids.len()];
+        let mut step_offset = 0usize;
+        for chunk in chunks {
+            // Forward pass retaining only the [1, state_columns] carried row per step (O(1) VRAM).
+            let mut carried_rows: Vec<Option<NativeTensor>> = Vec::with_capacity(chunk.len());
+            let mut current_row: Option<NativeTensor> = None;
+            for (t, (base_inputs, _)) in chunk.iter().enumerate() {
+                if base_inputs.len() != state_argument {
+                    return Err(failure(
+                        "sequence step base inputs differ from state_argument index",
+                    ));
+                }
+                let rows = base_inputs
+                    .first()
+                    .ok_or_else(|| failure("sequence step requires at least one observation"))?
+                    .shape
+                    .rows;
+                carried_rows.push(current_row.clone());
+                if t + 1 < chunk.len() {
+                    let mut step_inputs = Vec::with_capacity(base_inputs.len() + 1);
+                    step_inputs.extend(base_inputs.iter().cloned());
+                    step_inputs.push(self.state_prefix(
+                        rows,
+                        state_columns,
+                        current_row.as_ref(),
+                    )?);
+                    let (output, _) = self.execute_inputs(
+                        program,
+                        parameters,
+                        TensorInputs::Observations(&step_inputs),
+                        0,
+                        None,
+                        None,
+                    )?;
+                    let tail_start = output
+                        .shape
+                        .columns
+                        .checked_sub(state_columns)
+                        .ok_or_else(|| failure("sequence output narrower than state_columns"))?;
+                    let tail = self.slice_columns(&output, tail_start, state_columns)?;
+                    current_row = Some(self.extract_row(&tail, 0)?);
+                }
+            }
+
+            // Reverse pass recomputing one step at a time and propagating dh_{t+1} -> dh_t.
+            let mut dh_next: Option<NativeTensor> = None;
+            for (t, (base_inputs, target)) in chunk.iter().enumerate().rev() {
+                let rows = base_inputs[0].shape.rows;
+                let mut step_inputs = Vec::with_capacity(base_inputs.len() + 1);
+                step_inputs.extend(base_inputs.iter().cloned());
+                step_inputs.push(self.state_prefix(
+                    rows,
+                    state_columns,
+                    carried_rows[t].as_ref(),
+                )?);
+                let slot = step_offset + t;
+                let (step_grads, dx_ep) = self.gradients_with_io(
+                    program,
+                    parameters,
+                    &ids,
+                    TensorInputs::Observations(&step_inputs),
+                    0,
+                    None,
+                    TensorLoss::DenseGrid(*target),
+                    &scalars.slice(slot * EXAMPLE_SCALARS..(slot + 1) * EXAMPLE_SCALARS),
+                    state_columns,
+                    dh_next.as_ref(),
+                    (t > 0).then_some(state_argument),
+                )?;
+                for (sum, gradient) in sums.iter_mut().zip(step_grads) {
+                    self.accumulate(sum, gradient)?;
+                }
+                dh_next = dx_ep;
+            }
+            step_offset += chunk.len();
+        }
+        self.finalize_adam_update(
+            parameters,
+            states,
+            &ids,
+            sums,
+            &scalars,
+            loss_slots,
+            inverse_mass,
+            weight_decay,
+        )
     }
 }

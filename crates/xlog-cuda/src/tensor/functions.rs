@@ -265,7 +265,7 @@ impl TensorExecutor {
         Ok(output)
     }
 
-    fn copy_columns(
+    pub(super) fn copy_columns(
         &self,
         source: &NativeTensor,
         start: usize,
@@ -289,6 +289,48 @@ impl TensorExecutor {
                 destination as u32,
             ),
         )
+    }
+
+    /// Extract a contiguous column slice from an FP32 matrix.
+    pub fn slice_columns(
+        &self,
+        source: &NativeTensor,
+        start: usize,
+        width: usize,
+    ) -> Result<NativeTensor> {
+        if source.device != self.provider.device().ordinal()
+            || !source.shape.float32
+            || width == 0
+            || start
+                .checked_add(width)
+                .is_none_or(|end| end > source.shape.columns)
+        {
+            return Err(failure("invalid FP32 column slice bounds or device"));
+        }
+        let output = self.float_shape(TensorValueShape {
+            rows: source.shape.rows,
+            columns: width,
+            float32: true,
+        })?;
+        self.copy_columns(source, start, &output, 0, width)?;
+        Ok(output)
+    }
+
+    /// Extract one row from an FP32 matrix as a `[1, columns]` tensor.
+    pub fn extract_row(&self, source: &NativeTensor, row: usize) -> Result<NativeTensor> {
+        if source.device != self.provider.device().ordinal()
+            || !source.shape.float32
+            || row >= source.shape.rows
+        {
+            return Err(failure("invalid FP32 row extraction bounds or device"));
+        }
+        let output = self.float_shape(TensorValueShape {
+            rows: 1,
+            columns: source.shape.columns,
+            float32: true,
+        })?;
+        self.copy_row(source, row, &output, 0)?;
+        Ok(output)
     }
 
     pub(super) fn copy_row(

@@ -466,12 +466,33 @@ fn rebuild_spatial_registry(
     extra_parameters: &[TensorParameter],
     existing: &FunctionRegistry,
 ) -> Result<FunctionRegistry> {
-    let mut rebuilt = graph::definitions_with_insertions(
+    rebuild_spatial_registry_with_options(
         loops,
         encoding,
         action_role_width,
         spatial_insertions,
         extra_parameters,
+        graph::GridGraphOptions::default(),
+        existing,
+    )
+}
+
+fn rebuild_spatial_registry_with_options(
+    loops: usize,
+    encoding: GridEncoding,
+    action_role_width: Option<usize>,
+    spatial_insertions: &[SpatialInsertion],
+    extra_parameters: &[TensorParameter],
+    options: graph::GridGraphOptions,
+    existing: &FunctionRegistry,
+) -> Result<FunctionRegistry> {
+    let mut rebuilt = graph::definitions_with_options(
+        loops,
+        encoding,
+        action_role_width,
+        spatial_insertions,
+        extra_parameters,
+        options,
     )?;
     for func in existing.functions() {
         if !matches!(func.name.as_str(), ENCODE | REFINE | WORLD) {
@@ -595,12 +616,13 @@ impl NativeGridWorldModel {
     }
 
     fn rebuild_compiled_graphs(&mut self, registry: FunctionRegistry) -> Result<()> {
-        let rebuilt = rebuild_spatial_registry(
+        let rebuilt = rebuild_spatial_registry_with_options(
             self.config.loops,
             self.config.encoding,
             self.config.action_role_width,
             &self.config.spatial_insertions,
             &self.config.extra_parameters,
+            self.config.graph_options(),
             &registry,
         )?;
         let encoder = rebuilt.compile_numerical(ENCODE, GRID_TOKENS, 0, None)?;
@@ -1109,7 +1131,10 @@ impl NativeGridWorldModel {
         frames: [&GridWorldFrame; 3],
         roles: Option<&[Vec<f32>]>,
     ) -> Result<Vec<u8>> {
-        let history = self.history_inputs(frames, roles)?;
+        let mut history = self.history_inputs(frames, roles)?;
+        if let Some(ep) = self.episode_state_input(None)? {
+            history.push(ep);
+        }
         let enc_weights = &self.model.parameters[..self.encoder.parameters.len()];
         let (encoded, _) = self.model.executor.execute_inputs(
             &self.encoder,

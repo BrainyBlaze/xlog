@@ -2,11 +2,13 @@
 
 use super::grid::{action as parse_action, Action};
 use super::*;
+use pyo3::types::PyBytes;
 use std::collections::BTreeMap;
 use xlog_world_model::causal_decoder::grid_world::{
-    GridPriorCounts, GridWorldActionInputs, GridWorldCellLoss, GridWorldExample, GridWorldFit,
-    GridWorldFrame, GridWorldPrediction, GridWorldPrior, GridWorldReadout, LanguageConstraint,
-    NativeGridWorldModel, SpatialEdit, SpatialEditScore, SpatialPreferenceFit,
+    GridPriorCounts, GridWorldActionInputs, GridWorldAttentionKl, GridWorldCellLoss,
+    GridWorldExample, GridWorldFit, GridWorldFrame, GridWorldPrediction, GridWorldPrior,
+    GridWorldReadout, LanguageConstraint, NativeGridWorldModel, SpatialEdit, SpatialEditScore,
+    SpatialPreferenceFit,
 };
 
 type FitMetrics = (f32, Option<f64>, Option<f64>, f32, u64);
@@ -51,6 +53,18 @@ fn prediction_dict(py: Python<'_>, value: GridWorldPrediction) -> PyResult<Bound
     if value.disabled_calls > 0 {
         result.set_item("disabled_calls", value.disabled_calls)?;
     }
+    if let Some(episode_state) = value.episode_state {
+        result.set_item("episode_state", PyBytes::new(py, &episode_state))?;
+    }
+    Ok(result)
+}
+
+fn attention_kl_dict(py: Python<'_>, value: GridWorldAttentionKl) -> PyResult<Bound<'_, PyDict>> {
+    let result = PyDict::new(py);
+    result.set_item("attn_kl_fired", value.attn_kl_fired)?;
+    result.set_item("attn_kl_other", value.attn_kl_other)?;
+    result.set_item("per_layer_fired", value.per_layer_fired)?;
+    result.set_item("per_layer_other", value.per_layer_other)?;
     Ok(result)
 }
 
@@ -115,7 +129,8 @@ pub(crate) struct PyNativeGridWorldModel {
 impl PyNativeGridWorldModel {
     /// Initialize four independent or tied refinements, optionally with a local cell readout.
     #[staticmethod]
-    #[pyo3(signature = (*, device, seed, loops, prior_counts=None, symmetric_prior=false, local_residual=false, neighbor_copy=false, supervised_local=false, shared_cell_head=false, action_role_width=0, memory_budget_bytes=8_589_934_592))]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (*, device, seed, loops, prior_counts=None, symmetric_prior=false, local_residual=false, neighbor_copy=false, supervised_local=false, shared_cell_head=false, action_role_width=0, symbolic_attention_modulation=false, insertion_depth=None, spatial_rope_2d=false, episode_state_slots=0, memory_budget_bytes=8_589_934_592))]
     fn create(
         py: Python<'_>,
         device: usize,
@@ -128,6 +143,10 @@ impl PyNativeGridWorldModel {
         supervised_local: bool,
         shared_cell_head: bool,
         action_role_width: usize,
+        symbolic_attention_modulation: bool,
+        insertion_depth: Option<usize>,
+        spatial_rope_2d: bool,
+        episode_state_slots: usize,
         memory_budget_bytes: u64,
     ) -> PyResult<Self> {
         py.detach(|| {
@@ -145,6 +164,10 @@ impl PyNativeGridWorldModel {
                     neighbor_copy,
                     shared_cell_head,
                     action_role_width,
+                    symbolic_attention_modulation,
+                    insertion_depth,
+                    spatial_rope_2d,
+                    episode_state_slots,
                 },
                 supervised_local,
             )
@@ -154,7 +177,8 @@ impl PyNativeGridWorldModel {
     }
 
     /// Predict all cells for each action in menu order after one shared history encoding.
-    #[pyo3(signature = (frames, available_actions, actions, *, role_features=None, prior_log_probs=None, action_role_features=None, enable_role_features=true, disabled_definition=None))]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (frames, available_actions, actions, *, role_features=None, prior_log_probs=None, action_role_features=None, enable_role_features=true, episode_state=None, disabled_definition=None))]
     fn predict_batch<'py>(
         &self,
         py: Python<'py>,
@@ -165,6 +189,7 @@ impl PyNativeGridWorldModel {
         prior_log_probs: Option<ActionBuffers>,
         action_role_features: Option<ActionBuffers>,
         enable_role_features: bool,
+        episode_state: Option<Vec<u8>>,
         disabled_definition: Option<String>,
     ) -> PyResult<Vec<Bound<'py, PyDict>>> {
         let frames = history(frames)?;
@@ -185,12 +210,13 @@ impl PyNativeGridWorldModel {
             .collect::<Vec<_>>();
         let results = py
             .detach(|| {
-                self.inner.predict_conditioned_batch_with_intervention(
+                self.inner.predict_conditioned_batch_with_state(
                     frames.each_ref().map(Box::as_ref),
                     &available_actions,
                     &actions,
                     role_features.as_deref(),
                     Some(&inputs),
+                    episode_state.as_deref(),
                     disabled_definition.as_deref(),
                 )
             })
@@ -202,7 +228,8 @@ impl PyNativeGridWorldModel {
     }
 
     /// Predict one complete frame for a proposed legal action.
-    #[pyo3(signature = (frames, available_actions, action, *, role_features=None, prior_log_probs=None, action_role_features=None, enable_role_features=true, disabled_definition=None))]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (frames, available_actions, action, *, role_features=None, prior_log_probs=None, action_role_features=None, enable_role_features=true, episode_state=None, disabled_definition=None))]
     fn predict<'py>(
         &self,
         py: Python<'py>,
@@ -213,6 +240,7 @@ impl PyNativeGridWorldModel {
         prior_log_probs: Option<Vec<u8>>,
         action_role_features: Option<Vec<u8>>,
         enable_role_features: bool,
+        episode_state: Option<Vec<u8>>,
         disabled_definition: Option<String>,
     ) -> PyResult<Bound<'py, PyDict>> {
         Ok(self
@@ -225,6 +253,7 @@ impl PyNativeGridWorldModel {
                 Some(vec![prior_log_probs]),
                 Some(vec![action_role_features]),
                 enable_role_features,
+                episode_state,
                 disabled_definition,
             )?
             .pop()
@@ -232,6 +261,7 @@ impl PyNativeGridWorldModel {
     }
 
     /// Fit played transitions with one AdamW update. NLL is absent for unobserved cell groups.
+    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (examples, *, learning_rate, changed_weight=None, change_loss_scale=1.0, weight_decay=0.01, enable_role_features=true, trainable_only=false))]
     fn fit_batch(
         &mut self,
@@ -251,6 +281,47 @@ impl PyNativeGridWorldModel {
         py.detach(|| {
             self.inner.fit_batch_with_scope(
                 &examples,
+                learning_rate,
+                GridWorldCellLoss {
+                    changed_weight,
+                    change_loss_scale,
+                },
+                weight_decay,
+                trainable_only,
+            )
+        })
+        .map(fit_metrics)
+        .map_err(xlog_err)
+    }
+
+    /// Fit sequential episode chunks (1..=16 steps each) with exact checkpointed truncated-BPTT
+    /// through carried episode state when `episode_state_slots > 0`.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (chunks, *, learning_rate, changed_weight=None, change_loss_scale=1.0, weight_decay=0.01, enable_role_features=true, trainable_only=false))]
+    fn fit_sequence(
+        &mut self,
+        py: Python<'_>,
+        chunks: Vec<Vec<Example>>,
+        learning_rate: f32,
+        changed_weight: Option<f32>,
+        change_loss_scale: f32,
+        weight_decay: f32,
+        enable_role_features: bool,
+        trainable_only: bool,
+    ) -> PyResult<FitMetrics> {
+        let parsed: Vec<Vec<GridWorldExample>> = chunks
+            .into_iter()
+            .map(|chunk| {
+                chunk
+                    .into_iter()
+                    .map(|example| example.into_example(enable_role_features))
+                    .collect::<PyResult<Vec<_>>>()
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        py.detach(|| {
+            let chunk_slices: Vec<&[GridWorldExample]> = parsed.iter().map(Vec::as_slice).collect();
+            self.inner.fit_sequence_with_scope(
+                &chunk_slices,
                 learning_rate,
                 GridWorldCellLoss {
                     changed_weight,
@@ -485,6 +556,55 @@ impl PyNativeGridWorldModel {
     #[getter]
     fn last_gradient_norms(&self) -> BTreeMap<String, f32> {
         self.inner.last_gradient_norms().clone()
+    }
+
+    /// L2 norm of every physical parameter tensor, keyed by parameter name.
+    fn parameter_norms(&self, py: Python<'_>) -> PyResult<BTreeMap<String, f32>> {
+        py.detach(|| self.inner.parameter_norms()).map_err(xlog_err)
+    }
+
+    /// Measure per-layer refinement attention KL divergence between enabled action role
+    /// features and either disabled roles (`baseline_action_role_features=None`) or an
+    /// explicit baseline buffer, aggregated over fired vs other patches.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (frames, available_actions, action, *, fired_patch_mask, role_features=None, prior_log_probs=None, action_role_features=None, baseline_action_role_features=None, episode_state=None, disabled_definition=None))]
+    fn attention_kl<'py>(
+        &self,
+        py: Python<'py>,
+        frames: Frames,
+        available_actions: Vec<usize>,
+        action: Action,
+        fired_patch_mask: Vec<bool>,
+        role_features: Option<Vec<Vec<f32>>>,
+        prior_log_probs: Option<Vec<u8>>,
+        action_role_features: Option<Vec<u8>>,
+        baseline_action_role_features: Option<Vec<u8>>,
+        episode_state: Option<Vec<u8>>,
+        disabled_definition: Option<String>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let frames = history(frames)?;
+        let action = parse_action(action)?;
+        let action_inputs = GridWorldActionInputs {
+            prior_log_probs,
+            action_role_features,
+            disable_role_features: false,
+        };
+        let result = py
+            .detach(|| {
+                self.inner.attention_kl(
+                    frames.each_ref().map(Box::as_ref),
+                    &available_actions,
+                    action,
+                    &fired_patch_mask,
+                    role_features.as_deref(),
+                    &action_inputs,
+                    baseline_action_role_features.as_deref(),
+                    episode_state.as_deref(),
+                    disabled_definition.as_deref(),
+                )
+            })
+            .map_err(xlog_err)?;
+        attention_kl_dict(py, result)
     }
 
     /// Fork resident weights and optionally start AdamW with zero moments and update count.

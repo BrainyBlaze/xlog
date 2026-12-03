@@ -286,6 +286,7 @@ fn lower(config: &Value, max_context: usize) -> Result<TensorProgram> {
                 heads,
                 head_dim,
                 theta,
+                spatial_grid_side: None,
             },
         );
         let key = emit(
@@ -295,6 +296,7 @@ fn lower(config: &Value, max_context: usize) -> Result<TensorProgram> {
                 heads: kv_heads,
                 head_dim,
                 theta,
+                spatial_grid_side: None,
             },
         );
         let attended = emit(
