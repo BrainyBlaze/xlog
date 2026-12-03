@@ -4474,18 +4474,10 @@ impl Executor {
             Arc::clone(self.provider.memory().runtime().ok_or_else(|| {
                 runtime_error("resident graph requires the async device runtime")
             })?);
-        let stream_id = if let Some(stream_id) = self.resident_graph_stream.get() {
-            *stream_id
-        } else {
-            let acquired = runtime.stream_pool().acquire().map_err(runtime_error)?;
-            match self.resident_graph_stream.set(acquired) {
-                Ok(()) => acquired,
-                Err(_) => *self
-                    .resident_graph_stream
-                    .get()
-                    .ok_or_else(|| runtime_error("resident stream initialization raced"))?,
-            }
-        };
+        let stream_id = self
+            .provider
+            .resident_graph_stream_or_init()
+            .map_err(runtime_error)?;
         let stream = runtime
             .stream_pool()
             .resolve(stream_id)

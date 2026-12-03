@@ -3360,13 +3360,7 @@ impl Executor {
     /// at cap from other consumers). After that first success
     /// the cached id keeps resolving for the executor's lifetime.
     pub fn wcoj_dispatch_stream_or_init(&self) -> Option<StreamId> {
-        if let Some(s) = self.wcoj_dispatch_stream.get() {
-            return Some(*s);
-        }
-        let runtime = self.provider.memory().runtime()?;
-        let stream = runtime.stream_pool().acquire().ok()?;
-        let _ = self.wcoj_dispatch_stream.set(stream);
-        self.wcoj_dispatch_stream.get().copied()
+        self.provider.wcoj_dispatch_stream_or_init()
     }
 }
 
