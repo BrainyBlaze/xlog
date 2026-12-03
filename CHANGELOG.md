@@ -4,377 +4,45 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.12.0](https://github.com/BrainyBlaze/xlog/compare/xlog-cli-v0.11.0...xlog-cli-v0.12.0) - 2026-12-03
+
+### Added
+
+- *(semantic-transition)* add `DirectSemanticSession` two-slab GPU runtime with resident CUDA graph capture, standalone `mode == 0` policy backward, cold diagnostics, multi-generation checkpoint recovery, canonical fixed rule-library compilation, and `encode_rule_insertion` ([#623](https://github.com/BrainyBlaze/xlog/pull/623), [#624](https://github.com/BrainyBlaze/xlog/pull/624), [#626](https://github.com/BrainyBlaze/xlog/pull/626))
+- *(prob,cuda,pyxlog)* add first-class differentiable semiring circuits in XGCF ([#616](https://github.com/BrainyBlaze/xlog/pull/616)) and batched multi-world semiring circuits with DLPack autograd ([#618](https://github.com/BrainyBlaze/xlog/pull/618))
+- *(runtime)* add GPU-native Delete-and-Rederive (DRed) incremental view maintenance ([#617](https://github.com/BrainyBlaze/xlog/pull/617))
+- *(induce,cuda,pyxlog)* add differentiable soft-ILP scoring with exact gradients and CUDA kernel ([#619](https://github.com/BrainyBlaze/xlog/pull/619)), building on bounded exact n-ary rule induction ([#240](https://github.com/BrainyBlaze/xlog/pull/240))
+- *(world-model)* extract causal decoder, SafeTensors snapshots, and `NativeGridWorldModel` into the modular `xlog-world-model` crate behind the optional default `world-model` feature in `pyxlog` ([#610](https://github.com/BrainyBlaze/xlog/pull/610))
+- *(cuda)* lazy-load all CUDA modules, default to multi-architecture cubins, and support skipping semantic kernels via `XLOG_SKIP_SEMANTIC_KERNELS` ([#609](https://github.com/BrainyBlaze/xlog/pull/609))
+- *(logic,resolver,cli,pyxlog)* expose native contextual values through resolved program extraction ([#606](https://github.com/BrainyBlaze/xlog/pull/606)), portable executable program IR ([#282](https://github.com/BrainyBlaze/xlog/pull/282)), resolved module entrypoint compilation ([#287](https://github.com/BrainyBlaze/xlog/pull/287)), JSON relation export in the CLI ([#289](https://github.com/BrainyBlaze/xlog/pull/289)), conditioned exact epistemic queries ([#201](https://github.com/BrainyBlaze/xlog/pull/201)), exact log-evidence and CNF variable-to-fact mapping ([#180](https://github.com/BrainyBlaze/xlog/pull/180)), resident graph execution of dependency-closed plans, arbitrary-arity joint constraints, and ignored-pragma warnings ([#189](https://github.com/BrainyBlaze/xlog/pull/189))
+
+### Performance
+
+- *(cuda)* enable dedicated stream-ordered `CUmemoryPool` async allocations ([#612](https://github.com/BrainyBlaze/xlog/pull/612)), warp-cooperative relational kernels with host-sync-free radix sort ([#613](https://github.com/BrainyBlaze/xlog/pull/613)), and a per-device reusable pinned host staging pool for small transfers ([#614](https://github.com/BrainyBlaze/xlog/pull/614))
+- *(logic,gpu)* memoize the epistemic invariance DAG, eliminate redundant stratified compilation, and wire an LRU compile cache into `LogicProgram::compile_file` ([#615](https://github.com/BrainyBlaze/xlog/pull/615), [#621](https://github.com/BrainyBlaze/xlog/pull/621))
+- *(cuda)* slim `PolicyBuffers` in `DirectSemanticSession` (omitting unused adjoint banks on proposal capture and FP64 adjoint numerical envelopes on direct `mode == 0` backward) with a fail-closed FP32-only `mode == 0` guard in `semantic_transition_policy.cu` ([#626](https://github.com/BrainyBlaze/xlog/pull/626))
+- *(cuda)* deduplicate `RuleCoefficient` into a shared table-1 tail band (`HEADER_WORDS = 74`, `HEADER_VERSION = 2`) and narrow the 12 non-weight argument fields (`4..=10, 12..=16`), shrinking policy parameter layouts by ~12.7x, enabling 48 GB GPU runs with 32,769 rule weight codes, and eliminating `FrozenModelCatalogue` category overflow for 8+ linked-rule members ([#627](https://github.com/BrainyBlaze/xlog/pull/627))
+- *(logic,runtime)* add compiler frontend fact fast path, eliminate frontend quadratics for deterministic output, share ground-term encoding, drop redundant executable fact rules, and batch same-head rule unions into multiway passes ([#183](https://github.com/BrainyBlaze/xlog/pull/183), [#231](https://github.com/BrainyBlaze/xlog/pull/231), [#252](https://github.com/BrainyBlaze/xlog/pull/252), [#255](https://github.com/BrainyBlaze/xlog/pull/255), [#272](https://github.com/BrainyBlaze/xlog/pull/272))
+
 ### Changed
 
-- Epistemic execution classifies modal dependencies before single-pass planning.
-  Acyclic programs use Generate-Propagate-Test; positive FAEEL cycles run to an
-  ordinary founded least fixpoint; supported positive exact-tuple
-  Gelfond-1991 possibility cycles run to a greatest compatible tuple fixpoint;
-  and supported cycles through negation use the GPU-backed WFS plan. The
-  Gelfond-1991 route computes a GPU upper bound, then reevaluates against frozen
-  relation snapshots until the concrete tuples converge, so predicate-level
-  recursion cannot manufacture support across disjoint tuple domains.
-- An unseeded FAEEL modal cycle, including `p() :- possible p().`, executes to an
-  empty founded extension instead of returning an unsupported-construct error.
-- *(gpu)* [**breaking**] bind reusable materialized stores and retained session runtimes to the exact compiled `LogicProgram`. Cached evaluation and relation-delta cache parameters now use the opaque `LogicMaterializedStore` returned by `evaluate_with_relation_store_and_cache` or `evaluate_with_session_runtime`; use `as_relation_store` for read-only result inspection. Raw `RelationStore` values remain supported as authoritative input stores but can no longer be supplied as trusted derived caches.
-- *(runtime)* expose actual WCOJ-family fallback executions by attempted route, separately from pipeline-error declines.
-- *(configuration)* apply one strict boolean parser to production environment switches in runtime, build, diagnostics, benchmarks, solver tracing, and Python bindings.
-- *(python)* define `trainable_rule` and `train` as Python training-document declarations lowered through the native XLOG compiler, distinct from native `learnable(mask)` rules.
+- *(pyxlog)* [**breaking**] remove obsolete legacy yield-loop and custody semantic-transition Python bindings from `pyxlog._native` while preserving `DirectSemanticSession`, `prepare_material_source`, material/world declarations, and live direct session APIs ([#625](https://github.com/BrainyBlaze/xlog/pull/625))
+- *(gpu)* [**breaking**] bind reusable materialized stores and retained session runtimes to the exact compiled `LogicProgram` via opaque `LogicMaterializedStore` (`as_relation_store` for read-only inspection)
+- *(python,prob,runtime)* [**breaking**] make n-ary provenance native and delta-safe ([#188](https://github.com/BrainyBlaze/xlog/pull/188)), reuse conditioned exact circuits ([#257](https://github.com/BrainyBlaze/xlog/pull/257)), and mark output stats structs `#[non_exhaustive]`
+- *(epistemic)* classify modal dependencies before single-pass planning (Generate-Propagate-Test for acyclic programs, founded least fixpoint for positive FAEEL cycles, greatest compatible tuple fixpoint for exact-tuple Gelfond-1991 cycles, GPU WFS for cycles through negation) and evaluate unseeded FAEEL cycles to empty founded extensions
+- *(runtime,configuration,python)* expose actual WCOJ-family fallback executions separately from pipeline declines, unify strict boolean environment parsing, and define Python `trainable_rule`/`train` declarations lowered through the native XLOG compiler
+- *(ci,hygiene)* expand CPU CI to check the full Rust workspace via no-CUDA build mode and run pure-CPU test suites ([#604](https://github.com/BrainyBlaze/xlog/pull/604)), remove repository binary bloat and stale metadata ([#608](https://github.com/BrainyBlaze/xlog/pull/608)), and resolve core crate warnings ([#611](https://github.com/BrainyBlaze/xlog/pull/611))
 
 ### Fixed
 
-- *(runtime)* encode each resident-route certificate node from its local fields once, avoiding repeated recursive plan formatting for deep unary plans while preserving exact expression constants and route identity.
-- *(runtime)* preserve nullary schemas when initializing mutually recursive predicates.
-- *(runtime)* serialize execution statistics through a JSON encoder so diagnostic text and operation names are escaped correctly.
-- *(runtime)* honor `RuntimeConfig.max_iterations` in every fixpoint execution path.
-- *(cuda)* compose lifecycle logging outside the shared byte budget so rejected allocations remain observable.
-- *(python)* release the GIL during exact, Monte Carlo, device, compiled-logic, and retained-session evaluation.
-- *(python)* preserve registered neural-network lineage metadata alongside defensively copied influence records and reject records for unregistered networks.
+- *(cuda)* fix `BlockUseRegistry` `by_start` tombstone leak and monotonic `max_span` scan ([#605](https://github.com/BrainyBlaze/xlog/pull/605)), unary Free Join input handling ([#575](https://github.com/BrainyBlaze/xlog/pull/575)), and gate `--frandom-seed` on NVCC >= 13.0 for CUDA 12.x compatibility ([#620](https://github.com/BrainyBlaze/xlog/pull/620))
+- *(cuda)* fix `legal_category` opcode 0, feedback `statement_capacity` bound, `op=9` `protected_members` length ([#622](https://github.com/BrainyBlaze/xlog/pull/622)), `validate_row` `source_slots` ([#623](https://github.com/BrainyBlaze/xlog/pull/623)), `publication_publish` `no_draw` `task_evaluation` preservation ([#626](https://github.com/BrainyBlaze/xlog/pull/626)), and `DirectFeedbackIntervention::Shuffled` scratch pre-allocation outside CUDA stream capture ([#626](https://github.com/BrainyBlaze/xlog/pull/626))
+- *(logic)* preserve full-range `i64::MIN..=u64::MAX` integer literals ([#607](https://github.com/BrainyBlaze/xlog/pull/607)), resolve open `procfd` entry sources ([#295](https://github.com/BrainyBlaze/xlog/pull/295)), report logical query row counts ([#296](https://github.com/BrainyBlaze/xlog/pull/296)), and preserve predicate unions and recursive epistemic semantics ([#193](https://github.com/BrainyBlaze/xlog/pull/193), [#195](https://github.com/BrainyBlaze/xlog/pull/195))
+- *(runtime,cuda,prob,python)* encode resident-route certificate nodes once without repeated recursive formatting, preserve nullary schemas for mutually recursive predicates, JSON-escape execution stats, honor `RuntimeConfig.max_iterations`, compose lifecycle logging outside the shared byte budget, release the Python GIL during native evaluations, preserve registered neural-network lineage metadata, compute 64-bit compaction/permutation byte offsets ([#291](https://github.com/BrainyBlaze/xlog/pull/291)), make resident kernel builds reproducible ([#294](https://github.com/BrainyBlaze/xlog/pull/294)), align circuit log-sum-exp semantics across CPU and GPU ([#230](https://github.com/BrainyBlaze/xlog/pull/230)), and complete second-audit remediation and diagnostics alignment ([#176](https://github.com/BrainyBlaze/xlog/pull/176), [#213](https://github.com/BrainyBlaze/xlog/pull/213), [#225](https://github.com/BrainyBlaze/xlog/pull/225), [#228](https://github.com/BrainyBlaze/xlog/pull/228)–[#236](https://github.com/BrainyBlaze/xlog/pull/236), [#254](https://github.com/BrainyBlaze/xlog/pull/254), [#256](https://github.com/BrainyBlaze/xlog/pull/256), [#258](https://github.com/BrainyBlaze/xlog/pull/258), [#263](https://github.com/BrainyBlaze/xlog/pull/263), [#278](https://github.com/BrainyBlaze/xlog/pull/278), [#279](https://github.com/BrainyBlaze/xlog/pull/279))
 
-## [0.12.0](https://github.com/BrainyBlaze/xlog/compare/xlog-cli-v0.11.0...xlog-cli-v0.12.0) - 2026-10-08
+### Dependencies
 
-### Added
-
-- *(resolver)* expose portable executable program IR ([#282](https://github.com/BrainyBlaze/xlog/issues/282))
-- *(cli)* export completed runtime relations as JSON ([#289](https://github.com/BrainyBlaze/xlog/issues/289))
-- *(logic)* warn when imported-module pragmas are ignored ([#189](https://github.com/BrainyBlaze/xlog/issues/189))
-
-### Fixed
-
-- *(logic)* report logical query row counts ([#296](https://github.com/BrainyBlaze/xlog/issues/296))
-- enforce production contracts and benchmark integrity ([#278](https://github.com/BrainyBlaze/xlog/issues/278))
-- *(production)* [**breaking**] derive diagnostics from real boundaries ([#263](https://github.com/BrainyBlaze/xlog/issues/263))
-- *(epistemic)* [**breaking**] preserve authored constraint identity ([#258](https://github.com/BrainyBlaze/xlog/issues/258))
-- *(epistemic)* [**breaking**] replace vacuous fallback telemetry ([#256](https://github.com/BrainyBlaze/xlog/issues/256))
-- *(cuda)* report exact memory pressure and peak usage ([#254](https://github.com/BrainyBlaze/xlog/issues/254))
-- *(cli)* align explain with normalized execution ([#225](https://github.com/BrainyBlaze/xlog/issues/225))
-- *(runtime)* preserve epistemic constraint diagnostics ([#213](https://github.com/BrainyBlaze/xlog/issues/213))
-- *(logic)* preserve predicate unions and recursive epistemic semantics ([#195](https://github.com/BrainyBlaze/xlog/issues/195))
-- *(cli)* evaluate imported rules in probabilistic programs ([#193](https://github.com/BrainyBlaze/xlog/issues/193))
-- *(cli)* drop the epistemic-evidence tests that need an untracked fixture
-
-### Other
-
-- separate fast source checks from manual validation
-- Complete second-audit remediation across runtime, Python, telemetry, and CI ([#279](https://github.com/BrainyBlaze/xlog/issues/279))
-- realign the public documentation with v0.12.0 ([#203](https://github.com/BrainyBlaze/xlog/issues/203))
-- *(deps)* bump arrow from 53.4.1 to 59.2.0 ([#207](https://github.com/BrainyBlaze/xlog/issues/207))
-- align runtime contracts and release status ([#191](https://github.com/BrainyBlaze/xlog/issues/191))
-- truth-align public claims and complete discovery metadata ([#176](https://github.com/BrainyBlaze/xlog/issues/176))
-
-## [0.12.0](https://github.com/BrainyBlaze/xlog/compare/xlog-gpu-v0.11.0...xlog-gpu-v0.12.0) - 2026-10-08
-
-### Added
-
-- *(cli)* export completed runtime relations as JSON ([#289](https://github.com/BrainyBlaze/xlog/issues/289))
-- *(pyxlog)* compile resolved module entrypoints ([#287](https://github.com/BrainyBlaze/xlog/issues/287))
-- *(cuda)* execute dependency-closed plans in one resident graph
-- *(pyxlog)* condition exact queries on accepted epistemic evidence ([#201](https://github.com/BrainyBlaze/xlog/issues/201))
-- *(logic)* warn when imported-module pragmas are ignored ([#189](https://github.com/BrainyBlaze/xlog/issues/189))
-- *(python)* [**breaking**] make n-ary provenance native and delta-safe ([#188](https://github.com/BrainyBlaze/xlog/issues/188))
-
-### Fixed
-
-- *(logic)* report logical query row counts ([#296](https://github.com/BrainyBlaze/xlog/issues/296))
-- *(epistemic)* [**breaking**] preserve authored constraint identity ([#258](https://github.com/BrainyBlaze/xlog/issues/258))
-- *(epistemic)* [**breaking**] replace vacuous fallback telemetry ([#256](https://github.com/BrainyBlaze/xlog/issues/256))
-- *(cuda)* report exact memory pressure and peak usage ([#254](https://github.com/BrainyBlaze/xlog/issues/254))
-- *(cli)* align explain with normalized execution ([#225](https://github.com/BrainyBlaze/xlog/issues/225))
-- *(runtime)* preserve epistemic constraint diagnostics ([#213](https://github.com/BrainyBlaze/xlog/issues/213))
-- *(logic)* preserve predicate unions and recursive epistemic semantics ([#195](https://github.com/BrainyBlaze/xlog/issues/195))
-
-### Other
-
-- connect test sanitation to its manual callers
-- remove source-only checks and duplicate CUDA wrappers
-- Connect native semantic episode materials and prefill capture ([#307](https://github.com/BrainyBlaze/xlog/issues/307))
-- Integrate resident semantic transition stack through authentic replay binding ([#302](https://github.com/BrainyBlaze/xlog/issues/302))
-- Complete second-audit remediation across runtime, Python, telemetry, and CI ([#279](https://github.com/BrainyBlaze/xlog/issues/279))
-- *(logic)* fact fast path in the compiler frontend (parser + owned passes) ([#272](https://github.com/BrainyBlaze/xlog/issues/272))
-- *(logic)* remove redundant executable fact rules ([#255](https://github.com/BrainyBlaze/xlog/issues/255))
-- *(logic)* share ground-term encoding ([#231](https://github.com/BrainyBlaze/xlog/issues/231))
-- realign the public documentation with v0.12.0 ([#203](https://github.com/BrainyBlaze/xlog/issues/203))
-- align runtime contracts and release status ([#191](https://github.com/BrainyBlaze/xlog/issues/191))
-- truth-align public claims and complete discovery metadata ([#176](https://github.com/BrainyBlaze/xlog/issues/176))
-
-## [0.12.0](https://github.com/BrainyBlaze/xlog/compare/xlog-prob-v0.11.0...xlog-prob-v0.12.0) - 2026-10-08
-
-### Added
-
-- *(prob)* [**breaking**] reuse conditioned exact circuits ([#257](https://github.com/BrainyBlaze/xlog/issues/257))
-- *(pyxlog)* expose exact log-evidence and the CNF variable to fact mapping ([#180](https://github.com/BrainyBlaze/xlog/issues/180))
-
-### Fixed
-
-- *(cuda)* preserve native policy content and original invocations
-- enforce production contracts and benchmark integrity ([#278](https://github.com/BrainyBlaze/xlog/issues/278))
-- *(epistemic)* [**breaking**] replace vacuous fallback telemetry ([#256](https://github.com/BrainyBlaze/xlog/issues/256))
-- *(prob)* [**breaking**] remove unreachable exact GPU compiler ([#233](https://github.com/BrainyBlaze/xlog/issues/233))
-- *(prob)* align circuit log-sum-exp semantics across CPU and GPU ([#230](https://github.com/BrainyBlaze/xlog/issues/230))
-- *(cuda)* [**breaking**] remove unselectable dense D4 frontier ([#236](https://github.com/BrainyBlaze/xlog/issues/236))
-- *(prob)* [**breaking**] remove unused CSR CNF module ([#235](https://github.com/BrainyBlaze/xlog/issues/235))
-- *(cli)* align explain with normalized execution ([#225](https://github.com/BrainyBlaze/xlog/issues/225))
-- *(prob)* restore G91 evidence GPU coverage ([#200](https://github.com/BrainyBlaze/xlog/issues/200))
-- *(logic)* preserve predicate unions and recursive epistemic semantics ([#195](https://github.com/BrainyBlaze/xlog/issues/195))
-- *(cli)* evaluate imported rules in probabilistic programs ([#193](https://github.com/BrainyBlaze/xlog/issues/193))
-
-### Other
-
-- separate fast source checks from manual validation
-- Integrate resident semantic transition stack through authentic replay binding ([#302](https://github.com/BrainyBlaze/xlog/issues/302))
-- Complete second-audit remediation across runtime, Python, telemetry, and CI ([#279](https://github.com/BrainyBlaze/xlog/issues/279))
-- *(cuda)* [**breaking**] skip redundant certified unions
-- realign the public documentation with v0.12.0 ([#203](https://github.com/BrainyBlaze/xlog/issues/203))
-- align runtime contracts and release status ([#191](https://github.com/BrainyBlaze/xlog/issues/191))
-- *(prob)* make MC benches measure real inference and fail loudly on evaluate errors
-- truth-align public claims and complete discovery metadata ([#176](https://github.com/BrainyBlaze/xlog/issues/176))
-
-## [0.12.0](https://github.com/BrainyBlaze/xlog/compare/xlog-solve-v0.11.0...xlog-solve-v0.12.0) - 2026-10-08
-
-### Fixed
-
-- *(cuda)* preserve native policy content and original invocations
-- *(production)* [**breaking**] derive diagnostics from real boundaries ([#263](https://github.com/BrainyBlaze/xlog/issues/263))
-- *(epistemic)* [**breaking**] replace vacuous fallback telemetry ([#256](https://github.com/BrainyBlaze/xlog/issues/256))
-- *(logic)* preserve predicate unions and recursive epistemic semantics ([#195](https://github.com/BrainyBlaze/xlog/issues/195))
-
-### Other
-
-- separate fast source checks from manual validation
-- Integrate resident semantic transition stack through authentic replay binding ([#302](https://github.com/BrainyBlaze/xlog/issues/302))
-- Complete second-audit remediation across runtime, Python, telemetry, and CI ([#279](https://github.com/BrainyBlaze/xlog/issues/279))
-- realign the public documentation with v0.12.0 ([#203](https://github.com/BrainyBlaze/xlog/issues/203))
-- align runtime contracts and release status ([#191](https://github.com/BrainyBlaze/xlog/issues/191))
-- serialize GPU-state-sharing test binaries
-- *(solve)* align production-gate message asserts with the host-to-device wording
-- truth-align public claims and complete discovery metadata ([#176](https://github.com/BrainyBlaze/xlog/issues/176))
-
-## [0.12.0](https://github.com/BrainyBlaze/xlog/compare/xlog-runtime-v0.11.0...xlog-runtime-v0.12.0) - 2026-10-08
-
-### Added
-
-- *(cuda)* execute dependency-closed plans in one resident graph
-- *(python)* [**breaking**] make n-ary provenance native and delta-safe ([#188](https://github.com/BrainyBlaze/xlog/issues/188))
-- *(runtime)* [**breaking**] mark the output stats structs non_exhaustive
-
-### Fixed
-
-- enforce production contracts and benchmark integrity ([#278](https://github.com/BrainyBlaze/xlog/issues/278))
-- *(production)* [**breaking**] derive diagnostics from real boundaries ([#263](https://github.com/BrainyBlaze/xlog/issues/263))
-- *(epistemic)* [**breaking**] preserve authored constraint identity ([#258](https://github.com/BrainyBlaze/xlog/issues/258))
-- *(epistemic)* [**breaking**] replace vacuous fallback telemetry ([#256](https://github.com/BrainyBlaze/xlog/issues/256))
-- *(cuda)* report exact memory pressure and peak usage ([#254](https://github.com/BrainyBlaze/xlog/issues/254))
-- *(runtime)* [**breaking**] remove dormant epistemic export ([#228](https://github.com/BrainyBlaze/xlog/issues/228))
-- *(cli)* align explain with normalized execution ([#225](https://github.com/BrainyBlaze/xlog/issues/225))
-- *(runtime)* preserve epistemic constraint diagnostics ([#213](https://github.com/BrainyBlaze/xlog/issues/213))
-- *(logic)* preserve predicate unions and recursive epistemic semantics ([#195](https://github.com/BrainyBlaze/xlog/issues/195))
-
-### Other
-
-- separate fast source checks from manual validation
-- Integrate resident semantic transition stack through authentic replay binding ([#302](https://github.com/BrainyBlaze/xlog/issues/302))
-- Complete second-audit remediation across runtime, Python, telemetry, and CI ([#279](https://github.com/BrainyBlaze/xlog/issues/279))
-- *(cuda)* [**breaking**] skip redundant certified unions
-- *(logic)* remove redundant executable fact rules ([#255](https://github.com/BrainyBlaze/xlog/issues/255))
-- realign the public documentation with v0.12.0 ([#203](https://github.com/BrainyBlaze/xlog/issues/203))
-- align runtime contracts and release status ([#191](https://github.com/BrainyBlaze/xlog/issues/191))
-- *(runtime)* batch same-head rule unions into one multiway pass per head ([#183](https://github.com/BrainyBlaze/xlog/issues/183))
-- apply rustfmt to the epistemic sources
-- Merge epistemic possible-source probes into main
-- truth-align public claims and complete discovery metadata ([#176](https://github.com/BrainyBlaze/xlog/issues/176))
-
-## [0.12.0](https://github.com/BrainyBlaze/xlog/compare/xlog-logic-v0.11.0...xlog-logic-v0.12.0) - 2026-10-08
-
-### Added
-
-- *(resolver)* expose portable executable program IR ([#282](https://github.com/BrainyBlaze/xlog/issues/282))
-- *(cuda)* execute dependency-closed plans in one resident graph
-- *(logic)* warn when imported-module pragmas are ignored ([#189](https://github.com/BrainyBlaze/xlog/issues/189))
-
-### Fixed
-
-- *(logic)* resolve open procfd entry sources ([#295](https://github.com/BrainyBlaze/xlog/issues/295))
-- enforce production contracts and benchmark integrity ([#278](https://github.com/BrainyBlaze/xlog/issues/278))
-- *(epistemic)* [**breaking**] preserve authored constraint identity ([#258](https://github.com/BrainyBlaze/xlog/issues/258))
-- *(epistemic)* [**breaking**] replace vacuous fallback telemetry ([#256](https://github.com/BrainyBlaze/xlog/issues/256))
-- *(logic)* [**breaking**] remove dormant type and name scaffolding ([#234](https://github.com/BrainyBlaze/xlog/issues/234))
-- *(cli)* align explain with normalized execution ([#225](https://github.com/BrainyBlaze/xlog/issues/225))
-- *(runtime)* preserve epistemic constraint diagnostics ([#213](https://github.com/BrainyBlaze/xlog/issues/213))
-- *(logic)* preserve predicate unions and recursive epistemic semantics ([#195](https://github.com/BrainyBlaze/xlog/issues/195))
-- *(cli)* evaluate imported rules in probabilistic programs ([#193](https://github.com/BrainyBlaze/xlog/issues/193))
-- *(logic)* reject cross-predicate schema mismatches at compilation
-
-### Other
-
-- separate fast source checks from manual validation
-- Complete second-audit remediation across runtime, Python, telemetry, and CI ([#279](https://github.com/BrainyBlaze/xlog/issues/279))
-- *(logic)* fact fast path in the compiler frontend (parser + owned passes) ([#272](https://github.com/BrainyBlaze/xlog/issues/272))
-- *(logic)* remove frontend quadratics and make compiler output deterministic ([#252](https://github.com/BrainyBlaze/xlog/issues/252))
-- *(logic)* remove redundant executable fact rules ([#255](https://github.com/BrainyBlaze/xlog/issues/255))
-- *(logic)* share ground-term encoding ([#231](https://github.com/BrainyBlaze/xlog/issues/231))
-- align strict Clippy with current stable ([#237](https://github.com/BrainyBlaze/xlog/issues/237))
-- realign the public documentation with v0.12.0 ([#203](https://github.com/BrainyBlaze/xlog/issues/203))
-- align runtime contracts and release status ([#191](https://github.com/BrainyBlaze/xlog/issues/191))
-- apply rustfmt to the epistemic sources
-- Merge epistemic possible-source probes into main
-- truth-align public claims and complete discovery metadata ([#176](https://github.com/BrainyBlaze/xlog/issues/176))
-
-## [0.12.0](https://github.com/BrainyBlaze/xlog/compare/xlog-stats-v0.11.0...xlog-stats-v0.12.0) - 2026-10-08
-
-### Fixed
-
-- *(logic)* preserve predicate unions and recursive epistemic semantics ([#195](https://github.com/BrainyBlaze/xlog/issues/195))
-
-### Other
-
-- separate fast source checks from manual validation
-- Complete second-audit remediation across runtime, Python, telemetry, and CI ([#279](https://github.com/BrainyBlaze/xlog/issues/279))
-- realign the public documentation with v0.12.0 ([#203](https://github.com/BrainyBlaze/xlog/issues/203))
-- align runtime contracts and release status ([#191](https://github.com/BrainyBlaze/xlog/issues/191))
-- truth-align public claims and complete discovery metadata ([#176](https://github.com/BrainyBlaze/xlog/issues/176))
-
-## [0.12.0](https://github.com/BrainyBlaze/xlog/compare/xlog-cuda-v0.11.0...xlog-cuda-v0.12.0) - 2026-10-08
-
-### Added
-
-- *(pyxlog)* resume signed Source custody after native evaluation cancellation
-- *(pyxlog)* retain signed terminal refusal through private retirement
-- restore completed learning phases through signed checkpoint custody
-- *(cuda)* bound complete original proposal exports before submit
-- *(cuda)* support arbitrary-arity joint constraints
-- *(cuda)* execute dependency-closed plans in one resident graph
-- *(induce)* bounded exact n-ary rule induction — enumeration, reference scorer, CUDA kernel, device-resident engine ([#240](https://github.com/BrainyBlaze/xlog/issues/240))
-- *(python)* [**breaking**] make n-ary provenance native and delta-safe ([#188](https://github.com/BrainyBlaze/xlog/issues/188))
-
-### Fixed
-
-- *(cuda)* preserve immutable model generation replay leases
-- *(cuda)* resolve exact backing in evaluation and final intent reads
-- *(cuda)* release model reader custody at confirmed retirement
-- *(cuda)* track cold model directory reuse writes
-- *(cuda)* rebind inactive model ranges before slot retirement
-- *(cuda)* reclaim retired model generation backing
-- *(semantic)* admit original reader in prepared launch manifest
-- *(semantic)* preserve original owners through private cancellation
-- *(cuda)* retain borrowed accounting after local completion
-- *(cuda)* export each completed acquired semantic root
-- *(cuda)* preserve native policy content and original invocations
-- *(cuda)* make resident kernel builds reproducible ([#294](https://github.com/BrainyBlaze/xlog/issues/294))
-- *(cuda)* compute compaction and permutation byte offsets in 64 bits ([#291](https://github.com/BrainyBlaze/xlog/issues/291))
-- enforce production contracts and benchmark integrity ([#278](https://github.com/BrainyBlaze/xlog/issues/278))
-- *(cuda)* report exact memory pressure and peak usage ([#254](https://github.com/BrainyBlaze/xlog/issues/254))
-- *(cuda)* honour XLOG_REQUIRE_CUDA in the n-ary launcher unit tests ([#245](https://github.com/BrainyBlaze/xlog/issues/245))
-- *(prob)* align circuit log-sum-exp semantics across CPU and GPU ([#230](https://github.com/BrainyBlaze/xlog/issues/230))
-- *(cuda)* remove dormant RawCudaView recorder contract ([#229](https://github.com/BrainyBlaze/xlog/issues/229))
-- *(cuda)* [**breaking**] remove unselectable dense D4 frontier ([#236](https://github.com/BrainyBlaze/xlog/issues/236))
-- *(logic)* preserve predicate unions and recursive epistemic semantics ([#195](https://github.com/BrainyBlaze/xlog/issues/195))
-
-### Other
-
-- Resolve model generations from acquired directories and reconcile allocation claims
-- Preserve named parameter leaves across serialized tensor aliases
-- Authenticate complete parameter leaves without treating buffers as gradients
-- Lease original completed model generations during historical import
-- Use native pending generations and immutable model snapshot leases
-- Read retained publication allocation extents through their owners
-- Share immutable model backing owners across private replay readers
-- Expose original native task actor decision for restoration
-- Bind owned GPU backing observations to original device capacity
-- Require prior executable destruction before native Session release
-- Recover cancelled private segments through original checkpoint custody
-- Retain native non-submission and cancel original captured roster
-- Retire original control model and private native Session
-- Account original evaluation cold regions and known cancellation
-- Execute the original private control segment with retained resource custody
-- Format the canonical cold graph custody conversion
-- Preserve cold graph custody errors at the canonical allocator boundary
-- Restore the original control source with operation-owned native and model work
-- Execute original source observations before private phase restoration
-- Account canonical GPU writes in the original cold work tally
-- Bind cold callback registrars to their actual Session and scratch lifetime
-- Merge current main source CI policy into cold model work
-- connect test sanitation to its manual callers
-- remove source-only checks and duplicate CUDA wrappers
-- Separate native phase admission from final scientific acceptance
-- Resolve original submitted model evaluations without resubmission
-- Bind completed evaluations to original cohort issuance
-- Retain original reconciled outcomes beyond prepared retirement
-- Preserve immutable original semantic execution observations
-- Bind model-call observations to completed original receipts
-- Retain incomplete model evaluations without numerical acceptance
-- Measure original model invocations on the native execution stream
-- Retire private model consumers before resuming the source
-- Retain the original serial stream across private phase clones
-- Keep private phase allocations within the original native budget
-- Use canonical sealed publications in admission fixtures
-- Align existing native fixtures with launch and cache contracts
-- Retain complete segment outcomes across authority handoff failure
-- Require original Proposal bounds at native task import
-- Absorb effective adapter weights in private native restore
-- Seal original late pre-action checkpoints
-- Preserve work failure priority in model evaluation
-- Own read-only model evaluation on sealed native cohorts
-- Retain original inputs for every completed prepared transition
-- Keep publication projections exact at typed boundaries
-- Project original publication source and cache operands
-- Preserve original model owners in completed replay exports
-- Retain original prepared Proposal replay material before bank reuse
-- Authenticate cold exports against the completed original schedule
-- Preserve program-resource refusal outcomes in completed Proposal export
-- Export original pre-draw physical bounds from completed policy custody
-- Expose original accepted and refused Update measurements ([#312](https://github.com/BrainyBlaze/xlog/issues/312))
-- Own cold learning phase checkpoint transitions ([#311](https://github.com/BrainyBlaze/xlog/issues/311))
-- Complete semantic transition ownership and numerical delivery
-- Connect native semantic episode materials and prefill capture ([#307](https://github.com/BrainyBlaze/xlog/issues/307))
-- Integrate resident semantic transition stack through authentic replay binding ([#302](https://github.com/BrainyBlaze/xlog/issues/302))
-- Make CUDA wheel builds reproducible and validate exact artifacts ([#281](https://github.com/BrainyBlaze/xlog/issues/281))
-- Complete second-audit remediation across runtime, Python, telemetry, and CI ([#279](https://github.com/BrainyBlaze/xlog/issues/279))
-- *(cuda)* [**breaking**] skip redundant certified unions
-- align strict Clippy with current stable ([#237](https://github.com/BrainyBlaze/xlog/issues/237))
-- realign the public documentation with v0.12.0 ([#203](https://github.com/BrainyBlaze/xlog/issues/203))
-- *(deps)* bump arrow from 53.4.1 to 59.2.0 ([#207](https://github.com/BrainyBlaze/xlog/issues/207))
-- align runtime contracts and release status ([#191](https://github.com/BrainyBlaze/xlog/issues/191))
-- *(runtime)* batch same-head rule unions into one multiway pass per head ([#183](https://github.com/BrainyBlaze/xlog/issues/183))
-- *(cuda)* retain freed mempool blocks so drop-and-reuse tests observe reuse on large-VRAM GPUs
-- truth-align public claims and complete discovery metadata ([#176](https://github.com/BrainyBlaze/xlog/issues/176))
-
-## [0.12.0](https://github.com/BrainyBlaze/xlog/compare/xlog-ir-v0.11.0...xlog-ir-v0.12.0) - 2026-10-08
-
-### Added
-
-- *(cuda)* execute dependency-closed plans in one resident graph
-
-### Fixed
-
-- *(epistemic)* [**breaking**] preserve authored constraint identity ([#258](https://github.com/BrainyBlaze/xlog/issues/258))
-- *(epistemic)* [**breaking**] replace vacuous fallback telemetry ([#256](https://github.com/BrainyBlaze/xlog/issues/256))
-- *(logic)* preserve predicate unions and recursive epistemic semantics ([#195](https://github.com/BrainyBlaze/xlog/issues/195))
-
-### Other
-
-- separate fast source checks from manual validation
-- Complete second-audit remediation across runtime, Python, telemetry, and CI ([#279](https://github.com/BrainyBlaze/xlog/issues/279))
-- realign the public documentation with v0.12.0 ([#203](https://github.com/BrainyBlaze/xlog/issues/203))
-- align runtime contracts and release status ([#191](https://github.com/BrainyBlaze/xlog/issues/191))
-- truth-align public claims and complete discovery metadata ([#176](https://github.com/BrainyBlaze/xlog/issues/176))
-
-## [0.12.0](https://github.com/BrainyBlaze/xlog/compare/xlog-core-v0.11.0...xlog-core-v0.12.0) - 2026-10-08
-
-### Fixed
-
-- enforce production contracts and benchmark integrity ([#278](https://github.com/BrainyBlaze/xlog/issues/278))
-- *(runtime)* preserve epistemic constraint diagnostics ([#213](https://github.com/BrainyBlaze/xlog/issues/213))
-- *(logic)* preserve predicate unions and recursive epistemic semantics ([#195](https://github.com/BrainyBlaze/xlog/issues/195))
-
-### Other
-
-- separate fast source checks from manual validation
-- Integrate resident semantic transition stack through authentic replay binding ([#302](https://github.com/BrainyBlaze/xlog/issues/302))
-- Complete second-audit remediation across runtime, Python, telemetry, and CI ([#279](https://github.com/BrainyBlaze/xlog/issues/279))
-- realign the public documentation with v0.12.0 ([#203](https://github.com/BrainyBlaze/xlog/issues/203))
-- *(deps)* bump arrow from 53.4.1 to 59.2.0 ([#207](https://github.com/BrainyBlaze/xlog/issues/207))
-- align runtime contracts and release status ([#191](https://github.com/BrainyBlaze/xlog/issues/191))
-- truth-align public claims and complete discovery metadata ([#176](https://github.com/BrainyBlaze/xlog/issues/176))
+- Bump `pyo3` from `0.29.3` to `0.30.1` ([#541](https://github.com/BrainyBlaze/xlog/pull/541)), `safetensors` from `0.7.0` to `0.8.0` ([#540](https://github.com/BrainyBlaze/xlog/pull/540)), `arrow` from `53.4.1` to `60.2.0` ([#207](https://github.com/BrainyBlaze/xlog/pull/207)), and workspace minor/patch Cargo, Python, and GitHub Actions dependencies ([#537](https://github.com/BrainyBlaze/xlog/pull/537), [#538](https://github.com/BrainyBlaze/xlog/pull/538), [#564](https://github.com/BrainyBlaze/xlog/pull/564))
 
 ## [0.11.0](https://github.com/BrainyBlaze/xlog/compare/xlog-cli-v0.10.0...xlog-cli-v0.11.0) - 2026-07-29
 

@@ -125,3 +125,11 @@ version_group = "xlog"
 publish = false
 git_only = true
 changelog_update = false
+
+[[package]]
+name = "xlog-world-model"
+release = true
+version_group = "xlog"
+publish = false
+git_only = true
+changelog_update = false
