@@ -43,6 +43,8 @@ use crate::types::{val_err, xlog_err};
 pub(crate) mod cold_task;
 #[cfg(feature = "semantic-policy")]
 pub(crate) mod direct_session;
+#[cfg(feature = "semantic-policy")]
+mod evaluation_rule_library;
 pub(crate) mod learning_phase;
 pub(crate) mod material_bytes;
 pub(crate) mod material_owner;

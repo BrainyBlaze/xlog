@@ -27,9 +27,10 @@ mod semantic_work;
 pub use semantic_transition::{
     DirectCheckpointSummary, DirectEditComponentDiagnostic, DirectFeedbackIntervention,
     DirectFoldAssignment, DirectHostIoDelta, DirectOutputIntent, DirectPolicyGradients,
-    DirectPolicyInputs, DirectProposalStepDiagnostics, DirectPublishedState, DirectSemanticSession,
-    DirectStandalonePolicyRow, DirectStandalonePolicyRowOutcome, DirectStepContinuationInput,
-    DirectStepInputViews, DirectStepOutcome,
+    DirectPolicyInputs, DirectProposalStepDiagnostics, DirectPublishedState,
+    DirectRuleLibraryInput, DirectSemanticSession, DirectStandalonePolicyRow,
+    DirectStandalonePolicyRowOutcome, DirectStepContinuationInput, DirectStepInputViews,
+    DirectStepOutcome,
 };
 pub use semantic_transition::{
     SemanticDetachedColdTaskContext, SemanticEvaluationForkOrigin,

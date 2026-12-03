@@ -16,6 +16,7 @@ pub(super) struct WorldDeclarationData {
     pub(super) native: Arc<world::SemanticWorldDeclaration>,
     pub(super) programs: Vec<Arc<xlog_cuda::SemanticProgramAdmission>>,
     pub(super) initial_sources: Vec<String>,
+    pub(super) editable_sources: Vec<Arc<super::cold_task::EditableTaskSource>>,
     pub(super) material: Arc<[u8]>,
     pub(super) identity: [u8; 32],
     pub(super) local_identities: Vec<[u8; 32]>,
@@ -391,12 +392,17 @@ fn compiled_programs(
     py: Python<'_>,
     sources: &[Py<PyTuple>],
     contexts: &[world::SemanticContextDeclaration],
-) -> PyResult<(Vec<Arc<xlog_cuda::SemanticProgramAdmission>>, Vec<String>)> {
+) -> PyResult<(
+    Vec<Arc<xlog_cuda::SemanticProgramAdmission>>,
+    Vec<String>,
+    Vec<Arc<super::cold_task::EditableTaskSource>>,
+)> {
     if sources.len() != contexts.len() {
         return Err(invalid("common semantic source/context roster differs"));
     }
     let mut programs = Vec::with_capacity(sources.len());
     let mut initial_sources = Vec::with_capacity(sources.len());
+    let mut editable_sources = Vec::with_capacity(sources.len());
     for (source, context) in sources.iter().zip(contexts) {
         let source = super::cold_task::AuthoredTaskSource::from_tuple(source.bind(py).as_any())?;
         let compiled = super::cold_task::editable_source_from_admission(&source.admission()?)?
@@ -415,10 +421,11 @@ fn compiled_programs(
                 compiled.program.queries.len(),
             )
             .map_err(|error| invalid(&error.to_string()))?;
-        programs.push(compiled.program);
-        initial_sources.push(compiled.initial_source);
+        programs.push(Arc::clone(&compiled.program));
+        initial_sources.push(compiled.initial_source.clone());
+        editable_sources.push(Arc::new(compiled));
     }
-    Ok((programs, initial_sources))
+    Ok((programs, initial_sources, editable_sources))
 }
 
 fn require_capacities(
@@ -531,7 +538,8 @@ impl WorldDeclarationData {
                 ));
             }
         }
-        let (programs, initial_sources) = compiled_programs(py, &sources, &native.contexts)?;
+        let (programs, initial_sources, editable_sources) =
+            compiled_programs(py, &sources, &native.contexts)?;
         let required = xlog_cuda::semantic_measure::semantic_measure_capacity_requirements(
             &programs,
             &native.event_nodes,
@@ -564,6 +572,7 @@ impl WorldDeclarationData {
             native: Arc::new(native),
             programs,
             initial_sources,
+            editable_sources,
             material: checkpoint_cold_value_bytes(&material).into(),
             identity,
             local_identities,
@@ -630,7 +639,8 @@ impl PySemanticWorldDeclaration {
         let events = parse_events(&cold_immutable(event_nodes)?)?;
         let factors = parse_factors(&cold_immutable(measure_factors)?)?;
         self::numeric_law(&cold_immutable(numeric_law)?)?;
-        let (programs, _initial_sources) = compiled_programs(py, &sources, &contexts)?;
+        let (programs, _initial_sources, _editable_sources) =
+            compiled_programs(py, &sources, &contexts)?;
         let capacities = xlog_cuda::semantic_measure::semantic_measure_capacity_requirements(
             &programs, &events, &factors,
         )

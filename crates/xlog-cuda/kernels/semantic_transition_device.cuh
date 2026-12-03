@@ -5721,6 +5721,7 @@ __device__ uint64_t publication_publish(const Descriptor& descriptor,Publication
     }
     if(drain)next.header.terminal=semantic_graph::written_word(2,work);
     next.state=*state;next.state.next_proposal=next.header.proposal;
+    if(no_draw)next.state.task_evaluation=base.state.task_evaluation;
     for(uint32_t i=0;i<136;++i)next.receipts[i]=no_draw ? base.receipts[i] : receipts[i];
     semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,
         sizeof(State)+sizeof(uint64_t)+sizeof(next.receipts));

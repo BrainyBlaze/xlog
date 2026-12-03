@@ -1185,13 +1185,40 @@ impl PyDirectSemanticSession {
         let mut spec = content.bind(native_ctx);
         spec.evaluation_intervention =
             parse_evaluation_intervention(evaluation_intervention.as_deref())?;
-        let _ = rule_library;
-        let native_rule_lib = None;
+        let native_rule_lib =
+            super::evaluation_rule_library::compile_direct_rule_library(rule_library, &ctx_data)?;
         let obs = self.with_session(|s| {
             s.observe_cold_task_content(&spec, native_rule_lib)
                 .map_err(xlog_err)
         })?;
         task_content_read(py, obs)
+    }
+
+    #[pyo3(signature = (head_pred, head_vars, body0_pred, body0_vars, body1_pred, body1_vars, block_ordinal = 0))]
+    #[expect(clippy::too_many_arguments)]
+    fn encode_rule_insertion(
+        &self,
+        head_pred: u32,
+        head_vars: Vec<u32>,
+        body0_pred: u32,
+        body0_vars: Vec<u32>,
+        body1_pred: u32,
+        body1_vars: Vec<u32>,
+        block_ordinal: u32,
+    ) -> PyResult<Vec<u64>> {
+        let choices = self.with_session(|s| {
+            s.encode_rule_insertion(
+                head_pred,
+                &head_vars,
+                body0_pred,
+                &body0_vars,
+                body1_pred,
+                &body1_vars,
+                block_ordinal,
+            )
+            .map_err(xlog_err)
+        })?;
+        Ok(choices.to_vec())
     }
 
     #[staticmethod]
@@ -1298,8 +1325,8 @@ impl PyDirectSemanticSession {
         let mut spec = content.bind(native_ctx);
         spec.evaluation_intervention =
             parse_evaluation_intervention(evaluation_intervention.as_deref())?;
-        let _ = rule_library;
-        let native_rule_lib = None;
+        let native_rule_lib =
+            super::evaluation_rule_library::compile_direct_rule_library(rule_library, &ctx_data)?;
         let (id, epoch) = self.with_session(|s| {
             let id = s.bind_task(spec, native_rule_lib).map_err(xlog_err)?;
             Ok((id, s.task_epoch()))
@@ -2393,8 +2420,8 @@ impl PyDirectSemanticSession {
             .programs
             .get(ctx_data.index as usize)
             .map(Arc::clone);
-        let _ = rule_library;
-        let native_rule_lib = None;
+        let native_rule_lib =
+            super::evaluation_rule_library::compile_direct_rule_library(rule_library, &ctx_data)?;
         let caps = SemanticHypergraphCapacities::try_new(
             capacities.0,
             capacities.1,

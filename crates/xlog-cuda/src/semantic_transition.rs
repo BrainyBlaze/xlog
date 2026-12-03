@@ -13,9 +13,10 @@ mod direct_session;
 pub use direct_session::{
     DirectCheckpointSummary, DirectEditComponentDiagnostic, DirectFeedbackIntervention,
     DirectFoldAssignment, DirectHostIoDelta, DirectOutputIntent, DirectPolicyGradients,
-    DirectPolicyInputs, DirectProposalStepDiagnostics, DirectPublishedState, DirectSemanticSession,
-    DirectStandalonePolicyRow, DirectStandalonePolicyRowOutcome, DirectStepContinuationInput,
-    DirectStepInputViews, DirectStepOutcome,
+    DirectPolicyInputs, DirectProposalStepDiagnostics, DirectPublishedState,
+    DirectRuleLibraryInput, DirectSemanticSession, DirectStandalonePolicyRow,
+    DirectStandalonePolicyRowOutcome, DirectStepContinuationInput, DirectStepInputViews,
+    DirectStepOutcome,
 };
 mod acknowledgement_archive;
 #[cfg(feature = "semantic-policy")]
@@ -1988,6 +1989,43 @@ impl SemanticPolicyLayout {
     #[cfg(feature = "semantic-policy")]
     fn retained_score_cells(&self) -> usize {
         4 * self.retained_score_stride()
+    }
+
+    /// Exact device byte budget for full certified policy buffers (two full
+    /// adjoint banks with FP64 numerical envelopes).
+    #[cfg(feature = "semantic-policy")]
+    pub fn certified_buffer_bytes(
+        &self,
+        mask_cells: usize,
+        group: bool,
+    ) -> Result<usize, SemanticTransitionError> {
+        policy_buffer_bytes(self, mask_cells, group)
+    }
+
+    /// Exact device byte budget for direct proposal capture (primal tape,
+    /// primal numerical envelopes, and uniform domains; no adjoint banks).
+    #[cfg(feature = "semantic-policy")]
+    pub fn direct_proposal_buffer_bytes(
+        &self,
+        mask_cells: usize,
+    ) -> Result<usize, SemanticTransitionError> {
+        policy_buffer_bytes_with_options(self, mask_cells, false, 0, false)
+    }
+
+    /// Exact device byte budget for standalone direct backward (`mode == 0`):
+    /// primal buffers plus one FP32-only adjoint bank (no FP64 adjoint envelopes).
+    #[cfg(feature = "semantic-policy")]
+    pub fn direct_standalone_backward_buffer_bytes(
+        &self,
+        mask_cells: usize,
+    ) -> Result<usize, SemanticTransitionError> {
+        policy_buffer_bytes_with_options(self, mask_cells, false, 1, false)
+    }
+
+    /// Exact device byte budget for a single FP32-only direct adjoint bank.
+    #[cfg(feature = "semantic-policy")]
+    pub fn direct_fp32_adjoint_bytes(&self) -> Result<usize, SemanticTransitionError> {
+        policy_adjoint_buffer_bytes(self, false)
     }
 }
 
@@ -19455,9 +19493,12 @@ impl SemanticPreparedPolicyGradients {
             // SAFETY: retained original FP32 adjoints have their exact byte span.
             unsafe { view.cast::<u8>() }.expect("FP32 policy adjoint byte view")
         });
+        let numerical = self.owner.numerical.as_deref().ok_or_else(|| {
+            publication_input_error("prepared policy gradients require full numerical adjoints")
+        })?;
         export_policy_gradients(
             values,
-            &self.owner.numerical,
+            numerical,
             self.support_cells,
             self.layout.parameter_cells,
             self.provider.device().ordinal() as i32,
@@ -19550,7 +19591,12 @@ fn policy_gradient_output_geometry(
     buffers: &PolicyBuffers,
     support_cells: usize,
 ) -> Result<[SemanticPolicyNumericalDomainLayout; 9], SemanticTransitionError> {
-    let owner = &buffers.temporal_adjoints;
+    let owner = buffers.temporal_adjoints.as_deref().ok_or_else(|| {
+        publication_input_error("original policy adjoint geometry requires temporal adjoints")
+    })?;
+    let numerical = owner.numerical.as_deref().ok_or_else(|| {
+        publication_input_error("original policy adjoint geometry requires numerical adjoints")
+    })?;
     let values = [
         owner.parameters.view().allocation_provenance(),
         owner.text_logits.view().allocation_provenance(),
@@ -19559,8 +19605,7 @@ fn policy_gradient_output_geometry(
     values
         .into_iter()
         .chain(
-            owner
-                .numerical
+            numerical
                 .roots
                 .iter()
                 .map(|buffer| buffer.view().allocation_provenance()),
@@ -19957,7 +20002,7 @@ struct PolicyBuffers {
     component_baselines: TrackedCudaSlice<f32>,
     numerical: PolicyNumericalBuffers,
     adjoints: Option<PolicyAdjointBuffers>,
-    temporal_adjoints: Arc<PolicyAdjointBuffers>,
+    temporal_adjoints: Option<Arc<PolicyAdjointBuffers>>,
     binding_work: Mutex<Option<OriginalPolicyBindingWork>>,
 }
 
@@ -19986,7 +20031,7 @@ struct PolicyAdjointBuffers {
     coefficients: TrackedCudaSlice<f64>,
     status: TrackedCudaSlice<u64>,
     work: TrackedCudaSlice<u64>,
-    numerical: Arc<PolicyAdjointNumerical>,
+    numerical: Option<Arc<PolicyAdjointNumerical>>,
 }
 
 #[cfg(feature = "semantic-policy")]
@@ -21788,10 +21833,60 @@ impl PreparedStepLayout {
 }
 
 #[cfg(feature = "semantic-policy")]
-fn policy_buffer_bytes(
+fn policy_adjoint_buffer_bytes(
+    layout: &SemanticPolicyLayout,
+    include_numerical: bool,
+) -> Result<usize, SemanticTransitionError> {
+    let differentiable_cells = [
+        layout.parameter_cells,
+        layout.score_cells(),
+        layout.recurrent_cells(),
+        32 * TEXT_CARDINALITY,
+    ]
+    .into_iter()
+    .try_fold(0usize, |sum, cells| {
+        sum.checked_add(cells)
+            .ok_or(SemanticTransitionError::GenerationExhausted)
+    })?;
+    let f32_bytes = differentiable_cells
+        .checked_add(COMPONENT_COUNT)
+        .and_then(|cells| cells.checked_mul(size_of::<f32>()))
+        .ok_or(SemanticTransitionError::GenerationExhausted)?;
+    let fixed_bytes = COMPONENT_COUNT * size_of::<f64>() + size_of::<u64>() + 11 * size_of::<u64>();
+    let base_bytes = f32_bytes
+        .checked_add(fixed_bytes)
+        .ok_or(SemanticTransitionError::GenerationExhausted)?;
+    if !include_numerical {
+        return Ok(base_bytes);
+    }
+    let numerical_cells = differentiable_cells
+        .checked_add(COMPONENT_COUNT)
+        .and_then(|cells| cells.checked_mul(8))
+        .and_then(|cells| {
+            layout
+                .parameter_cells
+                .checked_add(32 * TEXT_CARDINALITY)
+                .and_then(|roots| roots.checked_add(COMPONENT_COUNT))
+                // In addition to the internal coherent labels above, export
+                // full E (two doubles) and actor/full D (eight doubles).
+                .and_then(|roots| roots.checked_mul(10))
+                .and_then(|roots| cells.checked_add(roots))
+        })
+        .and_then(|cells| cells.checked_add(8 * COMPONENT_COUNT))
+        .ok_or(SemanticTransitionError::GenerationExhausted)?;
+    numerical_cells
+        .checked_mul(size_of::<f64>())
+        .and_then(|extra| base_bytes.checked_add(extra))
+        .ok_or(SemanticTransitionError::GenerationExhausted)
+}
+
+#[cfg(feature = "semantic-policy")]
+fn policy_buffer_bytes_with_options(
     layout: &SemanticPolicyLayout,
     mask_cells: usize,
     group: bool,
+    adjoint_bank_count: usize,
+    include_adjoint_numerical: bool,
 ) -> Result<usize, SemanticTransitionError> {
     let differentiable_cells = [
         layout.parameter_cells,
@@ -21806,12 +21901,6 @@ fn policy_buffer_bytes(
     })?;
     let primal_cells = differentiable_cells
         .checked_add(layout.retained_score_cells())
-        .ok_or(SemanticTransitionError::GenerationExhausted)?;
-    let adjoint_cells = differentiable_cells
-        .checked_add(COMPONENT_COUNT)
-        .ok_or(SemanticTransitionError::GenerationExhausted)?;
-    let adjoint_cells = adjoint_cells
-        .checked_mul(2)
         .ok_or(SemanticTransitionError::GenerationExhausted)?;
     let numerical_cells = [
         // Original E/D plus explicitly assembled primal envelopes.
@@ -21829,25 +21918,6 @@ fn policy_buffer_bytes(
             .and_then(|cells| total.checked_add(cells))
             .ok_or(SemanticTransitionError::GenerationExhausted)
     })?;
-    let adjoint_numerical_cells = differentiable_cells
-        .checked_add(COMPONENT_COUNT)
-        .and_then(|cells| cells.checked_mul(8))
-        .and_then(|cells| {
-            layout
-                .parameter_cells
-                .checked_add(32 * TEXT_CARDINALITY)
-                .and_then(|roots| roots.checked_add(COMPONENT_COUNT))
-                // In addition to the internal coherent labels above, export
-                // full E (two doubles) and actor/full D (eight doubles).
-                .and_then(|roots| roots.checked_mul(10))
-                .and_then(|roots| cells.checked_add(roots))
-        })
-        .and_then(|cells| cells.checked_add(8 * COMPONENT_COUNT))
-        .and_then(|cells| cells.checked_mul(2))
-        .ok_or(SemanticTransitionError::GenerationExhausted)?;
-    let numerical_cells = numerical_cells
-        .checked_add(adjoint_numerical_cells)
-        .ok_or(SemanticTransitionError::GenerationExhausted)?;
     let root_cells = layout
         .parameter_cells
         .checked_add(COMPONENT_COUNT)
@@ -21867,18 +21937,18 @@ fn policy_buffer_bytes(
     let numerical_cells = numerical_cells
         .checked_add(uniform_cells)
         .ok_or(SemanticTransitionError::GenerationExhausted)?;
+    let adjoint_bytes = if adjoint_bank_count == 0 {
+        0
+    } else {
+        policy_adjoint_buffer_bytes(layout, include_adjoint_numerical)?
+            .checked_mul(adjoint_bank_count)
+            .ok_or(SemanticTransitionError::GenerationExhausted)?
+    };
     primal_cells
-        // Each differentiable primal bank has a dedicated adjoint bank. Only the
-        // forward hidden vector is shared scratch. A second retained adjoint bank
-        // is reserved for temporal Update capture; coefficients and status keep
-        // their own types in both banks.
-        .checked_add(adjoint_cells)
-        .and_then(|cells| cells.checked_add(128))
+        .checked_add(128)
         .and_then(|cells| cells.checked_add(COMPONENT_COUNT))
         .and_then(|cells| cells.checked_mul(size_of::<f32>()))
-        .and_then(|bytes| bytes.checked_add(2 * COMPONENT_COUNT * size_of::<f64>()))
-        .and_then(|bytes| bytes.checked_add(2 * size_of::<u64>()))
-        .and_then(|bytes| bytes.checked_add(2 * 11 * size_of::<u64>()))
+        .and_then(|bytes| bytes.checked_add(adjoint_bytes))
         .and_then(|bytes| {
             bytes.checked_add(
                 (12 + usize::from(group)) * size_of::<u64>() + size_of::<PolicyUniformDescriptor>(),
@@ -21899,6 +21969,15 @@ fn policy_buffer_bytes(
                 .and_then(|masks| bytes.checked_add(masks))
         })
         .ok_or(SemanticTransitionError::GenerationExhausted)
+}
+
+#[cfg(feature = "semantic-policy")]
+fn policy_buffer_bytes(
+    layout: &SemanticPolicyLayout,
+    mask_cells: usize,
+    group: bool,
+) -> Result<usize, SemanticTransitionError> {
+    policy_buffer_bytes_with_options(layout, mask_cells, group, 2, true)
 }
 
 fn validate_rebinding_ownership(
@@ -44209,40 +44288,19 @@ impl SemanticTransitionSession {
     }
 
     #[cfg(feature = "semantic-policy")]
-    fn allocate_policy_buffers(&self) -> Result<PolicyBuffers, SemanticTransitionError> {
-        let layout = self.policy_layout()?;
-        let mut reservation = self
-            .provider
-            .memory()
-            .reserve_bytes(policy_buffer_bytes(&layout, self.codebooks.input_cells, false)? as u64)
-            .map_err(|error| runtime_error("policy reservation", error))?;
-        self.allocate_policy_buffers_reserved(&mut reservation, false)
-    }
-
-    #[cfg(feature = "semantic-policy")]
-    fn allocate_policy_buffers_reserved(
-        &self,
+    fn allocate_policy_adjoint_reserved(
         reservation: &mut GpuMemoryReservation,
-        group: bool,
-    ) -> Result<PolicyBuffers, SemanticTransitionError> {
-        let layout = self.policy_layout()?;
-        let law = self.task_objective_law().ok_or_else(|| {
-            publication_input_error("uniform policy domains require the original cold task law")
-        })?;
+        layout: &SemanticPolicyLayout,
+        include_numerical: bool,
+    ) -> Result<PolicyAdjointBuffers, SemanticTransitionError> {
         let text_cells = 32 * TEXT_CARDINALITY;
-        let pwl_cells = reservation
-            .alloc::<SemanticPolicyPwlCell>(COMPONENT_COUNT)
-            .map_err(|error| runtime_error("retained PWL cell allocation", error))?;
-        let selected_score_vjps = reservation
-            .alloc::<SemanticPolicySelectedScoreVjp>(COMPONENT_COUNT)
-            .map_err(|error| runtime_error("retained selected-score VJP allocation", error))?;
-        let mut allocate_adjoints = || {
+        let numerical = if include_numerical {
             let mut allocate_numerical = |cells: usize| {
                 reservation
                     .alloc::<f64>(cells)
                     .map_err(|error| runtime_error("policy adjoint numerical allocation", error))
             };
-            let numerical = Arc::new(PolicyAdjointNumerical {
+            Some(Arc::new(PolicyAdjointNumerical {
                 roots: [
                     allocate_numerical(
                         layout
@@ -44274,37 +44332,141 @@ impl SemanticTransitionSession {
                     allocate_numerical(text_cells * 8)?,
                     allocate_numerical(COMPONENT_COUNT * 8)?,
                 ],
-            });
-            Ok::<_, SemanticTransitionError>(PolicyAdjointBuffers {
-                numerical,
-                parameters: reservation
-                    .alloc::<f32>(layout.parameter_cells)
-                    .map_err(|error| runtime_error("parameter adjoint allocation", error))?,
-                text_logits: reservation
-                    .alloc::<f32>(text_cells)
-                    .map_err(|error| runtime_error("text adjoint allocation", error))?,
-                component_baselines: reservation
-                    .alloc::<f32>(COMPONENT_COUNT)
-                    .map_err(|error| runtime_error("baseline adjoint allocation", error))?,
-                recurrent: reservation
-                    .alloc::<f32>(layout.recurrent_cells())
-                    .map_err(|error| runtime_error("recurrent adjoint allocation", error))?,
-                scores: reservation
-                    .alloc::<f32>(layout.score_cells())
-                    .map_err(|error| runtime_error("score adjoint allocation", error))?,
-                coefficients: reservation
-                    .alloc::<f64>(COMPONENT_COUNT)
-                    .map_err(|error| runtime_error("cotangent snapshot allocation", error))?,
-                status: reservation
-                    .alloc::<u64>(1)
-                    .map_err(|error| runtime_error("policy backward status allocation", error))?,
-                work: reservation
-                    .alloc::<u64>(11)
-                    .map_err(|error| runtime_error("policy backward work allocation", error))?,
-            })
+            }))
+        } else {
+            None
         };
-        let adjoints = allocate_adjoints()?;
-        let temporal_adjoints = Arc::new(allocate_adjoints()?);
+        Ok(PolicyAdjointBuffers {
+            numerical,
+            parameters: reservation
+                .alloc::<f32>(layout.parameter_cells)
+                .map_err(|error| runtime_error("parameter adjoint allocation", error))?,
+            text_logits: reservation
+                .alloc::<f32>(text_cells)
+                .map_err(|error| runtime_error("text adjoint allocation", error))?,
+            component_baselines: reservation
+                .alloc::<f32>(COMPONENT_COUNT)
+                .map_err(|error| runtime_error("baseline adjoint allocation", error))?,
+            recurrent: reservation
+                .alloc::<f32>(layout.recurrent_cells())
+                .map_err(|error| runtime_error("recurrent adjoint allocation", error))?,
+            scores: reservation
+                .alloc::<f32>(layout.score_cells())
+                .map_err(|error| runtime_error("score adjoint allocation", error))?,
+            coefficients: reservation
+                .alloc::<f64>(COMPONENT_COUNT)
+                .map_err(|error| runtime_error("cotangent snapshot allocation", error))?,
+            status: reservation
+                .alloc::<u64>(1)
+                .map_err(|error| runtime_error("policy backward status allocation", error))?,
+            work: reservation
+                .alloc::<u64>(11)
+                .map_err(|error| runtime_error("policy backward work allocation", error))?,
+        })
+    }
+
+    #[cfg(feature = "semantic-policy")]
+    fn allocate_fp32_policy_adjoint(
+        &self,
+    ) -> Result<Arc<PolicyAdjointBuffers>, SemanticTransitionError> {
+        let layout = self.policy_layout()?;
+        let mut reservation = self
+            .provider
+            .memory()
+            .reserve_bytes(policy_adjoint_buffer_bytes(&layout, false)? as u64)
+            .map_err(|error| runtime_error("fp32 policy adjoint reservation", error))?;
+        Ok(Arc::new(Self::allocate_policy_adjoint_reserved(
+            &mut reservation,
+            &layout,
+            false,
+        )?))
+    }
+
+    #[cfg(feature = "semantic-policy")]
+    fn allocate_policy_buffers(&self) -> Result<PolicyBuffers, SemanticTransitionError> {
+        let layout = self.policy_layout()?;
+        let mut reservation = self
+            .provider
+            .memory()
+            .reserve_bytes(policy_buffer_bytes(&layout, self.codebooks.input_cells, false)? as u64)
+            .map_err(|error| runtime_error("policy reservation", error))?;
+        self.allocate_policy_buffers_reserved(&mut reservation, false)
+    }
+
+    #[cfg(feature = "semantic-policy")]
+    fn allocate_policy_buffers_direct(
+        &self,
+        include_fp32_adjoint: bool,
+    ) -> Result<PolicyBuffers, SemanticTransitionError> {
+        let layout = self.policy_layout()?;
+        let bytes = policy_buffer_bytes_with_options(
+            &layout,
+            self.codebooks.input_cells,
+            false,
+            usize::from(include_fp32_adjoint),
+            false,
+        )?;
+        let mut reservation = self
+            .provider
+            .memory()
+            .reserve_bytes(bytes as u64)
+            .map_err(|error| runtime_error("direct policy reservation", error))?;
+        self.allocate_policy_buffers_reserved_with_options(
+            &mut reservation,
+            false,
+            false,
+            include_fp32_adjoint,
+            false,
+        )
+    }
+
+    #[cfg(feature = "semantic-policy")]
+    fn allocate_policy_buffers_reserved(
+        &self,
+        reservation: &mut GpuMemoryReservation,
+        group: bool,
+    ) -> Result<PolicyBuffers, SemanticTransitionError> {
+        self.allocate_policy_buffers_reserved_with_options(reservation, group, true, true, true)
+    }
+
+    #[cfg(feature = "semantic-policy")]
+    fn allocate_policy_buffers_reserved_with_options(
+        &self,
+        reservation: &mut GpuMemoryReservation,
+        group: bool,
+        include_adjoints: bool,
+        include_temporal_adjoints: bool,
+        include_adjoint_numerical: bool,
+    ) -> Result<PolicyBuffers, SemanticTransitionError> {
+        let layout = self.policy_layout()?;
+        let law = self.task_objective_law().ok_or_else(|| {
+            publication_input_error("uniform policy domains require the original cold task law")
+        })?;
+        let text_cells = 32 * TEXT_CARDINALITY;
+        let pwl_cells = reservation
+            .alloc::<SemanticPolicyPwlCell>(COMPONENT_COUNT)
+            .map_err(|error| runtime_error("retained PWL cell allocation", error))?;
+        let selected_score_vjps = reservation
+            .alloc::<SemanticPolicySelectedScoreVjp>(COMPONENT_COUNT)
+            .map_err(|error| runtime_error("retained selected-score VJP allocation", error))?;
+        let adjoints = if include_adjoints {
+            Some(Self::allocate_policy_adjoint_reserved(
+                reservation,
+                &layout,
+                include_adjoint_numerical,
+            )?)
+        } else {
+            None
+        };
+        let temporal_adjoints = if include_temporal_adjoints {
+            Some(Arc::new(Self::allocate_policy_adjoint_reserved(
+                reservation,
+                &layout,
+                include_adjoint_numerical,
+            )?))
+        } else {
+            None
+        };
         let mut allocate_uniform = |cells: usize| {
             reservation
                 .alloc::<f64>(cells)
@@ -44522,7 +44684,7 @@ impl SemanticTransitionSession {
             component_baselines: reservation
                 .alloc::<f32>(COMPONENT_COUNT)
                 .map_err(|error| runtime_error("component baseline snapshot allocation", error))?,
-            adjoints: Some(adjoints),
+            adjoints,
             temporal_adjoints,
             binding_work: Mutex::new(None),
             layout,
@@ -45995,7 +46157,13 @@ impl SemanticTransitionSession {
                 .as_ref()
                 .ok_or(SemanticTransitionError::NotBound)?,
         );
-        let owner = Arc::clone(&policy.buffers.temporal_adjoints);
+        let owner = Arc::clone(
+            policy
+                .buffers
+                .temporal_adjoints
+                .as_ref()
+                .ok_or(SemanticTransitionError::NotBound)?,
+        );
         let components = source.device_components.view();
         let codebooks = source.device_codebooks.view();
         let PolicyVjpRecording {
@@ -46549,6 +46717,9 @@ impl SemanticTransitionSession {
                 critic_term.map_or(0, |term| *term.device_ptr()),
             ),
         };
+        let numerical = numerical.as_deref().ok_or_else(|| {
+            publication_input_error("certified policy backward requires full numerical adjoints")
+        })?;
         descriptor.backward = PolicyBackward {
             numerical: numerical.descriptor(),
             cotangents: coefficients.device_ptr_value(),
@@ -46750,6 +46921,8 @@ impl SemanticTransitionSession {
             .adjoints
             .take()
             .expect("checked original adjoint banks");
+        let numerical =
+            numerical.expect("certified policy adjoint retains full numerical envelopes");
         let vjp_workspace = Arc::new(PolicyVjpWorkspace {
             _component_baselines: None,
             _numerical: Arc::clone(&numerical),

@@ -807,6 +807,16 @@ class SemanticLearningPhaseRecipe:
 
 class DirectSemanticSession:
     """Direct 2-slab GPU semantic transition session with CUDA graph capture."""
+    def encode_rule_insertion(
+        self,
+        head_pred: int,
+        head_vars: Sequence[int],
+        body0_pred: int,
+        body0_vars: Sequence[int],
+        body1_pred: int,
+        body1_vars: Sequence[int],
+        block_ordinal: int = 0,
+    ) -> list[int]: ...
     def __getattr__(self, name: str) -> Any: ...
 # ---------------------------------------------------------------------------
 # Native relation provenance
