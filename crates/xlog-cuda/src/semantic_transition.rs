@@ -2242,7 +2242,7 @@ impl ActionCodebooks {
             return coeff_base.checked_add(usize::try_from(local_ordinal).ok()?);
         }
         if let Some((role, relative)) = model_catalogue::template_role(table, row) {
-            if relative >= self.words[65 + role] {
+            if relative >= model_catalogue::local_template_cap(&self.words, role) {
                 return None;
             }
             if self.words[40] != 0
@@ -2251,9 +2251,14 @@ impl ActionCodebooks {
                 return None;
             }
             let preceding = match role {
+                0 | 2 | 4 => 0,
                 1 => self.words[60],
                 3 => self.words[62],
-                _ => 0,
+                5 => self.words[60] + self.words[61],
+                6 => self.words[60] + self.words[61] + self.words[73],
+                7 => self.words[62] + self.words[63],
+                8 => self.words[62] + self.words[63] + self.words[74],
+                _ => return None,
             };
             return usize::try_from(self.words[52 + 2 * table] + preceding + relative - 1).ok();
         }
@@ -2293,14 +2298,43 @@ impl ActionCodebooks {
             local
         } else if (begin..end).contains(&local) {
             let role_index = local - begin;
-            let offset = if table == 0 && role_index >= self.words[60] {
-                self.model_catalogue.as_ref()?.0.template_extents[0] - self.words[60]
-            } else if table == 1 && role_index >= self.words[62] {
-                self.model_catalogue.as_ref()?.0.template_extents[2] - self.words[62]
-            } else {
-                0
+            let shared = &self.model_catalogue.as_ref()?.0.template_extents;
+            let shared_ordinal = match table {
+                0 => {
+                    let nodes = self.words[60];
+                    let roots = self.words[61];
+                    let cells = self.words[73];
+                    if role_index < nodes {
+                        role_index
+                    } else if role_index < nodes + roots {
+                        shared[0] + (role_index - nodes)
+                    } else if role_index < nodes + roots + cells {
+                        shared[0] + shared[1] + (role_index - nodes - roots)
+                    } else {
+                        shared[0] + shared[1] + shared[5] + (role_index - nodes - roots - cells)
+                    }
+                }
+                1 => {
+                    let guards = self.words[62];
+                    let children = self.words[63];
+                    let predicates = self.words[74];
+                    if role_index < guards {
+                        role_index
+                    } else if role_index < guards + children {
+                        shared[2] + (role_index - guards)
+                    } else if role_index < guards + children + predicates {
+                        shared[2] + shared[3] + (role_index - guards - children)
+                    } else {
+                        shared[2]
+                            + shared[3]
+                            + shared[7]
+                            + (role_index - guards - children - predicates)
+                    }
+                }
+                3 => role_index,
+                _ => return None,
             };
-            self.words[44 + 2 * table] + role_index + offset
+            self.words[44 + 2 * table] + shared_ordinal
         } else {
             self.words[29 + 2 * table] + local - 1 - if local >= end { end - begin } else { 0 }
         };
@@ -2870,27 +2904,16 @@ impl ActionCodebooks {
                     index: index as u32,
                 });
             }
-            words[53] = target_views.len() as u64 + 1;
             for rule in 0..program.initial_rules.len() + program.image.mutation_capacity as usize {
                 words.extend([rule as u64, u64::MAX - 3, 0, 0, 0, 0, 0, 0, 0, 0]);
                 target_views.push(SemanticActionDescriptor::RuleCell { rule: rule as u32 });
             }
             for predicate in 0..program.predicate_count {
                 let arity = program.predicate_arities[predicate as usize];
-                words.extend([
-                    u64::from(predicate),
-                    u64::MAX,
-                    u64::from(arity),
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                ]);
+                words.extend([u64::from(predicate), u64::MAX, 0, 0, 0, 0, 0, 0, 0, 0]);
                 target_views.push(SemanticActionDescriptor::RulePredicate { predicate, arity });
             }
+            words[53] = target_views.len() as u64 + 1;
         }
         if words[53] == 0 {
             words[53] = words[52];
@@ -2929,16 +2952,16 @@ impl ActionCodebooks {
                     index: index as u32,
                 });
             }
-            words[55] = operand_views.len() as u64 + 1;
             for predicate in 0..program.predicate_count {
                 let arity = program.predicate_arities[predicate as usize];
-                words.extend([0, 0, 0, 1, u64::from(predicate), u64::from(arity)]);
+                words.extend([0, 0, 0, 1, u64::from(predicate), 0]);
                 operand_views.push(SemanticActionDescriptor::RulePredicate { predicate, arity });
             }
             for index in 0..4 {
                 words.extend([0, 0, 0, 2, u64::from(index), 0]);
                 operand_views.push(SemanticActionDescriptor::RuleVariable { index });
             }
+            words[55] = operand_views.len() as u64 + 1;
             coeff_begin = operand_views.len() as u64 + 1;
             local_coeff_count = coefficient_codes.len() as u64;
             for code in coefficient_codes {
@@ -3019,7 +3042,14 @@ impl ActionCodebooks {
         words[70] = model_catalogue::HEADER_VERSION;
         words[71] = coeff_begin;
         words[72] = local_coeff_count;
-        words[73] = 0;
+        if let Some(program) = program {
+            words[73] =
+                (program.initial_rules.len() + program.image.mutation_capacity as usize) as u64;
+            words[74] = u64::from(program.predicate_count);
+            words[75] = 4;
+            words[76] = u64::from(program.predicate_count);
+        }
+        words[77] = 0;
         words[8] = words.len() as u64 * 8;
         words[9] = bytes.len() as u64;
         words[10..14].copy_from_slice(&identity_words(*admission.schema_generation().as_bytes()));
@@ -3074,7 +3104,11 @@ impl ActionCodebooks {
             || words[70] != model_catalogue::HEADER_VERSION
             || words[71] == 0
             || words[71] > words[3]
-            || words[73] != 0
+            || words[75] != if has_program { 4 } else { 0 }
+            || (!has_program && (words[73] != 0 || words[74] != 0))
+            || words[76] < words[74]
+            || words[76] >= SEMANTIC_CATEGORY_CAPACITY as u64
+            || words[77] != 0
             || !model_catalogue::valid_coefficient_count(has_program, words[72])
             || [1, 3, 5, 7]
                 .into_iter()
@@ -9360,45 +9394,52 @@ fn validate_frozen_codebook_frame(
         || word(70) != model_catalogue::HEADER_VERSION
         || word(71) == 0
         || word(71) > word(3)
-        || word(73) != 0
+        || word(76) < word(74)
+        || word(76) >= SEMANTIC_CATEGORY_CAPACITY as u64
+        || word(77) != 0
         || !model_catalogue::valid_coefficient_count(word(39) != 0, word(72))
     {
         return Err(invalid());
     }
-    let header_extent = |base: usize| -> Result<[u64; 5], SemanticTransitionError> {
-        let extents = std::array::from_fn(|role| word(base + 60 + role));
-        if extents[0] != extents[3]
-            || extents
-                .iter()
-                .any(|&count| count >= SEMANTIC_CATEGORY_CAPACITY as u64)
-            || (0..5).any(|role| word(base + 65 + role) > extents[role])
-            || (word(base + 39) == 0 && extents != [0; 5])
-        {
-            return Err(invalid());
-        }
-        for table in 0..4 {
-            let begin = word(base + 52 + 2 * table);
-            let end = word(base + 53 + 2 * table);
-            let limit = if table == 1 {
-                word(base + 71)
-            } else {
-                word(base + 2 * table + 1)
-            };
-            if begin == 0
-                || end < begin
-                || end > limit
-                || end - begin != model_catalogue::template_count(table, &extents)
+    let header_extent =
+        |base: usize| -> Result<[u64; model_catalogue::TEMPLATE_ROLES], SemanticTransitionError> {
+            let extents = model_catalogue::header_template_extents(&word, base);
+            let has_program = word(base + 39) != 0;
+            if extents[0] != extents[3]
+                || extents[6] != extents[7]
+                || extents[8] != if has_program { 4 } else { 0 }
+                || extents
+                    .iter()
+                    .any(|&count| count >= SEMANTIC_CATEGORY_CAPACITY as u64)
+                || (0..5).any(|role| word(base + 65 + role) > extents[role])
+                || (!has_program && extents != [0; model_catalogue::TEMPLATE_ROLES])
             {
                 return Err(invalid());
             }
-        }
-        Ok(extents)
-    };
+            for table in 0..4 {
+                let begin = word(base + 52 + 2 * table);
+                let end = word(base + 53 + 2 * table);
+                let limit = if table == 1 {
+                    word(base + 71)
+                } else {
+                    word(base + 2 * table + 1)
+                };
+                if begin == 0
+                    || end < begin
+                    || end > limit
+                    || end - begin != model_catalogue::template_count(table, &extents)
+                {
+                    return Err(invalid());
+                }
+            }
+            Ok(extents)
+        };
     header_extent(0)?;
     if word(40) == 0 {
         if (41..52).any(|index| word(index) != 0)
             || word(31) != 1
             || word(32) != word(71)
+            || word(76) != word(74)
             || word(3).checked_sub(word(71)) != Some(word(72))
         {
             return Err(invalid());
@@ -9419,10 +9460,14 @@ fn validate_frozen_codebook_frame(
     {
         return Err(invalid());
     }
-    let extents: [u64; 5] = std::array::from_fn(|role| word(start + 4 + role));
-    if extents
-        .iter()
-        .any(|&count| count >= SEMANTIC_CATEGORY_CAPACITY as u64)
+    let extents: [u64; model_catalogue::TEMPLATE_ROLES] =
+        std::array::from_fn(|role| word(start + 4 + role));
+    if extents[0] != extents[3]
+        || extents[6] != extents[7]
+        || word(76) != extents[6]
+        || extents
+            .iter()
+            .any(|&count| count >= SEMANTIC_CATEGORY_CAPACITY as u64)
     {
         return Err(invalid());
     }
@@ -9441,7 +9486,7 @@ fn validate_frozen_codebook_frame(
     let mut cursor = start + model_catalogue::FRAME_HEADER_WORDS;
     let mut counts = [1u64; 4];
     let mut owned = [(0u64, 0u64); 4];
-    let mut maximum = [0; 5];
+    let mut maximum = [0; model_catalogue::TEMPLATE_ROLES];
     let mut max_coefficients = 0u64;
     let mut payload_offset = 0u64;
     let mut selected_library = None;
@@ -9471,7 +9516,8 @@ fn validate_frozen_codebook_frame(
             || word(cursor + 70) != model_catalogue::HEADER_VERSION
             || local_coeff_begin == 0
             || local_coeff_begin > word(cursor + 3)
-            || word(cursor + 73) != 0
+            || word(cursor + 76) != word(cursor + 74)
+            || word(cursor + 77) != 0
             || !model_catalogue::valid_coefficient_count(has_program != 0, local_coeff_count)
             || word(cursor + 3).checked_sub(local_coeff_begin) != Some(local_coeff_count)
             || word(cursor + 31) != 1
@@ -9484,13 +9530,13 @@ fn validate_frozen_codebook_frame(
             return Err(invalid());
         }
         let local_extents = header_extent(cursor)?;
-        for role in 0..5 {
+        for role in 0..model_catalogue::TEMPLATE_ROLES {
             maximum[role] = maximum[role].max(local_extents[role]);
         }
         max_coefficients = max_coefficients.max(local_coeff_count);
         if member == selected
             && ((52..71).any(|index| word(index) != word(cursor + index))
-                || word(72) != local_coeff_count)
+                || (72..76).any(|index| word(index) != word(cursor + index)))
         {
             return Err(invalid());
         }
@@ -9756,7 +9802,7 @@ fn validate_frozen_codebook_frame(
         return Err(invalid());
     }
     let mut hash = Sha256::new();
-    hash.update(b"xlog.semantic.immutable-model-catalogue.v6\0");
+    hash.update(b"xlog.semantic.immutable-model-catalogue.v7\0");
     hash.update(CATALOGUE_DIGEST);
     for index in start..word_count {
         hash.update(word(index).to_le_bytes());
