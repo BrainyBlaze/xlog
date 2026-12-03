@@ -1131,6 +1131,15 @@ pub struct CudaKernelProvider {
     /// sufficient because the recorder serializes work on it;
     /// multiple operations chain through commit-order events.
     recorded_op_stream: OnceLock<crate::device_runtime::StreamId>,
+    /// Lazy-initialized non-default stream shared across resident conditional
+    /// graph executions on this provider. Caching at provider scope prevents
+    /// short-lived executors (e.g. cold task observations) from exhausting the
+    /// bounded grow-only [`crate::device_runtime::StreamPool`].
+    resident_graph_stream: Mutex<Option<crate::device_runtime::StreamId>>,
+    /// Lazy-initialized non-default stream shared across WCOJ dispatch hooks
+    /// on this provider, preventing short-lived executors from draining the
+    /// bounded grow-only [`crate::device_runtime::StreamPool`].
+    wcoj_dispatch_stream: Mutex<Option<crate::device_runtime::StreamId>>,
     /// Test/diagnostic-only counter for CSM (count-scan-materialize)
     /// invocations selected by the recorded hash-join dispatch.
     /// **Not part of any public stability guarantee** — its existence,
@@ -1387,6 +1396,8 @@ impl CudaKernelProvider {
             strict_deterministic_d2h: AtomicBool::new(false),
             deterministic_d2h_violations: AtomicU64::new(0),
             recorded_op_stream: OnceLock::new(),
+            resident_graph_stream: Mutex::new(None),
+            wcoj_dispatch_stream: Mutex::new(None),
             csm_invocations: AtomicU64::new(0),
             csm_cuda_graph_captures: AtomicU64::new(0),
             csm_cuda_graph_launches: AtomicU64::new(0),
@@ -1560,6 +1571,42 @@ impl CudaKernelProvider {
         let stream = runtime.stream_pool().acquire().ok()?;
         let _ = self.recorded_op_stream.set(stream);
         self.recorded_op_stream.get().copied()
+    }
+
+    /// Resolve or lazily acquire the provider-scoped non-default stream for
+    /// resident conditional graph execution. Serialized by mutex so concurrent
+    /// first callers never leak a second pool slot.
+    pub fn resident_graph_stream_or_init(&self) -> Result<crate::device_runtime::StreamId> {
+        let mut guard = self
+            .resident_graph_stream
+            .lock()
+            .map_err(|_| XlogError::Execution("resident graph stream lock poisoned".into()))?;
+        if let Some(stream_id) = *guard {
+            return Ok(stream_id);
+        }
+        let runtime = self.memory.runtime().ok_or_else(|| {
+            XlogError::Execution("resident graph requires the async device runtime".into())
+        })?;
+        let acquired = runtime
+            .stream_pool()
+            .acquire()
+            .map_err(|error| XlogError::Execution(error.to_string()))?;
+        *guard = Some(acquired);
+        Ok(acquired)
+    }
+
+    /// Resolve or lazily acquire the provider-scoped non-default stream for
+    /// WCOJ dispatch hooks. Returns `None` if no async runtime is attached or
+    /// the stream pool is already at capacity.
+    pub fn wcoj_dispatch_stream_or_init(&self) -> Option<crate::device_runtime::StreamId> {
+        let mut guard = self.wcoj_dispatch_stream.lock().ok()?;
+        if let Some(stream_id) = *guard {
+            return Some(stream_id);
+        }
+        let runtime = self.memory.runtime()?;
+        let acquired = runtime.stream_pool().acquire().ok()?;
+        *guard = Some(acquired);
+        Some(acquired)
     }
 
     /// Take the per-phase WCOJ triangle dispatch timings recorded

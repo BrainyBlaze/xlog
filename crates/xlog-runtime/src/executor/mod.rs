@@ -4,7 +4,7 @@
 //! to execute GPU-accelerated relational operations.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 #[cfg(test)]
 use xlog_core::{f64_total_order_key, ScalarType};
@@ -348,25 +348,6 @@ pub struct Executor {
     /// an installed novel set. Public accessor:
     /// `Executor::factorized_delta_dispatch_count(&self) -> u64`.
     pub(super) factorized_delta_dispatch_count: u64,
-    /// Cached non-default stream for the WCOJ triangle dispatch hook.
-    /// Acquired lazily on first dispatch and reused thereafter — mirrors
-    /// [`xlog_cuda::CudaKernelProvider::recorded_op_stream`] for the
-    /// same reason: the device-runtime
-    /// [`xlog_cuda::device_runtime::StreamPool`] is grow-only with a
-    /// hard cap (default 16). Acquiring per-invocation would silently
-    /// drain the pool on long-lived runtimes (benchmarks, soak tests,
-    /// any program with >16 matching WCOJ-eligible rules) and route
-    /// subsequent dispatches through the binary-join fallback,
-    /// invalidating the dispatch counter and the gate-on path.
-    ///
-    /// **Shared across WCOJ shapes**: triangle and 4-cycle dispatch both
-    /// acquire and reuse this single stream. Renamed from
-    /// `wcoj_triangle_stream` when 4-cycle dispatch landed.
-    wcoj_dispatch_stream: OnceLock<xlog_cuda::device_runtime::StreamId>,
-    /// Stable non-default stream used to instantiate and replay resident
-    /// conditional graphs. The runtime stream pool is grow-only, so acquiring
-    /// once per executor prevents long-lived evaluations from draining it.
-    resident_graph_stream: OnceLock<xlog_cuda::device_runtime::StreamId>,
     /// Diagnostic-only: per-dispatch WCOJ triangle phase
     /// timings, populated by `try_dispatch_wcoj_triangle` when
     /// the `wcoj-phase-timing` Cargo feature is on. Read by the
@@ -499,8 +480,6 @@ impl Executor {
             wcoj_groupby_fusion_dispatch_count: 0,
             free_join_dispatch_count: 0,
             factorized_delta_dispatch_count: 0,
-            wcoj_dispatch_stream: OnceLock::new(),
-            resident_graph_stream: OnceLock::new(),
             #[cfg(feature = "wcoj-phase-timing")]
             last_wcoj_phase_timing: std::sync::Mutex::new(None),
             #[cfg(feature = "recursive-stats-trace")]
