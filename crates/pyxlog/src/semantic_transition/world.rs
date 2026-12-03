@@ -934,21 +934,6 @@ fn value_schema_value(statement_bytes: usize) -> PyResult<ColdValue> {
     ]))
 }
 
-#[cfg(feature = "semantic-policy")]
-pub(super) fn value_schema_projection_extent(
-    py: Python<'_>,
-    statement_bytes: usize,
-) -> PyResult<usize> {
-    let value = value_schema_value(statement_bytes)?;
-    source_content_geometry::add(
-        source_content_geometry::projection_extent(py, &value)?,
-        source_content_geometry::add(
-            source_content_geometry::projection_scratch_extent(&value)?,
-            source_content_geometry::cold_clone_extent(&value)?,
-        )?,
-    )
-}
-
 pub(super) fn value_schema_object(py: Python<'_>, statement_bytes: usize) -> PyResult<Py<PyTuple>> {
     let result = value_schema_value(statement_bytes)?.python_value(py)?;
     Ok(result.bind(py).cast::<PyTuple>()?.clone().unbind())
