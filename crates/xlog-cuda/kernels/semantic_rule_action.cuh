@@ -28,15 +28,26 @@ __device__ bool context_category(const uint64_t* books, uint32_t field,
     const auto* row = books + books[2 * range] + uint64_t(category) * width;
     uint32_t role = UINT32_MAX;
     uint64_t relative = 0;
-    if (range == 0 && (row[1] == UINT64_MAX - 1 || row[1] == UINT64_MAX - 2)) {
-        role = row[1] == UINT64_MAX - 1 ? 0 : 1; relative = row[0];
+    uint64_t local_cap = 0;
+    if (range == 0 &&
+        (row[1] == UINT64_MAX - 1 || row[1] == UINT64_MAX - 2 ||
+         row[1] == UINT64_MAX - 3 || row[1] == UINT64_MAX)) {
+        role = row[1] == UINT64_MAX - 1 ? 0
+             : row[1] == UINT64_MAX - 2 ? 1
+             : row[1] == UINT64_MAX - 3 ? 5 : 6;
+        relative = row[0];
+        local_cap = role < 5 ? books[65 + role] : (role == 5 ? books[73] : books[74]);
         for (uint32_t i = 2; i < 10; ++i) {
             charge(PrefixWorkEvent::TableSlot);
             if (row[i]) { role = UINT32_MAX; break; }
         }
     } else if (range == 1 && !row[0] && !row[1] && !row[2] &&
-               (row[3] == 3 || row[3] == 4) && !row[5]) {
-        role = row[3] == 3 ? 2 : 3; relative = row[4];
+               row[3] >= 1 && row[3] <= 4 && !row[5]) {
+        role = row[3] == 3 ? 2
+             : row[3] == 4 ? 3
+             : row[3] == 1 ? 7 : 8;
+        relative = row[4];
+        local_cap = role < 5 ? books[65 + role] : (role == 7 ? books[74] : books[75]);
     } else if (range == 1 && !row[0] && !row[1] && !row[2] && row[3] == 5 && !row[5]) {
         charge(PrefixWorkEvent::TableSlot);
         if (field != 3 || category < books[71] || category >= books[3]) return false;
@@ -45,7 +56,7 @@ __device__ bool context_category(const uint64_t* books, uint32_t field,
         if (local_count == 2) return row[4] == 1 || row[4] == 32769;
         return row[4] >= 1 && row[4] <= local_count;
     } else if (range == 3 && row[0] == UINT64_MAX) {
-        role = 4; relative = row[1];
+        role = 4; relative = row[1]; local_cap = books[69];
         for (uint32_t i = 2; i < 18; ++i) {
             charge(PrefixWorkEvent::TableSlot);
             if (row[i]) { role = UINT32_MAX; break; }
@@ -53,7 +64,7 @@ __device__ bool context_category(const uint64_t* books, uint32_t field,
     }
     charge(PrefixWorkEvent::TableSlot);
     if (role != UINT32_MAX) {
-        if (relative >= books[65 + role]) return false;
+        if (relative >= local_cap) return false;
         return !books[40] ||
             (category >= books[44 + 2 * range] && category < books[45 + 2 * range]);
     }
@@ -101,9 +112,8 @@ __device__ bool head_predicate(const uint64_t* books, uint32_t category,
         (charge(PrefixWorkEvent::TableSlot), row[0] >= bank.predicate_count)) return false;
     charge(PrefixWorkEvent::TableSlot);
     const uint32_t declared_arity = semantic_program::bank_predicate_arity(bank, uint32_t(row[0]));
-    if ((charge(PrefixWorkEvent::TableSlot), row[2] != declared_arity) ||
-        declared_arity < 1 || declared_arity > 2) return false;
-    for (uint32_t index = 3; index < 10; ++index) {
+    if (declared_arity < 1 || declared_arity > 2) return false;
+    for (uint32_t index = 2; index < 10; ++index) {
         charge(PrefixWorkEvent::TableSlot);
         if (row[index]) return false;
     }
@@ -146,7 +156,7 @@ __device__ bool body_predicate(const uint64_t* books, uint32_t category,
         (charge(PrefixWorkEvent::TableSlot), row[4] >= bank.predicate_count)) return false;
     charge(PrefixWorkEvent::TableSlot);
     const uint32_t declared_arity = semantic_program::bank_predicate_arity(bank, uint32_t(row[4]));
-    if ((charge(PrefixWorkEvent::TableSlot), row[5] != declared_arity) ||
+    if ((charge(PrefixWorkEvent::TableSlot), row[5]) ||
         declared_arity < 1 || declared_arity > 2) return false;
     *predicate = uint32_t(row[4]);
     *arity = declared_arity;
@@ -235,13 +245,15 @@ __device__ bool prefix_completes(const uint64_t* books,
         books[3] <= uint64_t(predicate_count) + 4 ||
         (field == 1 ? category != 2 : choices[1] != 2)) return false;
     charge(PrefixWorkEvent::TableSlot);
-    const uint32_t head_end = uint32_t(books[30]);
+    const uint32_t head_end = uint32_t(books[40] ? books[45] : books[53]);
     charge(PrefixWorkEvent::TableSlot);
-    const uint32_t body_end = uint32_t(books[32]);
-    if (head_end < predicate_count || body_end < predicate_count + 4) return false;
-    const uint32_t head_start = head_end - predicate_count;
-    const uint32_t body_start = body_end - predicate_count - 4;
+    const uint32_t body_end = uint32_t(books[40] ? books[47] : books[55]);
+    const uint32_t shared_predicates = uint32_t(books[76]);
+    if (shared_predicates < predicate_count || head_end < shared_predicates ||
+        body_end < shared_predicates + 4) return false;
+    const uint32_t head_start = head_end - shared_predicates;
     const uint32_t variable_start = body_end - 4;
+    const uint32_t body_start = variable_start - shared_predicates;
     auto admitted = [&](uint32_t position, uint32_t candidate) {
         charge(PrefixWorkEvent::Category);
         charge(PrefixWorkEvent::TableSlot);

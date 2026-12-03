@@ -1,15 +1,17 @@
 use super::*;
 
 // The first 25 words still identify the context's actual semantic bytes. The
-// remaining header binds model rows, owned category ranges, the shared rule
+// remaining header binds model rows, owned category ranges, shared program and
+// rule descriptor roles (words[60..70] and words[73..77]), the shared rule
 // coefficient tail band in table 1 (words[71..73]), and the cold frame.
-pub(super) const HEADER_WORDS: usize = 74;
-pub(super) const HEADER_VERSION: u64 = 2;
-pub(super) const FRAME_VERSION: u64 = 6;
+pub(super) const HEADER_WORDS: usize = 78;
+pub(super) const HEADER_VERSION: u64 = 3;
+pub(super) const FRAME_VERSION: u64 = 7;
 const FRAME_MAGIC: u64 = 0x584c4f474d4f444c;
 pub(super) const FRAME_MEMBER_WORDS: usize = 33;
 pub(super) const ROW_WIDTHS: [usize; 4] = [10, 6, 3, 18];
-pub(super) const FRAME_HEADER_WORDS: usize = 9;
+pub(super) const TEMPLATE_ROLES: usize = 9;
+pub(super) const FRAME_HEADER_WORDS: usize = 4 + TEMPLATE_ROLES;
 
 pub(super) fn valid_coefficient_count(has_program: bool, count: u64) -> bool {
     let unit = u64::from(xlog_ir::semantic_world::UNIT_RULE_COEFFICIENT_CODE);
@@ -55,18 +57,54 @@ pub(super) fn coefficient_row(ordinal: u64, count: u64) -> Option<[u64; 6]> {
     Some([0, 0, 0, 5, code, 0])
 }
 
+/// Extract the nine shared structural role extents from a codebook header:
+/// 0: ProgramNode, 1: ProgramRoot, 2: ProgramGuard, 3: ProgramChild,
+/// 4: ProgramLeaf, 5: RuleCell, 6: RulePredicate (head),
+/// 7: RulePredicate (body), 8: RuleVariable.
+pub(super) fn header_template_extents(
+    word: impl Fn(usize) -> u64,
+    base: usize,
+) -> [u64; TEMPLATE_ROLES] {
+    [
+        word(base + 60),
+        word(base + 61),
+        word(base + 62),
+        word(base + 63),
+        word(base + 64),
+        word(base + 73),
+        word(base + 74),
+        word(base + 74),
+        word(base + 75),
+    ]
+}
+
+/// Active local relative bound for each shared structural role.
+pub(super) fn local_template_cap(words: &[u64], role: usize) -> u64 {
+    match role {
+        0..=4 => words[65 + role],
+        5 => words[73],
+        6 | 7 => words[74],
+        8 => words[75],
+        _ => unreachable!(),
+    }
+}
+
 /// One immutable address-template bank, sized from every real composed context.
-pub(super) fn template_count(table: usize, extents: &[u64; 5]) -> u64 {
+pub(super) fn template_count(table: usize, extents: &[u64; TEMPLATE_ROLES]) -> u64 {
     match table {
-        0 => extents[0] + extents[1],
-        1 => extents[2] + extents[3],
+        0 => extents[0] + extents[1] + extents[5] + extents[6],
+        1 => extents[2] + extents[3] + extents[7] + extents[8],
         2 => 0,
         3 => extents[4],
         _ => unreachable!(),
     }
 }
 
-pub(super) fn template_row(table: usize, mut ordinal: u64, extents: &[u64; 5]) -> [u64; 18] {
+pub(super) fn template_row(
+    table: usize,
+    mut ordinal: u64,
+    extents: &[u64; TEMPLATE_ROLES],
+) -> [u64; 18] {
     let mut row = [0; 18];
     match table {
         0 => {
@@ -74,7 +112,17 @@ pub(super) fn template_row(table: usize, mut ordinal: u64, extents: &[u64; 5]) -
                 row[1] = u64::MAX - 1;
             } else {
                 ordinal -= extents[0];
-                row[1] = u64::MAX - 2;
+                if ordinal < extents[1] {
+                    row[1] = u64::MAX - 2;
+                } else {
+                    ordinal -= extents[1];
+                    if ordinal < extents[5] {
+                        row[1] = u64::MAX - 3;
+                    } else {
+                        ordinal -= extents[5];
+                        row[1] = u64::MAX;
+                    }
+                }
             }
             row[0] = ordinal;
         }
@@ -83,7 +131,17 @@ pub(super) fn template_row(table: usize, mut ordinal: u64, extents: &[u64; 5]) -
                 row[3] = 3;
             } else {
                 ordinal -= extents[2];
-                row[3] = 4;
+                if ordinal < extents[3] {
+                    row[3] = 4;
+                } else {
+                    ordinal -= extents[3];
+                    if ordinal < extents[7] {
+                        row[3] = 1;
+                    } else {
+                        ordinal -= extents[7];
+                        row[3] = 2;
+                    }
+                }
             }
             row[4] = ordinal;
         }
@@ -98,20 +156,26 @@ pub(super) fn template_row(table: usize, mut ordinal: u64, extents: &[u64; 5]) -
 
 pub(super) fn template_role(table: usize, row: &[u64]) -> Option<(usize, u64)> {
     match table {
-        0 if row[1] == u64::MAX - 1 && row[2..10].iter().all(|&word| word == 0) => {
-            Some((0, row[0]))
-        }
-        0 if row[1] == u64::MAX - 2 && row[2..10].iter().all(|&word| word == 0) => {
-            Some((1, row[0]))
-        }
-        1 if row[0..3] == [0, 0, 0] && row[3] == 3 && row[5] == 0 => Some((2, row[4])),
-        1 if row[0..3] == [0, 0, 0] && row[3] == 4 && row[5] == 0 => Some((3, row[4])),
+        0 if row[2..10].iter().all(|&word| word == 0) => match row[1] {
+            tag if tag == u64::MAX - 1 => Some((0, row[0])),
+            tag if tag == u64::MAX - 2 => Some((1, row[0])),
+            tag if tag == u64::MAX - 3 => Some((5, row[0])),
+            u64::MAX => Some((6, row[0])),
+            _ => None,
+        },
+        1 if row[0..3] == [0, 0, 0] && row[5] == 0 => match row[3] {
+            3 => Some((2, row[4])),
+            4 => Some((3, row[4])),
+            1 => Some((7, row[4])),
+            2 => Some((8, row[4])),
+            _ => None,
+        },
         3 if row[0] == u64::MAX && row[2..18].iter().all(|&word| word == 0) => Some((4, row[1])),
         _ => None,
     }
 }
 
-fn template_word_bound(extents: &[u64; 5]) -> Result<usize, SemanticTransitionError> {
+fn template_word_bound(extents: &[u64; TEMPLATE_ROLES]) -> Result<usize, SemanticTransitionError> {
     ROW_WIDTHS
         .into_iter()
         .enumerate()
@@ -209,7 +273,7 @@ impl ModelContextPreseal {
 pub(super) struct FrozenModelCatalogue {
     members: Vec<CatalogueMember>,
     frame: Vec<u64>,
-    pub(super) template_extents: [u64; 5],
+    pub(super) template_extents: [u64; TEMPLATE_ROLES],
     pub(super) shared_coefficient_count: u64,
     binding: SemanticCatalogueBinding,
     statement_bytes: usize,
@@ -313,8 +377,9 @@ impl FrozenModelCatalogue {
             && header[43] == self.members.len() as u64
             && header[10..14] == selected.words[10..14]
             && header[52..71] == selected.words[52..71]
-            && header[72] == selected.words[72]
-            && header[73] == 0
+            && header[72..76] == selected.words[72..76]
+            && header[76] == self.template_extents[6]
+            && header[77] == 0
             && (0..ROW_WIDTHS.len()).all(|table| {
                 self.category_range(table, member)
                     .is_ok_and(|(count, begin, end)| {
@@ -365,7 +430,7 @@ impl FrozenModelCatalogue {
             .try_reserve_exact(sessions.len())
             .map_err(|error| runtime_error("model context roster allocation", error))?;
         let mut frame_words = FRAME_HEADER_WORDS;
-        let mut template_extents = [0; 5];
+        let mut template_extents = [0; TEMPLATE_ROLES];
         let mut shared_coefficient_count = 0u64;
         for session in sessions {
             let mut words = Vec::new();
@@ -373,8 +438,9 @@ impl FrozenModelCatalogue {
                 .try_reserve_exact(session.codebooks.words.len())
                 .map_err(|error| runtime_error("model context recipe allocation", error))?;
             words.extend(normalized(&session.codebooks.words));
-            for (role, extent) in template_extents.iter_mut().enumerate() {
-                *extent = (*extent).max(words[60 + role]);
+            let local_extents = header_template_extents(|index| words[index], 0);
+            for (extent, local) in template_extents.iter_mut().zip(local_extents) {
+                *extent = (*extent).max(local);
             }
             shared_coefficient_count = shared_coefficient_count.max(words[72]);
             frame_words = frame_words
@@ -481,7 +547,7 @@ impl FrozenModelCatalogue {
             }
         }
         let mut hash = Sha256::new();
-        hash.update(b"xlog.semantic.immutable-model-catalogue.v6\0");
+        hash.update(b"xlog.semantic.immutable-model-catalogue.v7\0");
         hash.update(CATALOGUE_DIGEST);
         for &word in &frame {
             hash.update(word.to_le_bytes());
@@ -551,8 +617,9 @@ impl FrozenModelCatalogue {
         words.resize(HEADER_WORDS, 0);
         words[..25].copy_from_slice(&original_words[..25]);
         words[52..71].copy_from_slice(&original_words[52..71]);
-        words[72] = original_words[72];
-        words[73] = 0;
+        words[72..76].copy_from_slice(&original_words[72..76]);
+        words[76] = self.template_extents[6];
+        words[77] = 0;
         words[21..25].fill(0);
         words[25..29].copy_from_slice(&identity_words(*self.binding.digest.as_bytes()));
         words[37] = self.statement_bytes as u64;
@@ -1530,11 +1597,12 @@ impl SemanticTransitionSession {
                 "frozen model contexts change the common ordered rule library",
             ));
         }
-        let mut template_extents = [0; 5];
+        let mut template_extents = [0; TEMPLATE_ROLES];
         let mut shared_coefficient_count = 0u64;
         for context in contexts.iter() {
-            for (role, extent) in template_extents.iter_mut().enumerate() {
-                *extent = (*extent).max(context.codebooks.words[60 + role]);
+            let local_extents = header_template_extents(|index| context.codebooks.words[index], 0);
+            for (extent, local) in template_extents.iter_mut().zip(local_extents) {
+                *extent = (*extent).max(local);
             }
             shared_coefficient_count = shared_coefficient_count.max(context.codebooks.words[72]);
         }
