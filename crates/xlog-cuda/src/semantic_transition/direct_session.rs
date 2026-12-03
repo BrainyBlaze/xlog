@@ -6253,7 +6253,7 @@ impl DirectSemanticSession {
 }
 
 // ---------------------------------------------------------------------------
-// Iteration 1A: Cold Proposal Diagnostics & Standalone Policy Backward (mode=0)
+// Cold Proposal Diagnostics & Standalone Policy Backward (mode=0)
 // ---------------------------------------------------------------------------
 
 impl DirectSemanticSession {
@@ -6998,6 +6998,9 @@ impl DirectSemanticSession {
         d_text_out: DlpackManagedTensor,
         status_out: DlpackManagedTensor,
     ) -> Result<(), SemanticTransitionError> {
+        if self.active_capture.is_none() {
+            return Err(SemanticTransitionError::NotBound);
+        }
         let dev = self.device_ordinal() as i32;
         let (tl_ptr, tl_bytes, _) = dlpack_ptr_bytes(&inputs.text_logits, dev)?;
         let (sup_ptr, sup_bytes, _) = dlpack_ptr_bytes(&inputs.product_support, dev)?;
