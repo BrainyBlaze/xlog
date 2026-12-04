@@ -277,13 +277,10 @@ __device__ inline uint32_t ilp_exact_count_chain_smem(
     uint32_t local_count = 0u;
     const PairT empty_key = ~static_cast<PairT>(0);
 
-    __shared__ uint32_t s_r_found;
     __shared__ uint32_t s_r_has_empty;
     __shared__ uint32_t s_r_overflow;
-    __shared__ uint32_t s_l_found;
     __shared__ uint32_t s_l_has_empty;
     __shared__ uint32_t s_l_overflow;
-    __shared__ uint32_t s_matched;
     __shared__ uint32_t s_tile_count;
 
     for (uint32_t q = 0u; q < num_queries; q++) {
@@ -296,18 +293,17 @@ __device__ inline uint32_t ilp_exact_count_chain_smem(
             continue;
         }
 
+        uint32_t matched = 0u;
+
         // Tier 1: build deduplicated Z_R(qy) hash set in shared memory.
         for (uint32_t k = tid; k < ILP_CHAIN_HT_SIZE; k += blockDim.x) {
             shared_ht[k] = empty_key;
         }
         if (tid == 0u) {
-            s_r_found = 0u;
             s_r_has_empty = 0u;
             s_r_overflow = 0u;
-            s_l_found = 0u;
             s_l_has_empty = 0u;
             s_l_overflow = 0u;
-            s_matched = 0u;
             s_tile_count = 0u;
         }
         __syncthreads();
@@ -320,12 +316,12 @@ __device__ inline uint32_t ilp_exact_count_chain_smem(
                 break;
             }
         }
-        if (found_local) atomicOr(&s_r_found, 1u);
-        __syncthreads();
+        const int r_found = __syncthreads_or(found_local != 0u);
 
-        if (s_r_found) {
+        if (r_found) {
             if (!s_r_overflow) {
-                // Coalesced scan of L with O(1) shared lookup and early block exit.
+                // Coalesced scan of L with O(1) shared lookup and race-free
+                // single-barrier block-wide early exit via __syncthreads_or.
                 const uint32_t has_empty = s_r_has_empty;
                 for (uint32_t base = 0u; base < L_rows; base += ILP_CHAIN_SCAN_CHUNK) {
                     uint32_t end = base + ILP_CHAIN_SCAN_CHUNK;
@@ -337,9 +333,10 @@ __device__ inline uint32_t ilp_exact_count_chain_smem(
                             break;
                         }
                     }
-                    if (local_match) atomicOr(&s_matched, 1u);
-                    __syncthreads();
-                    if (s_matched) break;
+                    if (__syncthreads_or(local_match != 0u)) {
+                        matched = 1u;
+                        break;
+                    }
                 }
             } else {
                 // Tier 2: Z_R(qy) overflowed -> symmetrically build Z_L(qx) in shared memory.
@@ -356,10 +353,9 @@ __device__ inline uint32_t ilp_exact_count_chain_smem(
                         break;
                     }
                 }
-                if (found_local) atomicOr(&s_l_found, 1u);
-                __syncthreads();
+                const int l_found = __syncthreads_or(found_local != 0u);
 
-                if (s_l_found) {
+                if (l_found) {
                     if (!s_l_overflow) {
                         const uint32_t has_empty = s_l_has_empty;
                         for (uint32_t base = 0u; base < R_rows; base += ILP_CHAIN_SCAN_CHUNK) {
@@ -372,9 +368,10 @@ __device__ inline uint32_t ilp_exact_count_chain_smem(
                                     break;
                                 }
                             }
-                            if (local_match) atomicOr(&s_matched, 1u);
-                            __syncthreads();
-                            if (s_matched) break;
+                            if (__syncthreads_or(local_match != 0u)) {
+                                matched = 1u;
+                                break;
+                            }
                         }
                     } else {
                         // Tier 3: both Z_R(qy) and Z_L(qx) overflowed -> coalesced exact tile fallback.
@@ -391,8 +388,8 @@ __device__ inline uint32_t ilp_exact_count_chain_smem(
                             }
                             __syncthreads();
                             uint32_t tile_count = s_tile_count;
+                            uint32_t local_match = 0u;
                             if (tile_count > 0u) {
-                                uint32_t local_match = 0u;
                                 for (uint32_t j = tid; j < R_rows && !local_match; j += blockDim.x) {
                                     if (R_arg1[j] != qy) continue;
                                     PairT rz = R_arg0[j];
@@ -403,17 +400,18 @@ __device__ inline uint32_t ilp_exact_count_chain_smem(
                                         }
                                     }
                                 }
-                                if (local_match) atomicOr(&s_matched, 1u);
                             }
-                            __syncthreads();
-                            if (s_matched) break;
+                            if (__syncthreads_or(local_match != 0u)) {
+                                matched = 1u;
+                                break;
+                            }
                         }
                     }
                 }
             }
         }
 
-        if (tid == 0u) local_count += s_matched;
+        if (tid == 0u) local_count += matched;
         // Convergent end-of-query barrier before next query resets shared state.
         __syncthreads();
     }
