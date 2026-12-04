@@ -101,8 +101,28 @@ def make_semiring_autograd_function() -> Any:
             query_index: int,
         ) -> Any:
             canonical, beta_f = parse_semiring_spec(semiring, beta)
-            result = program.evaluate_semiring(
-                semiring=canonical, beta=beta_f, return_grads=True
+            if log_weights_true.ndim != 1 or log_weights_false.ndim != 1:
+                raise ValueError(
+                    "SemiringCircuitLayer expects 1D log_weights_true and log_weights_false tensors"
+                )
+            wt_detached = log_weights_true.detach()
+            wf_detached = log_weights_false.detach()
+            wt_arg = (
+                wt_detached.to(dtype=torch.float64).contiguous()
+                if wt_detached.is_cuda
+                else wt_detached.to(dtype=torch.float64).tolist()
+            )
+            wf_arg = (
+                wf_detached.to(dtype=torch.float64).contiguous()
+                if wf_detached.is_cuda
+                else wf_detached.to(dtype=torch.float64).tolist()
+            )
+            result = program.evaluate_semiring_with_weights(
+                wt_arg,
+                wf_arg,
+                semiring=canonical,
+                beta=beta_f,
+                return_grads=True,
             )
             cond = torch.from_dlpack(result.conditional_values)
             if query_index < 0 or query_index >= cond.shape[0]:
@@ -114,13 +134,31 @@ def make_semiring_autograd_function() -> Any:
             ctx.save_for_backward(grad_t, grad_f)
             ctx.in_true_shape = tuple(log_weights_true.shape)
             ctx.in_false_shape = tuple(log_weights_false.shape)
-            return cond[query_index]
+            ctx.in_true_dtype = log_weights_true.dtype
+            ctx.in_false_dtype = log_weights_false.dtype
+            ctx.in_true_device = log_weights_true.device
+            ctx.in_false_device = log_weights_false.device
+            return cond[query_index].to(
+                device=log_weights_true.device, dtype=log_weights_true.dtype
+            )
 
         @staticmethod
         def backward(ctx: Any, grad_output: Any) -> tuple[Any, ...]:  # type: ignore[override]
             grad_t, grad_f = ctx.saved_tensors
-            gt = (grad_output * grad_t[: ctx.in_true_shape[-1]]).reshape(ctx.in_true_shape)
-            gf = (grad_output * grad_f[: ctx.in_false_shape[-1]]).reshape(ctx.in_false_shape)
+            g_out_t = grad_output.to(device=ctx.in_true_device, dtype=ctx.in_true_dtype)
+            g_out_f = grad_output.to(device=ctx.in_false_device, dtype=ctx.in_false_dtype)
+            gt = (
+                g_out_t
+                * grad_t[: ctx.in_true_shape[-1]].to(
+                    device=ctx.in_true_device, dtype=ctx.in_true_dtype
+                )
+            ).reshape(ctx.in_true_shape)
+            gf = (
+                g_out_f
+                * grad_f[: ctx.in_false_shape[-1]].to(
+                    device=ctx.in_false_device, dtype=ctx.in_false_dtype
+                )
+            ).reshape(ctx.in_false_shape)
             return gt, gf, None, None, None, None
 
     return _SemiringProgramFunction

@@ -1943,6 +1943,25 @@ class CompiledProgram:
         """
         ...
 
+    def evaluate_semiring_with_weights(
+        self,
+        log_weights_true: Any,
+        log_weights_false: Any,
+        semiring: str = "log_prob",
+        beta: float = 1.0,
+        return_grads: bool = False,
+        memory_mb: Optional[int] = None,
+    ) -> SemiringEvalResult:
+        """Evaluate exact compiled queries under a differentiable semiring using
+        caller-supplied literal log-weight tables without mutating static circuit weights.
+
+        *log_weights_true* and *log_weights_false* accept 1D FP64 CUDA DLPack tensors
+        or sequences of floats of length ``max_var + 1`` (matching ``len(prob_var_map())``
+        and ``result.num_vars``, indexing ``1..=max_var`` with slot ``0`` unused).
+        Finite values and ``-inf`` are valid; ``NaN`` and ``+inf`` are rejected fail-closed.
+        """
+        ...
+
     def evaluate(
         self,
         return_grads: bool = False,
