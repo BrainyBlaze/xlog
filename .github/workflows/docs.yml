@@ -76,6 +76,7 @@ jobs:
         with:
           name: docs-site-${{ github.sha }}
           path: .site-dist/
+          include-hidden-files: true
           if-no-files-found: error
           retention-days: 7
 
@@ -83,7 +84,7 @@ jobs:
     if: inputs.publish && github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 3
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
@@ -99,6 +100,8 @@ jobs:
         working-directory: docs-publication
         run: |
           set -euo pipefail
+          test -f "$RUNNER_TEMP/docs-site/index.html"
+          test -f "$RUNNER_TEMP/docs-site/generated/rust/index.html"
           rsync -a --delete --exclude=.git "$RUNNER_TEMP/docs-site/" ./
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
