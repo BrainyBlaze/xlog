@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["SymbolSnapshotError"],"fn":["clear","count","from_arrow","intern","memory_usage","resolve","resolve_checked","snapshot_checked","to_arrow"],"struct":["SymbolSnapshot"]};
+window.SIDEBAR_ITEMS = {"enum":["SymbolSnapshotError"],"fn":["clear","count","from_arrow","intern","intern_with_allocation_owner","memory_usage","resolve","resolve_checked","resolve_with_allocation_owner","resolved_allocation_bytes","snapshot_checked","snapshot_checked_with_allocation_owner","to_arrow"],"struct":["SymbolSnapshot"]};

@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["compile","load_modules"],"struct":["Compiler"]};
+window.SIDEBAR_ITEMS = {"fn":["btree_insert_allocation_bytes","compile","formatted_text_allocation_bytes","hash_allocation_bytes","load_modules","positive_task_compiler_allocation_bound","push_vector_allocation_bytes"],"struct":["CompilationAllocationScope","Compiler"]};

@@ -1,4 +1,4 @@
-<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Source of the Rust file `crates/xlog-prob/src/epistemic_production.rs`."><title>epistemic_production.rs - source</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../static.files/rustdoc-0c87338a.css"><meta name="rustdoc-vars" data-root-path="../../" data-static-root-path="../../static.files/" data-current-crate="xlog_prob" data-themes="" data-resource-suffix="" data-rustdoc-version="1.99.0 (b940084d7 2026-09-28)" data-channel="1.99.0" data-search-js="search-cf4fc35e.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../static.files/storage-41dd4d93.js"></script><script defer src="../../static.files/src-script-813739b1.js"></script><script defer src="../../src-files.js"></script><script defer src="../../static.files/main-417ebf0a.js"></script><noscript><link rel="stylesheet" href="../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../static.files/favicon-044be391.svg"></head><body class="rustdoc src"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><nav class="sidebar"><div class="src-sidebar-title"><h2>Files</h2></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><h1><div class="sub-heading">xlog_prob/</div>epistemic_production.rs</h1><rustdoc-toolbar></rustdoc-toolbar></div><div class="example-wrap digits-4"><pre class="rust"><code><a href=#1 id=1 data-nosnippet>1</a><span class="doccomment">//! Production GPU exact-path adapter for accepted epistemic evidence.
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Source of the Rust file `crates/xlog-prob/src/epistemic_production.rs`."><title>epistemic_production.rs - source</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../" data-static-root-path="../../static.files/" data-current-crate="xlog_prob" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.1 (20ddd0171 2026-11-25)" data-channel="1.100.1" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../static.files/storage-41dd4d93.js"></script><script defer src="../../static.files/src-script-813739b1.js"></script><script defer src="../../src-files.js"></script><script defer src="../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../static.files/favicon-044be391.svg"></head><body class="rustdoc src"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><nav class="sidebar"><div class="src-sidebar-title"><h2>Files</h2></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><h1><div class="sub-heading">xlog_prob/</div>epistemic_production.rs</h1><rustdoc-toolbar></rustdoc-toolbar></div><div class="example-wrap digits-4"><pre class="rust"><code><a href=#1 id=1 data-nosnippet>1</a><span class="doccomment">//! Production GPU exact-path adapter for accepted epistemic evidence.
 <a href=#2 id=2 data-nosnippet>2</a>//!
 <a href=#3 id=3 data-nosnippet>3</a>//! This module is intentionally thin. It gates probabilistic execution on
 <a href=#4 id=4 data-nosnippet>4</a>//! accepted world-view evidence, then routes into the existing GPU-native exact
@@ -3823,270 +3823,272 @@
 <a href=#3823 id=3823 data-nosnippet>3823</a>
 <a href=#3824 id=3824 data-nosnippet>3824</a><span class="kw">fn </span>evidence_term_variants(term: <span class="kw-2">&amp;</span>EpistemicEvidenceTerm) -&gt; Vec&lt;(Value, Term)&gt; {
 <a href=#3825 id=3825 data-nosnippet>3825</a>    <span class="kw">match </span>term {
-<a href=#3826 id=3826 data-nosnippet>3826</a>        EpistemicEvidenceTerm::Integer(value) =&gt; <span class="macro">vec!</span>[(Value::I64(<span class="kw-2">*</span>value), Term::Integer(<span class="kw-2">*</span>value))],
-<a href=#3827 id=3827 data-nosnippet>3827</a>        EpistemicEvidenceTerm::String(value) =&gt; {
-<a href=#3828 id=3828 data-nosnippet>3828</a>            <span class="kw">let </span>symbol_id = symbol::intern(value);
-<a href=#3829 id=3829 data-nosnippet>3829</a>            <span class="macro">vec!</span>[
-<a href=#3830 id=3830 data-nosnippet>3830</a>                (Value::String(value.clone()), Term::String(value.clone())),
-<a href=#3831 id=3831 data-nosnippet>3831</a>                (Value::Symbol(symbol_id), Term::Symbol(symbol_id)),
-<a href=#3832 id=3832 data-nosnippet>3832</a>            ]
-<a href=#3833 id=3833 data-nosnippet>3833</a>        }
-<a href=#3834 id=3834 data-nosnippet>3834</a>        EpistemicEvidenceTerm::Symbol(value) =&gt; {
-<a href=#3835 id=3835 data-nosnippet>3835</a>            <span class="kw">let </span>string_value = symbol::resolve(<span class="kw-2">*</span>value);
-<a href=#3836 id=3836 data-nosnippet>3836</a>            <span class="macro">vec!</span>[
-<a href=#3837 id=3837 data-nosnippet>3837</a>                (Value::Symbol(<span class="kw-2">*</span>value), Term::Symbol(<span class="kw-2">*</span>value)),
-<a href=#3838 id=3838 data-nosnippet>3838</a>                (
-<a href=#3839 id=3839 data-nosnippet>3839</a>                    Value::String(string_value.clone()),
-<a href=#3840 id=3840 data-nosnippet>3840</a>                    Term::String(string_value),
-<a href=#3841 id=3841 data-nosnippet>3841</a>                ),
-<a href=#3842 id=3842 data-nosnippet>3842</a>            ]
-<a href=#3843 id=3843 data-nosnippet>3843</a>        }
-<a href=#3844 id=3844 data-nosnippet>3844</a>    }
-<a href=#3845 id=3845 data-nosnippet>3845</a>}
-<a href=#3846 id=3846 data-nosnippet>3846</a>
-<a href=#3847 id=3847 data-nosnippet>3847</a><span class="kw">fn </span>conditioned_evidence_atom_for_assumption(
-<a href=#3848 id=3848 data-nosnippet>3848</a>    provenance: <span class="kw-2">&amp;</span>Provenance,
-<a href=#3849 id=3849 data-nosnippet>3849</a>    assumption: <span class="kw-2">&amp;</span>EpistemicAssumption,
-<a href=#3850 id=3850 data-nosnippet>3850</a>) -&gt; <span class="prelude-ty">Option</span>&lt;Atom&gt; {
-<a href=#3851 id=3851 data-nosnippet>3851</a>    <span class="kw">if </span>assumption.terms.is_empty() {
-<a href=#3852 id=3852 data-nosnippet>3852</a>        <span class="kw">if </span>provenance
-<a href=#3853 id=3853 data-nosnippet>3853</a>            .query_formula(<span class="kw-2">&amp;</span>assumption.predicate, <span class="kw-2">&amp;</span>[])
-<a href=#3854 id=3854 data-nosnippet>3854</a>            .is_some()
-<a href=#3855 id=3855 data-nosnippet>3855</a>        {
-<a href=#3856 id=3856 data-nosnippet>3856</a>            <span class="kw">return </span><span class="prelude-val">Some</span>(Atom {
-<a href=#3857 id=3857 data-nosnippet>3857</a>                predicate: assumption.predicate.clone(),
-<a href=#3858 id=3858 data-nosnippet>3858</a>                terms: Vec::new(),
-<a href=#3859 id=3859 data-nosnippet>3859</a>            });
-<a href=#3860 id=3860 data-nosnippet>3860</a>        }
-<a href=#3861 id=3861 data-nosnippet>3861</a>        <span class="kw">return </span><span class="prelude-val">None</span>;
-<a href=#3862 id=3862 data-nosnippet>3862</a>    }
-<a href=#3863 id=3863 data-nosnippet>3863</a>
-<a href=#3864 id=3864 data-nosnippet>3864</a>    <span class="kw">let </span>variants = assumption
-<a href=#3865 id=3865 data-nosnippet>3865</a>        .terms
-<a href=#3866 id=3866 data-nosnippet>3866</a>        .iter()
-<a href=#3867 id=3867 data-nosnippet>3867</a>        .map(evidence_term_variants)
-<a href=#3868 id=3868 data-nosnippet>3868</a>        .collect::&lt;Vec&lt;<span class="kw">_</span>&gt;&gt;();
-<a href=#3869 id=3869 data-nosnippet>3869</a>    <span class="kw">let </span><span class="kw-2">mut </span>values = Vec::with_capacity(variants.len());
-<a href=#3870 id=3870 data-nosnippet>3870</a>    <span class="kw">let </span><span class="kw-2">mut </span>terms = Vec::with_capacity(variants.len());
-<a href=#3871 id=3871 data-nosnippet>3871</a>    conditioned_evidence_atom_from_variants(
-<a href=#3872 id=3872 data-nosnippet>3872</a>        provenance,
-<a href=#3873 id=3873 data-nosnippet>3873</a>        assumption,
-<a href=#3874 id=3874 data-nosnippet>3874</a>        <span class="kw-2">&amp;</span>variants,
-<a href=#3875 id=3875 data-nosnippet>3875</a>        <span class="number">0</span>,
-<a href=#3876 id=3876 data-nosnippet>3876</a>        <span class="kw-2">&amp;mut </span>values,
-<a href=#3877 id=3877 data-nosnippet>3877</a>        <span class="kw-2">&amp;mut </span>terms,
-<a href=#3878 id=3878 data-nosnippet>3878</a>    )
-<a href=#3879 id=3879 data-nosnippet>3879</a>}
-<a href=#3880 id=3880 data-nosnippet>3880</a>
-<a href=#3881 id=3881 data-nosnippet>3881</a><span class="kw">fn </span>conditioned_evidence_atom_from_variants(
-<a href=#3882 id=3882 data-nosnippet>3882</a>    provenance: <span class="kw-2">&amp;</span>Provenance,
-<a href=#3883 id=3883 data-nosnippet>3883</a>    assumption: <span class="kw-2">&amp;</span>EpistemicAssumption,
-<a href=#3884 id=3884 data-nosnippet>3884</a>    variants: <span class="kw-2">&amp;</span>[Vec&lt;(Value, Term)&gt;],
-<a href=#3885 id=3885 data-nosnippet>3885</a>    index: usize,
-<a href=#3886 id=3886 data-nosnippet>3886</a>    values: <span class="kw-2">&amp;mut </span>Vec&lt;Value&gt;,
-<a href=#3887 id=3887 data-nosnippet>3887</a>    terms: <span class="kw-2">&amp;mut </span>Vec&lt;Term&gt;,
-<a href=#3888 id=3888 data-nosnippet>3888</a>) -&gt; <span class="prelude-ty">Option</span>&lt;Atom&gt; {
-<a href=#3889 id=3889 data-nosnippet>3889</a>    <span class="kw">if </span>index == variants.len() {
-<a href=#3890 id=3890 data-nosnippet>3890</a>        <span class="kw">if </span>provenance
-<a href=#3891 id=3891 data-nosnippet>3891</a>            .query_formula(<span class="kw-2">&amp;</span>assumption.predicate, values)
-<a href=#3892 id=3892 data-nosnippet>3892</a>            .is_some()
-<a href=#3893 id=3893 data-nosnippet>3893</a>        {
-<a href=#3894 id=3894 data-nosnippet>3894</a>            <span class="kw">return </span><span class="prelude-val">Some</span>(Atom {
-<a href=#3895 id=3895 data-nosnippet>3895</a>                predicate: assumption.predicate.clone(),
-<a href=#3896 id=3896 data-nosnippet>3896</a>                terms: terms.clone(),
-<a href=#3897 id=3897 data-nosnippet>3897</a>            });
-<a href=#3898 id=3898 data-nosnippet>3898</a>        }
-<a href=#3899 id=3899 data-nosnippet>3899</a>        <span class="kw">return </span><span class="prelude-val">None</span>;
-<a href=#3900 id=3900 data-nosnippet>3900</a>    }
-<a href=#3901 id=3901 data-nosnippet>3901</a>
-<a href=#3902 id=3902 data-nosnippet>3902</a>    <span class="kw">for </span>(value, term) <span class="kw">in </span><span class="kw-2">&amp;</span>variants[index] {
-<a href=#3903 id=3903 data-nosnippet>3903</a>        values.push(value.clone());
-<a href=#3904 id=3904 data-nosnippet>3904</a>        terms.push(term.clone());
-<a href=#3905 id=3905 data-nosnippet>3905</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(atom) = conditioned_evidence_atom_from_variants(
-<a href=#3906 id=3906 data-nosnippet>3906</a>            provenance,
-<a href=#3907 id=3907 data-nosnippet>3907</a>            assumption,
-<a href=#3908 id=3908 data-nosnippet>3908</a>            variants,
-<a href=#3909 id=3909 data-nosnippet>3909</a>            index + <span class="number">1</span>,
-<a href=#3910 id=3910 data-nosnippet>3910</a>            values,
-<a href=#3911 id=3911 data-nosnippet>3911</a>            terms,
-<a href=#3912 id=3912 data-nosnippet>3912</a>        ) {
-<a href=#3913 id=3913 data-nosnippet>3913</a>            <span class="kw">return </span><span class="prelude-val">Some</span>(atom);
-<a href=#3914 id=3914 data-nosnippet>3914</a>        }
-<a href=#3915 id=3915 data-nosnippet>3915</a>        values.pop();
-<a href=#3916 id=3916 data-nosnippet>3916</a>        terms.pop();
-<a href=#3917 id=3917 data-nosnippet>3917</a>    }
-<a href=#3918 id=3918 data-nosnippet>3918</a>    <span class="prelude-val">None
-<a href=#3919 id=3919 data-nosnippet>3919</a></span>}
-<a href=#3920 id=3920 data-nosnippet>3920</a>
-<a href=#3921 id=3921 data-nosnippet>3921</a><span class="kw">fn </span>assumption_has_provenance_formula(
-<a href=#3922 id=3922 data-nosnippet>3922</a>    provenance: <span class="kw-2">&amp;</span>Provenance,
-<a href=#3923 id=3923 data-nosnippet>3923</a>    assumption: <span class="kw-2">&amp;</span>EpistemicAssumption,
-<a href=#3924 id=3924 data-nosnippet>3924</a>) -&gt; bool {
-<a href=#3925 id=3925 data-nosnippet>3925</a>    conditioned_evidence_atom_for_assumption(provenance, assumption).is_some()
-<a href=#3926 id=3926 data-nosnippet>3926</a>}
-<a href=#3927 id=3927 data-nosnippet>3927</a>
-<a href=#3928 id=3928 data-nosnippet>3928</a><span class="kw">fn </span>evidence_with_provenance_backed_assumptions(
-<a href=#3929 id=3929 data-nosnippet>3929</a>    evidence: <span class="kw-2">&amp;</span>AcceptedWorldViewEvidence,
-<a href=#3930 id=3930 data-nosnippet>3930</a>    provenance: <span class="kw-2">&amp;</span>Provenance,
-<a href=#3931 id=3931 data-nosnippet>3931</a>) -&gt; <span class="prelude-ty">Result</span>&lt;AcceptedWorldViewEvidence&gt; {
-<a href=#3932 id=3932 data-nosnippet>3932</a>    <span class="kw">let </span>assumptions = evidence
-<a href=#3933 id=3933 data-nosnippet>3933</a>        .assumptions()
-<a href=#3934 id=3934 data-nosnippet>3934</a>        .iter()
-<a href=#3935 id=3935 data-nosnippet>3935</a>        .filter(|assumption| assumption_has_provenance_formula(provenance, assumption))
-<a href=#3936 id=3936 data-nosnippet>3936</a>        .cloned()
-<a href=#3937 id=3937 data-nosnippet>3937</a>        .collect::&lt;Vec&lt;<span class="kw">_</span>&gt;&gt;();
-<a href=#3938 id=3938 data-nosnippet>3938</a>    <span class="kw">if </span>assumptions.is_empty() {
-<a href=#3939 id=3939 data-nosnippet>3939</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(XlogError::UnsupportedEpistemicConstruct {
-<a href=#3940 id=3940 data-nosnippet>3940</a>            construct: <span class="string">"accepted probabilistic PIR/CNF evidence conditioning"</span>.to_string(),
-<a href=#3941 id=3941 data-nosnippet>3941</a>            context: <span class="string">"PIR/CNF encoding requires at least one accepted epistemic assumption to match existing probabilistic provenance"
-<a href=#3942 id=3942 data-nosnippet>3942</a>                </span>.to_string(),
-<a href=#3943 id=3943 data-nosnippet>3943</a>        });
-<a href=#3944 id=3944 data-nosnippet>3944</a>    }
-<a href=#3945 id=3945 data-nosnippet>3945</a>    <span class="prelude-val">Ok</span>(evidence.with_assumptions(assumptions))
-<a href=#3946 id=3946 data-nosnippet>3946</a>}
-<a href=#3947 id=3947 data-nosnippet>3947</a>
-<a href=#3948 id=3948 data-nosnippet>3948</a><span class="attr">#[cfg(feature = <span class="string">"host-io"</span>)]
-<a href=#3949 id=3949 data-nosnippet>3949</a></span><span class="kw">fn </span>accepted_evidence_for_provenance&lt;<span class="lifetime">'a</span>&gt;(
-<a href=#3950 id=3950 data-nosnippet>3950</a>    evidence: <span class="kw-2">&amp;</span><span class="lifetime">'a </span>AcceptedWorldViewEvidence,
-<a href=#3951 id=3951 data-nosnippet>3951</a>    provenance: <span class="kw-2">&amp;</span>Provenance,
-<a href=#3952 id=3952 data-nosnippet>3952</a>) -&gt; <span class="prelude-ty">Result</span>&lt;Cow&lt;<span class="lifetime">'a</span>, AcceptedWorldViewEvidence&gt;&gt; {
-<a href=#3953 id=3953 data-nosnippet>3953</a>    <span class="kw">if </span>evidence.assumptions_auto_derived_from_gpu() {
-<a href=#3954 id=3954 data-nosnippet>3954</a>        <span class="prelude-val">Ok</span>(Cow::Owned(evidence_with_provenance_backed_assumptions(
-<a href=#3955 id=3955 data-nosnippet>3955</a>            evidence, provenance,
-<a href=#3956 id=3956 data-nosnippet>3956</a>        )<span class="question-mark">?</span>))
-<a href=#3957 id=3957 data-nosnippet>3957</a>    } <span class="kw">else </span>{
-<a href=#3958 id=3958 data-nosnippet>3958</a>        <span class="prelude-val">Ok</span>(Cow::Borrowed(evidence))
-<a href=#3959 id=3959 data-nosnippet>3959</a>    }
-<a href=#3960 id=3960 data-nosnippet>3960</a>}
-<a href=#3961 id=3961 data-nosnippet>3961</a>
-<a href=#3962 id=3962 data-nosnippet>3962</a><span class="kw">fn </span>production_pir_roots(provenance: <span class="kw-2">&amp;</span>Provenance) -&gt; <span class="prelude-ty">Result</span>&lt;Vec&lt;PirNodeId&gt;&gt; {
-<a href=#3963 id=3963 data-nosnippet>3963</a>    <span class="kw">let </span><span class="kw-2">mut </span>roots = BTreeSet::new();
-<a href=#3964 id=3964 data-nosnippet>3964</a>
-<a href=#3965 id=3965 data-nosnippet>3965</a>    <span class="kw">for </span>(atom, value) <span class="kw">in </span><span class="kw-2">&amp;</span>provenance.evidence {
-<a href=#3966 id=3966 data-nosnippet>3966</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(id) = provenance.query_formula(<span class="kw-2">&amp;</span>atom.predicate, <span class="kw-2">&amp;</span>atom.args) {
-<a href=#3967 id=3967 data-nosnippet>3967</a>            roots.insert(id);
-<a href=#3968 id=3968 data-nosnippet>3968</a>        } <span class="kw">else if </span><span class="kw-2">*</span>value {
-<a href=#3969 id=3969 data-nosnippet>3969</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(XlogError::Execution(<span class="macro">format!</span>(
-<a href=#3970 id=3970 data-nosnippet>3970</a>                <span class="string">"Exact inference error: evidence atom is never derivable: {}"</span>,
-<a href=#3971 id=3971 data-nosnippet>3971</a>                atom.predicate
-<a href=#3972 id=3972 data-nosnippet>3972</a>            )));
-<a href=#3973 id=3973 data-nosnippet>3973</a>        }
-<a href=#3974 id=3974 data-nosnippet>3974</a>    }
-<a href=#3975 id=3975 data-nosnippet>3975</a>
-<a href=#3976 id=3976 data-nosnippet>3976</a>    <span class="kw">for </span>atom <span class="kw">in </span><span class="kw-2">&amp;</span>provenance.queries {
-<a href=#3977 id=3977 data-nosnippet>3977</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(id) = provenance.query_formula(<span class="kw-2">&amp;</span>atom.predicate, <span class="kw-2">&amp;</span>atom.args) {
-<a href=#3978 id=3978 data-nosnippet>3978</a>            roots.insert(id);
-<a href=#3979 id=3979 data-nosnippet>3979</a>        }
-<a href=#3980 id=3980 data-nosnippet>3980</a>    }
-<a href=#3981 id=3981 data-nosnippet>3981</a>
-<a href=#3982 id=3982 data-nosnippet>3982</a>    <span class="kw">for </span>(idx, node) <span class="kw">in </span>provenance.pir.nodes().iter().enumerate() {
-<a href=#3983 id=3983 data-nosnippet>3983</a>        <span class="kw">if </span><span class="macro">matches!</span>(
-<a href=#3984 id=3984 data-nosnippet>3984</a>            node,
-<a href=#3985 id=3985 data-nosnippet>3985</a>            PirNode::Decision { .. } | PirNode::Lit { .. } | PirNode::NegLit { .. }
-<a href=#3986 id=3986 data-nosnippet>3986</a>        ) {
-<a href=#3987 id=3987 data-nosnippet>3987</a>            roots.insert(PirNodeId::from_u32(idx <span class="kw">as </span>u32));
-<a href=#3988 id=3988 data-nosnippet>3988</a>        }
-<a href=#3989 id=3989 data-nosnippet>3989</a>    }
-<a href=#3990 id=3990 data-nosnippet>3990</a>
-<a href=#3991 id=3991 data-nosnippet>3991</a>    <span class="prelude-val">Ok</span>(roots.into_iter().collect())
-<a href=#3992 id=3992 data-nosnippet>3992</a>}
-<a href=#3993 id=3993 data-nosnippet>3993</a>
-<a href=#3994 id=3994 data-nosnippet>3994</a><span class="attr">#[cfg(all(test, feature = <span class="string">"host-io"</span>))]
-<a href=#3995 id=3995 data-nosnippet>3995</a></span><span class="kw">mod </span>prepared_conditioned_poison_tests {
-<a href=#3996 id=3996 data-nosnippet>3996</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
-<a href=#3997 id=3997 data-nosnippet>3997</a>
-<a href=#3998 id=3998 data-nosnippet>3998</a>    <span class="attr">#[test]
-<a href=#3999 id=3999 data-nosnippet>3999</a>    </span><span class="kw">fn </span>rollback_failure_permanently_invalidates_prepared_state_and_all_clones() {
-<a href=#4000 id=4000 data-nosnippet>4000</a>        <span class="kw">let </span>_gpu_guard = <span class="kw">crate</span>::test_gpu_lock::lock();
-<a href=#4001 id=4001 data-nosnippet>4001</a>        <span class="kw">match </span>xlog_cuda::CudaDevice::new(<span class="number">0</span>) {
-<a href=#4002 id=4002 data-nosnippet>4002</a>            <span class="prelude-val">Ok</span>(<span class="kw">_</span>) =&gt; {}
-<a href=#4003 id=4003 data-nosnippet>4003</a>            <span class="prelude-val">Err</span>(error) <span class="kw">if </span>std::env::var(<span class="string">"XLOG_REQUIRE_CUDA"</span>).as_deref() == <span class="prelude-val">Ok</span>(<span class="string">"1"</span>) =&gt; {
-<a href=#4004 id=4004 data-nosnippet>4004</a>                <span class="macro">panic!</span>(<span class="string">"XLOG_REQUIRE_CUDA=1 but CUDA runtime initialization failed: {error}"</span>)
-<a href=#4005 id=4005 data-nosnippet>4005</a>            }
-<a href=#4006 id=4006 data-nosnippet>4006</a>            <span class="prelude-val">Err</span>(error) =&gt; {
-<a href=#4007 id=4007 data-nosnippet>4007</a>                <span class="macro">eprintln!</span>(<span class="string">"Skipping test: CUDA runtime unavailable: {error}"</span>);
-<a href=#4008 id=4008 data-nosnippet>4008</a>                <span class="kw">return</span>;
-<a href=#4009 id=4009 data-nosnippet>4009</a>            }
-<a href=#4010 id=4010 data-nosnippet>4010</a>        }
-<a href=#4011 id=4011 data-nosnippet>4011</a>
-<a href=#4012 id=4012 data-nosnippet>4012</a>        <span class="kw">let </span>exact = ExactDdnnfProgram::compile_source(
-<a href=#4013 id=4013 data-nosnippet>4013</a>            <span class="string">"0.5::rain().\n\
-<a href=#4014 id=4014 data-nosnippet>4014</a>             query(rain()).\n"</span>,
-<a href=#4015 id=4015 data-nosnippet>4015</a>        )
-<a href=#4016 id=4016 data-nosnippet>4016</a>        .expect(<span class="string">"compile prepared exact program"</span>);
-<a href=#4017 id=4017 data-nosnippet>4017</a>        <span class="kw">let </span>prepared =
-<a href=#4018 id=4018 data-nosnippet>4018</a>            PreparedConditionedProgram::new(exact, EpistemicProbProductionTrace::default())
-<a href=#4019 id=4019 data-nosnippet>4019</a>                .expect(<span class="string">"prepare exact circuit"</span>);
-<a href=#4020 id=4020 data-nosnippet>4020</a>        <span class="kw">let </span>rain_var = prepared
-<a href=#4021 id=4021 data-nosnippet>4021</a>            .prob_var_map()
-<a href=#4022 id=4022 data-nosnippet>4022</a>            .expect(<span class="string">"read fact map before injected failure"</span>)
-<a href=#4023 id=4023 data-nosnippet>4023</a>            .iter()
-<a href=#4024 id=4024 data-nosnippet>4024</a>            .enumerate()
-<a href=#4025 id=4025 data-nosnippet>4025</a>            .find_map(|(var, info)| {
-<a href=#4026 id=4026 data-nosnippet>4026</a>                <span class="macro">matches!</span>(info, ProbVarInfo::Fact { atom, .. } <span class="kw">if </span>atom.predicate == <span class="string">"rain"</span>)
-<a href=#4027 id=4027 data-nosnippet>4027</a>                    .then_some(var <span class="kw">as </span>u32)
-<a href=#4028 id=4028 data-nosnippet>4028</a>            })
-<a href=#4029 id=4029 data-nosnippet>4029</a>            .expect(<span class="string">"rain fact has a CNF variable"</span>);
-<a href=#4030 id=4030 data-nosnippet>4030</a>        <span class="kw">let </span>clone_before_failure = prepared.clone();
-<a href=#4031 id=4031 data-nosnippet>4031</a>
-<a href=#4032 id=4032 data-nosnippet>4032</a>        <span class="kw">let </span>error = prepared
-<a href=#4033 id=4033 data-nosnippet>4033</a>            .set_fact_probabilities_with_device_failures(
-<a href=#4034 id=4034 data-nosnippet>4034</a>                <span class="kw-2">&amp;</span>BTreeMap::from([(rain_var, <span class="number">0.9</span>)]),
-<a href=#4035 id=4035 data-nosnippet>4035</a>                <span class="prelude-val">Some</span>(<span class="number">1</span>),
-<a href=#4036 id=4036 data-nosnippet>4036</a>                <span class="prelude-val">Some</span>(<span class="number">1</span>),
-<a href=#4037 id=4037 data-nosnippet>4037</a>            )
-<a href=#4038 id=4038 data-nosnippet>4038</a>            .expect_err(<span class="string">"rollback failure must be reported"</span>);
-<a href=#4039 id=4039 data-nosnippet>4039</a>        <span class="kw">let </span>message = error.to_string();
-<a href=#4040 id=4040 data-nosnippet>4040</a>        <span class="macro">assert!</span>(message.contains(<span class="string">"device update failed"</span>), <span class="string">"{message}"</span>);
-<a href=#4041 id=4041 data-nosnippet>4041</a>        <span class="macro">assert!</span>(message.contains(<span class="string">"rollback also failed"</span>), <span class="string">"{message}"</span>);
-<a href=#4042 id=4042 data-nosnippet>4042</a>        <span class="macro">assert!</span>(
-<a href=#4043 id=4043 data-nosnippet>4043</a>            message.contains(<span class="string">"injected fact probability device-write failure"</span>),
-<a href=#4044 id=4044 data-nosnippet>4044</a>            <span class="string">"{message}"
-<a href=#4045 id=4045 data-nosnippet>4045</a>        </span>);
-<a href=#4046 id=4046 data-nosnippet>4046</a>        <span class="macro">assert!</span>(
-<a href=#4047 id=4047 data-nosnippet>4047</a>            message.contains(<span class="string">"injected fact probability rollback failure"</span>),
-<a href=#4048 id=4048 data-nosnippet>4048</a>            <span class="string">"{message}"
-<a href=#4049 id=4049 data-nosnippet>4049</a>        </span>);
-<a href=#4050 id=4050 data-nosnippet>4050</a>
-<a href=#4051 id=4051 data-nosnippet>4051</a>        <span class="kw">let </span>clone_after_failure = prepared.clone();
-<a href=#4052 id=4052 data-nosnippet>4052</a>        <span class="kw">for </span>(operation, result) <span class="kw">in </span>[
-<a href=#4053 id=4053 data-nosnippet>4053</a>            (<span class="string">"evaluate"</span>, prepared.evaluate().map(|<span class="kw">_</span>| ())),
-<a href=#4054 id=4054 data-nosnippet>4054</a>            (<span class="string">"gradient"</span>, prepared.evaluate_with_grads().map(|<span class="kw">_</span>| ())),
-<a href=#4055 id=4055 data-nosnippet>4055</a>            (<span class="string">"prob_var_map"</span>, prepared.prob_var_map().map(|<span class="kw">_</span>| ())),
-<a href=#4056 id=4056 data-nosnippet>4056</a>            (
-<a href=#4057 id=4057 data-nosnippet>4057</a>                <span class="string">"set_fact_probabilities"</span>,
-<a href=#4058 id=4058 data-nosnippet>4058</a>                prepared.set_fact_probabilities(<span class="kw-2">&amp;</span>BTreeMap::from([(rain_var, <span class="number">0.4</span>)])),
-<a href=#4059 id=4059 data-nosnippet>4059</a>            ),
-<a href=#4060 id=4060 data-nosnippet>4060</a>            (
-<a href=#4061 id=4061 data-nosnippet>4061</a>                <span class="string">"clone-before evaluate"</span>,
-<a href=#4062 id=4062 data-nosnippet>4062</a>                clone_before_failure.evaluate().map(|<span class="kw">_</span>| ()),
-<a href=#4063 id=4063 data-nosnippet>4063</a>            ),
-<a href=#4064 id=4064 data-nosnippet>4064</a>            (
-<a href=#4065 id=4065 data-nosnippet>4065</a>                <span class="string">"clone-before prob_var_map"</span>,
-<a href=#4066 id=4066 data-nosnippet>4066</a>                clone_before_failure.prob_var_map().map(|<span class="kw">_</span>| ()),
-<a href=#4067 id=4067 data-nosnippet>4067</a>            ),
-<a href=#4068 id=4068 data-nosnippet>4068</a>            (
-<a href=#4069 id=4069 data-nosnippet>4069</a>                <span class="string">"clone-after gradient"</span>,
-<a href=#4070 id=4070 data-nosnippet>4070</a>                clone_after_failure.evaluate_with_grads().map(|<span class="kw">_</span>| ()),
-<a href=#4071 id=4071 data-nosnippet>4071</a>            ),
-<a href=#4072 id=4072 data-nosnippet>4072</a>            (
-<a href=#4073 id=4073 data-nosnippet>4073</a>                <span class="string">"clone-after set"</span>,
-<a href=#4074 id=4074 data-nosnippet>4074</a>                clone_after_failure.set_fact_probabilities(<span class="kw-2">&amp;</span>BTreeMap::from([(rain_var, <span class="number">0.4</span>)])),
-<a href=#4075 id=4075 data-nosnippet>4075</a>            ),
-<a href=#4076 id=4076 data-nosnippet>4076</a>        ] {
-<a href=#4077 id=4077 data-nosnippet>4077</a>            <span class="kw">let </span>later = result
-<a href=#4078 id=4078 data-nosnippet>4078</a>                .err()
-<a href=#4079 id=4079 data-nosnippet>4079</a>                .unwrap_or_else(|| <span class="macro">panic!</span>(<span class="string">"{operation} reused poisoned state"</span>));
-<a href=#4080 id=4080 data-nosnippet>4080</a>            <span class="kw">let </span>later_message = later.to_string();
-<a href=#4081 id=4081 data-nosnippet>4081</a>            <span class="macro">assert!</span>(
-<a href=#4082 id=4082 data-nosnippet>4082</a>                later_message.contains(<span class="string">"permanently invalid"</span>),
-<a href=#4083 id=4083 data-nosnippet>4083</a>                <span class="string">"{operation}: {later_message}"
-<a href=#4084 id=4084 data-nosnippet>4084</a>            </span>);
-<a href=#4085 id=4085 data-nosnippet>4085</a>            <span class="macro">assert!</span>(
-<a href=#4086 id=4086 data-nosnippet>4086</a>                later_message.contains(<span class="string">"rollback also failed"</span>),
-<a href=#4087 id=4087 data-nosnippet>4087</a>                <span class="string">"{operation}: {later_message}"
-<a href=#4088 id=4088 data-nosnippet>4088</a>            </span>);
-<a href=#4089 id=4089 data-nosnippet>4089</a>        }
-<a href=#4090 id=4090 data-nosnippet>4090</a>    }
-<a href=#4091 id=4091 data-nosnippet>4091</a>}
+<a href=#3826 id=3826 data-nosnippet>3826</a>        EpistemicEvidenceTerm::Integer(value) =&gt; {
+<a href=#3827 id=3827 data-nosnippet>3827</a>            <span class="macro">vec!</span>[(Value::I64(<span class="kw-2">*</span>value), Term::Integer(i128::from(<span class="kw-2">*</span>value)))]
+<a href=#3828 id=3828 data-nosnippet>3828</a>        }
+<a href=#3829 id=3829 data-nosnippet>3829</a>        EpistemicEvidenceTerm::String(value) =&gt; {
+<a href=#3830 id=3830 data-nosnippet>3830</a>            <span class="kw">let </span>symbol_id = symbol::intern(value);
+<a href=#3831 id=3831 data-nosnippet>3831</a>            <span class="macro">vec!</span>[
+<a href=#3832 id=3832 data-nosnippet>3832</a>                (Value::String(value.clone()), Term::String(value.clone())),
+<a href=#3833 id=3833 data-nosnippet>3833</a>                (Value::Symbol(symbol_id), Term::Symbol(symbol_id)),
+<a href=#3834 id=3834 data-nosnippet>3834</a>            ]
+<a href=#3835 id=3835 data-nosnippet>3835</a>        }
+<a href=#3836 id=3836 data-nosnippet>3836</a>        EpistemicEvidenceTerm::Symbol(value) =&gt; {
+<a href=#3837 id=3837 data-nosnippet>3837</a>            <span class="kw">let </span>string_value = symbol::resolve(<span class="kw-2">*</span>value);
+<a href=#3838 id=3838 data-nosnippet>3838</a>            <span class="macro">vec!</span>[
+<a href=#3839 id=3839 data-nosnippet>3839</a>                (Value::Symbol(<span class="kw-2">*</span>value), Term::Symbol(<span class="kw-2">*</span>value)),
+<a href=#3840 id=3840 data-nosnippet>3840</a>                (
+<a href=#3841 id=3841 data-nosnippet>3841</a>                    Value::String(string_value.clone()),
+<a href=#3842 id=3842 data-nosnippet>3842</a>                    Term::String(string_value),
+<a href=#3843 id=3843 data-nosnippet>3843</a>                ),
+<a href=#3844 id=3844 data-nosnippet>3844</a>            ]
+<a href=#3845 id=3845 data-nosnippet>3845</a>        }
+<a href=#3846 id=3846 data-nosnippet>3846</a>    }
+<a href=#3847 id=3847 data-nosnippet>3847</a>}
+<a href=#3848 id=3848 data-nosnippet>3848</a>
+<a href=#3849 id=3849 data-nosnippet>3849</a><span class="kw">fn </span>conditioned_evidence_atom_for_assumption(
+<a href=#3850 id=3850 data-nosnippet>3850</a>    provenance: <span class="kw-2">&amp;</span>Provenance,
+<a href=#3851 id=3851 data-nosnippet>3851</a>    assumption: <span class="kw-2">&amp;</span>EpistemicAssumption,
+<a href=#3852 id=3852 data-nosnippet>3852</a>) -&gt; <span class="prelude-ty">Option</span>&lt;Atom&gt; {
+<a href=#3853 id=3853 data-nosnippet>3853</a>    <span class="kw">if </span>assumption.terms.is_empty() {
+<a href=#3854 id=3854 data-nosnippet>3854</a>        <span class="kw">if </span>provenance
+<a href=#3855 id=3855 data-nosnippet>3855</a>            .query_formula(<span class="kw-2">&amp;</span>assumption.predicate, <span class="kw-2">&amp;</span>[])
+<a href=#3856 id=3856 data-nosnippet>3856</a>            .is_some()
+<a href=#3857 id=3857 data-nosnippet>3857</a>        {
+<a href=#3858 id=3858 data-nosnippet>3858</a>            <span class="kw">return </span><span class="prelude-val">Some</span>(Atom {
+<a href=#3859 id=3859 data-nosnippet>3859</a>                predicate: assumption.predicate.clone(),
+<a href=#3860 id=3860 data-nosnippet>3860</a>                terms: Vec::new(),
+<a href=#3861 id=3861 data-nosnippet>3861</a>            });
+<a href=#3862 id=3862 data-nosnippet>3862</a>        }
+<a href=#3863 id=3863 data-nosnippet>3863</a>        <span class="kw">return </span><span class="prelude-val">None</span>;
+<a href=#3864 id=3864 data-nosnippet>3864</a>    }
+<a href=#3865 id=3865 data-nosnippet>3865</a>
+<a href=#3866 id=3866 data-nosnippet>3866</a>    <span class="kw">let </span>variants = assumption
+<a href=#3867 id=3867 data-nosnippet>3867</a>        .terms
+<a href=#3868 id=3868 data-nosnippet>3868</a>        .iter()
+<a href=#3869 id=3869 data-nosnippet>3869</a>        .map(evidence_term_variants)
+<a href=#3870 id=3870 data-nosnippet>3870</a>        .collect::&lt;Vec&lt;<span class="kw">_</span>&gt;&gt;();
+<a href=#3871 id=3871 data-nosnippet>3871</a>    <span class="kw">let </span><span class="kw-2">mut </span>values = Vec::with_capacity(variants.len());
+<a href=#3872 id=3872 data-nosnippet>3872</a>    <span class="kw">let </span><span class="kw-2">mut </span>terms = Vec::with_capacity(variants.len());
+<a href=#3873 id=3873 data-nosnippet>3873</a>    conditioned_evidence_atom_from_variants(
+<a href=#3874 id=3874 data-nosnippet>3874</a>        provenance,
+<a href=#3875 id=3875 data-nosnippet>3875</a>        assumption,
+<a href=#3876 id=3876 data-nosnippet>3876</a>        <span class="kw-2">&amp;</span>variants,
+<a href=#3877 id=3877 data-nosnippet>3877</a>        <span class="number">0</span>,
+<a href=#3878 id=3878 data-nosnippet>3878</a>        <span class="kw-2">&amp;mut </span>values,
+<a href=#3879 id=3879 data-nosnippet>3879</a>        <span class="kw-2">&amp;mut </span>terms,
+<a href=#3880 id=3880 data-nosnippet>3880</a>    )
+<a href=#3881 id=3881 data-nosnippet>3881</a>}
+<a href=#3882 id=3882 data-nosnippet>3882</a>
+<a href=#3883 id=3883 data-nosnippet>3883</a><span class="kw">fn </span>conditioned_evidence_atom_from_variants(
+<a href=#3884 id=3884 data-nosnippet>3884</a>    provenance: <span class="kw-2">&amp;</span>Provenance,
+<a href=#3885 id=3885 data-nosnippet>3885</a>    assumption: <span class="kw-2">&amp;</span>EpistemicAssumption,
+<a href=#3886 id=3886 data-nosnippet>3886</a>    variants: <span class="kw-2">&amp;</span>[Vec&lt;(Value, Term)&gt;],
+<a href=#3887 id=3887 data-nosnippet>3887</a>    index: usize,
+<a href=#3888 id=3888 data-nosnippet>3888</a>    values: <span class="kw-2">&amp;mut </span>Vec&lt;Value&gt;,
+<a href=#3889 id=3889 data-nosnippet>3889</a>    terms: <span class="kw-2">&amp;mut </span>Vec&lt;Term&gt;,
+<a href=#3890 id=3890 data-nosnippet>3890</a>) -&gt; <span class="prelude-ty">Option</span>&lt;Atom&gt; {
+<a href=#3891 id=3891 data-nosnippet>3891</a>    <span class="kw">if </span>index == variants.len() {
+<a href=#3892 id=3892 data-nosnippet>3892</a>        <span class="kw">if </span>provenance
+<a href=#3893 id=3893 data-nosnippet>3893</a>            .query_formula(<span class="kw-2">&amp;</span>assumption.predicate, values)
+<a href=#3894 id=3894 data-nosnippet>3894</a>            .is_some()
+<a href=#3895 id=3895 data-nosnippet>3895</a>        {
+<a href=#3896 id=3896 data-nosnippet>3896</a>            <span class="kw">return </span><span class="prelude-val">Some</span>(Atom {
+<a href=#3897 id=3897 data-nosnippet>3897</a>                predicate: assumption.predicate.clone(),
+<a href=#3898 id=3898 data-nosnippet>3898</a>                terms: terms.clone(),
+<a href=#3899 id=3899 data-nosnippet>3899</a>            });
+<a href=#3900 id=3900 data-nosnippet>3900</a>        }
+<a href=#3901 id=3901 data-nosnippet>3901</a>        <span class="kw">return </span><span class="prelude-val">None</span>;
+<a href=#3902 id=3902 data-nosnippet>3902</a>    }
+<a href=#3903 id=3903 data-nosnippet>3903</a>
+<a href=#3904 id=3904 data-nosnippet>3904</a>    <span class="kw">for </span>(value, term) <span class="kw">in </span><span class="kw-2">&amp;</span>variants[index] {
+<a href=#3905 id=3905 data-nosnippet>3905</a>        values.push(value.clone());
+<a href=#3906 id=3906 data-nosnippet>3906</a>        terms.push(term.clone());
+<a href=#3907 id=3907 data-nosnippet>3907</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(atom) = conditioned_evidence_atom_from_variants(
+<a href=#3908 id=3908 data-nosnippet>3908</a>            provenance,
+<a href=#3909 id=3909 data-nosnippet>3909</a>            assumption,
+<a href=#3910 id=3910 data-nosnippet>3910</a>            variants,
+<a href=#3911 id=3911 data-nosnippet>3911</a>            index + <span class="number">1</span>,
+<a href=#3912 id=3912 data-nosnippet>3912</a>            values,
+<a href=#3913 id=3913 data-nosnippet>3913</a>            terms,
+<a href=#3914 id=3914 data-nosnippet>3914</a>        ) {
+<a href=#3915 id=3915 data-nosnippet>3915</a>            <span class="kw">return </span><span class="prelude-val">Some</span>(atom);
+<a href=#3916 id=3916 data-nosnippet>3916</a>        }
+<a href=#3917 id=3917 data-nosnippet>3917</a>        values.pop();
+<a href=#3918 id=3918 data-nosnippet>3918</a>        terms.pop();
+<a href=#3919 id=3919 data-nosnippet>3919</a>    }
+<a href=#3920 id=3920 data-nosnippet>3920</a>    <span class="prelude-val">None
+<a href=#3921 id=3921 data-nosnippet>3921</a></span>}
+<a href=#3922 id=3922 data-nosnippet>3922</a>
+<a href=#3923 id=3923 data-nosnippet>3923</a><span class="kw">fn </span>assumption_has_provenance_formula(
+<a href=#3924 id=3924 data-nosnippet>3924</a>    provenance: <span class="kw-2">&amp;</span>Provenance,
+<a href=#3925 id=3925 data-nosnippet>3925</a>    assumption: <span class="kw-2">&amp;</span>EpistemicAssumption,
+<a href=#3926 id=3926 data-nosnippet>3926</a>) -&gt; bool {
+<a href=#3927 id=3927 data-nosnippet>3927</a>    conditioned_evidence_atom_for_assumption(provenance, assumption).is_some()
+<a href=#3928 id=3928 data-nosnippet>3928</a>}
+<a href=#3929 id=3929 data-nosnippet>3929</a>
+<a href=#3930 id=3930 data-nosnippet>3930</a><span class="kw">fn </span>evidence_with_provenance_backed_assumptions(
+<a href=#3931 id=3931 data-nosnippet>3931</a>    evidence: <span class="kw-2">&amp;</span>AcceptedWorldViewEvidence,
+<a href=#3932 id=3932 data-nosnippet>3932</a>    provenance: <span class="kw-2">&amp;</span>Provenance,
+<a href=#3933 id=3933 data-nosnippet>3933</a>) -&gt; <span class="prelude-ty">Result</span>&lt;AcceptedWorldViewEvidence&gt; {
+<a href=#3934 id=3934 data-nosnippet>3934</a>    <span class="kw">let </span>assumptions = evidence
+<a href=#3935 id=3935 data-nosnippet>3935</a>        .assumptions()
+<a href=#3936 id=3936 data-nosnippet>3936</a>        .iter()
+<a href=#3937 id=3937 data-nosnippet>3937</a>        .filter(|assumption| assumption_has_provenance_formula(provenance, assumption))
+<a href=#3938 id=3938 data-nosnippet>3938</a>        .cloned()
+<a href=#3939 id=3939 data-nosnippet>3939</a>        .collect::&lt;Vec&lt;<span class="kw">_</span>&gt;&gt;();
+<a href=#3940 id=3940 data-nosnippet>3940</a>    <span class="kw">if </span>assumptions.is_empty() {
+<a href=#3941 id=3941 data-nosnippet>3941</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(XlogError::UnsupportedEpistemicConstruct {
+<a href=#3942 id=3942 data-nosnippet>3942</a>            construct: <span class="string">"accepted probabilistic PIR/CNF evidence conditioning"</span>.to_string(),
+<a href=#3943 id=3943 data-nosnippet>3943</a>            context: <span class="string">"PIR/CNF encoding requires at least one accepted epistemic assumption to match existing probabilistic provenance"
+<a href=#3944 id=3944 data-nosnippet>3944</a>                </span>.to_string(),
+<a href=#3945 id=3945 data-nosnippet>3945</a>        });
+<a href=#3946 id=3946 data-nosnippet>3946</a>    }
+<a href=#3947 id=3947 data-nosnippet>3947</a>    <span class="prelude-val">Ok</span>(evidence.with_assumptions(assumptions))
+<a href=#3948 id=3948 data-nosnippet>3948</a>}
+<a href=#3949 id=3949 data-nosnippet>3949</a>
+<a href=#3950 id=3950 data-nosnippet>3950</a><span class="attr">#[cfg(feature = <span class="string">"host-io"</span>)]
+<a href=#3951 id=3951 data-nosnippet>3951</a></span><span class="kw">fn </span>accepted_evidence_for_provenance&lt;<span class="lifetime">'a</span>&gt;(
+<a href=#3952 id=3952 data-nosnippet>3952</a>    evidence: <span class="kw-2">&amp;</span><span class="lifetime">'a </span>AcceptedWorldViewEvidence,
+<a href=#3953 id=3953 data-nosnippet>3953</a>    provenance: <span class="kw-2">&amp;</span>Provenance,
+<a href=#3954 id=3954 data-nosnippet>3954</a>) -&gt; <span class="prelude-ty">Result</span>&lt;Cow&lt;<span class="lifetime">'a</span>, AcceptedWorldViewEvidence&gt;&gt; {
+<a href=#3955 id=3955 data-nosnippet>3955</a>    <span class="kw">if </span>evidence.assumptions_auto_derived_from_gpu() {
+<a href=#3956 id=3956 data-nosnippet>3956</a>        <span class="prelude-val">Ok</span>(Cow::Owned(evidence_with_provenance_backed_assumptions(
+<a href=#3957 id=3957 data-nosnippet>3957</a>            evidence, provenance,
+<a href=#3958 id=3958 data-nosnippet>3958</a>        )<span class="question-mark">?</span>))
+<a href=#3959 id=3959 data-nosnippet>3959</a>    } <span class="kw">else </span>{
+<a href=#3960 id=3960 data-nosnippet>3960</a>        <span class="prelude-val">Ok</span>(Cow::Borrowed(evidence))
+<a href=#3961 id=3961 data-nosnippet>3961</a>    }
+<a href=#3962 id=3962 data-nosnippet>3962</a>}
+<a href=#3963 id=3963 data-nosnippet>3963</a>
+<a href=#3964 id=3964 data-nosnippet>3964</a><span class="kw">fn </span>production_pir_roots(provenance: <span class="kw-2">&amp;</span>Provenance) -&gt; <span class="prelude-ty">Result</span>&lt;Vec&lt;PirNodeId&gt;&gt; {
+<a href=#3965 id=3965 data-nosnippet>3965</a>    <span class="kw">let </span><span class="kw-2">mut </span>roots = BTreeSet::new();
+<a href=#3966 id=3966 data-nosnippet>3966</a>
+<a href=#3967 id=3967 data-nosnippet>3967</a>    <span class="kw">for </span>(atom, value) <span class="kw">in </span><span class="kw-2">&amp;</span>provenance.evidence {
+<a href=#3968 id=3968 data-nosnippet>3968</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(id) = provenance.query_formula(<span class="kw-2">&amp;</span>atom.predicate, <span class="kw-2">&amp;</span>atom.args) {
+<a href=#3969 id=3969 data-nosnippet>3969</a>            roots.insert(id);
+<a href=#3970 id=3970 data-nosnippet>3970</a>        } <span class="kw">else if </span><span class="kw-2">*</span>value {
+<a href=#3971 id=3971 data-nosnippet>3971</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(XlogError::Execution(<span class="macro">format!</span>(
+<a href=#3972 id=3972 data-nosnippet>3972</a>                <span class="string">"Exact inference error: evidence atom is never derivable: {}"</span>,
+<a href=#3973 id=3973 data-nosnippet>3973</a>                atom.predicate
+<a href=#3974 id=3974 data-nosnippet>3974</a>            )));
+<a href=#3975 id=3975 data-nosnippet>3975</a>        }
+<a href=#3976 id=3976 data-nosnippet>3976</a>    }
+<a href=#3977 id=3977 data-nosnippet>3977</a>
+<a href=#3978 id=3978 data-nosnippet>3978</a>    <span class="kw">for </span>atom <span class="kw">in </span><span class="kw-2">&amp;</span>provenance.queries {
+<a href=#3979 id=3979 data-nosnippet>3979</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(id) = provenance.query_formula(<span class="kw-2">&amp;</span>atom.predicate, <span class="kw-2">&amp;</span>atom.args) {
+<a href=#3980 id=3980 data-nosnippet>3980</a>            roots.insert(id);
+<a href=#3981 id=3981 data-nosnippet>3981</a>        }
+<a href=#3982 id=3982 data-nosnippet>3982</a>    }
+<a href=#3983 id=3983 data-nosnippet>3983</a>
+<a href=#3984 id=3984 data-nosnippet>3984</a>    <span class="kw">for </span>(idx, node) <span class="kw">in </span>provenance.pir.nodes().iter().enumerate() {
+<a href=#3985 id=3985 data-nosnippet>3985</a>        <span class="kw">if </span><span class="macro">matches!</span>(
+<a href=#3986 id=3986 data-nosnippet>3986</a>            node,
+<a href=#3987 id=3987 data-nosnippet>3987</a>            PirNode::Decision { .. } | PirNode::Lit { .. } | PirNode::NegLit { .. }
+<a href=#3988 id=3988 data-nosnippet>3988</a>        ) {
+<a href=#3989 id=3989 data-nosnippet>3989</a>            roots.insert(PirNodeId::from_u32(idx <span class="kw">as </span>u32));
+<a href=#3990 id=3990 data-nosnippet>3990</a>        }
+<a href=#3991 id=3991 data-nosnippet>3991</a>    }
+<a href=#3992 id=3992 data-nosnippet>3992</a>
+<a href=#3993 id=3993 data-nosnippet>3993</a>    <span class="prelude-val">Ok</span>(roots.into_iter().collect())
+<a href=#3994 id=3994 data-nosnippet>3994</a>}
+<a href=#3995 id=3995 data-nosnippet>3995</a>
+<a href=#3996 id=3996 data-nosnippet>3996</a><span class="attr">#[cfg(all(test, feature = <span class="string">"host-io"</span>))]
+<a href=#3997 id=3997 data-nosnippet>3997</a></span><span class="kw">mod </span>prepared_conditioned_poison_tests {
+<a href=#3998 id=3998 data-nosnippet>3998</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
+<a href=#3999 id=3999 data-nosnippet>3999</a>
+<a href=#4000 id=4000 data-nosnippet>4000</a>    <span class="attr">#[test]
+<a href=#4001 id=4001 data-nosnippet>4001</a>    </span><span class="kw">fn </span>rollback_failure_permanently_invalidates_prepared_state_and_all_clones() {
+<a href=#4002 id=4002 data-nosnippet>4002</a>        <span class="kw">let </span>_gpu_guard = <span class="kw">crate</span>::test_gpu_lock::lock();
+<a href=#4003 id=4003 data-nosnippet>4003</a>        <span class="kw">match </span>xlog_cuda::CudaDevice::new(<span class="number">0</span>) {
+<a href=#4004 id=4004 data-nosnippet>4004</a>            <span class="prelude-val">Ok</span>(<span class="kw">_</span>) =&gt; {}
+<a href=#4005 id=4005 data-nosnippet>4005</a>            <span class="prelude-val">Err</span>(error) <span class="kw">if </span>std::env::var(<span class="string">"XLOG_REQUIRE_CUDA"</span>).as_deref() == <span class="prelude-val">Ok</span>(<span class="string">"1"</span>) =&gt; {
+<a href=#4006 id=4006 data-nosnippet>4006</a>                <span class="macro">panic!</span>(<span class="string">"XLOG_REQUIRE_CUDA=1 but CUDA runtime initialization failed: {error}"</span>)
+<a href=#4007 id=4007 data-nosnippet>4007</a>            }
+<a href=#4008 id=4008 data-nosnippet>4008</a>            <span class="prelude-val">Err</span>(error) =&gt; {
+<a href=#4009 id=4009 data-nosnippet>4009</a>                <span class="macro">eprintln!</span>(<span class="string">"Skipping test: CUDA runtime unavailable: {error}"</span>);
+<a href=#4010 id=4010 data-nosnippet>4010</a>                <span class="kw">return</span>;
+<a href=#4011 id=4011 data-nosnippet>4011</a>            }
+<a href=#4012 id=4012 data-nosnippet>4012</a>        }
+<a href=#4013 id=4013 data-nosnippet>4013</a>
+<a href=#4014 id=4014 data-nosnippet>4014</a>        <span class="kw">let </span>exact = ExactDdnnfProgram::compile_source(
+<a href=#4015 id=4015 data-nosnippet>4015</a>            <span class="string">"0.5::rain().\n\
+<a href=#4016 id=4016 data-nosnippet>4016</a>             query(rain()).\n"</span>,
+<a href=#4017 id=4017 data-nosnippet>4017</a>        )
+<a href=#4018 id=4018 data-nosnippet>4018</a>        .expect(<span class="string">"compile prepared exact program"</span>);
+<a href=#4019 id=4019 data-nosnippet>4019</a>        <span class="kw">let </span>prepared =
+<a href=#4020 id=4020 data-nosnippet>4020</a>            PreparedConditionedProgram::new(exact, EpistemicProbProductionTrace::default())
+<a href=#4021 id=4021 data-nosnippet>4021</a>                .expect(<span class="string">"prepare exact circuit"</span>);
+<a href=#4022 id=4022 data-nosnippet>4022</a>        <span class="kw">let </span>rain_var = prepared
+<a href=#4023 id=4023 data-nosnippet>4023</a>            .prob_var_map()
+<a href=#4024 id=4024 data-nosnippet>4024</a>            .expect(<span class="string">"read fact map before injected failure"</span>)
+<a href=#4025 id=4025 data-nosnippet>4025</a>            .iter()
+<a href=#4026 id=4026 data-nosnippet>4026</a>            .enumerate()
+<a href=#4027 id=4027 data-nosnippet>4027</a>            .find_map(|(var, info)| {
+<a href=#4028 id=4028 data-nosnippet>4028</a>                <span class="macro">matches!</span>(info, ProbVarInfo::Fact { atom, .. } <span class="kw">if </span>atom.predicate == <span class="string">"rain"</span>)
+<a href=#4029 id=4029 data-nosnippet>4029</a>                    .then_some(var <span class="kw">as </span>u32)
+<a href=#4030 id=4030 data-nosnippet>4030</a>            })
+<a href=#4031 id=4031 data-nosnippet>4031</a>            .expect(<span class="string">"rain fact has a CNF variable"</span>);
+<a href=#4032 id=4032 data-nosnippet>4032</a>        <span class="kw">let </span>clone_before_failure = prepared.clone();
+<a href=#4033 id=4033 data-nosnippet>4033</a>
+<a href=#4034 id=4034 data-nosnippet>4034</a>        <span class="kw">let </span>error = prepared
+<a href=#4035 id=4035 data-nosnippet>4035</a>            .set_fact_probabilities_with_device_failures(
+<a href=#4036 id=4036 data-nosnippet>4036</a>                <span class="kw-2">&amp;</span>BTreeMap::from([(rain_var, <span class="number">0.9</span>)]),
+<a href=#4037 id=4037 data-nosnippet>4037</a>                <span class="prelude-val">Some</span>(<span class="number">1</span>),
+<a href=#4038 id=4038 data-nosnippet>4038</a>                <span class="prelude-val">Some</span>(<span class="number">1</span>),
+<a href=#4039 id=4039 data-nosnippet>4039</a>            )
+<a href=#4040 id=4040 data-nosnippet>4040</a>            .expect_err(<span class="string">"rollback failure must be reported"</span>);
+<a href=#4041 id=4041 data-nosnippet>4041</a>        <span class="kw">let </span>message = error.to_string();
+<a href=#4042 id=4042 data-nosnippet>4042</a>        <span class="macro">assert!</span>(message.contains(<span class="string">"device update failed"</span>), <span class="string">"{message}"</span>);
+<a href=#4043 id=4043 data-nosnippet>4043</a>        <span class="macro">assert!</span>(message.contains(<span class="string">"rollback also failed"</span>), <span class="string">"{message}"</span>);
+<a href=#4044 id=4044 data-nosnippet>4044</a>        <span class="macro">assert!</span>(
+<a href=#4045 id=4045 data-nosnippet>4045</a>            message.contains(<span class="string">"injected fact probability device-write failure"</span>),
+<a href=#4046 id=4046 data-nosnippet>4046</a>            <span class="string">"{message}"
+<a href=#4047 id=4047 data-nosnippet>4047</a>        </span>);
+<a href=#4048 id=4048 data-nosnippet>4048</a>        <span class="macro">assert!</span>(
+<a href=#4049 id=4049 data-nosnippet>4049</a>            message.contains(<span class="string">"injected fact probability rollback failure"</span>),
+<a href=#4050 id=4050 data-nosnippet>4050</a>            <span class="string">"{message}"
+<a href=#4051 id=4051 data-nosnippet>4051</a>        </span>);
+<a href=#4052 id=4052 data-nosnippet>4052</a>
+<a href=#4053 id=4053 data-nosnippet>4053</a>        <span class="kw">let </span>clone_after_failure = prepared.clone();
+<a href=#4054 id=4054 data-nosnippet>4054</a>        <span class="kw">for </span>(operation, result) <span class="kw">in </span>[
+<a href=#4055 id=4055 data-nosnippet>4055</a>            (<span class="string">"evaluate"</span>, prepared.evaluate().map(|<span class="kw">_</span>| ())),
+<a href=#4056 id=4056 data-nosnippet>4056</a>            (<span class="string">"gradient"</span>, prepared.evaluate_with_grads().map(|<span class="kw">_</span>| ())),
+<a href=#4057 id=4057 data-nosnippet>4057</a>            (<span class="string">"prob_var_map"</span>, prepared.prob_var_map().map(|<span class="kw">_</span>| ())),
+<a href=#4058 id=4058 data-nosnippet>4058</a>            (
+<a href=#4059 id=4059 data-nosnippet>4059</a>                <span class="string">"set_fact_probabilities"</span>,
+<a href=#4060 id=4060 data-nosnippet>4060</a>                prepared.set_fact_probabilities(<span class="kw-2">&amp;</span>BTreeMap::from([(rain_var, <span class="number">0.4</span>)])),
+<a href=#4061 id=4061 data-nosnippet>4061</a>            ),
+<a href=#4062 id=4062 data-nosnippet>4062</a>            (
+<a href=#4063 id=4063 data-nosnippet>4063</a>                <span class="string">"clone-before evaluate"</span>,
+<a href=#4064 id=4064 data-nosnippet>4064</a>                clone_before_failure.evaluate().map(|<span class="kw">_</span>| ()),
+<a href=#4065 id=4065 data-nosnippet>4065</a>            ),
+<a href=#4066 id=4066 data-nosnippet>4066</a>            (
+<a href=#4067 id=4067 data-nosnippet>4067</a>                <span class="string">"clone-before prob_var_map"</span>,
+<a href=#4068 id=4068 data-nosnippet>4068</a>                clone_before_failure.prob_var_map().map(|<span class="kw">_</span>| ()),
+<a href=#4069 id=4069 data-nosnippet>4069</a>            ),
+<a href=#4070 id=4070 data-nosnippet>4070</a>            (
+<a href=#4071 id=4071 data-nosnippet>4071</a>                <span class="string">"clone-after gradient"</span>,
+<a href=#4072 id=4072 data-nosnippet>4072</a>                clone_after_failure.evaluate_with_grads().map(|<span class="kw">_</span>| ()),
+<a href=#4073 id=4073 data-nosnippet>4073</a>            ),
+<a href=#4074 id=4074 data-nosnippet>4074</a>            (
+<a href=#4075 id=4075 data-nosnippet>4075</a>                <span class="string">"clone-after set"</span>,
+<a href=#4076 id=4076 data-nosnippet>4076</a>                clone_after_failure.set_fact_probabilities(<span class="kw-2">&amp;</span>BTreeMap::from([(rain_var, <span class="number">0.4</span>)])),
+<a href=#4077 id=4077 data-nosnippet>4077</a>            ),
+<a href=#4078 id=4078 data-nosnippet>4078</a>        ] {
+<a href=#4079 id=4079 data-nosnippet>4079</a>            <span class="kw">let </span>later = result
+<a href=#4080 id=4080 data-nosnippet>4080</a>                .err()
+<a href=#4081 id=4081 data-nosnippet>4081</a>                .unwrap_or_else(|| <span class="macro">panic!</span>(<span class="string">"{operation} reused poisoned state"</span>));
+<a href=#4082 id=4082 data-nosnippet>4082</a>            <span class="kw">let </span>later_message = later.to_string();
+<a href=#4083 id=4083 data-nosnippet>4083</a>            <span class="macro">assert!</span>(
+<a href=#4084 id=4084 data-nosnippet>4084</a>                later_message.contains(<span class="string">"permanently invalid"</span>),
+<a href=#4085 id=4085 data-nosnippet>4085</a>                <span class="string">"{operation}: {later_message}"
+<a href=#4086 id=4086 data-nosnippet>4086</a>            </span>);
+<a href=#4087 id=4087 data-nosnippet>4087</a>            <span class="macro">assert!</span>(
+<a href=#4088 id=4088 data-nosnippet>4088</a>                later_message.contains(<span class="string">"rollback also failed"</span>),
+<a href=#4089 id=4089 data-nosnippet>4089</a>                <span class="string">"{operation}: {later_message}"
+<a href=#4090 id=4090 data-nosnippet>4090</a>            </span>);
+<a href=#4091 id=4091 data-nosnippet>4091</a>        }
+<a href=#4092 id=4092 data-nosnippet>4092</a>    }
+<a href=#4093 id=4093 data-nosnippet>4093</a>}
 </code></pre></div></section></main></body></html>

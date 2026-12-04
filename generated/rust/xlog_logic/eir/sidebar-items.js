@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["build_eir"]};
+window.SIDEBAR_ITEMS = {"fn":["build_eir","build_eir_with_allocation_owner","term_clone_allocation_bytes"]};

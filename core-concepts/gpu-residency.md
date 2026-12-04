@@ -8,9 +8,9 @@ boundary. XLOG instead runs relational, probabilistic, and solver kernels over
 device-backed state, while keeping host orchestration and each route's explicitly
 accounted observations visible.
 
-<Frame caption="The host launches kernels and reads only bounded metadata; relations, deltas, circuit values, and solver state stay in the device memory budget, and results reach PyTorch, JAX, and cuDF zero-copy through DLPack and Arrow.">
-  <img className="block dark:hidden" src="/assets/diagrams/gpu-residency-model-light.svg" alt="XLOG GPU residency model: the host executor and compiler launch kernels into a GPU-resident device plane holding relations, deltas, circuit values, and solver state within a memory budget, exposed zero-copy to PyTorch, JAX, and cuDF via DLPack and Arrow." />
-  <img className="hidden dark:block" src="/assets/diagrams/gpu-residency-model-dark.svg" alt="XLOG GPU residency model: the host executor and compiler launch kernels into a GPU-resident device plane holding relations, deltas, circuit values, and solver state within a memory budget, exposed zero-copy to PyTorch, JAX, and cuDF via DLPack and Arrow." />
+<Frame caption="Resident routes retain their device data plane and expose device views through DLPack. Host setup, control reads, exports, and budget scopes remain explicit.">
+  <img className="block dark:hidden" src="/assets/diagrams/gpu-residency-model-light.svg" alt="XLOG GPU residency model: host executor and compiler, device-backed relations, deltas, circuit values and solver state, and a DLPack consumer handoff. Residency and budgets are route-scoped, not inferred from a CUDA result." />
+  <img className="hidden dark:block" src="/assets/diagrams/gpu-residency-model-dark.svg" alt="XLOG GPU residency model: host executor and compiler, device-backed relations, deltas, circuit values and solver state, and a DLPack consumer handoff. Residency and budgets are route-scoped, not inferred from a CUDA result." />
 </Frame>
 
 ## The contract
@@ -24,7 +24,7 @@ words "GPU-resident."
 <Note>
 The certified resident conditional-graph core is the strongest deterministic
 contract. It permits no tracked data transfer, provider D2H call, or untracked
-metadata read while the graph runs. After one terminal synchronization, it copies one
+metadata read while the graph runs. After one terminal synchronization, it copies
 one final pinned receipt containing only status, counts, trace counters, and schema
 selections. Relation columns remain device-backed. Other GPU routes are
 host-orchestrated and can have different, separately documented observation
@@ -32,7 +32,8 @@ boundaries.
 </Note>
 
 Query results and gradient tensors can be exposed as GPU-backed DLPack capsules and
-Arrow arrays, so PyTorch or JAX can consume the returned buffer without copying it.
+Arrow C Device arrays, so a compatible consumer can share the device buffer.
+Host Arrow/IPC export is a different path and can download relation data.
 `tensor.device` confirms the final buffer location; it does **not** prove the
 buffer's transfer history. Use route telemetry and the strict gate below for that
 stronger claim.
@@ -73,7 +74,13 @@ decline into an error. Enabling both is a configuration error.
 ## Bounded memory, capacity, and convergence
 
 Every provider enforces its device memory budget. You can raise the configured limit
-per program (`memory_mb` in the API, `--memory-mb` on the CLI).
+per program (`memory_mb` in the API, `--memory-mb` on the CLI). Underneath that
+budget, `AsyncCudaResource` uses a dedicated per-device stream-ordered
+`CUmemoryPool` (`cuMemAllocFromPoolAsync` / `cuMemFreeAsync`, trimmed above
+`XLOG_CUDA_MEMPOOL_RELEASE_THRESHOLD_MB`, default `256` MiB) for fast asynchronous
+reuse, while small synchronous host–device transfers draw from a reusable per-device
+pool of 64 KiB pinned host slabs (disableable via `XLOG_DISABLE_ASYNC_MEMPOOL=1` and
+`XLOG_DISABLE_PINNED_STAGING_POOL=1`).
 
 If a byte-addressed allocation cannot fit, XLOG does not silently spill or switch to
 the host. It fails closed with a `ResourceExhausted` error. Its fixed-order context reports the rejecting
@@ -81,10 +88,14 @@ layer, current reservation, requested bytes, exact required bytes, configured bu
 and the manager's prior peak. Required bytes are calculated without saturation; if the
 exact value exceeds `u64`, `estimated_bytes` is `u64::MAX` and the context carries an
 explicit overflow marker. This makes an out-of-memory condition definite and
-diagnosable rather than a slow degradation. Count and representational limits use
-`CapacityExceeded` with a unit such as rows, slots, or candidates. Reaching an
-iteration bound without convergence uses `ConvergenceFailure`; neither condition is
-reported as byte-memory exhaustion.
+diagnosable rather than a slow degradation. Resource APIs can report count and
+representational limits as `CapacityExceeded`, with a unit such as rows, slots,
+or candidates; this is not a uniform error mapping across every backend.
+Resident Monte Carlo reports nonconvergence as `ConvergenceFailure`, structural
+rejections as `Compilation`, and an oversized sample count as `Execution`.
+The ordinary host-orchestrated recursive executor also reports an `Execution`
+error naming its iteration limit. These are distinct from byte-memory exhaustion;
+see the [error reference](/reference/errors) for route-specific diagnostics.
 
 Concurrent requests are reserved against the local budget before allocator admission,
 so in-flight requests still prevent oversubscription. The manager publishes current and

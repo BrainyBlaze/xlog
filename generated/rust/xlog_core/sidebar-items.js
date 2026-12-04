@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"mod":["config","config_value","error","float_order","symbol","types"]};
+window.SIDEBAR_ITEMS = {"mod":["compilation_allocation","config","config_value","error","float_order","symbol","types"]};

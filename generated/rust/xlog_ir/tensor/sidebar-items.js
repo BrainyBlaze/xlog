@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["TensorOperation","TensorSignature","TensorValueIdentity"],"struct":["TensorOutputDependencies","TensorParameter","TensorProgram","TensorShapeConstraint","TensorValueFacts","TensorValueShape"]};

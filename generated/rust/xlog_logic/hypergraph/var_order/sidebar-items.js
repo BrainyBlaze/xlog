@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["PredictedWinner"],"fn":["plan_kclique_var_order"],"struct":["AppearanceOrder","CostPredictionRecord","FullVariableOrder","KCliqueEdge","KCliqueShape","VariableShare"],"trait":["StatsSource","VariableOrder"]};
+window.SIDEBAR_ITEMS = {"enum":["PredictedWinner"],"fn":["plan_kclique_var_order","plan_kclique_var_order_with_allocation_owner"],"struct":["AppearanceOrder","CostPredictionRecord","FullVariableOrder","KCliqueEdge","KCliqueShape","VariableShare"],"trait":["StatsSource","VariableOrder"]};

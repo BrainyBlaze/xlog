@@ -31,7 +31,7 @@ install](#local-python-development-install).
 
 ## Before you install: supported platform
 
-Public releases of XLOG are supported on Linux `x86_64` with an NVIDIA GPU and CUDA Toolkit 13.x. You need all of the following:
+Public releases of XLOG are supported on Linux `x86_64` with an NVIDIA GPU and CUDA Toolkit 12.x or 13.x. You need all of the following:
 
 - Linux `x86_64`
 - `nvidia-smi` sees the GPU
@@ -135,7 +135,16 @@ Do not rely on a bare `maturin develop` from the xlog checkout. (`maturin` is th
 
 You do not normally need this section — the install paths above handle kernels for you. It explains what is happening underneath if you are debugging a missing-kernel error.
 
-XLOG does not track generated `.ptx` or `.cubin` files in git. Kernel artifacts are produced from `kernels/*.cu` by the Rust build.
+XLOG does not track generated `.ptx` or `.cubin` files in git. Kernel artifacts are produced from `crates/xlog-cuda/kernels/*.cu` by the Rust build.
+
+By default, `crates/xlog-cuda/build.rs` compiles native cubins for `sm_80,sm_89,sm_90` (plus `sm_120` when `nvcc >= 12.8`) alongside portable PTX, and automatically gates `--frandom-seed` on NVCC 13.0+ so CUDA 12.x toolkits work without extra flags. Useful build and startup controls:
+
+| Variable | Effect |
+|---|---|
+| `XLOG_CUBIN_ARCHS` | Override native cubin targets (for example `sm_89` for a single workstation GPU, reducing build time). |
+| `XLOG_SKIP_SEMANTIC_KERNELS=1` | Skip compiling the 8 `semantic_*` CUDA modules when you only need Datalog, probabilistic, induction, or world-model kernels. |
+| `XLOG_NO_CUDA_CHECK=1` | Skip kernel compilation for host-only Rust type-checking (`cargo check` / pure-CPU tests without `nvcc`). |
+| `XLOG_EAGER_CUDA_MODULES=1` | Preload all non-semantic CUDA modules at provider startup instead of the default lazy per-module loading on first kernel lookup. |
 
 At runtime, xlog looks for kernels in this order and uses the first it finds:
 

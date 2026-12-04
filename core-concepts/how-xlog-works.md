@@ -115,10 +115,10 @@ table explain the terms in plain language.
 
 | Paradigm | What it computes | Learn more |
 |---|---|---|
-| **Deterministic Datalog** | Least-model semantics with stratified negation and aggregation, evaluated as a semi-naive fixpoint | [Language reference](/reference/language) |
-| **Probabilistic** | Marginal and conditional probabilities via exact knowledge compilation or Monte Carlo sampling | [Probabilistic programming](/probabilistic/engines) |
+| **Deterministic Datalog** | Least-model semantics with stratified negation, aggregation, and GPU-native Delete-and-Rederive (DRed) incremental deletions, evaluated as a semi-naive fixpoint | [Language reference](/reference/language) |
+| **Probabilistic** | Marginal and conditional probabilities, differentiable semirings (`log_prob`, tropical, smooth-max/min) with PyTorch DLPack autograd, or Monte Carlo sampling | [Probabilistic programming](/probabilistic/engines) |
 | **Epistemic** | World-view semantics over modal `know` and `possible` operators | [Epistemic reasoning](/epistemic/overview) |
-| **Neural-symbolic** | Learned rules and neural predicates trained end-to-end with PyTorch | [Rule learning](/neural/rule-learning) |
+| **Neural-symbolic** | Learned rules (dILP, bounded exact induction, soft-ILP) and neural predicates trained end-to-end with PyTorch | [Rule learning](/neural/rule-learning) |
 
 - **Least-model semantics** — the unique smallest set of facts that the rules force to
   be true.
@@ -185,18 +185,22 @@ The compiled plan is *structure*, and that structure is stable. Across training
 iterations or repeated queries, only the data and the weights change; the plan itself
 does not.
 
-So XLOG compiles a program once and reuses the plan on every evaluation. For
-probabilistic inference it also reuses the compiled circuit. This is what makes XLOG
-usable inside a training loop rather than alongside it.
+So XLOG compiles a program once and reuses the plan on every evaluation. Repeated
+calls to `LogicProgram.compile` and `LogicProgram.compile_file` (across both Rust
+and Python) also hit a bounded in-process LRU compilation cache (default capacity
+`16`, keyed by source text or transitive module content digests; controlled by
+`XLOG_COMPILE_CACHE_CAPACITY` and `XLOG_DISABLE_COMPILE_CACHE`). For probabilistic
+inference XLOG also reuses the compiled circuit across iterations. This is what
+makes XLOG usable inside a training loop rather than alongside it.
 
 ## Device result handoff
 
-Query-output and gradient buffers remain on the GPU when handed to tensor code. XLOG
-exposes them through DLPack capsules and Arrow — two standard formats for sharing
-tensors and tables between GPU libraries without copying the data plane through host
-memory.
+Device-output APIs expose query and gradient buffers through DLPack capsules and
+the Arrow C Device interface for direct handoff. Host-shaped results and host Arrow exports are separate paths;
+an Arrow table or a generic `evaluate()` call is not automatically a zero-copy
+CUDA interface. See the [Python API](/reference/python) for each result contract.
 
-Because of that, a downstream tensor computation in PyTorch, JAX, or cuDF reads those
+With a compatible DLPack consumer, downstream tensor computation reads the shared
 device buffers directly. Host-orchestrated routes may still observe bounded status or
 metadata, so a final tensor's device location is not by itself evidence that the
 entire preceding execution had zero transfers.

@@ -11,7 +11,7 @@ Every `CudaKernelProvider` owns a device runtime inside the `xlog-cuda` crate.
 It sits between the code that runs CUDA kernels and the GPU's memory allocator.
 
 It gives every provider four things: a stream-aware allocator (one that
-knows which CUDA stream each allocation belongs to), a process-wide device-memory
+knows which CUDA stream each allocation belongs to), a provider-owned device-memory
 budget, block-use tracking, and deferred free/reap semantics for work that runs on
 a non-default stream. A CUDA *stream* is an ordered queue of GPU operations;
 "non-default" means work that runs on a stream other than the implicit default
@@ -23,6 +23,21 @@ one device handle, one stream pool, one asynchronous resource stack, one runtime
 and one memory manager. Those exact shared handles are then used by ordinary,
 recorded, solver, and resident execution.
 
+`build()` registers the canonical device handle and loads CUDA modules **lazily**
+on first kernel lookup (or via `ensure_modules_loaded` before CUDA stream/graph
+capture, where module loading is forbidden by CUDA). Set
+`XLOG_EAGER_CUDA_MODULES=1` (or `XLOG_WARMUP_PROFILE=1`) to preload all
+non-semantic modules during `build()`. Checkpoint import and snapshot restoration
+for native causal and grid world models call `build_tensor_executor()`, which
+requests only `xlog_tensor` and initializes cuBLAS through the same ownership
+graph. The restricted provider remains inside the tensor executor; if a full
+provider is later requested on the same live device, the serialized loader adds
+only the missing modules on demand and retains already loaded images and their
+function owners. Every staged `.cubin` or `.portable.ptx` artifact is
+FNV-1a hashed against the binary's canonical build manifest before loading so
+stale staged files are skipped in favor of fresh embedded PTX. A module load
+failure remains an error; it does not switch execution backends.
+
 ## Resource Stack
 
 The core trait is `DeviceMemoryResource`. Implementations compose as decorators —
@@ -32,8 +47,9 @@ each layer wraps the one below it and adds one responsibility:
 | --- | --- |
 | `GlobalDeviceBudget` | Enforces a configured byte limit and reports remaining budget. |
 | `LoggingResource` | Emits allocation/deallocation telemetry when configured. |
-| `AsyncCudaResource` | Allocates and frees with CUDA async APIs, tracks live and pending bytes, and records stream events. |
-| `StreamPool` | Provides bounded reusable CUDA streams for recorded operations. |
+| `AsyncCudaResource` | Allocates and frees through XLOG's per-device stream-ordered `CUmemoryPool` (`cuMemAllocFromPoolAsync` / `cuMemFreeAsync`, trimmed above `XLOG_CUDA_MEMPOOL_RELEASE_THRESHOLD_MB`, default `256` MiB), falling back transparently to direct `cuMemAlloc` / `cuMemFree` when a process backing observer, debug allocation poisoning, or `XLOG_DISABLE_ASYNC_MEMPOOL=1` is active; tracks live and pending bytes and records stream events. |
+| `StreamPool` | Provides bounded reusable CUDA streams for recorded operations; `CudaKernelProvider` also caches dedicated resident-graph and WCOJ dispatch streams to avoid repeated stream creation overhead. |
+| Pinned staging pool | Per-device pool of reusable 64 KiB page-locked host staging slabs backing small synchronous HtoD/DtoH transfers (`dtoh_scalar_untracked`, `htod_sync_copy`), eliminating per-transfer `cuMemHostAlloc`/`cuMemFreeHost` overhead (disable with `XLOG_DISABLE_PINNED_STAGING_POOL=1`). |
 
 `XlogDeviceRuntime` is provider-owned, not a process singleton. A process may
 create more than one provider, and each provider has its own coherent runtime
@@ -59,7 +75,9 @@ stream work is complete; `reap_pending` then retires it.
 
 The generation counter matters for correctness. If a pointer address is freed and
 later reused for a new allocation, an old `DeviceBlock` handle will not silently
-mutate the new allocation — its stale generation no longer matches.
+mutate the new allocation — its stale generation no longer matches. The companion
+`BlockUseRegistry` prunes retired `by_start` entries and maintains its `max_span`
+watermark monotonically so long-lived sessions do not accumulate tombstone scans.
 
 ## Budget Behavior
 
@@ -93,9 +111,13 @@ non-default stream behavior.
 
 ## CUDA Version
 
-XLOG's public release process targets NVIDIA CUDA Toolkit 13.x. The workspace
-currently uses the `cudarc` crate's `cuda-12040` feature as a driver API binding
-level. That binding level is not the same thing as the toolkit requirement.
+XLOG supports NVIDIA CUDA Toolkit 12.x and 13.x. By default,
+`crates/xlog-cuda/build.rs` compiles native cubins for `sm_80,sm_89,sm_90` (plus
+`sm_120` when `nvcc >= 12.8`) alongside portable PTX, and automatically gates
+`--frandom-seed` on NVCC >= 13.0 so CUDA 12.x builds succeed without manual
+flags. The workspace currently uses the `cudarc` crate's `cuda-12040` feature as
+a driver API binding level. That binding level is not the same thing as the
+toolkit requirement.
 
 ## Failure Modes
 

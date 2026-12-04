@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"mod":["eir","epistemic_plan","metadata","plan","rir"]};
+window.SIDEBAR_ITEMS = {"mod":["circuit_numeric","eir","epistemic_plan","metadata","plan","rir","semantic_measure","semantic_value","semantic_world","tensor"]};

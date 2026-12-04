@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"macro":[["gpu_test",1],["gpu_test_skip",1],["run_test",1]],"mod":["categories","harness","properties"]};
+window.SIDEBAR_ITEMS = {"macro":[["gpu_test_skip",1]],"mod":["categories","harness","properties"]};

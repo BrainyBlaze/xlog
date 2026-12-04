@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["btree_insert_allocation_bytes","hash_allocation_bytes","push_vector_allocation_bytes","push_vector_storage_bytes"],"struct":["CompilationAllocationScope","CompilationDiagnosticProducer"]};

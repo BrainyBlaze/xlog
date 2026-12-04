@@ -6,9 +6,10 @@ Some queries — counting triangles, 4-cycles, or small cliques in a large graph
 make an ordinary join build a huge intermediate table before returning a small
 answer. XLOG can instead route these shapes through a **worst-case-optimal join
 (WCOJ)**: a join that computes the whole pattern at once instead of joining two
-relations at a time. On the shapes it covers, WCOJ never materializes those large
-intermediate relations, so peak memory stays flat even on skewed graphs — exactly
-where a chain of ordinary two-relation ("binary") joins blows up.
+relations at a time. This can avoid the large intermediate relations created by
+a chain of ordinary two-relation ("binary") joins. Input layouts, workspaces,
+and output rows still consume memory; WCOJ does not promise constant peak memory
+as a graph or its result grows.
 
 This page is for tuning that routing. It answers three questions:
 
@@ -45,18 +46,27 @@ If a WCOJ kernel fired, the stats output (written to stderr) reports the count p
 shape:
 
 ```
-WCOJ kernels dispatched: triangle 1, 4-cycle 0, groupby-fusion 0, free-join 0, factorized-delta 0 (declines 0)
+WCOJ kernels dispatched: triangle 1, 4-cycle 0, groupby-fusion 0, free-join 0, factorized-delta 0 (fallbacks 0, pipeline errors 0)
 ```
 
 A non-zero `triangle` count means your triangle rule dispatched to WCOJ. If instead
 you see
 
 ```
-WARNING: --wcoj set but no WCOJ kernel dispatched (declines 0); the run fell back to binary joins
+WARNING: --wcoj set but no WCOJ kernel dispatched (fallbacks 1, pipeline errors 0); the run fell back to binary joins
 ```
 
-then XLOG ran the ordinary binary join — same answer, no WCOJ — and the "Eligible is
-not the same as dispatched" section below explains why.
+then none of the routes counted by this CLI summary fired. `fallbacks` counts
+ordinary fallback executions; `pipeline errors` counts failures in specialized
+pipelines. The two counts are independent.
+
+The summary covers triangle, 4-cycle, aggregate fusion, Free Join, and factorized
+delta. It does not include the dedicated clique counters, so this warning alone
+cannot diagnose a clique run. Rust callers inspect
+`Executor::wcoj_clique5_dispatch_count()` through
+`wcoj_clique8_dispatch_count()` for those routes. `--wcoj` sets the triangle and
+4-cycle force gates; it does not force clique planning. For JSON statistics, use
+`--stats-format json` and inspect the `wcoj` object.
 
 Never trust a speedup you have not proven row-equivalent. When you A/B a tuning
 change, compare a forced-on run against a forced-off run and confirm the row sets
@@ -64,24 +74,28 @@ match before you believe any timing difference.
 
 ## When WCOJ dispatches
 
-<Frame caption="The promoter recognizes eligible join shapes; a runtime cost gate then chooses the worst-case-optimal multiway join or the binary-join fallback — and the two return the identical row set.">
-  <img className="block dark:hidden" src="/assets/diagrams/wcoj-dispatch-light.svg" alt="WCOJ dispatch: a join body passes through a promoter that recognizes triangle, 4-cycle, and clique shapes, then a cost gate routes it to the GPU multiway join when WCOJ wins or to a binary-join tree otherwise; both produce the same rows." />
-  <img className="hidden dark:block" src="/assets/diagrams/wcoj-dispatch-dark.svg" alt="WCOJ dispatch: a join body passes through a promoter that recognizes triangle, 4-cycle, and clique shapes, then a cost gate routes it to the GPU multiway join when WCOJ wins or to a binary-join tree otherwise; both produce the same rows." />
+<Frame caption="The promoter recognizes eligible join shapes; planning and runtime gates select the multiway route or its ordinary fallback. Both routes must preserve the row set.">
+  <img className="block dark:hidden" src="/assets/diagrams/wcoj-dispatch-light.svg" alt="WCOJ dispatch: a promoter recognizes supported join shapes, then planning and runtime gates select GPU multiway execution or an ordinary binary-join route; both must preserve the same rows." />
+  <img className="hidden dark:block" src="/assets/diagrams/wcoj-dispatch-dark.svg" alt="WCOJ dispatch: a promoter recognizes supported join shapes, then planning and runtime gates select GPU multiway execution or an ordinary binary-join route; both must preserve the same rows." />
 </Frame>
 
 A rule is a candidate for WCOJ only when three things line up. Miss any one and
 the rule runs on the ordinary binary plan.
 
 <Steps>
-  <Step title="The body is positive relational Datalog">
-    Every body atom is a relation scan. Negation, aggregation, `is` expressions, ground
-    facts, and too-few positive atoms all disqualify the rule.
+  <Step title="The join body fits a supported relational pattern">
+    Dedicated routes require the expected relation scans and key bindings.
+    Unsupported computed keys, non-relational subplans, or incompatible projections
+    keep that join on its ordinary route. Supported aggregate wrappers have separate
+    promotion and fusion paths; aggregation is not a blanket disqualification.
   </Step>
-  <Step title="The body matches a certified shape">
-    XLOG certifies a fixed set of join geometries — a triangle `e(X,Y), e(Y,Z), e(X,Z)`,
-    a 4-cycle `e(W,X), e(X,Y), e(Y,Z), e(Z,W)`, and `K5` / `K6` cliques (a clique on
-    `K` nodes, where every one of the `C(K,2)` possible edges is present). Shapes
-    outside this set are not automatically routed through WCOJ.
+  <Step title="The body matches a supported shape">
+    Dedicated multiway routes recognize a triangle `e(X,Y), e(Y,Z), e(X,Z)`,
+    a 4-cycle `e(W,X), e(X,Y), e(Y,Z), e(Z,W)`, and cliques with 5 through 8
+    nodes (`K5` through `K8`, with every one of the `K*(K-1)/2` possible edges
+    present). Other eligible multiway bodies may use Free Join; chains have their
+    own dispatcher. Recognition alone does not establish hardware acceptance for
+    a particular workload.
   </Step>
   <Step title="The join keys are a supported type">
     WCOJ join keys must be `u32`, `u64`, or `Symbol`, and a single dispatch cannot mix
@@ -95,11 +109,12 @@ the rule runs on the ordinary binary plan.
 This is the point most people miss. A rule can clear every check above and still
 run on ordinary binary joins.
 
-There are two decisions, not one. First the rule is **promoted** into a
+Planning and dispatch are separate decisions. First the rule is **promoted** into a
 `MultiWayJoin` plan node — the plan step that represents the whole multiway
-pattern. Promotion makes the rule **eligible**. Then, at runtime, a second
-decision — based on cost estimates and table statistics — decides whether the
-rule is actually **dispatched** to WCOJ.
+pattern. Promotion makes the rule **eligible**. A clique planner can select a
+planned hash route before execution. Runtime gates, cost decisions, and buffer
+validation then determine whether an eligible specialized route is actually
+**dispatched** to WCOJ.
 
 Every promoted `MultiWayJoin` carries an embedded fallback: the post-optimizer binary
 plan that would have run without promotion. When the dispatcher declines WCOJ,
@@ -119,34 +134,44 @@ Common reasons the dispatcher declines an eligible rule:
   to win. This is a *planned* hash route, not a missed recognition.
 
 <Warning>
-Fallback is not an error and it is never a correctness compromise. The embedded binary
-plan is always **semantically equivalent** to the WCOJ route — it returns identical row
-sets. That equivalence is what lets you run with WCOJ enabled in production: the worst
-case is a slower plan, never a wrong answer.
+An ordinary fallback executes the embedded post-optimizer plan and must preserve
+the row set. Specialized pipeline errors are counted separately; with
+`XLOG_WCOJ_STRICT=1` they propagate as errors. A correct answer from a fallback
+does not demonstrate specialized dispatch or satisfy a strict residency contract.
 </Warning>
 
 ## Environment-variable controls
 
 Environment variables are process-global: set them once at process startup. In
 tests, prefer the per-runtime builders below so one test's setting does not bleed
-into another. Unset, empty, `0`, and `false` never force a route on.
+into another. Boolean gates accept `1`/`true`/`yes`/`on` and
+`0`/`false`/`no`/`off`, ignoring case and surrounding whitespace. An unset
+variable uses its default; a present empty, unknown, or non-Unicode value returns
+`XlogError::Configuration` when that gate is read.
 
 | Variable | Values | Controls | Effect |
 |---|---|---|---|
-| `XLOG_USE_WCOJ_TRIANGLE_U32` | `1` / `true` | Triangle force gate | Forces recognized triangle dispatch, bypassing the adaptive classifier (the cost-based chooser). |
-| `XLOG_DISABLE_WCOJ_TRIANGLE` | `1` / `true` | Triangle kill switch | Pins all triangle WCOJ off; beats every other triangle flag. |
-| `XLOG_USE_WCOJ_4CYCLE` | `1` / `true` | 4-cycle force gate | Forces recognized 4-cycle dispatch. |
-| `XLOG_USE_WCOJ_4CYCLE_ADAPTIVE` | `1` / `true` | 4-cycle adaptive opt-in | Lets the cost model decide 4-cycle dispatch. Off by default. |
-| `XLOG_DISABLE_WCOJ_4CYCLE` | `1` / `true` | 4-cycle kill switch | Beats both force and adaptive. |
-| `XLOG_WCOJ_COST_MODEL` | `cardinality`, `skew`, `skewclassifier` | Runtime cost model | Selects the dispatch cost model. Invalid non-empty values resolve to `SkewClassifier`; unset defaults to `Cardinality`. |
-| `XLOG_WCOJ_BLOCK_WORK_UNIT` | integer `1..8192` | Block-slice work unit | Per-block work granularity. Default `1024`; invalid values warn and fall back to the default. |
+| `XLOG_USE_WCOJ_TRIANGLE_U32` | strict boolean | Triangle force gate | True bypasses the adaptive cost decision; false leaves adaptive routing available. |
+| `XLOG_DISABLE_WCOJ_TRIANGLE` | strict boolean | Triangle kill switch | The effective disable value stops triangle dispatch before force and adaptive are considered. |
+| `XLOG_USE_WCOJ_4CYCLE` | strict boolean | 4-cycle force gate | True bypasses the cost decision for a recognized 4-cycle; false leaves the adaptive gate available. |
+| `XLOG_USE_WCOJ_4CYCLE_ADAPTIVE` | strict boolean | 4-cycle adaptive opt-in | Lets the cost model decide 4-cycle dispatch. Off by default. |
+| `XLOG_DISABLE_WCOJ_4CYCLE` | strict boolean | 4-cycle kill switch | The effective disable value stops 4-cycle dispatch before force and adaptive. |
+| `XLOG_WCOJ_COST_MODEL` | `cardinality`, `skew`, `skewclassifier` | Runtime cost model | Trimmed, case-insensitive values select the model. Any other present Unicode value, including empty text, selects `SkewClassifier`; unset or non-Unicode selects `Cardinality`. Explicit runtime config takes precedence. |
+| `XLOG_WCOJ_BLOCK_WORK_UNIT` | integer `1..8192` | Block-slice work unit | Default `1024`. Malformed, empty, negative, or out-of-range Unicode values warn and use the default. Unset/non-Unicode uses the default without this warning. |
 
 <Note>
-Two triangle controls are exposed as runtime-config builders instead of environment
-variables: triangle **adaptive** dispatch (which is on by default) and triangle
-**hard-disable**. Use `with_wcoj_triangle_dispatch_adaptive(...)` and
-`with_wcoj_triangle_dispatch_disabled(...)` for those two.
+Triangle adaptive dispatch is configured by
+`with_wcoj_triangle_dispatch_adaptive(...)` and defaults on; it has no environment
+counterpart. The triangle hard-disable builder also has the environment counterpart
+listed above.
 </Note>
+
+Each explicit `RuntimeConfig` field takes precedence over its matching environment
+variable. After resolving that field, the dispatcher checks disable first, force
+second, and adaptive last. `with_wcoj_triangle_dispatch(Some(false))` stops triangle
+dispatch, even if adaptive is enabled; setting the force environment variable to
+`false` alone does not. The same distinction applies to 4-cycles. An explicit
+disable value of `Some(false)` overrides a true disable environment variable.
 
 ## Factorized execution controls
 
@@ -163,10 +188,10 @@ These features and controls have been available since 0.10.0. See the
 
 | Variable | Values | Gates | Effect |
 |---|---|---|---|
-| `XLOG_DISABLE_FREE_JOIN` | `1` / `true` | GPU Free Join | Forces general multiway bodies through the binary fallback instead of the Free Join engine. |
-| `XLOG_DISABLE_WCOJ_GROUPBY_FUSION` | `1` / `true` | Aggregate-fused WCOJ | Forces count/sum/min/max-by-root over a triangle body to materialize then group, instead of the fused aggregate. |
-| `XLOG_DISABLE_FACTORIZED_DELTA` | `1` / `true` | Factorized recursive deltas | Forces every recursive-update step (a semi-naive delta step — the incremental pass that processes only newly derived rows) through the legacy hash-join then diff path. |
-| `XLOG_FACTORIZED_DELTA_MAX_DOMAIN` | integer | Factorized recursive deltas | Largest dense domain the bitvector delta route accepts (default `2^14`, hard bound `2^16`); above it the sparse or legacy route runs. |
+| `XLOG_DISABLE_FREE_JOIN` | strict boolean | GPU Free Join | Disables the generalized Free Join route; other eligible specialized routes remain separate. |
+| `XLOG_DISABLE_WCOJ_GROUPBY_FUSION` | strict boolean | Aggregate-fused WCOJ | Disables aggregate-fused dispatch so ordinary materialization and grouping remain available. |
+| `XLOG_DISABLE_FACTORIZED_DELTA` | strict boolean | Factorized recursive deltas | Disables factorized recursive updates, leaving the ordinary join/difference path available. |
+| `XLOG_FACTORIZED_DELTA_MAX_DOMAIN` | unsigned integer | Factorized recursive deltas | Dense-domain cap, default `16384`, clamped at `65536`; malformed values use the default. A larger domain may use the sparse or ordinary route. |
 
 ## Per-runtime and compile-time builders
 
@@ -231,8 +256,10 @@ other picks the join order once you do.
 
 - `CostModelKind::Cardinality` is the default. Use it when relation cardinalities and
   observed selectivity are populated, or when you just want the production route.
-- `CostModelKind::SkewClassifier` is the conservative opt-out. Use it to prove fallback
-  behavior or to bisect a suspected dispatch regression.
+- `CostModelKind::SkewClassifier` is the conservative opt-out: its current triangle
+  and 4-cycle adaptive decisions both return false, rather than applying a histogram
+  classifier. Force gates are separate. Use it to prove fallback behavior or to
+  bisect a suspected dispatch regression.
 
 **Compile-time variable ordering** picks the join leader:
 
@@ -272,7 +299,7 @@ row-set equality. Never trust a speedup you have not proven row-equivalent.
 
 When WCOJ did not run:
 
-1. Check the shape — is it a triangle, 4-cycle, or `K5` / `K6` clique?
+1. Check the shape — is it a triangle, 4-cycle, `K5`–`K8` clique, or eligible chain/general multiway body?
 2. Check the key types — are they `u32`, `u64`, or `Symbol`?
 3. Check env and config — did you force off or disable the route?
 4. Check statistics — does the cost model have enough cardinality and selectivity?
@@ -285,7 +312,8 @@ When WCOJ ran but was slower:
 2. Try `LeaderCardinality` or `HeatAware`, but only with meaningful statistics.
 3. Tune `XLOG_WCOJ_BLOCK_WORK_UNIT` in one direction at a time.
 4. For 4-cycle, verify adaptive mode was intentionally enabled.
-5. For `K`-clique, check whether the planner predicted hash but force was used anyway.
+5. For `K`-clique, inspect its selected variable order, layout cost, and output size;
+   a planned hash route bypasses dedicated clique dispatch, and `--wcoj` does not override it.
 
 When rows differ, stop tuning and treat it as a correctness bug: capture the forced-off
 fallback rows and the forced WCOJ rows, record the plan shape and projection, and do not

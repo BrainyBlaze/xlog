@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["promote_multiway"]};
+window.SIDEBAR_ITEMS = {"fn":["promote_multiway","promote_multiway_with_allocation_owner"]};

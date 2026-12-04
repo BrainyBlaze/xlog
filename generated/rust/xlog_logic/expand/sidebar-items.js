@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["expand_program_functions","expand_program_functions_owned"],"struct":["ExpansionContext"]};
+window.SIDEBAR_ITEMS = {"fn":["expand_program_functions","expand_program_functions_owned","expand_program_functions_owned_with_allocation_owner"],"struct":["ExpansionContext"]};

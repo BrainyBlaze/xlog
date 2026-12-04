@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"struct":["CudaDevice","CudaDeviceInner","CudaFunction"]};
+window.SIDEBAR_ITEMS = {"constant":["DEFAULT_MEMPOOL_RELEASE_THRESHOLD_MB","ENV_DISABLE_ASYNC_MEMPOOL","ENV_DISABLE_PINNED_STAGING_POOL","ENV_MEMPOOL_RELEASE_THRESHOLD_MB","PINNED_STAGING_MAX_SLABS","PINNED_STAGING_SLAB_BYTES"],"fn":["parse_mempool_release_threshold_bytes"],"struct":["CudaDevice","CudaDeviceInner","CudaFunction"]};

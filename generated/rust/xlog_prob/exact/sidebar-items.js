@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["ProbVarInfo"],"struct":["ExactDdnnfProgram","ExactResult","ExactResultWithGrads","GpuConfig","QueryGradients","QueryProbability"]};
+window.SIDEBAR_ITEMS = {"enum":["ProbVarInfo"],"struct":["ExactDdnnfProgram","ExactResult","ExactResultWithGrads","ExactSemiringResult","ExactSemiringResultWithGrads","GpuConfig","QueryGradients","QueryProbability","QuerySemiringGradients","QuerySemiringValue"]};

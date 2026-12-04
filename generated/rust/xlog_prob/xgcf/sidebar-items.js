@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["XgcfNodeType"],"struct":["Xgcf"]};
+window.SIDEBAR_ITEMS = {"fn":["from_ddnnf"]};

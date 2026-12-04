@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["SEMANTIC_VALUE_ESTIMATORS","SEMANTIC_VALUE_NUMERIC_LAW","SEMANTIC_VALUE_RECEIPT_FIELDS","SEMANTIC_VALUE_SUPPORT_FIELDS"],"enum":["SemanticValueCompletion"],"struct":["SemanticValueEstimator","SemanticValueFeatureField","SemanticValueFeedbackSchema","SemanticValueHandle","SemanticValueRef"]};

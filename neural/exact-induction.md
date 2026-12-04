@@ -114,8 +114,9 @@ Datalog clause it stands for.
 
 Two edge cases are handled for you. When you pass no negatives, the engine
 synthesizes an empty negative buffer so the kernel signature stays uniform. When
-there are no candidates or no positives, it returns an all-zero result rather than
-launching.
+there are no candidates, it returns an all-zero result without scoring. With no
+positives, the candidate list and `total_scored` are empty/zero while the candidate
+and negative input counts remain available.
 
 ## Confirm it worked
 
@@ -154,9 +155,23 @@ exactly one coverage slot. Because every block owns a distinct output slot, the
 scoring path never has two threads updating the same location (no cross-block
 atomics). That is what makes the result bit-for-bit identical on every run.
 
-After scoring, the engine selects the top-`K` per topology on the device. The host
-then applies a fixed dictionary-order (lexicographic) sort to break ties, so equal
-scores always resolve the same way.
+After scoring, a second kernel selects the top-`K` per topology on the device.
+It orders candidates by positive coverage descending, negative coverage ascending,
+then left and right candidate positions in the supplied list. Candidates covering
+zero positives are omitted. Equal scores are therefore repeatable for a fixed
+candidate order; reordering that list can change which tied rule comes first.
+
+For the `chain` topology (`H(X, Y) :- L(X, Z), R(Z, Y)`), `ilp_exact.cu`
+accelerates large relations with a per-block 16,384-bit Bloom filter, a 4-tier
+lock-free 1,024-slot shared-memory hash join coordinated via hardware
+`__syncthreads_or`, and ascending `R`-match caching. Controlled by
+`XLOG_ILP_EXACT_CHAIN_SMEM` (on by default) and `XLOG_ILP_EXACT_CHAIN_SMEM_MIN_ROWS`
+(default `256`), this path produces bit-identical exact counts and 0-ULP soft-ILP
+scores relative to the plain scan path.
+
+The Python binding drops unknown candidate names and declared relations without
+loaded buffers. Check `result.candidate_count` against your intended pool and
+upload every relation you want scored. An unknown head returns an empty result.
 
 ### Column types
 
@@ -177,8 +192,8 @@ per candidate boundary, and device-to-device concatenation scales with the
 candidate rows. These operations prepare device buffers; they are not
 device-to-host (GPU-to-CPU) transfers.
 
-The production `induce_exact` call copies results back from the GPU exactly
-**once**: a single compact export of the selected top-`K` rows, no matter how many
+For a nontrivial request, the production `induce_exact` call copies results back
+from the GPU exactly **once**: a compact export of the selected top-`K` rows, no matter how many
 candidates, queries, or topologies are involved. You can verify this with
 `prog.d2h_transfer_count()`, which counts those GPU-to-CPU transfers.
 
@@ -187,14 +202,85 @@ The count is higher if you run with `backend="python"`, the gated reference scor
 compared against the native one. It is not a production path, and it refuses to run
 unless you also set
 [`XLOG_ALLOW_PYTHON_ILP_REFERENCE=1`](/reference/environment-variables).
+For a semantic comparison with native topology isolation, also pass
+`strict_per_topology=True`; the reference default preserves older cross-topology
+mask behavior and is not the matching oracle.
+
+## Differentiable soft-ILP (`induce_soft_native`)
+
+When candidate facts come from a neural model or uncertain data source — carrying
+continuous probabilities `prob` in `[0.0, 1.0]` rather than hard 0/1 membership —
+use `CompiledIlpProgram.induce_soft_native(...)` to score all `4 * C * C`
+two-body candidates across the same four topologies on GPU via `ilp_soft_score_f64`.
+
+Three differentiable semantics are supported for combining body conjunctions and
+existential witness disjunctions:
+
+| `semantics` value | Conjunction (`AND`) | Witness disjunction (`OR`) | Parameters |
+|---|---|---|---|
+| `"noisy_or"` (default) | Product (`a * b`) | Noisy-OR (`1 - Π(1 - s_k)`) | — |
+| `"godel"` | Gödel t-norm (`min(a, b)`) | Max (`max_k s_k`) | — |
+| `"smooth_max"` | Product (`a * b`) | Boltzmann weighted average | `beta > 0.0` (finite) |
+
+```python
+import torch
+import pyxlog
+
+prog = pyxlog.IlpProgramFactory.compile("""
+pred p_A(u64, u64).
+pred p_B(u64, u64).
+pred p_C(u64, u64).
+""", device=0, memory_mb=64)
+
+dev = torch.device("cuda")
+cand_b = (
+    "p_B",
+    torch.tensor([1, 2], dtype=torch.uint64, device=dev),
+    torch.tensor([2, 3], dtype=torch.uint64, device=dev),
+    torch.tensor([0.9, 0.8], dtype=torch.float64, device=dev),
+)
+cand_c = (
+    "p_C",
+    torch.tensor([2, 3], dtype=torch.uint64, device=dev),
+    torch.tensor([4, 5], dtype=torch.uint64, device=dev),
+    torch.tensor([0.85, 0.95], dtype=torch.float64, device=dev),
+)
+pos_a0 = torch.tensor([1, 2], dtype=torch.uint64, device=dev)
+pos_a1 = torch.tensor([4, 5], dtype=torch.uint64, device=dev)
+neg_a0 = torch.tensor([7], dtype=torch.uint64, device=dev)
+neg_a1 = torch.tensor([8], dtype=torch.uint64, device=dev)
+
+soft_result = prog.induce_soft_native(
+    head_relation="p_A",
+    candidate_relations=[cand_b, cand_c],
+    positive_arg0=pos_a0,
+    positive_arg1=pos_a1,
+    negative_arg0=neg_a0,
+    negative_arg1=neg_a1,
+    semantics="noisy_or",
+    k_per_topology=2,
+)
+for cand in soft_result["candidates"]:
+    print(cand["topology"], cand["left_relation"], cand["right_relation"],
+          round(cand["soft_f1"], 4), round(cand["mean_bce"], 4))
+```
+
+Each candidate dictionary reports `expected_positives`, `expected_negatives`,
+`soft_precision`, `soft_recall`, `soft_f1`, `mean_bce`, and `local_rank`. In Rust,
+`xlog-induce` additionally exposes `evaluate_ensemble_and_grads` and
+`fit_soft_rule_ensemble` for end-to-end Adam optimization with exact reverse-mode
+gradients (`∂L/∂θ`, `∂L/∂logit`, and `∂L/∂p_fact`).
 
 ## Availability
 
 <Note>
-Published `pyxlog` wheels beginning with 0.9.2 contain native bounded exact
-induction. The supported pair types are `u64`, `u32`, and `symbol`. Its CUDA
-kernel is not yet in the formal certification registry, because its compiled GPU
-code (PTX) is not committed. See [CUDA certification](/architecture/certification).
+Native bounded exact induction (`u64`, `u32`, and `symbol` pair columns) and
+differentiable soft-ILP (`(u64, u64, f64)` weighted binary facts via
+`induce_soft_native`) are compiled into `ilp_exact.cu` by `xlog-cuda/build.rs`
+and bundled in `pyxlog` wheels. Compiled `.cubin` / `.portable.ptx` artifacts are
+generated at build time and never committed to git. See
+[CUDA certification](/architecture/certification) for the manual GPU certification
+boundary.
 </Note>
 
 ## See also

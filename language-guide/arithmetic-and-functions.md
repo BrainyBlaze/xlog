@@ -51,6 +51,15 @@ result(X, Y, Z, R) :- v(X, Y, Z), R is (X + Y) * Z.
 
 A binary operator requires both operands to have the **same** type. You cannot add an
 `i64` to an `f64` directly, or a `u32` to an `i32` — there is no implicit promotion.
+
+Integer literals range from `-9223372036854775808` to `18446744073709551615`.
+Predicate declarations determine their storage type and reject values outside
+that type. In arithmetic, a literal defaults to `i64` when representable and
+`u64` above `9223372036854775807`; use an explicit cast for a different operand
+type. The full unsigned range is also preserved in lists, extraction, and
+arithmetic results. Interfaces explicitly limited to signed 64-bit integers,
+such as probabilistic provenance values and neural row IDs, retain their range
+checks.
 When operand types differ, convert one explicitly with `cast` (below).
 
 ## The five built-in functions
@@ -86,7 +95,8 @@ undefined:
   follows IEEE-754: `0.0 / 0.0` is `NaN`, and any other numerator over `0.0` is `+Inf`
   or `-Inf`.
 - **Remainder by zero.** Integer `X % 0` yields `0` — an ordinary-looking value that you
-  cannot tell apart from a genuine zero remainder. Float `X % 0.0` yields `NaN`.
+  cannot tell apart from a genuine zero remainder. The source compiler rejects `%`
+  on floating-point operands.
 - **Integer overflow** wraps around (two's-complement), rather than trapping.
 
 ### Floating-point comparisons and selection
@@ -99,15 +109,16 @@ the order.
 
 Equality follows the same order rather than IEEE arithmetic equality. Two
 floats are equal only when their bit patterns are identical. Thus `-0.0 = 0.0`
-is false, while a NaN is equal to the same NaN bit pattern. NaNs produced by
-XLOG arithmetic use one canonical positive quiet-NaN representation.
+is false, while a NaN is equal to the same NaN bit pattern. Division and `pow`
+normalize a NaN result to one positive quiet-NaN representation. Addition,
+subtraction, and multiplication do not apply that normalization.
 
 Do not use `V != V` as a NaN test. Validate the operation that produces the
 value, or constrain the accepted numeric domain. For example, guard a divisor
 before division:
 
 ```xlog
-ratio(Id, R) :- input(Id, Num, Denom), Denom != 0.0, R is Num / Denom.
+ratio(Id, R) :- input(Id, Num, Denom), Denom != 0.0, Denom != -0.0, R is Num / Denom.
 ```
 
 None of these raise an error mid-evaluation — the engine keeps running and produces the

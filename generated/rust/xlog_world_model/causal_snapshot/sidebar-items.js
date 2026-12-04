@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"struct":["AcquiredInsertion","CausalDecoderSnapshot","CausalSnapshotDescription","EditAdaptation","GridAdaptation","GridFunctionComparison","NativeAdaptation","OptimizerSnapshot","SnapshotTensor"]};

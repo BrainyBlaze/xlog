@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["GRID_CELLS","GRID_COLORS","GRID_READOUT","GRID_SIDE","GRID_TOKENS"],"enum":["TensorInputs","TensorLoss"],"struct":["DenseGridTarget","LogitSelection","NativeTensor","TensorAdamState","TensorExecutor","TensorTrainingResult"]};

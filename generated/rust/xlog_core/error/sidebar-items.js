@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["XlogError"],"type":["Result"]};
+window.SIDEBAR_ITEMS = {"enum":["AllocationRefusal","XlogError"],"fn":["formatted_text_allocation_bytes","formatted_text_extent"],"struct":["OwnedDiagnostic"],"type":["Result"]};

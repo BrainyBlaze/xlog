@@ -1,10 +1,10 @@
 # Diagnostics and provenance
 
-Inspect why XLOG produced a result — rule and induced-rule provenance, proof traces, relation deltas, host-transfer audits, and neural hot-loop state — without perturbing the production data path.
+Inspect source provenance, induced-rule decisions, relation deltas, transfer counters, and neural hot-loop state, with explicit limits on what each diagnostic proves.
 
-When XLOG returns an answer, these tools tell you *why*: which rule fired, which
-facts supported it, why one learned rule was kept over another, and whether an
-incremental update stayed fast. Most surfaces return metadata without downloading
+These tools describe source-rule dependencies, why one learned rule was kept over
+another, and how an incremental update ran. Source proof traces are structural
+summaries, not execution witnesses for individual answer rows. Most surfaces return metadata without downloading
 relation rows. Relation evidence additionally returns the annotated facts stored in
 its native snapshot; validating their membership downloads one bounded boolean mask,
 one byte per distinct annotated fact, rather than the relation columns.
@@ -36,10 +36,10 @@ Throughout this page, a few recurring terms:
 | Question | Surface | How you read it |
 |---|---|---|
 | Which rules exist, and where did each come from? | Rule provenance | `xlog explain`, `rule_provenance()` |
-| Why did a specific query answer hold? | Proof traces | `xlog explain`, `proof_traces()` |
+| Which source rules and facts are associated with a query? | Structural proof traces | `xlog explain`, `proof_traces()` |
 | Why was a mined or induced rule kept, and what did it beat? | Induced-rule provenance | `InducedRuleProvenance` |
 | Did my incremental update stay incremental? | Relation-delta debugging | `apply_relation_delta_debug(...)`, `delta_stats()` |
-| Is the neural hot loop actually host-free? | Host-transfer audits | `neural_hot_loop_diagnostics()` |
+| What host traffic did the neural output provider record? | Host-transfer counters | `neural_hot_loop_diagnostics()` |
 | Why was a module import rejected? | Module diagnostics | `error[E0400]` for a missing module, `error[E0401]` for a cycle, `error[E0402]` for conflicting imported function definitions, `error[E0403]` for importing a predicate its source module keeps private, `error[E0404]` for an item the module does not export, `error[E0405]` for entry-file-only content, `error[E0406]` for a hidden dependency, `error[E0407]` for an unanchored logical path that identifies multiple loaded files, `error[E0408]` for incompatible predicate declarations, `error[E0409]` for a conflicting domain alias, `error[E0410]` for multiple definitions of an exported function name, `error[E0411]` for mixed predicate visibility within an imported module, `error[E0412]` for conflicting inferred head-column types of undeclared predicate contributions, or `error[E0413]` when a contributing clause contains invalid resolver-time type evidence |
 | Was a pragma in an imported module ignored? | Ignored-pragma warnings | `warning[W0510]` on stderr from `xlog run` / `xlog prob` / `xlog explain`; `ModuleResolver::ignored_import_pragmas()` |
 | Which roles and source records annotate a stored complete fact? | Relation evidence | `relation(name)`, `evidence(name=None)` |
@@ -55,9 +55,8 @@ The field names and values `--stats` prints are unaffected.
 
 ## Rule provenance and proof traces
 
-**When to use it.** You want to know what rules are in play and how a particular
-answer was derived — for example, to confirm a query answer came from the rule you
-expected and not a rewrite.
+**When to use it.** You want to know what rules are in play and which source rules
+can derive a queried predicate, including source-facing names after normalization.
 
 **How.** The fastest path is the CLI:
 
@@ -84,12 +83,15 @@ program.proof_traces()      # list of proof-trace dicts
 These methods are available on `CompiledLogicProgram`, `LogicRelationSession`, and
 `CompiledProgram`.
 
-**How do I know it worked.** You get one `rule_provenance` entry per rule and one
-`proof_traces` entry per explained query answer. Each carries the fields below.
+**How do I know it worked.** You get rule-provenance records and one `proof_traces`
+entry per source query, regardless of how many answer rows execution produces.
+Each carries the fields below.
 
 `xlog_logic::diagnostics` is the shared source of truth for both records. A
 `RuleProvenance` record tells you what a rule is and where it came from; a
-`QueryProofTrace` reconstructs the derivation behind a query answer.
+`QueryProofTrace` names rules with the queried head predicate, source facts for
+their body predicates, and source negations. It does not execute those rules,
+prove tuple-specific support, or record rejected runtime alternatives.
 
 ```rust
 pub enum RuleSourceKind { Source, Generated, Mined, Imported, RuntimeInjected }
@@ -241,13 +243,16 @@ The dictionary contains:
 
 - `post_load_dtoh_bytes`, `post_load_htod_bytes`, `post_load_dtoh_calls`,
   `post_load_htod_calls` — the device-to-host (DtoH) and host-to-device (HtoD) traffic
-  after load,
+  recorded by the output provider since its counters were last reset,
 - `control_plane_bytes_per_iteration` and `control_plane_status`,
 - `scalar_sync_checks` and `scalar_sync_status`,
 - nested `cuda_graph` and `circuit_cache` counters.
 
-**How do I know it worked.** A clean loop shows **zero post-load host traffic**. Non-zero
-counts tell you exactly where a transfer crept in.
+**How do I know it worked.** Reset transfer counters after setup, measure the intended
+loop, and inspect both directions. Zero counts mean no traffic was recorded by these
+instrumented provider paths in that interval; they do not observe arbitrary tensor
+framework transfers or identify individual call sites. Use an independent CUDA
+transfer profiler to qualify the complete execution path.
 
 When the runtime cannot supply a particular counter, its value is `None` and the matching
 status field explains why. An unavailable probe is reported as unavailable, never as a
@@ -258,8 +263,9 @@ once you have seen the counters move. Set `XLOG_FORCE_HOST_ROUNDTRIP=1` before t
 and XLOG pushes each neural-output tensor GPU → host → GPU at the neural-to-symbolic
 handoff instead of passing it straight through. The round trip preserves every value, so
 your results do not change; only the data path does. Run once with the variable set and
-once without, and the difference is the per-iteration transfer bill a host-resident
-reasoner would pay.
+once without to measure this forced handoff. It is a controlled transfer ablation,
+not a complete CPU-reasoner baseline: it does not include that reasoner's computation
+or establish that its real data representation has the same transfer volume.
 
 ## Relation evidence
 
@@ -338,8 +344,8 @@ extension expose the API; packaged availability is determined by release notes.
 Whole-fact membership validation stays on the GPU except for one boolean result mask.
 `host_transfer_stats()` accounts for that mask as one device-to-host call and one byte
 per distinct evidence fact. A relation with roles but no facts performs no membership
-transfer. To audit a zero-transfer path, enable the deterministic transfer gate before
-the operation:
+transfer. To audit the absence of that deterministic device-to-host membership read,
+enable the deterministic transfer gate before the operation:
 
 ```python
 session.reset_host_transfer_stats()
@@ -358,6 +364,10 @@ finally:
 assert session.host_transfer_stats()["dtoh_bytes"] == 0
 assert session.deterministic_d2h_violation_count() == 0
 ```
+
+This check covers deterministic DtoH transfers, not all HtoD uploads or metadata
+reads. In particular, a CUDA result or a passing DtoH gate alone is not a full
+ZERO TRANSFER measurement.
 
 If evidence facts are present, strict mode rejects the membership-mask transfer before
 the relation or evidence changes. Use the normal accounting mode when that bounded,

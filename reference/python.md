@@ -12,7 +12,7 @@ state cannot be mutated through an external tensor.
 Always `import pyxlog`, never `pyxlog._native`. The package has two layers: a native
 PyO3 extension (`pyxlog._native`) and a pure-Python wrapper that re-exports it and adds
 convenience methods. Some documented methods — including `evaluate_async`,
-`evaluate_stream`, the relation callbacks, temporal provenance, and the `nn/4` lineage
+`evaluate_stream`, `progress_stats`, temporal provenance, and the `nn/4` lineage
 helpers — live only on the wrapped classes. Importing from `pyxlog._native` directly
 will make those methods appear missing.
 </Note>
@@ -85,1442 +85,2196 @@ and are not tracked in git.
 
 Build features are compile-time flags that turn optional API surfaces on:
 
-- `host-io`: enable host-read convenience APIs (e.g. `CompiledProgram.evaluate(...)`)
+- `host-io` *(default)*: enable host-read convenience APIs (e.g. `CompiledProgram.evaluate(...)`, `evaluate_semiring(...)`)
+- `world-model` *(default)*: enable `xlog-world-model` bindings (`NativeCausalModel`, `NativeGridWorldModel`, `NativeGridMemory`, `NativeAcquisitionMask`, `NativeLogits`)
+- `extension-module`: build as a Python extension module via `pyo3/extension-module`
 - `arrow-device-import`: enable experimental Arrow C Device export/import helpers
+- `semantic-policy`: enable `DirectSemanticSession` and supplied numerical-policy kernels (requires `XLOG_SEMANTIC_POLICY_HEADER`, `XLOG_SEMANTIC_POLICY_SHA256`, and `XLOG_SEMANTIC_POLICY_NAMESPACE`)
 
 Example:
 
 ```bash
 python scripts/install_pyxlog_for_python.py --python /usr/local/bin/python
 python scripts/install_pyxlog_for_python.py --python /usr/local/bin/python \
-  --features extension-module,host-io,arrow-device-import
+  --features extension-module,host-io,world-model,arrow-device-import
 ```
 
-### Semantic task binding
+### Native whole-frame grid model
 
-`SemanticTransitionColdTask` executes its admitted observer once during
-construction and exposes `task_content` before final task import. This read
-returns `(query_identity, theory_program_identity, result_identity, truths)`
-with three 32-byte identities and three truth codes (`0=Neither`, `1=True`,
-`2=False`, `3=Both`). It carries no use authority. Final import executes the
-observer again and must reproduce the same identities and truths; a mismatch
-refuses the native session. Cold content observation does not run the model or
-prefill its cache.
+`NativeGridWorldModel.create(device=0, seed=seed, loops=4, prior_counts=counts, symmetric_prior=False, local_residual=False, neighbor_copy=False, supervised_local=False, shared_cell_head=False, action_role_width=0, symbolic_attention_modulation=False, insertion_depth=None, spatial_rope_2d=False, episode_state_slots=0, memory_budget_bytes=8_589_934_592)`
+initializes a native spatial transformer. Each input frame is 4,096 bytes in row-major
+order. Supply three frames from oldest to newest, using colour 16 for padding or
+missing history. Colours 0 through 15 are observable. The optional `prior_counts`
+is a 16-by-16 table of played colour transitions with one pseudocount per entry.
+By default the initial distribution uses the row for the observed colour.
+Pass `symmetric_prior=True` to pool the diagonal and off-diagonal counts. The
+initial probability of change is then the total off-diagonal mass divided by the
+total mass. Each alternative colour receives one fifteenth of this probability.
+Omitting the table gives every observed cell a copy probability of 0.99 and
+distributes the remaining probability equally across the other fifteen colours.
 
-The semantic controller's `task_observation_roots` and `import_task` methods
-share five explicit keyword arguments in addition to their admission and
-authority inputs. `import_task` also requires `task_priority_levels`:
+The encoder applies the same learned projection to a 3-by-3 window around every
+cell in each frame. Its 163 inputs include nine one-hot colours, eight
+neighbour-to-centre equality indicators, a change indicator relative to the
+preceding frame and an equality indicator relative to two frames earlier. A
+comparison requires both cells to be visible. The window uses padding at the
+board edge. Four projected cells form each 2-by-2 patch. The three frames share
+the projection and feed a recurrent update followed by global attention.
 
-| Argument | Meaning |
-| --- | --- |
-| `task_program_source` | Complete authored XLOG source, including concrete input facts; imports and external relation inputs are not accepted by this adapter. |
-| `task_query_ordinals` | Three zero-based query ordinals, in admitted statement order; all queries must return zero-arity results. |
-| `task_scoring` | Six nonnegative `u32` coefficients in order: correct, all-correct, work, improvement, refusal, spent. |
-| `task_priority_levels` (`import_task` only) | Ordered tuple of levels; each level is a nonempty ordered tuple of `(query_ordinal, target_truth_code, weight)` goals. Truth codes are `0=Neither`, `1=True`, `2=False`, `3=Both`; weights are positive `u32`. At most three levels and three goals fit the three-query bank, and a query may occur only once. An explicit empty tuple is valid for tasks without a priority level. |
-| `admissible_truth_masks` | Three nonzero four-bit masks, one per query; bit `n` permits truth value `n`. |
-| `actor_eligible` | Required Boolean application decision, frozen into the task before any action draw; it is never inferred from the winner or result. |
+Pass `local_residual=True` at creation to give each cell a direct path from its
+current 3-by-3 window to the change and colour logits. All cells share a
+64-unit tanh layer. It combines the 163
+window features with the action type, legal menu and four click indicators.
+These indicate whether the cell was clicked, whether its patch is within one
+or two patches of the click, and whether its colour matches the clicked cell.
+The same local correction contributes to all four refinement steps. Its output
+weights start at zero, so a newly initialized model predicts the configured
+colour prior. The global readout supplies the progress prediction.
 
-Import runs the authored program through XLOG's native GPU evaluator and derives
-expected Boolean answers from its completed results. There is no expected-answer
-argument or built-in task. Source, selected queries, observed results, scoring,
-ordered priorities, masks, and actor eligibility become part of the task identity
-checked during restoration. The imported `TaskUse.task_priority_levels()` returns
-the exact native order before Proposal; completed `task_ground.priority_levels`
-returns the same record after execution. `TaskUse.semantic_goal_root()` returns
-the existing bound 32-byte native goal root after import and before Proposal;
-completed task ground retains that exact root. The read requires the creator
-thread and current issued task use, and does not recompute the goal or grant
-execution authority. For each goal the native truth match is
-normalized to zero or one. Selection compares weighted progress against the
-acquired base of the current step, level by level; forbidden truth statuses
-exclude a candidate before ranking. Predictive query agreement, lower measured
-cost, then lowest candidate index break remaining ties. The six scoring
-coefficients still measure work and return; they are not priority levels. See the
-[Rust task contract](/reference/rust#semantic-task-programs) for scoring and
-numerical-policy build requirements. These inputs replace the former implicit
-task; there is no legacy fallback.
+Set both `local_residual=True` and `neighbor_copy=True` to use two local
+branches, each with two 64-unit tanh layers and learned biases. The direct
+branch sees the full window. The neighbour branch uses eight centre-to-neighbour
+equality bits, nine padding indicators, two history comparisons, the legal menu,
+action type and four click indicators. It produces a change logit and one score
+for each of the eight surrounding positions. Each observed neighbour adds its
+score to its own colour logit. Padding contributes zero. Permuting the palette
+therefore permutes the neighbour branch's colour scores and preserves its change
+logit. Both output matrices start at zero.
 
-### Semantic replay carrier
+With both branches enabled, pass `supervised_local=True` to apply the next-frame
+loss directly to the fixed colour prior plus both learned corrections. Training
+weights this local prediction and the four global refinements equally. The local
+stage contributes a fixed zero progress estimate. Only the four refinements learn
+progress. Prediction and reported cell NLL use the final refinement.
 
-Each nonempty `replay_rows` entry has this shape:
+With local supervision enabled, pass `shared_cell_head=True` to share the
+global change and colour readout across the four cells of each patch. Each
+refinement reads 256 features per cell. These include the cell's 64 features
+from the normalized patch state, the same 64 features scaled by learned local
+gates, and 128 features combining the full patch state with the cell's 3-by-3
+window and click indicators. All four refinements reuse each cell's local
+context and gates. A separate projection of the normalized global action token
+predicts progress. Both output projections start at zero.
+
+The local readouts use the clicked-cell flag, the two patch radius indicators,
+and membership in the clicked cell's four-connected region of the same colour.
+The model follows horizontal and vertical neighbours across the visible board,
+then supplies the membership flag only within two patches of the click. The
+global action token contains the action, legal menu and clicked colour. The
+patch inputs carry relative click geometry and per-cell colour matches across
+the board. Saving the model records the readout and its action encoding for
+restoration.
+
+The CUDA executor reuses activation, attention and gradient buffers across calls.
+The history frames share the device copy of each distinct column-index vector
+during prediction and backpropagation. Both kinds of storage count toward
+`memory_budget_bytes`. The executor can release idle entries when it needs space.
+
+`predict_batch(frames, available_actions, actions, *, role_features=None, prior_log_probs=None, action_role_features=None, enable_role_features=True)` encodes the history once.
+Each action is a dictionary with a legal `id`. Action 6 also requires integer
+`x` and `y` coordinates in the observed board. The global action token includes
+the clicked colour. Each patch receives its signed horizontal and vertical
+offsets from the clicked patch divided by 31, indicators for Chebyshev radii one and
+two, inverse distance `1/(1+|dx|+|dy|)` in patch units, and a colour-match flag
+for each of its four cells. The clicked cell is marked within its patch. Each
+result contains
+`p_changed[4096]`, `color_log_probs[4096][16]` and `expected_progress`.
+The original colour receives the probability of keeping the cell. The other
+colours share its change probability. Padded output positions carry zero change
+probability and a uniform colour distribution and are excluded from scoring.
+Optional `role_features` supply one vector per 2-by-2 patch, in raster order.
+The model adds these values to the first coordinates of its spatial embedding,
+up to the model width. Optional per-action `prior_log_probs` override the fixed
+colour prior for that action with 4,096 rows of 16 normalized little-endian
+float32 log probabilities; `None` falls back to the creation prior. Models
+created with positive `action_role_width` add a zero-initialized projection
+(`grid.action_role.weight`) from per-action `action_role_features` (1,024 patch
+rows of `action_role_width` finite little-endian float32 values) into the
+refinement state before global attention. Passing `enable_role_features=False`
+substitutes zeros for `action_role_features` during prediction or training for
+exact causal ablation.
+
+`fit_batch(examples, learning_rate=rate, changed_weight=None, change_loss_scale=1.0, weight_decay=0.01, enable_role_features=True)`
+takes dictionaries containing `frames`, `available_actions`, the played `action`,
+`next_frame`, observed nonnegative `progress`, optional `role_features`, and
+optional `prior_log_probs` and `action_role_features`.
+Use `progress=None` when its horizon is censored. Only observed progress targets
+contribute to the mean squared-error term. One call makes one AdamW update.
+By default the loss averages NLL equally across all cells visible in both frames
+of each transition in the minibatch. An explicit `changed_weight` from 0 to 1
+weights the changed-cell mean by that fraction and the kept-cell mean by its
+complement, renormalizing over the observed groups with positive weight.
+Passing `0.5` gives both groups equal weight. `fit` uses the same convention.
+With per-cell weighting, a finite positive `change_loss_scale` multiplies the
+binary loss on changed cells and adds its natural logarithm to the change logit
+for training on every visible cell. The denominator remains the number of visible
+cells. Conditional colour and progress retain their original weights. Predictions
+and reported changed/kept NLL use the unshifted logit. An explicit `changed_weight`
+requires `change_loss_scale=1.0`.
+Conditional colour loss is incurred only on changed cells. Training supervises all four refinement
+steps, including their progress predictions, and differentiates through all three
+history frames. The result is a tuple of total loss, final-depth changed and
+kept NLL, the joint gradient norm and the update count. An absent cell group has
+NLL `None`. `last_gradient_norms` exposes the mean data gradient by physical
+parameter before clipping or weight decay.
+
+Both choices of `loops` use four history blocks and four action-conditioned
+refinement steps at width 256 with four attention heads and a feed-forward width
+of 1,024. A value of 1 gives four independent refinement blocks with 54
+trainable tensors. A value of 4 shares one block at all four steps and uses 36.
+The optional local readout adds four tensors (12,672 parameters) in either case,
+bringing the totals to 58 and 40, respectively.
+The neighbour-copy readout uses 14 local tensors (24,064 parameters), bringing
+the totals to 68 and 50. A positive `action_role_width` adds one projection
+tensor (`grid.action_role.weight`), bringing the supervised neighbour-copy
+totals to 69 and 51.
+Use `episode = model.fork()` to continue from the same resident weights, AdamW
+moments and step on the same device. Use `model.fork(reset_optimizer=True)` to
+keep the weights and start with zero moments and update count. The first update
+on that fork returns step 1. Fitting either model publishes new weights and
+moments only to that model. `save(path)` returns the SHA-256 digest of the registered definitions,
+weights, optimizer state and prior in a new snapshot file. Pass that digest to
+`NativeGridWorldModel.restore(path, snapshot_identity=digest, device=0,
+memory_budget_bytes=budget)` to continue training or prediction. Snapshots from the original width-512 model restore their six history blocks, packed-cell input
+and original prior. Width-256 snapshots restore the global, single-layer local
+or neighbour-copy readout selected at creation together with its optimizer state,
+choice of local supervision, acquired spatial definitions, language version and
+acquisition rules.
+
+`NativeGridWorldModel` supports typed spatial self-modification (`T2`/`T3`/`T4`)
+through the same `FunctionRegistry` and snapshot path:
+- `install_spatial_editor(seed=...)` installs `grid::edit_features`, `grid::edit_score`,
+  and the zero-valued initial acquisition rule `grid::initial_rule`.
+- `enumerate_spatial_edits(target=None, limit=16, seed=..., shared_seed=False)` samples
+  typed `SpatialEdit` dictionaries for new spatial residual definitions (`target=None`),
+  extensions of retained definitions (`target=def_name`), or versioned acquisition rules
+  (`target=rule_name`) while enforcing the active `language_version`.
+- `apply_spatial_edit(edit, seed=...)` inserts an executable `FuncDef` (`feature::...`
+  with a zero-initialized residual projection, or `rule::...` with a zero-initialized
+  rule delta) on an isolated fork, preserving all predecessors. `apply_spatial_edit_control`
+  builds a capacity-matched seeded linear feature control with identical parameter budget.
+- `fit_batch(..., trainable_only=True)` updates only the active newly inserted spatial
+  definition while keeping base weights and predecessors frozen; `predict_batch(...,
+  disabled_definition=name)` replaces every call to `name` (including nested calls inside
+  composing definitions) with typed zeros and reports `disabled_calls`.
+- `revise_language(constraint)` forks an immutable language version (`L1::...`) with an
+  executable usage constraint (`require_state_context_coupling`,
+  `require_definition_reference`, or `forbid_uncoupled_state_band`) while keeping older
+  programs executable; `check_spatial_edit_admissible(edit)` tests admissibility under the
+  active version.
+- `summarize_history(frames)`, `score_spatial_edits(summary, edits, rule=...)`, and
+  `fit_spatial_edit_preference(summary, left, right, left_loss, right_loss, rule=...)`
+  score and train versioned acquisition rules (`A0 -> A1 -> A2`) on GPU.
+- **Symbolic attention modulation, 2D RoPE, recurrent episode state, and diagnostics:**
+  - `symbolic_attention_modulation=True` and optional `insertion_depth` inject
+    action-role-conditioned symbolic modulation into refinement attention at the
+    selected depth.
+  - `spatial_rope_2d=True` enables 2D spatial rotary positional embeddings
+    (`tensor_rotary_2d_bf16` / `tensor_rotary_2d_vjp_f32`) across patch grids.
+  - `episode_state_slots > 0` adds persistent recurrent episode-state tokens carried
+    across steps via `episode_state` bytes in `predict` / `predict_batch`, and trained
+    over 1..=16-step trajectory chunks using exact checkpointed truncated-BPTT via
+    `fit_sequence(chunks, *, learning_rate, changed_weight=None, change_loss_scale=1.0, weight_decay=0.01, enable_role_features=True, trainable_only=False)`.
+  - `parameter_norms()` returns `{param_name: l2_norm}` for every physical parameter
+    tensor on device.
+  - `attention_kl(frames, available_actions, action, *, fired_patch_mask, role_features=None, prior_log_probs=None, action_role_features=None, baseline_action_role_features=None, episode_state=None, disabled_definition=None)`
+    measures per-layer refinement attention KL divergence between enabled action role
+    features and either disabled roles (`baseline_action_role_features=None`) or an
+    explicit baseline buffer, returning `attn_kl_fired`, `attn_kl_other`,
+    `per_layer_fired`, and `per_layer_other`.
+
+### Native causal decoder
+
+`NativeCausalModel` imports a local dense Qwen3 checkpoint and executes its
+numerical program through XLOG's CUDA provider. The directory must contain
+`config.json` and either `model.safetensors` or `model.safetensors.index.json`
+with its named shards. The admitted configuration uses BF16 weights, tied word
+embeddings, SiLU, full causal grouped-query attention, and unscaled RoPE. Other
+configurations are rejected. The checkpoint headers determine tensor shapes and
+byte extents; the index's descriptive `metadata.total_size` is not authoritative.
+Embedding and output projection reference the same parameter allocation.
+
+Import registers `model::forward` in XLOG's common `FunctionRegistry` as a
+`FuncDef` with a numerical body. Its signature accepts the bounded sequence of
+original `u32` token IDs and a prediction position, and returns an FP32
+`[1, vocabulary]` tensor. Forward and reverse execution resolve this same
+definition; forks retain the immutable registry and shared parameter identities.
+Scalar functions continue to use scalar invocation; a tensor-valued definition
+cannot be expanded as a scalar arithmetic expression.
 
 ```python
-row = (basis, identity, canonical_record_json, material_pairs, evidence_bytes)
-identity = (training_view, training_view_digest, record_sha256,
-            source_length, block_size, targets)
+import pyxlog
+
+model = pyxlog.NativeCausalModel.from_checkpoint(
+    checkpoint_directory,
+    device=0,
+    memory_budget_bytes=16 * 1024**3,
+    max_context=2048,
+)
+logits = model.forward(token_ids, prediction_position=len(token_ids) - 1)
+selected_logits = logits.read(requested_token_ids)
 ```
 
-`basis` is `episode` or `anchor`. The adapter consumes the original producer's
-training identity: manifest hash, example identifier, split, tokenizer hash and
-revision, mask-policy hash, training seed, epoch and variant. These nine values
-and their original digest must match the canonical record. Integers remain exact,
-including values larger than 64 bits. No additional native identity projection or
-rewritten record is required.
+`token_ids` contains the original integer vocabulary IDs; XLOG does not
+retokenize text or truncate history. `prediction_position` is a zero-based
+position within that input. Its output is the next-token vocabulary row at that
+position, with shape `(1, model.vocabulary_size)`. Each forward recomputes the
+supplied prefix with a causal mask. A position cannot attend to later tokens.
+The explicit byte budget covers parameters, intermediate allocations and the
+cuBLAS workspace. Execution requires compute capability 8.0 or newer and cuBLAS.
 
-The transported material pairs retain the original ordered references and exact
-bytes (or an explicitly declared reconstruction). The training-view material
-uses the producer's `training-view/v2` bytes; the older v1 layout is not
-accepted or converted. Its 264-byte header binds identity, source, dimensions,
-answer boundary and three declared branch spans (all zero without branches).
-The row then contains token IDs, MASK labels and weights, autoregressive and
-causal-memory retention labels, branch labels and IDs, and the forest's source
-slots, logical positions, kinds and parents. The original bytes, dimensions,
-target coordinates and branch supervision are checked before device selection.
+`forward(..., include_acquired=True)` executes the model's active decoder,
+including all acquired residuals. Python defaults to `True`; Rust callers supply
+`include_acquired` as the fourth argument. Explicit `include_acquired=False`
+executes the retained `model::forward` definition with the corresponding prefix
+of the current trained tensors. It excludes every acquired residual without
+reloading checkpoint weights or changing parameters, optimizer state, update counters, definitions,
+snapshots or subsequent training. The same executor, memory budget, original token
+IDs and history-span checks apply; an acquired model still requires an explicit
+`history_span`. A missing original decoder or a mismatch in its signature,
+vocabulary, context limit or parameter prefix raises an exception.
 
-An episode requires authentic native execution evidence. An anchor instead
-retains the original admission evidence and retention group; it cannot be
-selected as native execution replay or confer actor credit. Its record contains
-exactly `example_id`, `group`, `training_view`, `training_view_identity` and
-`content_sha256` (plus the three task-content identities for a symbolic anchor).
-An admitted live anchor must carry the exact envelope supplied in
-`live_authorities`, the train partition, the durable-slow-consolidation purpose,
-and both cross-request reuse and durable-checkpoint rights. The current snapshot
-checks expiry and revocation on import and subsequent use. Corpus and live
-anchors use the same row owner and wire domain; neither gains an invocation's
-model generation. Carrier integrity and admission do not replace the trusted
-application’s fresh use permissions. Importing a carrier does not establish that
-device-side training, Update publication or restoration has completed.
+`forward(..., disabled_definition=name)` runs the active decoder and replaces
+calls to that numerical definition with FP32 zeros of its declared result shape.
+This applies to nested calls and each executed step of a scan. Other definitions
+and all trained parameters retain their current values, including parameters
+referenced directly by another definition. The name must resolve to a numerical
+callee in the registry. Combining this option with `include_acquired=False`
+raises an exception.
 
-`task_observation_roots` requires the same `task_scope` and `live_authorities`
-that will be passed to `import_task`. It binds a live anchor to that original
-authority before computing coverage; `import_task` still independently checks
-the current snapshot and use rights.
+The returned `NativeLogits` exposes the executed decoder `entrypoint`, the
+selected `disabled_definition` and the number of replaced calls in
+`disabled_calls`. A registered definition can have zero calls on a given prefix.
+Record these fields with the snapshot identity for comparisons. Each forward
+call selects its own intervention, including after snapshot restoration.
 
-During replay, `restore_invocation(task_use, restored_parent, full_row,
-transition)` returns `(original_model_output, finalize_continuation,
-consumer_stream)`. The callable retains the same original invocation; it does
-not return or seal the final continuation during restoration. For Proposal,
-the importer first consumes the original `pack_policy` result and snapshots all nine
-CUDA operands before binding the same parent's continuation. Native retains
-these pending banks and the original witness, joins the supplied consumer stream,
-and rechecks the original seals at continuation binding without replacing the
-snapshots. Pending snapshots cannot execute or draw until that join succeeds.
-The importer calls `finalize_continuation(task_use, restored_parent,
-original_model_output)` once after the policy handoff and before capture/launch,
-within the same guarded import read scope and without native locks. It returns
-`(text_rows, text_row_count, selected_text, active_rows, active_row_count,
-numerical_admissibility, numerical_blocks, model_schema_digest, model_identity,
-tensors, producer_witness)` for Proposal. Recompute and Drain omit the three
-physical-certificate fields and use the same delayed callback immediately before
-their continuation binding. The consumer stream is fixed by the first result;
-the final callback supplies the services and their final witness, not a new stream.
-This ordering does not supply a uniform numerical certificate or replace the
-required pre-draw admission. During proposal replay, the native importer owns
-final use of its original policy invocation and schedules native finalization before
-asking the Runtime to retire its temporary aliases; reader retirement then joins
-the named consumer streams. Full predecessor and successor comparisons remain
-required. The Runtime
-cleanup callback must not call public policy finish or backward methods during
-import. A failed final-use call quarantines the original invocation, and uncertain
-completion prevents reader release. Import does not retry final use, repeat
-publication, or substitute a backward call.
+Matrix products accumulate in FP32 and return BF16. Normalization and softmax
+use FP32 reductions, with BF16 operation boundaries. The final BF16 output
+projection is converted to FP32 for observation. Invalid token IDs, context
+lengths, checkpoint shapes or nonfinite final logits raise an exception. Numerical
+agreement and performance must be qualified on the actual checkpoint and GPU;
+successful source compilation is not execution evidence.
 
-For a prepared Proposal with a sealed physical-parameter roster,
-`controller.bind_continuation(..., parent=step, bank=bank,
-numerical_blocks=blocks, model_content_witness=model_content)` consumes the
-original witness returned by `bind_model_content` for that same Session, step
-and bank. Omit `model_schema_digest` and `model_identity`: the original bank guard
-must already have recorded its private acquired model-contract snapshot before
-the model forward. Native retains that snapshot, the model witness and its
-producer owners; the existing CUDA continuation node reads its schema and
-generation identity on each replay before validating the acquired record. There
-is no host identity readback, recapture or certificate reassignment after Update.
-`producer_witness` remains the distinct transient witness covering the complete
-continuation tensor roster and all seven services, including the original
-FP64 `[N_physical,2,3]` blocks as the seventh service. Non-drawing prepared steps
-omit both blocks and the model witness. Acquired replay retains the verified host
-identity interface above and rejects a prepared model witness. These bindings do
-not establish scientific numerical acceptance or measured ZERO TRANSFER.
+`NativeLogits.read(ids)` returns Python floats in the requested order, including
+repeated IDs. It requires the default `host-io` feature and performs a tracked
+device-to-host transfer. `NativeLogits` also implements the legacy DLPack
+protocol for the complete native FP32 allocation. Export synchronizes recorded
+producer writes and retains the storage; it is valid after the model object is
+released. `model.checkpoint_identity` is the SHA256 digest of the configuration
+and canonical parameter bytes actually imported, not a substitute for checking
+the publisher's file hashes. `model.max_context` and `model.vocabulary_size`
+expose the admitted dimensions.
 
-The original nine policy operands are CUDA FP32 text logits `[32,V]`, Bool8
-product support, FP32 packed parameters `[P]`, FP32 component baselines
-`[1,136]`, FP64 pointwise errors `[P,2]` and `[1,136,2]`, then FP64 domains
-`[P,4]`, `[32,V,4]` and `[1,136,4]`. Errors use `(O,U)` order; domains use
-`(M,O,U,I)` order. `I` bounds the ideal formula independently of actual magnitude
-and error radii. Domain O/U cover the allowed domain; they do not replace the
-pointwise errors. Supply the baseline's independent ideal bound from its
-original producer, with the same parent, step/bank, physical model roster,
-generation and consumer stream as the witnessed policy pack. The actor keeps
-the frozen original FP32 baseline exact; the critic retains its live envelope.
+For public colour grids, call `model.fork_grid(seed=seed, insertion_layer=17)`.
+The fork shares the checkpoint's causal layers and installs numerical input and
+output projections. It splits rectangular grids of up to 64 by 64 cells into
+4 by 4 patches. A distinct padding channel bounds each partial patch. The largest
+grid requires a context of 258 positions including memory and query.
 
-Late policy differentiation returns nine capsules: three actual FP32 parameter,
-text and baseline cotangents, three full FP64 error arrays with trailing extent
-2, then contiguous FP64 domains `[2,P,4]`, `[2,32,V,4]` and `[2,1,136,4]`.
-The first axis is actor/full; each entry is `(M,O,U,I)`. Full errors and
-D.full.O/U come from the same result. Only the first three capsules enter the
-original GraphTask. These selected-tape bounds do not certify every allowed
-support or prefix before a draw, or the subsequent physical model accumulation.
-This replaces the former three-field layouts; existing compiled artifacts are
-not compatible with the new shapes.
+Each fresh grid query includes a 4 by 4 window from the most recent public
+frame. The target is at row 1, column 1 of the window. Positions outside the
+frame use the padding channel. The initial colour distribution is uniform and
+the expected level gain is 1/32 for every proposed action.
 
-### Semantic runtime checkpoints
+Use `model.fork_grid_priors(counts, progress_prior=mean_gain)` after collecting
+fitting data. Supply 16 rows of transition counts indexed by the colour before
+the action, with columns indexed by the observed next colour. The fork freezes
+the add-one-smoothed distribution for each previous colour. Its output starts
+with a zero correction to the log frequencies and fresh output-layer Adam
+moments. The progress coordinate uses softplus and starts at the supplied
+positive mean, in levels. The sensor, decoder and editor retain their weights.
+Both priors and the query encoding survive cold restoration. Earlier snapshots
+replay the query encoding and progress head saved in their numerical program.
 
-The fresh parent's `acknowledgement_payload_capacity_bytes` reserves the full
-receipt bytes for every possible native intent. With `N = intent_entry_capacity`,
-`P = intent_payload_capacity_bytes`, and `E = len(intent_effect)`, it must be at
-least `169*N + P + (N-1)*E`. The native initializer checks this bound and owns
-the acknowledgement queue; callers cannot supply role 32 records. Proposal and
-Drain each reserve a continuation and a delivery-acknowledgement fuel unit.
+Call `observe_grid(frame, memory=None, turn_start=True)` for the first frame.
+Subsequent turn starts take the previous memory and `executed_action`. Intermediate
+frames take the previous memory and `turn_start=False`. Each call returns a new
+immutable state. A query for `predict_grid_actions(memory, queries)` supplies
+`available_actions`, `action`, `target=(y,x)` and `attention_patch=(patch_y,patch_x)`.
+Only action 6 takes `x` and `y` coordinates. Each prediction contains sixteen
+natural-log colour probabilities, expected level gain and mean attention probability
+at the selected patch in the first attention layer after insertion. The optional
+`disabled_definition` applies during observation or readout, including nested calls. `memory.disabled_calls` counts the substitutions through
+every frame in that memory's history. Each prediction's `disabled_calls` counts
+substitutions in that single query. `memory.sequence_rows` gives the number of
+numerical positions per query for accounting.
 
-For an external effect, the trusted application binds its live receiver once
-with `controller.bind_delivery_receiver(task_use, recipient_id=bytes32,
-verification_key=bytes32, expected_effect=bytes)`. The key stays in the local
-rights store, not the checkpoint. After FINAL, the application saves a durable
-checkpoint, obtains its native intent, and sends its exact stable identity,
-effect and payload to the receiver. The receiver durably records those bytes
-before returning a receipt. The receipt is
-`b"xlog.delivery.receipt.v1\0" || stable_identity || recipient_id ||
-LE64(len(effect)) || effect || LE64(len(payload)) || payload || record_digest || mac`,
-where `record_digest` is SHA-256 of the same identity, recipient, length and
-content fields prefixed by `b"xlog.delivery.record.v1\0"`, and `mac` is
-HMAC-SHA256 of the receipt body under the bound key. Both domain terminators
-are single NUL bytes. A retry of the same stable identity must return the same
-stored receipt, without applying the effect again.
+On a fresh grid, `predict_grid_progress(memory, available_actions, actions)`
+returns one `expected_progress` in levels and a `disabled_calls` count per
+proposed action. It consumes one causal position per action. The position
+contains retained episode state, the available actions, the proposal and its
+click coordinates. The joint grid predictor reads its progress correction
+from this same position before the board patches and the target-cell window.
+The optional `disabled_definition` also applies to an action-only read.
 
-`controller.acknowledge_delivery(task_use, parent=..., snapshot=...,
-receipt=...)` checks the fresh use rights and full receiver receipt against the
-actual FINAL intent, then appends it through the native publication CAS. It
-returns the new `(instance, word, logical_digest, state_digest)`; the caller
-must acquire that new parent and save a new checkpoint. The CAS does no model
-step and preserves the selected model allocation, text, theory, cache and RNG.
-The old parent cannot acknowledge again. After a cold restore, bind the same
-trusted receiver to the newly issued task use before invoking
-`controller.checkpoint_pending_output_intents(task_use, checkpoint)`. That
-projection verifies both sealed queues and every stored receipt MAC, returning
-only unacknowledged `(stable_identity, effect, payload)` rows. The older
-`checkpoint_output_intents(checkpoint)` remains an all-intents audit read, not
-a delivery queue. An exhausted FINAL parent cannot start an unacknowledged
-delivery; an already acknowledged terminal intent cannot be activated again.
+`fit_grid_batch(examples)` takes (memory, query, observed colour, level gain)
+tuples for moves actually played. Each term differentiates the current query on
+its retained recurrent state. A missing level gain omits that scalar's loss.
+When several cells share a move, supply its observed gain only for the primary
+prediction. Use `shared_only=True` to fit a parent control on the same common
+weights as a candidate while keeping its earlier acquired functions frozen.
+With `color_weights`, the loss sums weighted colour NLL and the half-squared
+errors for supplied level gains, then divides by total colour weight. For
+several cells per move, weights summing to one per move give a mean over moves.
+Use `definition_only=True` to train the latest feature's own parameters and
+its residual projection. The sensor, shared output, decoder and previous
+definitions retain their weights and optimizer state. At another fork of the
+same parent, `apply_edit_control(edit, seed=seed)` fits a linear control on
+seeded hidden coordinates. Use the same seed as `apply_edit`. The two forks
+receive identical initial feature weights and zero residual connections.
+Their trainable dimensions match, and either can acquire another definition.
+An update produces a new weight version. Replay the public frames to build memory
+for that version. Snapshots store the projections, their optimizer and acquired
+definitions. A restored process starts a new episode at its first public frame.
 
-`SemanticTransitionController.save_checkpoint(task_use, *, parent,
-consumer_streams, snapshot, snapshot_model_state)` returns one sealed `bytes`
-value containing the selected native publication, the task capsule, the session
-allocation contract, and the application's exact model-state bytes. The controller
-joins every listed consumer stream before the cold native export. It then calls
-`snapshot_model_state()` exactly once on the creator thread without holding the
-native owner or task-state lock, and revalidates the task binding and acquired
-publication before sealing the result. The callback must return exact builtin
-`bytes`; failure or concurrent mutation returns no checkpoint.
-The serializer runs inside native's temporary controlled-reader scope for that
-actual parent. It can bind and verify the selected model against the original
-publication even when the stable task is `Imported`. Native does not invent an
-inference/training operation for that state. Reader acquisition and release are
-allowed for the original serializer's aliases; build, execution, nested import,
-and nested checkpoint save remain unavailable. The scope closes on return,
-exception, or unwind before the post-callback checks. A saved task reference
-does not retain that temporary permission.
+To compare an installed feature with a fixed recurrence, call
+`acquired, fixed = model.fork_grid_function_comparison(definition_id, seed=seed)`.
+Both branches start from the selected grid model. The acquired branch calls the
+original feature at its residual insertion. At that same site the fixed branch
+computes `h[t] = tanh(Wx x[t] + Wh h[t-1])` on the ordered hidden rows,
+starting each sequence from zero. The seed sets the two frozen recurrence
+matrices. Both branches reset the selected feature's output projection and its
+Adam state to zero. Only this projection can train. Replay the same recorded
+frames and moves on each branch, and call `fit_grid_batch` with the same
+examples in the same order. Both the actual callee (`comparison_function`) and
+the fitted connection survive `save_snapshot` and `from_snapshot`.
 
-`SemanticTransitionSession.restore_checkpoint(checkpoint, *, device_ordinal,
-snapshot, restore_model, training_domain)` validates every section and the retained
-authority before allocating a fresh, never-reused native owner. `snapshot` must be newer than the
-snapshot sealed into the checkpoint. The application must project its original
-sealed input set and loader again into `training_domain`; it must exactly match
-the saved task capsule before allocation or any model callback. After restoring
-the selected native bank, the session creates one controller and task use,
-acquires their parent once, and invokes
-the trusted factory exactly once as
-`restore_model(controller, task_use, parent, exact_model_bytes)`. The application
-must return its reconstructed semantic runtime. The frozen
-`SemanticTransitionRestoredCheckpoint` exposes that same `session`, `controller`,
-`task_use`, `parent`, and returned `model` through read-only properties; none is a
-replacement or second acquisition.
-The same controlled-reader owner encloses the factory and the existing cold
-arena/learning-phase model callbacks. It permits authentic native tensor/content
-reads, not segment execution or public activation of a private candidate. After
-the factory returns, native closes the scope and checks the original task phase,
-authority and actual selected bank. Failure retains the existing abort or
-private-pending custody; closing a reader scope is not phase acceptance or
-permission to retry an unknown operation.
+A fresh grid fork also registers a numerical editor and its zero-valued
+`initial_rule_id`. To install the editor on a saved grid that predates it, use
+`fork_grid_editor(seed=seed)`. `enumerate_edits(target=..., limit=..., seed=...)`
+names a program, a residual or function output, an operation and its ordered
+operands. Coordinates read the actual hidden state or edit description. A
+function operand invokes a retained definition with matching argument and result
+shapes. A null target creates a new observation feature. A named target extends
+that version's output with a learned residual.
+Pass `shared_seed=True` to draw the same operations and operands across sites
+with the same available choices. Every edit is bound to its own parent program.
+On creation, a new acquisition rule adds a zero-initialized projection to its
+parent's score. `fit_edit_preference` for the new rule updates this projection
+from measured alternatives while preserving the parent's rule and ordinary editor.
 
-`task_use.task_objective_law()` returns
-`(scoring_law_identity, (evaluator_min_bits, evaluator_max_bits),
-coefficient_bits, (cost_unit_identity, cost_cap))` before any Proposal and after
-cold restore. Identities are 32-byte values; the evaluator endpoints are exact
-FP64 bit patterns and the nine coefficients are exact FP32 bit patterns. The
-native task freezes the proven signed return interval with outward rounding,
-then sets the first six and ninth coefficients to one, the actor coefficient
-to `RN32(1/M)` and the critic coefficient to `RN32(1/(M*M))`, where
-`M = max(1, abs(R_min), abs(R_max))` in FP64. Training arenas must retain these
-same bits and structural-cost law. Reading them grants no actor eligibility,
-selects no future denominator, and does not certify the full physical pullback.
-The scoring-law identity binds immutable task content, not the authority binding
-that a cold arena transfer must advance. Content, goal and authority checks
-remain separate. The projection follows the existing immutable TaskUse read
-scope, including the private arena's model-restore callback.
-Task identity now binds this frozen numerical law; older task identities are
-not accepted as restoration matches.
+On a calibrated grid, edits to an acquisition rule propose a new term that
+can change relative edit scores across histories. Products and conditional
+selection can couple history with the edit description. A call can carry an
+interaction from an existing definition. The editor follows each callee's
+returned expression when proposing and applying edits. A term that only adds
+a history-dependent offset to every score is excluded. The actual ranking
+depends on learned weights and on the histories and edit descriptions supplied.
 
-`import_task`, `restore_checkpoint`, and `admit_training_arena` require the
-`training_domain` keyword. For prospective training, pass this exact primitive
-projection before the first Proposal, including when `replay_rows` is empty:
+`score_edits(memory, edits, rule_id=...)` executes the ordinary editor and the
+specified rule in one numerical graph. Each row contains their separate scores
+and the program, edit and rule identities. The editor reads the current
+recurrent state and numerical features of the program site, operator and operand
+positions. `apply_edit(edit, seed=...)` returns a fork and the new callable
+definition's name. Existing callers retain the names they originally referenced.
 
-```text
-(
-    ((manifest_hash, (max_entries, max_total_keys,
-                      max_records_per_input, max_record_bytes)), ...),
-    ((window, pad_id, mask_id, block_size), batch_size, mask_permille,
-     training_seed, mask_policy_hash),
+`fit_edit_preference(memory, left_edit, right_edit, left_loss=..., right_loss=...,
+rule_id=...)` trains on two measured development losses from the same target.
+The pairwise logistic loss favors the lower loss and is weighted by the
+absolute loss difference. The initial rule trains the ordinary editor.
+Selecting a revised rule trains its new readout and preserves the common
+ordinary editor. A tie returns `None`. Restoring a snapshot retains both
+versions and their optimizer state. The caller selects the rule by name.
+
+For greedy generation, `NativeLogits.select_greedy(allowed_mask=None)` reduces
+the actual vocabulary row on CUDA. An optional mask contains exactly
+`ceil(vocabulary_size / 8)` bytes: token `i` uses bit `i % 8` of byte `i // 8`.
+Unused bits in the last byte must be zero and at least one token must be allowed.
+Omitting the mask admits the entire vocabulary. Nonfinite logits anywhere in the
+row are errors even when their tokens are masked. Equal scores select the smallest
+token ID, including equal positive and negative zeros.
+
+The returned dictionary contains `raw_argmax`, `raw_score`, `selected`,
+`selected_score`, and `logits_sha256`. The digest covers the original contiguous
+little-endian FP32 row in vocabulary order, before masking. Selection does not
+perform another forward, change the model, or consume tokens. The caller owns the
+grammar, mask, per-token forward budget, and output provenance. This method requires
+`host-io`: it uploads only the supplied bitset and reads a small reduction result
+plus the full row for native SHA256 hashing. It creates no Python vocabulary list
+or identity-index gather, but it is not a device-resident or ZERO TRANSFER call.
+
+`NativeLogits.select_categorical(allowed_mask=None, *, seed, sequence, position)`
+samples from the same allowed vocabulary on CUDA at fixed temperature one. It
+uses the same mask and full-row finiteness requirements and returns the same five
+dictionary fields. `raw_argmax` remains the unmasked maximum; `selected_score`
+is the chosen token's original FP32 logit, never a perturbed score. The full-row
+digest and tracked host transfers have the same meaning as for greedy selection.
+The greedy method retains its original selection law.
+
+Categorical selection uses Philox4x32-10 with key
+`[seed.low32, seed.high32]` and counter
+`[token_id, position, sequence.low32, sequence.high32]`. The first two output
+words define the unsigned 52-bit integer `b = (u64(r0) << 20) | (r1 >> 12)`.
+CUDA computes `u = (f64(b) + 0.5) * 2^-52`, strictly between zero and one, then
+selects the greatest
+`(f64(logit) - f64(allowed_max)) - log(-log(u))` among allowed tokens, breaking
+ties by minimum token ID. Centering on the allowed maximum preserves the noise
+when equal original logits have large magnitude. This is a finite-precision
+Gumbel-max categorical draw; bitwise equivalence across GPU architectures or
+changed model logits is not asserted.
+
+`seed` and `sequence` must fit unsigned 64-bit integers, and `position` must fit
+an unsigned 32-bit integer; out-of-range arguments raise rather than wrap.
+The caller assigns and retains these addresses, including positions whose masks
+contain one token. `position` is the caller's draw index, independently of the
+logits' `prediction_position`. There is no hidden device RNG state, extra forward,
+temperature option, top-k truncation or top-p truncation. Persist the address
+before its associated forward, including failed paid calls, to resume without
+reusing draws. Restoring addresses and admissibility does not reconstruct a
+selection from a logits digest alone.
+
+`fork_trainable(down_projection_layer=17)` returns an independent candidate with
+that zero-based decoder layer's MLP down projection trainable. Frozen parameters
+share the original allocations. The candidate owns FP32 master weights and Adam
+first/second moments; its BF16 forward view changes only after a complete update.
+Forking an already trainable model preserves its optimizer version and selected
+layer. Source models, other forks and retained logits keep their original bytes.
+
+```python
+candidate = model.fork_trainable(down_projection_layer=17)
+mean_loss, gradient_norm, step = candidate.fit_binary(
+    training_prefixes,
+    prediction_positions=training_positions,
+    outcomes=observed_bits,  # Python bool values, one per prefix
+    negative_token_id=15,
+    positive_token_id=16,
+)
+updated_logits = candidate.forward(token_ids, prediction_position=len(token_ids) - 1)
+```
+
+`fit_binary` minimizes the mean Bernoulli NLL of
+`sigmoid(logit[positive_token_id] - logit[negative_token_id])`. `fit_tokens` takes
+the same prefixes and `prediction_positions`, with `target_ids` replacing the
+binary arguments, and minimizes cross entropy over the entire vocabulary. Both
+return pre-update mean loss, the norm of the mean gradient before clipping, and
+the completed minibatch-update count on this model lineage (`completed_updates`).
+Individual Adam counters are reported separately by `optimizer_steps`. Prefixes are recomputed against the
+same pre-update weights; input lists must have equal nonzero length. The caller
+owns minibatch selection, replay, attempt limits and the overall compute budget.
+
+`fit_tokens(..., train_acquired=False)` defaults to updating only the permitted
+down projection. Explicit `train_acquired=True` selects exactly the candidate's
+`adaptation_manifest.adaptation.trainable` IDs: the current acquired constants,
+their projection, and down when enabled. Earlier insertions remain frozen. The
+full-vocabulary loss, backward path, learning rates and common gradient clipping
+are unchanged, and existing Adam moments and counters continue without reset.
+Each selected parameter's `optimizer_steps` counter and the lineage's
+`completed_updates` advance once after a successful minibatch; other counters stay
+unchanged. An empty selected set raises an error. Rust callers supply the explicit
+`train_acquired` argument after `history_spans`. This is a per-call choice;
+applications must retain and supply it again when resuming token training.
+
+`fit_binary` raises `pyxlog.NativeFunctionResultNonFiniteError`, a subclass of
+`RuntimeError`, when the existing native finite check successfully observes
+nonfinite FP32 values in a causal function's result. The original message remains
+`Kernel error: native numerical execution: numerical execution produced nonfinite FP32 values in function result`.
+This happens before an update commits: parameters, optimizer state and completed
+update counters stay unchanged. The error identifies the function-result boundary;
+it does not identify a function name, coordinate or arithmetic operation that
+caused the value. It adds no numerical pass or repair. Allocation, launch, copy,
+cleanup and other numerical failures retain their ordinary error types. Other
+methods, including `forward` and `fit_tokens`, retain their ordinary error mapping.
+The caller owns any rejection, retry and accounting for an attempted update.
+
+Reverse execution follows the forward graph through frozen upper layers, including
+causal attention and grouped key/value accumulation. Cotangents and matrix
+products in the reverse pass are FP32, with TF32 disabled. BF16 casts and residual
+addition use an explicit straight-through surrogate; this is not the mathematical
+derivative of quantization. Softmax uses probabilities before their BF16 cast in
+its VJP. Token IDs and discrete choices have no derivative.
+
+The down projection uses learning rate `1e-5`; new acquired constants and their
+projection use `1e-3`. All selected parameters share one gradient norm and clipping
+factor. The update uses AdamW betas `(0.9, 0.999)`, epsilon `1e-8`,
+zero weight decay and global gradient norm clipping at one. New moments start at
+zero. Each successful update replaces the weight and optimizer version together;
+an exception leaves both unchanged. Training uses the same memory budget as
+forward, including retained activations, FP32 reverse temporaries and optimizer
+state. The executor releases unconsumed intermediate results after their
+producing operation. Training retains the inputs to operations on paths from
+trainable parameters to the loss, including frozen operands needed for the
+derivatives. It also reads loss/norm scalars to the host.
+`checkpoint_identity` continues to identify the imported checkpoint, not the
+subsequently trained parameter bytes.
+The Python `fit_binary` and `fit_tokens` methods require the default `host-io` feature.
+`fork_acquired(definition_json, parameter_values, insertion_layer=17,
+train_down_projection=True, source_encoding="funcdef-json-v1",
+require_output_dependencies=False)` constructs an independent acquired candidate. The default JSON
+object has exactly `entrypoint` (a new registry name) and `definitions` (canonical
+`FuncDef` records). Each definition includes its actual `params`, `return_type`,
+`body: {"Numerical": ...}`, and `is_private`. Numerical bodies carry `signature`,
+`parameters`, `operations`, `output`, `vocabulary`, and `max_context`.
+`function_definitions` exposes the exact retained registry JSON for subsequent
+proposals. Definitions cannot replace old names; calls resolve the original
+bodies and parameter identities from that registry.
+
+By default, every new definition must be reachable from the entrypoint, and every new
+constant must be read by an operation in a reachable body. A refusal lists the
+unreachable definition names and unused constant names in sorted order so a
+subsequent proposal can address the actual omissions. It does not select a graph
+or replace the constructor's remaining shape and causal checks.
+
+With `require_output_dependencies=True`, the same constructor instead requires
+every new definition and physical constant to reach the returned entry value.
+The entry value must also possibly depend on raw tokens or current hidden.
+This explicit opt-in accompanies acquisition language versions12 and13 below; it is
+independent of source encoding. Earlier callers retain the default admission.
+
+The wheel and source distribution include the canonical JSON Schema resource
+`pyxlog/acquired_funcdef_wire_v1.schema.json`. On Python 3.9 or later, read its
+original bytes with `importlib.resources`:
+
+```python
+from hashlib import sha256
+from importlib.resources import files
+import json
+
+schema_bytes = files("pyxlog").joinpath("acquired_funcdef_wire_v1.schema.json").read_bytes()
+schema_digest = sha256(schema_bytes).hexdigest()
+schema = json.loads(schema_bytes)
+```
+
+The schema uses JSON Schema draft 2020-12 and the language identifier
+`https://xlog.md/schemas/acquired-funcdef-wire/v1` in `$id`. All references are
+internal; reading the resource requires no network access. It describes the
+canonical `FuncDef`, function types and dimensions, `Numerical` body, both `causal`
+and `pure` signatures, parameter declarations, and the 16 authored acquisition
+operations. Contextual languages1–45 and their original-source readers retain
+their previous 15-operation domain; `matmul` requires language46/47/48 and
+`numerical-rows-v10/v11/v12`. It contains no generated definition, selected graph,
+parameter values, or default program. Fields with Rust `Option` types retain their optional/null
+wire form; numerical admission still requires their exact concrete types. Integer
+indices and extents describe the native 64-bit unsigned representation; token IDs
+use unsigned 32-bit integers.
+
+A constrained decoder must preserve schema property order and pin these exact
+bytes and their digest with the producing source and wheel identities. Whitespace,
+tokenizer, stop-token handling and selection rules belong to the caller's explicit
+decoder policy. Schema conformance establishes structure only: `fork_acquired`
+still checks types, dimensions, causal access, preceding references, the call DAG,
+parameter aliases, name ownership, and aggregate node/constant limits. Callers
+must pass the original generated JSON to that constructor and retain its outcome;
+the schema is not a compiler, an admission result, or permission to repair output.
+
+For a new contextual decoding policy, `model.acquisition_language(insertion_layer=17)`
+returns exact JSON containing `id: "xlog-contextual-acquisition-v1"`, `context`,
+and `schema`. The context comes from the actual native registry and insertion:
+fresh entry/helper/constant namespaces, causal formal types and return type,
+hidden width, vocabulary, maximum context, retained callable signatures and exact
+FP32 parameter declarations. The schema specializes the existing wire resource;
+it requires the entry definition first and leaves operation selection and
+connections to the proposer. It bounds declarations and indices, but does not
+establish helper ABI equality, preceding references, shape algebra or causality.
+
+New chains may explicitly request `language_version=2, raw_token_ids=[...]`.
+Supply the full public alphabet of the caller's raw-history codec, including
+valid actions not yet observed; the list must be nonempty, unique, and inside
+the native vocabulary. Native code owns no application-specific token IDs.
+The packet retains this alphabet in `context.raw_token_ids`; its schema restricts
+`token_indicators.token_ids` to members with a finite maximum length equal to
+the alphabet size. The native prefix mask owns distinctness; the schema omits
+`uniqueItems`, which the pinned strict grammar engine does not support. The packet is
+`xlog-contextual-acquisition-v2`; its registry context still has version1. This
+schema preserves each canonical `required` list's order in `properties`:
+`signature`, `parameters`, then `operations`, with the `operation` tag before
+its operands. Compile this schema without sorting its property maps. The entry's
+numeric argument range comes from its actual `TensorSignature` (only argument0
+for the causal hidden input; the token parameter is not a numeric argument).
+The default remains version1, including its original sorted contextual schema.
+
+`NativeAcquisitionMask(language_json, token_bytes)` complements that schema with
+cumulative resource admission. Supply one exact byte spelling per vocabulary
+token from the policy's pinned byte tokenizer; EOS spellings are empty because
+the grammar owns EOS eligibility. Before each token selection, intersect the
+grammar mask using `mask.filter(original_prefix_bytes, allowed_mask)`. The mask
+uses little-endian bits with whole-u32 padding. The native filter visits the
+set bits in ascending token ID order and stops at the end of the vocabulary.
+It counts new unique scalar storage across definitions as shape digits arrive,
+excludes retained aliases, and caps total new operations and source bytes at
+the limits used by `fork_acquired`. Preserve the schema's field order
+(parameter name precedes shape).
+An empty intersection is a decoding failure, not EOS or permission to repair a
+prefix. These restrictions do not guarantee a completable or semantically valid
+program; final admission still belongs to `fork_acquired`.
+
+For version2 packets the same prefix mask also reads the completed signature and
+parameter declarations before operations. It bounds numeric arguments by that
+signature, `weight` by the local parameter table, value operands and
+`call.arguments` by preceding operations, and `output` by the completed body.
+These are per-function bounds, separate from the cumulative node allowance.
+The mask also enforces the declared raw alphabet and uniqueness as indicator
+IDs arrive, independently of JSON Schema engines' `uniqueItems` support.
+The signature uses the canonical numeric ABI, including pure functions' declared
+argument count. Version1 packets retain their previous resource-only filtering.
+
+New chains may request `language_version=3` with the same explicit raw alphabet.
+The packet is `xlog-contextual-acquisition-v3`; its registry context remains
+version1. It retains version2's field order and reference bounds, and excludes
+operation names whose mandatory numeric operands have no available references.
+For example, `linear` cannot be the first operation because no preceding input
+exists; it also requires a declared parameter. `argument` requires an actual
+numeric argument and `parameter` requires a local parameter declaration.
+The required fields come from the canonical wire schema. Checks apply to partial
+byte-token spellings of the operation name, including JSON Unicode escapes,
+so an impossible name cannot become a dead end just before its closing quote.
+Zero-input operations remain choices of the proposer. A first `call` remains
+possible with `arguments: []`; the final compiler must resolve a callable with
+no numeric arguments and a permitted causal boundary. This filter does not
+establish full shape, helper-signature, reachability or causal validity.
+Version1/2 packets retain their original masks for historical continuation.
+These filters do not invent a graph, repair output, infer a callee's missing
+signature, or substitute prefix admission for final type/shape/causal checks.
+
+New chains may select `language_version=4` and the same explicit raw alphabet.
+The packet is `xlog-contextual-acquisition-v4`, with registry context version1.
+Definitions precede their callers and the fixed entry is last. Calls and scans
+choose only retained or fully serialized callees with known signatures, including
+pure functions with no arguments. This ordering preserves acyclic graphs without
+guessing a future callee's type. The producer orders each definition's numerical
+body before its formal parameters and result. The native mask requires the exact
+canonical formal serialization from `FuncDef::numerical_types`; the entry retains
+its supplied context ABI.
+
+Version4 shares `TensorProgram::operation_shape_with` with final compilation.
+Before choosing a tag or operand, it requires a compatible completion of that
+operation at causal lengths1 and `max_context`. Partial decimal references must
+extend to compatible IDs; array references must fit the known callee slots or
+gather width. For example, a vector cannot be selected as a linear weight, and an
+input is unavailable if no declared matrix can consume it. Known callee-name
+prefixes are filtered before the closing quote. Every completed operation uses
+the same acquired-body causal rules as the compiler.
+
+An operations array can close only with a result matching the actual signature.
+The entry must also reach every new helper and read every new constant before
+closing its body, using the constructor's shared declaration-usage traversal.
+Repeated parameter aliases retain their original shapes. These restrictions
+neither supply operations nor reorder or repair generated output. They do not
+guarantee termination within a caller's token budget, scientific usefulness or
+hardware admission. Versions1–3 retain their original packets and masks; existing
+chains must not be migrated to this policy during restoration.
+
+New chains may select `language_version=5`, producing
+`xlog-contextual-acquisition-v5` with the same version1 registry context and
+explicit raw alphabet. It uses the same canonical JSON definition and constructor;
+there is no intermediate representation, lowering or output repair. Within each
+numerical body the field order is `signature`, `parameters`, `output`,
+`operations`, `vocabulary`, `max_context`. The model chooses output index `p`
+from zero through the remaining shared node allowance minus one. That body must
+contain exactly `p+1` operations: the array cannot close early, and no operation
+or separating comma may follow slot `p`.
+
+Slots before `p` retain version4's typed choices. At slot `p`, the same canonical
+inference must produce the signature's output at lengths1 and `max_context`.
+Prospective choices account for output width: `zeros.columns` admits decimal
+prefixes of the required width, gather arrays can continue to that width, and
+token indicators require enough distinct IDs in the raw alphabet. These internal
+shape witnesses never supply emitted operations or operands. Every actual value,
+array element and token ID remains a model choice; closed arrays must already
+have the required length.
+
+The chosen index is never extended or replaced to rescue an unreachable output
+slot. An empty intersection remains a decoding failure. Callee-first ordering,
+entry-last ordering, causal checks and whole-bundle helper/constant usage remain
+unchanged; a helper need not independently read constants owned by another body.
+Output-last is a restriction of the search language, not equivalence to every
+older wire graph, and it does not guarantee termination within a token budget.
+Versions1–4 retain their exact packets and masking behavior for restoration.
+
+New chains may select `language_version=6`, producing
+`xlog-contextual-acquisition-v6` with the same context version1. Before the model
+chooses `output`, the native mask checks whether the empty body has any compatible
+final operation using its declared parameters, known callee signatures and raw
+alphabet. It reuses the same prospective operation predicate and canonical
+inference at lengths1 and `max_context`. If none exists, index zero is excluded
+from the output domain. Actual one-operation cases, such as a pure zero result or
+a compatible argument, parameter, indicator or argument-free call, retain zero.
+Positive output indices and all subsequent choices keep version5's rules.
+The prospective body is never emitted, and no operand or graph is supplied to the
+model. This check removes an impossible one-operation plan; it does not establish
+reachability for longer plans, whole-bundle admission or completion within the
+token budget. Versions1–5 retain their exact packets and masks for restoration.
+
+New chains may select `language_version=7`, producing
+`xlog-contextual-acquisition-v7` with context version1 and source encoding
+`numerical-rows-v1`. The top-level JSON still has exactly `entrypoint` and
+`definitions`. Every definition has, in order, `name`, `signature`, `parameters`,
+`output` and `operations`. Names, signatures and parameter declarations retain
+their canonical forms. Each operation is an array containing its tag followed by
+the operands in the canonical wire schema's `required` order, excluding the
+`operation` field itself. Arity is exact; the operation set and operand order are
+derived from that schema. Definitions omit the `Numerical` wrapper, context-owned
+`vocabulary`/`max_context`, and formal types supplied by `FuncDef::numerical`.
+
+The native codec elaborates this syntax for the same resource/type prefix owner.
+Unfinished operand strings, decimals and arrays retain their bytes and delimiter
+semantics. Callee-first/entry-last order, output-first plans, version6's zero-slot
+feasibility, both context-length shape checks, causal/usage checks and shared
+node/scalar budgets remain in that owner. The 1 MiB bound counts original compact
+UTF-8 bytes. Versions1–6 keep their packets and source interpretation.
+
+`mask.decode_definition(original_source_bytes)` returns canonical JSON for a
+complete version7 source, using the mask's captured native context. Callers may
+use that definition for deterministic parameter initialization while retaining the
+original compact bytes and generated token IDs. Pass the original compact string
+to `fork_acquired(..., source_encoding="numerical-rows-v1")`: the binding uses the
+same codec with the actual model context and passes canonical definitions to the
+shared registration/allocation/optimizer path. Unknown encodings fail explicitly.
+The codec neither chooses operations nor repairs a graph; it establishes no
+token-fit, training-benefit or performance claim. Restoration must select the
+saved language/context and compare the same elaboration before mask replay.
+
+Version8 (`xlog-contextual-acquisition-v8`, `numerical-rows-v2`) keeps the same
+operation rows and native admission. Its root fields are `helpers`, then `entry`.
+Each helper contains `name`, `signature`, `parameters`, `operation_count`,
+`operations` in that order. Entry contains only `parameters`, `operation_count`,
+`operations`: its name and signature come from the captured native context.
+Helpers may be empty; the codec appends the required entry after them. Every
+helper, constant, operation and operand remains explicitly selected in source.
+
+A positive count `n` requires exactly `n` rows and maps mechanically to canonical
+output index `n-1`; the last row returns the function result. The codec waits for
+the count's delimiter before projecting that index, so an unfinished `1` remains
+a possible prefix of `10` through `19`. The existing planned-output owner still
+enforces remaining node allowance, one-operation feasibility and the final
+result's shape at both context lengths. ABI construction, causality, usage and
+source/scalar budgets are unchanged. Complete decoding also checks the row count.
+Use `decode_definition` with the version8 packet and pass the original source to
+`fork_acquired(..., source_encoding="numerical-rows-v2")`; both use this codec,
+with captured or actual model context respectively. Versions1–7 retain their
+literal packets, source interpretation and prefix behavior. Version8 establishes
+no termination or training-benefit guarantee.
+
+Version9 (`xlog-contextual-acquisition-v9`) retains `numerical-rows-v2` and its
+source syntax. It fixes entry closure in the native prefix mask: formal types
+emitted by the codec are compared with `FuncDef::numerical_types` serialized as
+Rust structs, just like helper types. Versions7–8 instead compare entry types
+with a context JSON value whose object keys are sorted; those bytes differ even
+when the ABI is identical, rejecting the closing entry token. Their historical
+packets/masks remain literal for saved-attempt replay. The repair begins with
+version9. It changes no ABI, operation, source elaboration, actual fork or
+optimizer behavior; successful compilation alone does not prove runtime closure.
+
+Version10 (`xlog-contextual-acquisition-v10`, `numerical-rows-v3`) starts the
+source object with `intent`, followed by the same `helpers` and `entry` as v9.
+The intent is a model-authored JSON string containing 1–256 Unicode scalar values.
+It describes the algorithm before the model commits to helpers and operations.
+The syntax grammar and native reader enforce that string domain. Prefix masking,
+`decode_definition`, and `fork_acquired(..., source_encoding="numerical-rows-v3")`
+use the same codec, which omits only this descriptive field from canonical
+definitions. Original UTF-8 source retains it and counts it against the existing
+source-byte limit; token accounting, feedback and training remain caller-owned.
+Intent does not supply an operation, prove a data dependency or establish
+agreement with the executable graph. All v9 numerical and resource contracts
+remain, and earlier packets/codecs retain their literal behavior.
+
+Version11 (`xlog-contextual-acquisition-v11`) retains `numerical-rows-v3` and
+adds a necessary lower bound on the entry's remaining operations. In the
+callee-first helper DAG, each new root helper needs an entry call. New physical
+constants unread by every helper need direct entry reads; aliases count once.
+Every still-required call or read needs its own row. When none can return the
+entry's required shape, a separate result row must also remain. Parameter,
+linear and scan possibilities use canonical shape inference at both context
+lengths, allowing hypothetical operands for this lower bound.
+
+The same calculation restricts `operation_count` and prospective operation tags
+and operands. It excludes prefixes that have already spent the rows needed for
+their declared obligations, without emitting a graph or choosing a constant,
+call or operand. It does not prove that all needed operands can be constructed,
+that generation will terminate, or that the result depends usefully on history.
+Actual shape, causal and terminal usage admission remain unchanged. Earlier
+packets keep their literal prefix behavior; restoration selects the saved version.
+
+Version12 (`xlog-contextual-acquisition-v12`) retains `numerical-rows-v3` and
+uses one canonical numerical IR analysis for prefix choices and the opt-in
+constructor. It counts only definitions and physical constants reached from
+the returned entry value, including at least one possible raw-token or
+current-hidden dependency. Each value carries its possible input, definition
+and physical parameter dependencies. `Call` substitutes only numeric arguments
+actually used by the callee output. `Scan` always carries its initial state's
+dependencies because it returns that state before or outside the raw span;
+item dependencies propagate only when the pure cell uses numeric argument1.
+Physical aliases count by name, across entry and helper tables.
+
+The native context has `version: 2`,
+`dependency_contract: "output-dependencies-v1"`, and exact
+`output_dependencies` for every retained callee. Those records contain
+`arguments` (numeric `TensorSignature` argument indices), `tokens` (raw-token
+dependence), `definitions` (registry identities) and `parameters` (physical
+identities). Causal hidden is numeric argument0; raw tokens are separate from
+that list. Native registry bodies produce the facts; callers preserve the
+packet without reconstructing or guessing those dependencies.
+
+The prefix owner uses the same analysis in plan, operation, operand and output
+choices. Its necessary row bound counts missing output-reaching root calls,
+direct physical reads and an input producer when no missing call supplies raw
+tokens. Incomplete call arguments use an optimistic union of shape-compatible
+values until the model chooses them; completed operands and output admission
+use their exact facts. These bounds do not guarantee constructibility or token
+termination. Possible structural dependence does not prove semantic
+nonconstancy: cancellation or equal select branches can still return a
+constant. Usefulness, independent selection and scientific acceptance remain
+separate. This version does not remove unrelated dead operations. Packets1–11,
+their usage rules and saved snapshots keep their existing semantics; snapshot
+restoration does not apply a new admission rule.
+
+Version13 (`xlog-contextual-acquisition-v13`) keeps the same context2 facts,
+constructor predicate and `numerical-rows-v3` source. It adds a necessary reserve
+for connecting separate groups of required dependencies in the current value
+frontier. Facts occurring together in an existing value or a callee's intrinsic
+output are grouped by physical identity. Transitive overlap is optimistic;
+numeric callee formals join groups only through their actual output-used
+arguments. The bound accounts for the connection capacity of mandatory calls
+and parameter reads, then reserves additional joining rows. In particular,
+several unrelated reads or constant-returning helper calls cannot exhaust all
+but the final row while still needing multiple operations to join their results.
+No graph, operand or constant is supplied. Shapes and causal rules remain with
+the canonical compiler; this lower bound does not guarantee a constructible
+completion, token termination or useful dependence on history. Packets1–12
+retain their literal mask semantics and saved replay behavior.
+
+Version14 (`xlog-contextual-acquisition-v14`) keeps the context2 dependency
+records, constructor predicate and `numerical-rows-v3` source. Entry plans and
+prospective choices search for a joint typed structural completion within the
+remaining operation rows. Each frontier value retains its canonical shape at
+lengths1 and `max_context`, output-reaching dependencies and numeric-argument
+reads. Every search transition uses the same typed program insertion, acquired
+causal check and dependency propagation as an actual model-authored operation.
+Shape conversions and joins therefore consume rows together; separate values
+do not contribute a free union of their dependencies.
+
+The private search keeps the complete frontier for memoization, output checks
+and dominance pruning, including matrix values. Only future operation operands
+and successor retention exclude values with more than one row at length1. All
+function outputs and callable inputs have one row at that length; search
+transitions preserve rows or require a one-row input and do not include internal
+row extraction or stacking. Such values cannot contribute to a future output.
+Their actual source rows, node/token costs and physical dependency obligations
+remain; matrix parameters stay available as `Linear` weights by their original
+indices. This does not restrict actual operand choices or remove dead source rows.
+The frontier keeps only nondominated values with identical shape pairs, preserving
+the distinction between raw-token and numeric-argument reads needed by causal
+scans. Equivalent frontiers are memoized within one mask call. Candidate widths
+come from all actual values, parameter dimensions and declared input/output
+ABIs; column selection values do not change structural dependency coverage.
+Partial operations enumerate one representative for each equal value key while
+an operand is unselected. Equality retains shapes at both lengths, element type,
+all output dependencies and the numeric-argument-read flag. Explicit operand
+indices and unfinished decimal choices retain their original identities.
+Empty entry-plan and external typed-prefix answers are retained across tokens
+for one exact environment, including the ABI, parameter declarations, raw-token
+alphabet, callee signatures and dependency facts, required definitions and
+physical parameters, and width bound. Typed-prefix keys are the complete existing
+search-state keys after canonical producer scheduling: remaining rows and sorted
+frontier shape pairs, dependency facts and numeric-read flags. Reparsing a completed
+operation count, operation or operand prefix can reuse its exact proof.
+Changing the environment discards those answers. Empty plans retain at most one
+answer per output slot. Serialized typed-prefix keys share a 1 MiB allowance,
+matching the native source-byte bound; exceeding it evicts prefix answers for
+recomputation and does not evict empty plans or reject a program. Intermediate
+search frontiers are still reset for each mask. The native mask instance owns
+this cache; saved model state and decoder audits do not depend on cache residency.
+The same mask also retains one parsed operation-prefix checkpoint from the actual
+input, never from a hypothetical next spelling. Exact canonical bytes and the
+definition position bind the checkpoint to the mask's captured context. Only
+completed operations with a visible following comma are reused through the same
+resource visitor and typed program; their syntax is consumed without repeating
+operand inference or completion search. The remaining tail still undergoes all
+original checks, including commas after the output slot, unfinished decimals and
+open operand or raw-token arrays. Prefix bytes, serialized program metadata and
+fixed checkpoint storage share a separate 1 MiB allowance; this is not a total RSS
+limit. A mismatch or an oversized checkpoint recomputes through the same visitors
+and never rejects a permitted program. Earlier packets do not use checkpoints.
+Mandatory direct vector reads and calls that ignore all numeric formals can be
+scheduled first inside the search when doing so preserves the causal boundary;
+scan-capable cells remain choices. This removes equivalent scheduling orders
+without changing the model's source order.
+Binary joins share the structural transition of a `Select` with one repeated
+operand. A shape-preserving `Tanh` can fill spare rows after a complete result
+becomes available. These are search representatives, never emitted source or
+operations substituted for model choices. Incomplete calls enumerate actual
+shape-valid operand vectors instead of unioning mutually exclusive choices.
+Successor trials reuse one typed prefix and restore its operation, shape and
+dependency stacks after every insertion, including failed insertions. Equal
+successful value keys retain only an operation representative; a full successor
+is constructed through the same insertion predicate when the search visits it.
+Raw-token arrays also apply that predicate to unfinished decimal IDs and
+commas, so an open array cannot bypass the remaining typed completion bound.
+Unfinished column widths use the same native width domain and consider decimal
+extensions before committing a dimension, preserving split-token widths.
+
+This establishes structural completion under the typed operation-row bound,
+not completion within source-byte or token budgets, numerical nonconstancy,
+usefulness or scientific acceptance. Earlier packets1–13 retain their literal
+mask and saved restoration behavior; callers explicitly select the new packet.
+
+Version15 (`xlog-contextual-acquisition-v15`) adds a necessary coverage check
+before the entry's parameter array closes. A new physical parameter must either
+reach a required callee's returned value or appear in the entry's parameter table
+for a direct read. The same dependency owner computes these direct-read
+obligations for operation-count plans. Reading a parameter in a discarded helper
+operation does not cover it: if that helper returns `Zeros`, an entry alias is
+still required. Shared aliases keep the original shape and consume no additional
+physical scalar allowance.
+
+The mask rejects premature array closure while the model can still declare the
+missing aliases. It supplies no names, declarations, operations or operands and
+does not change the final output-dependency predicate. This check does not prove
+that the available shapes can be joined in the remaining rows or that generation
+fits the token budget; operation-count and prospective-operation admission still
+own those structural checks. Count projection still waits for its visible
+delimiter. Earlier packets1–14 retain their literal prefix and replay behavior;
+callers explicitly select `language_version=15` for a new decoding policy.
+
+Version16 (`xlog-contextual-acquisition-v16`) makes those missing physical aliases
+the name domain while the entry parameter table is still open. The native owner
+computes the required direct reads before parsing the array. Until they are all
+declared, an unfinished `name` must match the canonical JSON spelling of one of
+the outstanding aliases. Completed declarations remove their own physical
+identity from that domain; the model may choose any order among the missing
+aliases. The existing owner checks every alias's original shape, unique table
+identity and physical scalar accounting.
+
+Only after covering those aliases may the model declare optional new entry
+parameters. Helpers retain their original declaration choices. The codec does
+not insert aliases, infer operations or rewrite the selected source: every
+name, shape and `float32` token still comes from the model's masked selection.
+Operation planning, final output dependencies, source syntax and constructor
+admission remain unchanged. This declaration-order restriction does not guarantee
+shape-valid completion, termination within a token budget or useful behavior.
+Callers explicitly select `language_version=16` for a new policy; packets1–15
+retain their literal masks and saved replay behavior.
+
+Version17 (`xlog-contextual-acquisition-v17`) checks unfinished source
+`operation_count` decimals before their delimiter is visible. The rows codec
+retains the original count bytes separately from the canonical output prefix.
+For helpers and entry alike, the native owner considers positive counts within
+the remaining shared node allowance and applies the same planned-output
+predicate to `count - 1`, including the existing single-operation check for
+count1. A decimal prefix is available only if at least one admitted count starts
+with that spelling. Thus an unfinished `1` can still select10 even when count1
+is impossible; projecting the prefix to0 would lose that continuation.
+
+At a number delimiter, the exact count must be admitted. Canonical output
+projection still waits for the comma, and the codec never selects or inserts a
+count, operation or operand. Reused parsed operations do not bypass this check:
+each actual or hypothetical source prefix retains its own count bytes and is
+checked against its definition's current typed state and shared node budget.
+Physical aliases, output dependencies, shape inference at both context lengths
+and final constructor admission keep their existing owners. This establishes a
+structural count domain, not completion within a source-byte or token budget,
+numerical nonconstancy or useful behavior. Callers explicitly select
+`language_version=17`; packets1–16 retain their literal masks and replay behavior.
+
+Version18 (`xlog-contextual-acquisition-v18`, `numerical-rows-v4`) additionally
+allows a Gather row's `indices` operand to be either the existing literal array
+or an object with exactly `count`, `modulus`, `start`, `step`, in that order.
+For `0 <= j < count`, it elaborates to
+`indices[j] = (start + j * step) % modulus`. All four numbers are model-selected.
+Positive `count` uses the existing schema `Width` domain, intersected with typed
+Gather completion and the projected source-byte allowance. It is not limited to
+the acquired function's terminal output width. `modulus` is between 1 and the
+input's column count; `start` and `step` are nonnegative and below `modulus`.
+
+The codec checks arithmetic and exact array byte extent before writing the
+expanded indices, without allocating an intermediate index vector. Both the
+original source and the cumulative canonical elaboration must fit 1048576 bytes.
+The pending descriptor retains its original decimal spans for prefix admission.
+At the end of the source, an unfinished `modulus`, `start`, or `step` admits
+only values in its domain with the same leading digits. For example, with
+`modulus = 5012`, a `step` prefix of `121` can select `121` or `1210` through
+`1219`. A delimiter selects the exact value. The codec never publishes a
+prospective row as a parsed operation.
+Source-only bounds are rechecked even when an equivalent canonical prefix is
+reused. `decode_definition` and
+`fork_acquired(..., source_encoding="numerical-rows-v4")` share this elaborator.
+
+The resulting program uses ordinary `GatherColumns` and its existing shape,
+dependency, execution and gradient rules. Expanded indices add no graph nodes or
+physical parameter scalars; the shared 64-node and 65536-scalar allowances remain.
+Keep original compact source and selected token IDs for replay; canonical
+definitions and snapshots contain the expanded Gather vector. This encoding does
+not guarantee completion within a token budget or useful generated behavior.
+Callers explicitly select `language_version=18`; packets 1–17 and rows encodings 1–3
+retain their literal masks and replay behavior.
+
+Version19 (`xlog-contextual-acquisition-v19`, `numerical-rows-v5`) keeps the
+ordered root fields `intent`, `helpers`, `entry` and the version18 Gather
+operands, with positional metadata:
+
+- A helper is `[local_name, signature, parameters, operation_count, operations]`.
+- The entry is `[parameters, operation_count, operations]`; its name, signature
+  and formal types still come from the actual native context.
+- A signature is `["pure", [input_widths...], output_width]` or
+  `["causal", input_width, output_width]`, with the existing numeric domains.
+- Each parameter is `[reference, [shape...]]`. Its fixed FP32 storage metadata
+  is derived as `float32=true`; its name and complete shape are source-selected.
+
+A local symbol is an ASCII identifier matching
+`[a-zA-Z_][a-zA-Z0-9_]{0,63}`. Helper declarations and local Call/Scan references
+use `context.function_prefix + symbol`; parameter declarations use
+`context.parameter_prefix + symbol`. Repeating a local parameter symbol in
+different bodies names one physical parameter, with the existing alias-shape,
+uniqueness and scalar accounting. Helper declarations accept local names only.
+Call/Scan callees and parameter declarations may instead use
+`["retained", full_canonical_name]`, restricted to the captured `callees` or
+`parameters` respectively. This discriminator does not declare a new symbol or
+rename a retained physical allocation. Parameter operations still reference a
+declaration index.
+
+The shared reader projects a local string's namespace and original unfinished
+string tail before canonical prefix admission. Retained wrappers project their
+original full-name string, and their actual closing delimiters remain required.
+The existing canonical owner checks partial aliases/callees and completed rows;
+no tuple or hypothetical token advances its parsed-operation checkpoint.
+Original and projected canonical source each remain bounded by 1048576 bytes,
+including metadata and namespace expansion. Prefix masking, `decode_definition`
+and `fork_acquired(..., source_encoding="numerical-rows-v5")` use this same codec.
+
+Version20 (`xlog-contextual-acquisition-v20`) retains the `numerical-rows-v5`
+source format and adds a distinct prefix rule: as soon as a retained wrapper
+starts, its remaining captured-name domain must intersect canonical alias/callee
+admission, including before its tag is complete. Hypothetical reference checks
+reuse those visitors without selecting a name or publishing a prospective
+operation. The version19 packet and masks remain literal for saved token-audit
+replay; the new restriction requires an explicit version20 packet.
+Operations, operands, declarations, shapes and counts remain source-selected;
+the constructor, typed/dependency checks, execution and VJP paths are unchanged.
+No remaining-token API or token-budget completion guarantee is added. Callers
+explicitly select version19 for the original metadata admission or version20
+for the retained-reference prefix rule. Packets1–19 and rows encodings1–4 retain
+their literal interpretation and replay behavior.
+
+Version21 (`xlog-contextual-acquisition-v21`) inherits version20 and adds the
+top-level packet discriminator
+`token_cost_contract="ordered-structural-subsequence-v1"`. Its call is
+`mask.filter(prefix, grammar_mask, remaining_tokens=remaining)`, where the caller
+provides the positive number of actual original token IDs left, including the
+next selection and a separately paid EOS. Earlier versions omit this argument;
+their packets and mask routes are unchanged. The native owner subtracts one for
+each hypothetical spelling. An empty spelling requires complete source; a
+nonempty completion must still leave an ID for EOS. Source bytes never determine
+how many IDs have already been charged.
+
+The same rows reader retains ordered unfinished syntax, pending rows and count
+choices, later entry metadata and closing delimiters. Once helpers close, the
+canonical dependency owner supplies required direct physical declarations and
+producer-row lower bounds. An active declaration may satisfy one outstanding
+alias; future aliases use conservative minima over all outstanding names and
+shapes, preserving source-selected order. Before helpers close, additional helpers
+can cover those dependencies, so direct entry declarations are not assumed.
+Unfinished count decimals intersect the same typed domain with this cost bound.
+Common suffix obligations are checked before enumerating count or retained-reference
+continuations.
+
+The lexical relaxation projects each supplied spelling onto JSON punctuation,
+ASCII letters/underscores and digits. It checks whether the minimum original-ID
+cover of the ordered structural subsequence fits after reserving EOS, allowing a
+token to cross any number of syntax units. Coverage stops at that allowance rather
+than computing an unusable larger cost. The bounded cache retains coverage so a
+larger remaining allowance can resume the same calculation. Variable contents,
+operands, optional whitespace and exact escaping remain relaxed. No bytes-per-token
+estimate, task-specific graph or chosen
+operation is supplied. This is a necessary lower bound, not a guarantee of valid
+construction, completion within512 IDs or usefulness. Actual complete acquisition,
+paid EOS, native admission and subsequent qualification remain required.
+
+Version22 (`xlog-contextual-acquisition-v22`) selects `numerical-rows-v6`.
+Helpers use `[local_name, signature, parameters, operations]` and entry uses
+`[parameters, operations]`. Each operation list is nonempty. Its last actual row
+is the output; the model chooses closure without an earlier operation count.
+The same typed owner checks unfinished tags and operands against a prospective
+cumulative row allowance, including the last available row. That allowance is
+not written into the canonical output or treated as a selected source count.
+Closing the list checks the actual last row at both context lengths, causal
+reads and required output dependencies. All operator, operand, signature, local
+and retained symbol, and Gather index domains remain source-selected.
+
+`[symbol, shape]` still declares or checks named FP32 storage. `[symbol]` reuses an
+already existing physical declaration, including its shape. The shared declaration
+resolver owns both elaboration and resource admission. A tuple's closing delimiter
+selects shorthand: an undeclared name followed by an unfinished tuple may still
+continue with `, shape`; an undeclared completed `[symbol]` is rejected. Local
+parameter tables retain their order, uniqueness checks and numeric reference
+indices. No alias, allocation, shape or operation is inserted as a default.
+`decode_definition` and `fork_acquired(..., source_encoding="numerical-rows-v6")`
+use the same reader and closed-body admission.
+
+The packet still has exactly `id`, `context`, `schema` and `token_cost_contract`,
+with the unchanged `ordered-structural-subsequence-v1` cost contract and the same
+positive `remaining_tokens` API. The collector retains known work before helpers
+close: each new physical constant not yet read anywhere needs a later Parameter
+or Linear, and each new definition not yet called needs a later Call or Scan.
+An input producer is also reserved when none has appeared. These operation
+obligations are checked over the whole remaining source, independently of the
+ordered syntax bound, so they may be placed in the current body, a future helper
+or entry. At most one partly emitted row is credited; projected tokens may cross
+units, and EOS still costs a separate original ID. The bounds are combined as
+necessary conditions, without adding overlapping token costs.
+
+This global floor deliberately credits reads and calls even when their values
+may not reach a later output. Unknown future helper placement, additional joins,
+declaration spellings and operands remain optimistic. Once helpers close, the
+existing dependency owner supplies the actual entry obligations. Typed structural
+completion and this lexical lower bound are not a whole-grammar source witness or
+a guarantee of completion within512 IDs. Actual paid EOS, native admission and
+subsequent qualification remain required. Packets1–21 and their source encodings
+retain their prior interpretation.
+
+Version23 (`xlog-contextual-acquisition-v23`) keeps `numerical-rows-v6` and connects
+the original-ID suffix bound to typed continuation. For the active body's row
+frame, the same ordered suffix projection determines the largest total row count
+still covered by the remaining supplied spellings and paid EOS. Its intersection
+with cumulative node capacity becomes the prospective typed row allowance before
+any unfinished operation tag, number or operand is admitted. Known physical
+declaration obligations come from the same resource owner as the forward suffix
+check. Already emitted bytes are not charged again: a partly emitted row's
+remaining syntax is already in the reader's unfinished units.
+
+Parsed-prefix reuse restores operation facts with the current hypothetical
+allowance. It cannot restore an older, larger row limit. If the limit leaves no
+new row, the saved last row must already satisfy both output shapes and required
+dependencies. Retained-reference domain checks carry the same actual source
+state and remainder; checking a possible name spends no additional original IDs.
+With no active row frame there is no inferred count; closing a
+body still chooses only its actual last row. Complete source decoding, original
+source construction, physical storage and gradients retain the same owners.
+
+This inverse bound remains optimistic about variable source contents, operands
+and future placement. It supplies no graph, count or token-fit witness and does
+not guarantee completion within512 IDs or useful behavior. The packet still has
+four fields, the same `ordered-structural-subsequence-v1` cost contract and the
+same positive `remaining_tokens` API. Packets1–22 keep their literal masks and
+source interpretation.
+
+Version24 (`xlog-contextual-acquisition-v24`) selects `numerical-rows-v7` to
+distinguish physical storage from computation by named body fields. Root order
+remains `intent`, `helpers`, `entry`. Entry is an object with exactly the ordered
+keys `weights`, `ops`. Each helper is `[local_name, signature, body]`, where
+`body` has those same two keys. `weights` is the previous physical FP32 storage
+table and may be empty; `ops` is the previous nonempty operation-row table. Its
+last actual row is the result, with no selected count or output field.
+
+Operations are built in and need no registration. Storage names are opaque:
+an alias equal to an operation tag remains legal and does not acquire that
+operation's behavior. Weight declarations do not supply input values; numeric
+inputs still come from the signature through `argument`. Signature tuples,
+local and retained references, physical shapes and shared aliases, operation
+tags and operands, and Gather index descriptors retain their existing domains.
+No graph, alias, operand or initializer is selected by this representation.
+
+The same rows reader elaborates original bytes for prefix admission,
+`decode_definition`, and
+`fork_acquired(..., source_encoding="numerical-rows-v7")`. There is no graph
+reconstruction in Python. Canonical definitions, physical initialization,
+execution and VJP retain their owners. Closing a body still checks its actual
+last row at both context lengths and preserves causal and output-dependency
+admission. The packet retains exactly `id`, `context`, `schema` and
+`token_cost_contract`, with the same context ABI and
+`ordered-structural-subsequence-v1` contract.
+
+Named keys, brackets and braces participate in the same ordered suffix bound,
+including the future entry and helper wrapper. An unfinished literal key reserves
+only its unconsumed suffix; escaped partial strings retain the conservative
+delimiter projection. The actual remaining original-ID allowance, paid EOS,
+prospective row capacity, parsed-prefix restoration and typed completion use the
+same owners as version23. This necessary relaxation does not establish whole
+grammar completion, fit within512 IDs, semantic nonconstancy or usefulness.
+Version24 requires named bodies; packets1–23 and rows encodings1–6 retain their
+literal schema, interpretation, costs and saved replay behavior. A named body is
+not accepted as a positional body by those earlier versions. The representation
+and its effect on generated quality still require real production execution.
+
+Version25 (`xlog-contextual-acquisition-v25`) selects
+`numerical-expressions-v1`. Root order remains `intent`, `helpers`, `entry`.
+Entry has exactly the ordered keys `weights`, `return`; each helper is
+`[local_name, signature, body]`, with the same body structure. The physical FP32
+weight table, signature and symbol syntax, shared aliases and initialization
+retain their existing owners.
+
+`return` is one model-authored operation tuple from the existing canonical
+catalogue. Its tag and operand positions are unchanged. Value operands
+(`input`, `initial`, `left`, `right`, `condition`, `positive`, `negative`) contain
+child expressions; `call.arguments` contains an array of expressions. Argument
+and weight indices, widths, callee references, token ID arrays, Gather literal
+indices or descriptors and `max_steps` retain their scalar domains. Source
+contains no operation count, operation table, output index or value bindings.
+
+The shared bounded reader lowers the tree in deterministic left-to-right
+postorder. Each source occurrence produces exactly one canonical operation;
+duplicates count separately and are not combined. Native assigns the internal
+value indices, and the root becomes the last canonical value. Completed children
+and selected parents without child holes use the existing canonical prefix
+owner. A parent with unfinished children stays incomplete; no operand or node
+is supplied to fill its holes. Shape, causality, physical output dependencies,
+initializer, registration, execution and VJP use the same canonical numerical
+definitions. The combined helpers and entry retain the limit of 64 actual nodes
+and 65,536 new scalars; opened ancestors count toward the node/depth limit.
+Original and projected source bytes remain independently bounded.
+
+`decode_definition` and
+`fork_acquired(..., source_encoding="numerical-expressions-v1")` use this same
+native reader on the original UTF8 source. The schema uses bare local recursive
+references to the existing operation definitions. The pinned grammar engine's
+[schema converter](https://github.com/guidance-ai/llguidance/blob/856b6067c94d9540084f07ae2c9df168888ec12d/parser/src/json/schema.rs)
+and
+[compiler](https://github.com/guidance-ai/llguidance/blob/856b6067c94d9540084f07ae2c9df168888ec12d/parser/src/json/compiler.rs)
+resolve local recursive references; this source mechanism does not qualify a
+particular compiled grammar or generated acquisition.
+
+The packet has exactly `id`, `context`, `schema`, `token_cost_contract`, retaining
+context version2 and `output-dependencies-v1`. Version25 requires
+`token_cost_contract="ordered-structural-subsequence-v2"`. The positive
+`remaining_tokens` API still counts actual ORIGINAL IDs, including the next
+choice and paid EOS. V2 projects mandatory unconsumed keys, selected operands,
+active ancestor closings and future entry syntax through the same alphabet and
+suffix bound. Consumed bytes are not charged again. Unknown tree structure is
+relaxed optimistically; the flat row projection and inverse token-derived row
+capacity are not applied to expressions. Cumulative canonical node capacity
+still applies. Parsed-prefix and structural-completion reuse cannot replace the
+fresh suffix check with its actual remainder and pending source state.
+
+These are necessary bounds, not a whole-grammar witness, a 512-ID fit guarantee
+or evidence of semantic nonconstancy or usefulness. Actual paid EOS, native
+admission and production qualification remain required. Packets1–24 and row
+encodings1–7 retain their literal schemas, masks, costs and interpretation;
+earlier encodings do not accept the new expression body.
+
+Version26 (`xlog-contextual-acquisition-v26`) keeps `numerical-expressions-v1`,
+the four-field packet, context2 / `output-dependencies-v1` and the V2 cost contract.
+It checks expression parents against already known resource prerequisites before
+each hypothetical spelling is committed, including unfinished operation tags.
+The same canonical tag-prefix matcher intersects the existing required-field
+catalogue with completed helper and retained signatures, formal argument domains,
+the closed physical parameter table and the captured raw-token alphabet. A parent
+requiring a function cannot be selected when its callee domain is empty. Selected
+local or retained function-symbol prefixes must intersect that same domain.
+
+Child-value operands and Call arguments remain future expressions. They are not
+rejected because their postorder values have not yet been emitted. This check uses
+known domains only; full signature, shape, causality, dependency and scalar
+admission remains with the existing canonical owner after children and scalar
+tails are selected. It neither inserts operands nor infers shapes for child holes.
+The reader carries current pending parents separately from canonical operation
+checkpoints, so prefix reuse still checks those facts in the current definition
+scope together with the fresh actual-ID suffix bound. All tree/node/byte/scalar
+limits, postorder lowering, initialization and execution remain unchanged.
+
+Version26 adds this early prerequisite mode; version27 inherits it. Packets through version25
+retain their literal schema, masks, prefix completion, costs and restoration,
+including failed-attempt prefixes. Complete source decoding and
+`fork_acquired(..., source_encoding="numerical-expressions-v1")` retain the same
+canonical admission and semantics for legal complete definitions. Nonempty known
+domains do not prove a complete tree, original-ID fit, semantic nonconstancy or
+usefulness; actual production qualification remains required.
+
+Version27 (`xlog-contextual-acquisition-v27`) additionally checks prospective child
+operations against source-selected ancestors before committing partial or escaped
+tags and scalar/index decimal prefixes. The same bounded reader carries each
+selected tag, scalar, closed child operand and exact active child slot. Canonical
+prospective operation admission and push/rollback infer shapes at one and maximum
+context length. The chain proceeds only while every other child of an ancestor
+and its required scalar/array fields are known. At an unknown field it stops
+optimistically; no preceding value,
+default operand or invented shape fills that hole. If the known chain reaches the
+root, the current helper or entry definition's existing output shape, usage and
+dependency contract applies.
+
+Ancestor checks run freshly before generic completion-cache answers, including
+after parsed-prefix reuse and within retained-symbol and structured-index domains.
+They neither emit operations nor charge already-open parents as additional source
+nodes. Version27 keeps the exact four-field packet, context2, expression encoding
+and V2 actual-ID suffix bound. Packets through version26 retain their literal
+schemas, masks, prefix completion, costs and restore behavior. Complete decoding,
+initialization, execution and gradients are unchanged. These local constraints do
+not prove whole-tree completion, original-ID fit, nonconstancy or usefulness.
+
+Version28 (`xlog-contextual-acquisition-v28`) also propagates necessary partial
+shape constraints through ancestors with unknown siblings and scalar tails.
+The canonical IR relation is shared with concrete shape inference: elementwise
+operations and Select equate their input and output extents and storage types;
+Tanh and Finite preserve their FP32 type; Broadcast requires a one-row input;
+Gather preserves rows while unknown indices leave its output columns free.
+Known source operands and the current definition's output contract constrain
+these relations at both one and maximum context length. A future sibling remains
+an unknown slot, so an equal-extent operation can already reject incompatible
+known input types without choosing its missing operand.
+
+This check runs before partial-tag, scalar and index commitment, including
+NumberChoice extensions, structured Gather, retained-reference domains and parsed
+prefix reuse. Its facts apply to the current candidate before generic cached
+completion, and are not inherited by arbitrary completion-search successors or
+stored as partial-conditioned answers in legacy caches. Unrepresented relations
+leave future slots free; known-parent prerequisites and concrete typed admission
+still apply. No preceding SSA value, tensor, default scalar, source operation or
+whole-tree completion is supplied for a missing slot. Unknown output usage is
+not invented; the existing current-definition dependency owner remains required.
+
+Version28 introduces this partial mode; versions29–30 inherit it. Packets through
+version27 retain their literal schema, masks, prefix completion, suffix costs and
+restore semantics.
+The exact four-field packet, context2, expression encoding, fresh V2 actual-ID
+suffix bound, node/depth/scalar/byte limits, initialization, numerical execution
+and gradients are unchanged. Contradictory known facts can rule out a prefix;
+consistent partial constraints do not establish a completed or useful expression.
+
+Version29 (`xlog-contextual-acquisition-v29`) also reserves mandatory unopened
+source expression occurrences before committing partial or escaped tags, scalar
+tails and callee prefixes. The shared reader counts every actually opened source
+node globally, including completed helpers and pending ancestors. The canonical
+catalogue supplies value-child fields; compatible real callee signatures supply
+Call argument arity. Closed children and an active child with an already opened
+stack frame have no remaining occurrence charge. A required child before its
+opening `[` still needs a node. Each occurrence counts separately, including
+duplicate expressions and physical aliases, with no CSE discount.
+
+The reader reserves the required future entry root once and a started helper's
+unopened body root once. It assigns no optional future helpers. Each remaining
+hole needs at least one node. When the existing canonical candidate enumerator
+proves that no zero-child operation can satisfy its partial shape at both context
+lengths, that hole needs at least two. This proof uses real formal arguments,
+closed physical weights, the raw-token alphabet, scalar extension domains and
+zero-arity callees through canonical push/rollback. Unresolved facts keep the
+one-node bound. Call prefixes use the same numerical ABI owner as concrete
+inference, including known argument types and causal boundaries.
+
+Admission requires actual opened nodes plus these necessary future nodes to fit
+the unchanged shared limit of 64. For example, 64 opened tags followed by a
+Broadcast still awaiting its child cannot complete within that limit. This check
+runs freshly after parsed-prefix reuse and inside retained-symbol domains; its
+query-local leaf facts do not enter generic completion caches or trigger generic
+successor searches. It emits no operations, operands, default scalars or graph.
+The exact four-field packet, context2, expression encoding, V2 actual-ID suffix
+bound, source/depth/scalar/byte limits, complete decoding, initialization, numerical
+execution and gradients remain unchanged. Packets through version28 retain their
+literal schema, masks, completion, costs and restoration. Necessary node bounds
+do not establish whole-tree completion, original-ID fit, nonconstancy or usefulness.
+
+Version30 (`xlog-contextual-acquisition-v30`) selects `numerical-expressions-v2`.
+The ordered body remains `weights`, `return`; each helper and entry `return`
+must be an operation tuple. Only value child operands and individual
+`Call.arguments` elements may instead be a nonnegative JSON integer naming a
+fully closed canonical operation of the current body. The native reader assigns
+IDs only to emitted operations, in the same left-to-right postorder. IDs reset
+for each body. Future IDs, open ancestors, references across definitions and
+integer roots are invalid. Formal argument/weight indices, widths, token arrays,
+Gather descriptors and callee references retain their original meanings.
+
+A reference uses exactly the model-selected existing value; it emits no new
+operation or ID. There is no automatic reuse, CSE, supplied graph or default
+operand. Every operation tuple and integer-reference occurrence, including
+duplicates and unfinished occurrences, consumes one of the same 64 source nodes.
+Depth, the separate 64 lowered-operation limit, scalar and source/projected byte
+limits remain unchanged. Canonical inference, causal/output dependencies,
+physical aliases and gradient accumulation own the reused operand's semantics.
+
+Unfinished decimals pass through the same `NumberChoice` domain and canonical
+partial/known ancestor continuation at both context lengths. A prefix such as
+`1` remains an unfinished decimal while a longer compatible ID is possible; it
+does not prematurely select that short ID in a parent. Pending scalar references
+count as already opened children even without a separate operation frame.
+Future reference-capable holes conservatively reserve one source occurrence:
+an earlier unfinished sibling may later supply their referenced value, so the
+absence of a matching closed value now cannot justify a two-node lower bound.
+The required body root remains an operation, with its own existing leaf proof.
+
+`ordered-structural-subsequence-v3` preserves the actual remaining original IDs,
+selected syntax, ancestor closures, required future entry and paid EOS. An unknown
+child may start with a digit or an operation tuple; it does not inherit the old
+mandatory tuple delimiters. Once its form is committed, the shared reader owns
+that form's suffix. Compatible decimal extensions reserve their unconsumed digits
+through the same alphabet bound. This remains a necessary relaxation, not exact
+grammar-coupled completion or proof of original-ID fit or usefulness.
+
+`mask.decode_definition(original_bytes)` and
+`fork_acquired(..., source_encoding="numerical-expressions-v2")` use the same
+reader and canonical admission. Seeded initialization uses those same decoded
+definitions. The v30 packet has exactly `id`, `context`, `schema` and
+`token_cost_contract`; context2 and numerical execution/gradients are unchanged.
+Packets through version29 retain their literal schemas, masks, completion,
+source encodings, suffix costs and restoration. Shorter source and useful acquired
+behavior require qualification through the actual production path.
+
+Version31 (`xlog-contextual-acquisition-v31`) selects `numerical-expressions-v3`.
+Its authored syntax, postorder IDs, explicit child references, source counting
+and `ordered-structural-subsequence-v3` bound are identical to version30.
+The change is explicit value-aware output admission through the existing
+canonical numerical dependency owner. The packet still has exactly `id`,
+`context`, `schema` and `token_cost_contract`. Versions31 through33 accept context
+`version: 3` with `dependency_contract: "output-dependencies-v2"`.
+
+Each retained callee's `output_dependencies` record has exactly `arguments`,
+`tokens`, `definitions`, `parameters` and `value_identity`. The last field is
+`"Unknown"`, `"Zero"` or `{"Argument": n}`. `Zero` proves that every element is
+the positive FP32 zero from an explicit `Zeros` operation or a proven copying
+path. `Argument` proves the unchanged numeric formal at index `n`; its argument
+dependencies must be exactly that formal. Both proofs exclude token and physical
+parameter dependencies. Native summaries never publish a body-local operation
+ID. Internally an actual operation identity distinguishes unrelated unknown
+values, while multiple references to the same value retain that identity.
+`Unknown` is not a constant and two unknown values are not assumed equal.
+
+Positive zero propagates through Broadcast, GatherColumns, Row, Stack of proven
+zeros and successful Finite. Finite preserves its successfully checked finite
+input's identity, including signed zero. Calls substitute a returned formal's
+actual operand identity or preserve a proven zero; opaque callee results acquire
+their own caller-local identity. Parameter values, names and storage trainability
+do not establish constants. Tanh and other arithmetic stay conservative: there
+is no multiplication-by-zero, subtraction-of-equal-values or division identity,
+and no assumption that unknown values are finite or that signed zero is positive.
+
+When Select branches have the same actual SSA identity or the same proven value,
+their dependencies survive and its condition contributes none. Two distinct
+explicit positive-zero branches therefore cannot create an input dependency via
+their condition. A proven positive-zero condition selects only the negative
+branch, matching the executable `condition > 0` predicate. The graph, operation
+count, execution, gradients and physical aliases are unchanged; this analysis
+does not rewrite or remove operations.
+
+Actual and prospective operations, helper summaries, partial/known ancestors and
+reference `NumberChoice` checks use these same facts at both context lengths.
+Unchosen Call operands retain an optimistic union, with identity only when every
+eligible value proves the same identity. Their prospective ancestor checks use
+that union rather than treating one representative as the chosen operand.
+Operand grouping, frontier dominance, Call argument grouping and completion keys
+retain identity and the dependency mode. The new completion search includes
+canonical binary joins and distinct Select condition placements; structural
+equivalence of those transitions alone no longer establishes equal value facts.
+
+`mask.decode_definition(original_bytes)` applies the captured semantic admission
+before returning the canonical definitions used by seeded initialization.
+`fork_acquired(..., source_encoding="numerical-expressions-v3")` independently
+requires the same semantic contract before allocation, through the existing
+registry and constructor. This explicit encoding requires that admission even
+if the older `require_output_dependencies` keyword is false. No new Python
+semantic parser or keyword selects the mode. Versions through30, their context2
+records without `value_identity`, source encodings, default constructor behavior,
+masks and restoration retain their original structural contract. The new facts
+exclude some provably input-independent outputs; unknown arithmetic can still
+hide constant results. General nonconstancy, completed generation, token fit,
+numerical parity and useful acquired behavior require separate qualification.
+
+Version32 (`xlog-contextual-acquisition-v32`) retains context3, dependency-v2,
+`numerical-expressions-v3`, the authored reference grammar and the exact four
+packet fields. Its token cost contract is `ordered-structural-subsequence-v4`.
+It strengthens the same Reader/typed/State/Alphabet/Bound path for selected
+literal numeric arrays. The canonical partial shape relations at one and maximum
+context length supply the minimum index or raw-token coordinate count. Unknown
+widths retain the existing positive-extent minimum. No width, index value, graph
+or operand is supplied to the authored program.
+
+The numeric visitor reports already present coordinates, a committed following
+comma and the shortest admitted unfinished decimal tail. Missing coordinates and
+their separators precede the same mandatory ancestor closures, future entry and
+paid EOS in one ordered pattern. A committed comma requires another coordinate;
+an already present coordinate or separator is never charged twice. Query-local
+collection facts are cleared when that array completes. The Reader's original
+literal-array form distinguishes these facts from a descriptor's expanded
+canonical indices. Unselected literal/descriptor alternatives, descriptors and
+Call argument arrays retain their prior bounds and actual ABI checks, including
+valid zero-arity Calls. Unsupported cardinality facts stay optimistic.
+
+This is a necessary ordered subsequence bound, not exact grammar-coupled
+completion, token fit or useful generation. Versions through31 retain their
+original costs, selectors, masks and restoration. The new mode changes no
+numerical operation, dependency fact, gradient or source cap. Complete decoding,
+seeded initialization and original-source fork keep the version31 semantic owner
+and encoding; no new Python parser or keyword selects this reservation.
+
+Version33 (`xlog-contextual-acquisition-v33`) selects
+`ordered-structural-subsequence-v5` with the same four packet fields, context3,
+dependency-v2 and `numerical-expressions-v3`. The shared Reader additionally keeps
+the current and remaining fields of each open expression parent. The existing
+tag-prefix and resource-domain matcher can establish a unique tag before its
+closing quote. Its mandatory future fields then enter the suffix bound before a
+separator or child value is committed; ambiguous tag domains keep their prior
+optimistic relaxation.
+
+For future numeric collections, the same canonical partial shape owner uses that
+parent's selected fields and its own ancestor continuation at both context lengths.
+Indices retain a union of a literal with the proven minimum cardinality and the
+existing ordered count/modulus/start/step descriptor; raw-token arrays retain
+their literal form. The projection supplies no index, operand, graph or new type
+fact. Unknown widths retain the positive-extent minimum. Descriptor alternatives
+reserve their original source, not the expanded literal. Once a source form is
+selected, its future unit disappears and the existing literal cursor or descriptor
+reader owns the remainder, including committed commas and decimal tails.
+
+Alternative sections are covered together with the entire subsequent pattern
+using the same supplied original byte-token alphabet. Each branch retains its
+farthest reachable prefix until any branch reaches the common suffix; later
+sections dominate earlier ones. This preserves original IDs crossing section,
+field and ancestor boundaries, without adding independently rounded costs or
+enumerating Cartesian source combinations. Linear patterns use the existing
+coverage path. Both coverage caches share the existing source-byte allowance;
+query-local field/shape facts never enter parsed-operation checkpoints. Unopened
+literal patterns are not allocated when even their mandatory atom count exceeds
+the remaining alphabet capacity; descriptor alternatives remain available.
+
+Versions through32 retain their literal selectors, costs, masks and restoration.
+Numeric kernels, dependencies, canonical construction, initialization, gradients,
+Call argument arity, source/node/scalar limits and paid EOS remain unchanged.
+This is necessary structural subsequence coverage, not exact grammar-coupled
+completion, token fit, nonconstancy or useful generation.
+
+Version34 (`xlog-contextual-acquisition-v34`) explicitly selects
+`numerical-expressions-v4` and context3/`output-dependencies-v3`. Authored tuples,
+body-local references and cost-v5 keep the version33 owners. A separate local
+proof tracks elements in `{−0,+0,NaN}`: proven zeros enter it; multiplication
+preserves it when either operand has the proof, addition when both do, and Tanh,
+Broadcast, Gather and Row preserve it. Stack needs the proof for every input.
+Undetermined values stay unknown. This proof never equates two values, makes
+`0*x` a positive-zero identity, or removes its arithmetic input dependencies.
+
+When a Select condition has this proof, the executable strict `condition>0`
+predicate is always false, including NaN, so only its negative operand contributes
+output facts. Unknown conditions retain the existing identity rules. The canonical
+IR transfer serves prefix trials, explicit references, complete decoding and the
+original UTF-8 `fork_acquired(source_encoding="numerical-expressions-v4")` path.
+Private facts survive trial restoration and participate in completion keys and
+operand grouping; a prospective union retains a proof only for all alternatives.
+The context still has exactly five fields per callee dependency record. A Call
+can reuse a proven Zero or returned formal's actual proof; an opaque callee
+exports no private predicate fact. Scan retains its original initial/empty-span
+semantics. Kernels, gradients, graph execution and initialization are unchanged.
+Historical contexts, `expressions-v3` and versions through33 keep their original
+semantics. This necessary analysis does not establish general nonconstancy,
+completion, useful generation or scientific acceptance.
+
+Version35 (`xlog-contextual-acquisition-v35`) explicitly selects
+`numerical-expressions-v5` and adds the context marker
+`entry_output_contract=possible-finite-nonzero-v1`. Context3,
+`output-dependencies-v3`, the exact four packet fields, five-field callee records,
+cost-v5 and the existing source syntax and budgets remain unchanged. Only the
+returned ENTRY must additionally lack a proof that every element is in
+`{−0,+0,NaN}`. Unknown values remain optimistic; zero children and helpers stay
+legal. The same canonical proof-only transfer follows all selected expression
+parents, including those with unknown siblings or unfinished scalar/index
+fields. Typed trials, references, completion terminal and Tanh shortcuts,
+complete decoding and the original UTF-8
+`fork_acquired(source_encoding="numerical-expressions-v5")` path share this
+entry rule and its separately scoped completion environment.
+
+The rule concerns a new function with a fresh projection and Adam moments
+initialized to zero. The existing finite feature guard excludes NaN before the
+projection; finite signed-zero features cannot produce a successful nonzero
+projection update. Down-projection training remains separate. Internal nonfinite
+primals and parameter-gradient guards still apply, and a residual addition can
+change a signed-zero bit. This admission rule changes no graph, numeric kernel,
+VJP, initialization, optimizer state or charged work, and claims neither bitwise
+model equivalence nor sufficient usefulness. Historical versions through34 and
+source encodings through `numerical-expressions-v4` retain their behavior.
+
+Version36 (`xlog-contextual-acquisition-v36`) explicitly selects
+`numerical-expressions-v6`. Each helper/entry body has ordered keys
+`weights,operation_count,return`. The model selects an exact positive count N of
+emitted canonical operations before its expression tree; the root is output
+N−1. A child reference emits no operation and still costs one source occurrence.
+Shared source64/lowered64, depth, scalar and byte limits remain independent.
+
+The existing count reader retains an unfinished decimal until its delimiter is
+visible: an EOF `1` can still become `10` and cannot yet project output0. The
+canonical output precedes operations in this mode. Closed plus open operations
+cannot exceed N, and source-local continuation with a known root must finish
+exactly at N. Unknown siblings retain only proven count bounds. Local
+leaf/reference/ancestor trials keep their canonical shape/feature checks and
+rollback without running generic successor search for every parent. Count and
+parent conditions are rechecked after parsed-prefix reuse; generic completion
+memoization keeps its existing context, remaining-count and frontier keys.
+
+Count syntax, delimiters, future entry and paid EOS use the same original-ID
+subsequence owner. An unknown count contributes a required digit abstraction,
+not a native-selected source value. A nested count never becomes N flat row
+tuples. Complete decode checks the emitted count and root before the same
+initializer and original UTF-8 feature fork. Context3/dependency-v3, the explicit
+entry feature contract, four packet fields, five-field callees and cost-v5
+remain. Historical modes through35 and encodings through expressions-v5 keep
+their original paths. This necessary count/type condition changes no graph,
+kernel, VJP, initialization, optimizer or charged work and guarantees neither
+whole-grammar completion nor usefulness.
+
+Version37 (`xlog-contextual-acquisition-v37`) retains expressions-v6 and the
+model-authored exact count. A source-selected `Linear` must have a compatible
+physical matrix in the closed parameter table before its children are written.
+The canonical Linear relation connects input columns to the matrix inner width,
+output columns to its outer width, both precisions to the parameter and input/
+output rows to each other. Full inference and partial admission share this IR
+owner. Rank is checked before concrete input lookup; valid numerical behavior,
+execution and gradients are unchanged. A vector still follows the existing
+`Parameter` rule and cannot serve as a Linear weight.
+
+The typed source owner checks the same actual parameter index at context1 and
+max_context. A selected index narrows the domain to that value; unknown indices
+keep only facts shared by admitted alternatives. No first matrix, representative
+activation, future SSA, index or source expression is supplied. The same partial
+path follows selected parents into tags, scalar decimals and closed-value
+references, preserving local trial rollback and the model-bound parsed prefix.
+Source-conditioned answers do not enter generic completion memoization.
+Historical partial masks through36 use their previous flags. Complete source
+decode and the original UTF-8 fork retain canonical matrix admission; no new
+encoding, context marker, byte budget or cost contract is introduced. This
+necessary domain condition does not establish whole-tree or original-ID fit,
+completion or usefulness.
+
+Version38 (`xlog-contextual-acquisition-v38`) retains expressions-v6, exact
+counts, the canonical Linear domain and every existing resource budget. The
+source reader now carries the actual definition index with its pending root.
+The early count/source reservation applies only when the canonical resource
+parser is reading that definition's output. After closing a helper, rereading
+its output cannot reserve the pending entry root against the helper's count.
+The entry still faces its own bound with cumulative source usage and other
+pending roots; no usage is reset or refunded. The owner is independent of the
+optional original-ID bound, so filter, prefix facts and complete decoding share
+the same rule. Historical masks through37 retain their original behavior.
+Neither this correction nor a closed helper proves whole-entry admission,
+original-ID fit, usefulness or scientific benefit.
+
+Version39 (`xlog-contextual-acquisition-v39`) keeps expressions-v6 and all38
+source, scalar-resource, parent, reference, count and token-budget guards.
+Future continuation uses the existing necessary producer, dependency-frontier,
+row and shape bounds, including the no-spare-row result-shape check, without
+constructing hypothetical future graphs. The parsed-prefix owner and caches
+remain available to source/domain checks; this mode does not disable their
+guards or cache a necessary answer as a proved completion. Actual selected
+operations still undergo canonical inference at both context lengths. With no
+remaining operation, actual output dependencies and feature eligibility are
+checked directly. Historical prefix modes through38 retain their search path.
+
+Complete source already provides a canonical graph. Its shared reader uses
+necessary continuation bounds while reading it, then retains actual operation,
+chosen-last-output, global alias/helper/input reachability and finite-feature
+admission before the initializer and original UTF-8 fork. It does not synthesize
+a second graph as a prerequisite to validating the supplied one. Encoding,
+kernel behavior, VJP, initialization, optimizer and charges are unchanged.
+Legacy packet decoding also runs its captured prefix mode, which retains its
+search path; the entire version39 decode uses necessary continuation bounds.
+Necessary prefix admission may reach a dead end; it guarantees neither
+whole-tree completion nor original-ID fit or usefulness.
+
+Version40 (`xlog-contextual-acquisition-v40`) keeps version39's schema, context,
+encoding, token-cost contract and admission predicates. Its
+`mask.filter_with_rejections(prefix, allowed_mask, remaining_tokens=n)` returns
+`(mask_bytes, rejection_json_or_none)`. It runs the same filter once. If the
+result has no allowed token, it retains errors actually returned by canonical
+source projection or resource admission during that call. A nonempty result
+returns `None`. The ordinary `filter` API and historical packet behavior remain
+unchanged; `filter_with_rejections` supports versions40–45 and rejects earlier
+packets.
+
+The JSON record has exactly the following fields:
+
+| Field | Meaning |
+| --- | --- |
+| `version` | Record version `1`. |
+| `language_sha256` | SHA-256 of the exact UTF-8 language JSON given to the constructor. |
+| `prefix_sha256` | SHA-256 of the supplied original prefix bytes. |
+| `grammar_mask_sha256` | SHA-256 of the supplied packed grammar mask. |
+| `remaining_tokens` | Supplied positive original-ID allowance, including the next choice and paid EOS. |
+| `grammar_candidates` | Number of input grammar-mask bits. |
+| `rejected_candidates` | Number of those candidates rejected; equal to `grammar_candidates` for this empty result. |
+| `samples` | First at most four rejected candidates, in ascending original token-ID order. |
+| `omitted_candidates` | `rejected_candidates - len(samples)`. |
+
+Each sample has exactly `token_id`, `phase`, `error`, and `error_truncated`.
+The phase is `canonical_prefix` or `resources`, identifying the owner that
+returned the error. Text preserves its first 256 Unicode scalars; the flag says
+whether any remaining scalars were omitted. Samples are actual candidate
+failures, not distinct or exhaustive root causes. A zero input grammar mask
+has zero candidates and no samples. Hashes bind this captured observation to
+its inputs; they do not independently prove that the admission rules are right.
+
+A consumer can retain the report with the original failed attempt and supply
+its bounded samples and counts to a subsequent model retry. Restoration can
+check those bindings against the saved prefix, packet and original grammar
+without replaying native filtering. No future expression, corrected operand,
+model forward, token refund, or hidden second admission pass is produced.
+Invalid API arguments still raise errors instead of manufacturing a report.
+Completion, feature usefulness and successful model correction remain separate
+runtime outcomes.
+
+Version44 (`xlog-contextual-acquisition-v44`) selects` numerical-rows-v8`.
+It reuses the existing named-body reader: root fields are `intent,helpers,entry`,
+helpers are `[name,signature,body]`, and each body has` weights,ops`. The model
+writes a nonempty flat list of canonical operation tuples. Value operands refer
+only to earlier completed rows of that body; its actual last row is the result.
+Weights, aliases, signatures, operation fields, Gather descriptors and numerical
+execution retain their existing owners. There is no preselected operation count,
+nested value expression, automatic CSE, supplied operand or generated graph.
+
+This mode binds context3, `output-dependencies-v3`, canonical numeric identities
+and predicate proofs, and the entry's `possible-finite-nonzero-v1` requirement.
+Both context lengths, physical/callee dependencies, numeric argument use, raw or
+hidden input flow and causality remain required. Open bodies use the existing
+necessary producer, dependency-frontier, row and shape bounds, with original-ID
+row capacity; they do not invoke hypothetical continuation graph search.
+Expression-only ancestor and child-reference obligations do not apply to rows.
+
+For a flat `gather_columns` row, the typed reader determines once per index
+list whether the first coordinate admits a completion. It checks subsequent
+coordinates against the input width and the list length against the FP32
+extent at both context lengths and any required output width. A structured
+descriptor uses the same bound for its `count` before expanding the indices.
+The count and modulus bound the total bytes needed for the bracketed array.
+If the minimum fits but the maximum exceeds the remaining byte budget, the
+reader counts the actual digits before writing the array.
+At the output row, the count must equal the required output width. When a
+literal list or descriptor closes, the typed reader admits the complete ordered
+list, including repeated coordinates, through canonical Gather inference.
+It reuses that admitted list when constructing the operation.
+
+The token contract is `ordered-structural-subsequence-v5`. The same row reader
+retains already selected fields for future `indices`/`token_ids` costs; the
+shared typed array minimum and literal-or-Gather-descriptor alternatives join
+the complete mandatory suffix with one separately paid EOS. An unopened selected
+field remains owed, while a started literal or descriptor retains its existing
+cursor owner. Unknown shape facts remain optimistic. These necessary bounds can
+admit a prefix that later fails; they do not promise token fit or usefulness.
+
+The four-field packet, completion API and captured rejection report are shared.
+`decode_definition` and
+`fork_acquired(source_encoding="numerical-rows-v8")` use the same original-source
+reader and canonical dependency/feature admission before initialization and
+execution. The source encoding enforces these requirements even if the legacy
+`require_output_dependencies` keyword is false. Historical languages1–43,
+encodings, masks, original IDs and paid checkpoints retain their literal
+contracts; kernels, gradients and optimizer behavior are unchanged.
+
+Version45 (`xlog-contextual-acquisition-v45`, `numerical-rows-v9`) extends the
+same flat reader with `ordered-structural-subsequence-v6`. Before a row's tag
+closes, the reader retains the unconsumed name and every mandatory field of
+each compatible canonical operation. The shared tag-prefix matcher handles
+partial byte spellings and JSON Unicode escapes. Current typed admission and
+the entire suffix cost refer to the same operation alternative; the bound
+cannot combine one operation's cheap fields with another operation's types.
+Gather keeps both literal and descriptor forms through the existing typed
+array minimum. Outer closures and one paid EOS remain in the same coverage.
+
+The local domain uses the current body's already available values. It does
+not exclude a distant future operation because an intermediate value has yet
+to be created, and it performs no multi-operation completion search. The
+independent monotone row-capacity upper bound retains its former projection;
+the new typed suffix check runs after current facts have been parsed/restored.
+No cached allowance is enlarged. Full decoding and original-source admission
+reuse the same canonical flat path. V1–V44 contracts remain unchanged. This
+stronger necessary bound can still admit a dead end and does not establish
+token fit, useful acquisition, numerical improvement or successful training.
+
+Version46 (`xlog-contextual-acquisition-v46`, `numerical-rows-v10`) adds
+`["matmul", left, right]` to the same named flat-body codec. Both operands are
+preceding FP32 values: `A[M,K]` and `B[K,N]` produce `A * B` with shape `[M,N]`.
+There is no implicit transposition or broadcasting. A parameter must first be
+read with `Parameter`; `Linear` continues to read physical weights in its
+existing `[out,in]` layout. Shape inference at lengths1 and `max_context` keeps
+fixed column widths and prevents contracting the causal history dimension.
+Both operand dependencies reach the result. A factor proven zero-or-NaN keeps
+the product zero-or-NaN for the existing finite-feature admission rule.
+
+Forward execution and both reverse contributions use the existing FP32 GEMM
+owner: `dA = dC * B^T` and `dB = A^T * dC`. The ordinary SSA, call/Scan lowering,
+parameter-gradient accumulation and snapshot restoration paths carry the new
+operation. This source capability does not establish hardware qualification,
+numerical improvement or successful training.
+
+The descriptor retains `id`, `context`, `schema`, and `token_cost_contract`,
+and adds `canonical_schema_sha256`, the SHA256 of the wheel's original
+`acquired_funcdef_wire_v1.schema.json` bytes. The native mask requires this
+identity. A consumer must pin both that resource and the exact contextual
+descriptor with the producing source and wheel; mismatched historical material
+must be refused rather than reinterpreted. Languages1–45 retain their packet
+fields and operation catalogues, and `funcdef-json-v1` rejects `matmul` before
+registration. The complete `numerical-rows-v10` reader supplies canonical typed
+definitions to the existing registry and allocator.
+
+Version46 retains the necessary-continuations path and
+`ordered-structural-subsequence-v6`, including both mandatory operand fields in
+the open-row suffix. It does not enter the historical exact-completion search.
+The context3/dependency-v3 and possible-finite-nonzero entry contracts, source,
+node and scalar caps, and original-ID/EOS accounting remain unchanged. Prefix
+admission still does not guarantee a completed or useful graph.
+
+Version47 (`xlog-contextual-acquisition-v47`, `numerical-rows-v11`) makes the
+supplied numerical formals available before the first authored row. For each
+body, let `a = TensorSignature::arguments(1).len()`. A causal body has one such
+input, `H[T,input_width]`; the raw-token boundary is separate and does not add a
+numerical formal. A pure body has one `[1,width]` input per `input_widths` entry.
+Values `0..a-1` name these inputs, and authored row `i` produces value `a+i`.
+Operands can reference the formals or earlier authored rows. A body with `R`
+authored rows returns `a+R-1`; `R` must be positive.
+
+The shared source reader emits one canonical `Argument` binding per formal
+before the authored rows. These bindings pass through the existing typed visitor
+once, including cached prefix restoration, structured Gather operands and full
+original-source construction. Explicit authored `Argument` rows remain ordinary
+paid rows. The codec supplies no weights, projection or graph. Existing Call
+lowering maps each binding to the supplied value; allocation, gradients and cold
+restoration use the canonical program unchanged.
+
+Across all new definitions, `sum(R) <= 64` and `sum(a+R) <= 64`. Every formal
+binding counts toward the canonical node limit even when unused. A helper leaves
+room for the later entry's one binding and at least one authored row. The token
+suffix owner counts authored rows, and the typed owner translates that allowance
+to canonical nodes. Original IDs and paid EOS charge only actual source bytes;
+they do not charge the serialized prelude. Original and projected source still
+each fit 1MiB, and new physical scalars total at most 65536. These acquired-body
+limits are separate from the existing expanded decoder operation limit.
+
+Output dependency rules remain unchanged: every new helper and physical constant
+must reach the entry output, which must possibly depend on raw tokens **or** a
+numerical input. Merely binding an input does not prove output use. Calls
+substitute only output-used formals; the conservative restriction on Scan through
+hidden-dependent values remains. Shape inference at both context lengths and the
+finite-feature entry rule still govern completed admission.
+
+Version47 keeps the same five packet keys, canonical IR schema bytes,
+`ordered-structural-subsequence-v6`, context3/dependency-v3 and captured rejection
+contract. Its descriptor explicitly describes the formal namespace and both
+counts. Historical languages1–46, source encodings and saved programs retain
+their original meanings without migration. This representation change is not
+evidence of runtime success or useful acquisition.
+
+Version48 (`xlog-contextual-acquisition-v48`, `numerical-rows-v12`) additionally
+binds each body's declared parameters as ordinary tensor values. Let `p` be the
+actual length of that body's canonical parameter table. Values `0..a-1` remain
+the numerical formals; values `a..a+p-1` read weights `0..p-1` in table order.
+A declared vector `[n]` has value shape `[1,n]`; a matrix `[m,n]` keeps that shape.
+Authored row `i` produces `a+p+i`, and the nonempty body returns `a+p+R-1`.
+
+The same reader appends canonical `Parameter` bindings after its `Argument`
+bindings, before authored rows. Explicit `Argument` and `Parameter` rows remain
+valid paid source rows. The model still chooses every declaration, shape,
+orientation and operation. The codec supplies no storage or projection. These
+ordinary nodes use the existing typed visitor, registry, physical allocator,
+gradient path and snapshot restoration.
+
+Across new definitions, `sum(R) <= 64` and `sum(a+p+R) <= 64`. Unused bindings
+count too. An alias occupies a binding node in every body that references it;
+physical scalar storage remains deduplicated. Before the entry table is known,
+helpers reserve `a_entry+1` nodes, a necessary lower bound that does not guess
+future declarations. Once a table closes, its actual `a+p` bindings must leave
+room for a source row. The token suffix owner receives canonical capacity minus
+`a+p`, and its authored-row allowance becomes `a+p+R` for typed admission.
+Cached canonical prefixes preserve that current allowance without inserting or
+charging the bindings again. Original and projected source retain their separate
+1MiB limits, and new physical scalars retain the 65536 limit.
+
+Original-ID/EOS accounting still charges actual source bytes. Bound parameters
+need no additional authored read row; required physical aliases, source
+declarations and calls retain their obligations. Every new constant and helper
+must still reach the entry output, alongside raw-token or numerical-input use
+and the existing finite-feature rule. A bound weight does not establish that
+dependency. Call substitution and the hidden-independent Scan boundary are
+unchanged. The packet retains five keys, the same canonical schema resource,
+cost6/context3/dependency3/feature1/capture1 contracts and completion-v1 fields.
+Historical languages1–47, original source and saved programs remain literal.
+This makes declared storage available as values; it does not guarantee completed
+or useful acquisition.
+
+Version49 (`xlog-contextual-acquisition-v49`, `numerical-rows-v13`) keeps the
+same flat rows, formal and parameter bindings, and original-ID costs with a
+fixed `context.limits.nodes = 32` for newly acquired definitions. Across those
+bodies, `sum(R) <= 32` and `sum(a+p+R) <= 32`, including unused bindings and each
+body's parameter aliases. A causal entry without parameters can therefore author
+at most 31 rows. Helpers still reserve the later entry's `a_entry+1` nodes until
+its actual parameter table is known. The model chooses the program within this
+bound; no operation, projection or repair is inserted.
+
+The producer uses this same bound in its source schema, cumulative resource
+counter, typed final-slot constraints, token-derived row allowance, source reader
+and complete `decode_definition` admission. Explicit
+`source_encoding="numerical-rows-v13"` selects it again when `fork_acquired`
+reads the full original source, before native allocation or compilation. A
+prompt-only limit or a modified packet cannot substitute for that source
+contract. The canonical IR schema and runtime's outer 64-node limit remain
+unchanged. Retained functions do not consume this new-definition budget, and
+historical languages, codecs and saved programs keep their existing semantics.
+The five packet keys and cost6/context3/dependency3/feature1/capture1/completion1
+contracts remain. A smaller search space does not prove completion or usefulness.
+
+For a version4 through version49 packet,
+`mask.completion_state(original_prefix_bytes)` returns a JSON string describing
+the completed parts of that exact prefix. It uses the
+same native resource parser and canonical shape inference as `filter`, without
+computing another mask, invoking a grammar engine, or executing a model. Other
+packet versions, native prefix errors and source-budget overflow raise
+`ValueError`; an unfinished prefix follows the same EOF rules as `filter`.
+The record has exactly these fields:
+
+| Field | Meaning |
+| --- | --- |
+| `version` | Record version, always `1`. |
+| `definition_index` | Zero-based index of the current or last definition; `null` before the first definition object begins. |
+| `required_output` | FP32 `[[rows, columns], [rows, columns]]` at lengths1 and `max_context`, from the current definition's completed signature; otherwise `null`. |
+| `last_value` | The same shape pair for its last fully completed operation; `null` before such an operation. Partial operations do not contribute. |
+| `compatible_outputs` | Number of completed values matching the declared output at both lengths; versions12–17 entry values must also satisfy their output dependencies. Zero before the signature. This does not predict future completion. |
+| `unread_constants` | Unique new physical parameter names fully declared but not read by any completed operation in the current or fully serialized bodies. Retained parameters are excluded; aliases count once. |
+| `entry_completed` | Whether the complete entry definition has been serialized, including its formal types (derived by the codec for versions7–17). |
+
+When a new definition starts, its shape facts remain `null` until its own
+signature and operations complete. `unread_constants` describes all prefix
+reads; it makes no reachability claim about an unfinished entry. This record
+does not replace final constructor admission or propose a next operation.
+For versions25–30, `last_value` can describe a completed child while its parent
+expression remains unfinished; it becomes the root only after that node closes.
+In version30, referencing an existing value does not add a completed operation or
+change `last_value` by itself.
+In version47, the record still has version 1 and these same seven fields.
+`last_value` and `compatible_outputs` include the available canonical formal
+bindings; neither field proves a nonempty authored body or output use of an
+input. `entry_completed` requires authored rows, closure and complete admission,
+and cannot become true from a prelude alone.
+Version48 includes bound parameter values in those same facts. In particular,
+`unread_constants` can become zero after implicit reads even when those values
+do not reach the entry output; it is not an admission or usefulness result.
+Callers can retain it after a token-limit failure while preserving the original
+bytes, chosen IDs and error, then compare it with a fresh getter result from the
+exact saved packet and prefix during restoration. Getter errors must remain
+explicit, without replacing the original failure with invented facts.
+
+Retain the exact language packet, its digest, compiled grammar, tokenizer and
+producing native version with each attempt and its original chosen token IDs.
+Reconstruct both masks from that retained packet for continuation; do not derive
+historical masks from a newer registry. The original static wire resource remains
+unchanged for policies pinned to it. Every selected token, including forced syntax
+and EOS, still requires the caller's real model selection and work accounting.
+
+The entry signature is `{"kind":"causal","input_width":hidden_width,
+"output_width":16}`. A scan cell uses `{"kind":"pure","input_widths":[state_width,
+input_width],"output_width":state_width}` and has only numeric arguments. Every
+parameter declaration contains `name`, `shape`, and `float32: true`.
+`parameter_values` supplies the actual finite FP32 arrays for new identities;
+references to existing identities retain their bytes. The combined new bodies
+admit at most 64 operations and 65,536 new scalar constants. The caller owns the
+proposal token limit and provenance; this constructor does not generate or label
+successful proposals.
+
+Operations use a snake-case `operation` tag. `argument` reads the indexed numeric
+argument; `parameter` reads a shared parameter; `linear` multiplies by a named
+parameter's indexed matrix; `add`, `subtract`, `multiply`, `divide`, and `tanh` provide FP32 arithmetic.
+Division uses the ordinary quotient and derivative, with no epsilon or clipping.
+Both numeric branches of `select` are computed before selection; it does not guard
+an invalid division. Zero inputs therefore require a numerically defined graph,
+including during differentiation. Existing finiteness failures identify the
+function result, program output, parameter gradient or Adam state that failed.
+An unsuccessful minibatch publishes no parameter or optimizer changes.
+`zeros` creates a fixed single row, including a nontrainable zero scan state.
+`gather_columns` retains its explicit index order and accumulates repeated-index
+gradients. `select` chooses its positive or negative numeric input according to
+`condition > 0`, with no derivative of that discrete condition. `token_indicators`
+reads declared original token IDs, `broadcast` repeats a single constant row,
+`call` supplies numeric `arguments` to an existing definition, and `scan` supplies
+`input`, `initial`, `function`, and `max_steps`. Value indices address preceding
+operations; weight indices address the definition's parameter references.
+
+A scan cell receives `(previous_state, current_raw_input)` and returns one state
+row. It processes the entire available raw history, rejects a history longer than
+`max_steps`, and preserves input/parameter VJPs through every step. Prefix scans
+operate on raw-token features independently of hidden states; the feature body
+can combine their states with the current hidden row afterward. Pure cells cannot
+read tokens. Compiler row/stack operations are not accepted as authored acquisition
+operations, so a function cannot gather future hidden rows.
+
+The inserted call computes `z[j]` from the raw prefix available at position `j`
+and that position's hidden row. A new zero FP32 projection `[hidden_width,16]`
+produces a delta, which is rounded to BF16 and added to the layer residual.
+`forward(..., history_span=(start,end))` is mandatory with active insertions;
+`fit_binary` and `fit_tokens` require corresponding `history_spans` per example.
+The available raw prefix at position `j` is exactly
+`token_ids[start:min(end,j+1)]`. Framing, proposed probes, and teacher-forced AST
+outside that span are excluded. Scans return their initial state before `start`
+and retain their final state after `end`; no last-position feature is broadcast
+backward to earlier positions.
+
+`fit_binary` updates new constants/P and the explicitly enabled down projection.
+By default, `fit_tokens` updates only that down projection, preserving input VJPs
+through fixed acquired functions/P. With `train_acquired=True`, it updates the
+same current trainable set as `fit_binary`. Setting `train_down_projection=False`
+keeps the control's down projection frozen in either mode: a default down-only
+token fit then raises an error, while acquired token training updates only the
+current constants/P.
+`fork_candidate()` is exact continuation of the current trainable set, definitions,
+aliases, and every master/moment/counter. It does not recreate P or enable a frozen
+down projection. A later `fork_acquired` retains all old definitions and optimizer
+states, freezes old constants/P, and creates zero-step states for new identities.
+
+`adaptation_manifest` is read-only JSON with schema `xlog.native-adaptation.v1`.
+It includes the numerical entrypoint, physical parameter IDs/names/shapes/dtypes/
+roles/counters, and `adaptation`: retained insertions, active `trainable` IDs,
+optional `down_projection`, and lineage `completed_updates`. Applications should
+use these actual roles and per-parameter counters for continuation and selection,
+including when a trained candidate becomes a frozen evaluation base.
+
+`save_snapshot(path, application_state=payload_bytes)` saves a complete cold model
+version in one self-contained SafeTensors file and returns its SHA256 identity.
+It includes the canonical function definitions and signatures, the named numerical
+entry point, shared parameter indices and all actual BF16/FP32
+parameter bytes, insertion metadata and active trainable IDs. Trainable candidates also include their FP32 master weights, Adam
+moments and completed step count. The application payload is covered by the same
+digest; XLOG preserves these bytes without interpreting the application's history,
+random generator states, data cursors or budgets. The application owner must
+serialize and validate that state at a consistent boundary between operations.
+
+```python
+snapshot_identity = candidate.save_snapshot(
+    snapshot_path, application_state=serialized_application_state
+)
+restored, restored_application_state = pyxlog.NativeCausalModel.from_snapshot(
+    snapshot_path,
+    snapshot_identity=snapshot_identity,
+    device=0,
+    memory_budget_bytes=32 * 1024**3,
 )
 ```
 
-The manifest rows must be a nonempty, strictly hash-sorted, duplicate-free
-projection of the original sealed set, with each hash's own four caps. All hashes
-are lowercase SHA256 hex strings. Caps and loader counters/token IDs use exact
-nonnegative `u64` values (positive caps, window, block size and batch size;
-`1 <= mask_permille <= 1000`). The nonnegative integer seed is arbitrary-width
-and remains lossless. The trusted application validates the manifests and their
-cap/hash association; native code retains that projection, not an independent
-authentication of external data ownership. `None` explicitly binds no prospective
-training arena and cannot acquire one through later admission.
-
-The native task/checkpoint identities retain the entire domain. Its record
-bound is `R = min(max_records_per_input)` over the same manifests. Initial and
-restored arenas require at most `R` distinct episode rows and at most `R` distinct
-anchor rows, and every mandatory group keeps its actual, nonempty, nonrepeated
-membership and exact denominator in `[1,R]`. Regular task groups use episodes;
-retention groups use their corresponding anchor basis. Every packed view must
-name one of those manifests and retain the seed, mask-policy identity, window,
-block size and padding/mask tokens; its source extent must satisfy `2*L <= W`.
-The existing packed-view parser bounds branch geometry and target arrays by `W`.
-Byte caps and arena storage capacities are never substituted for `R`.
-
-`task_use.task_training_domain()` returns
-`(domain_identity_bytes, original_domain_projection)` in the same immutable read
-scope as `task_objective_law()`, or `None` for a task without prospective training.
-This is metadata custody, not a selected future denominator, actor grant or
-uniform physical numerical certificate. Task capsules now use version 3;
-version 2 capsules and older task/scoring identities cannot restore under the
-new binding. Restore and late arena admission require exact original-domain
-equality; changed manifests, caps or loader fields cannot enlarge it.
-
-`task_use.policy_numerical_domains(parent, bank, consumer_stream)` returns three
-owner-bearing FP64 DLPack capsules in parameter, full-MASK text, and baseline
-order, with shapes `[2,P,4]`, `[2,32,V,4]`, and `[2,1,136,4]`. Region zero is the
-actor label; region one is the full label. Coordinates are `(M,O,U,I)`, with an
-independent ideal bound and separate ordinary/underflow errors. These are native
-uniform pre-draw outputs, not the selected backward's late numerical arrays.
-
-For a prepared Proposal, pass its original step and bank `0` or `1`, after
-`bind_prepared_policy` has snapshotted all nine original operands, while its
-original model work is still recording and before freezing the continuation.
-During ordinary replay/restoration, pass the acquired parent and `bank=None`
-inside the original finalization callback, after those same snapshots. The
-producer joins supported category/prefix alternatives using the original policy
-primitives, the frozen task law, and all permissible training denominators. No
-selected receipt or second forward/backward supplies this domain.
-
-Consume the capsules in the same retained model numerical owner and keep every
-view alive through final use. The declared stream is ordered after the producer
-without a host result read. Export aliases are not authoritative: native retains
-the original coherent labels and checks the exports before draw. Changed bytes
-are content corruption; nonfinite bounds refuse the original proposal before
-its first draw. Reading these outputs grants neither actor eligibility nor a
-physical certificate: the original model consumer must still propagate both
-labels, accumulate all required loss groups into the actual physical parameters,
-and supply both independent physical-block checks.
-
-`SemanticTransitionController.admit_training_arena(task_use, *, parent,
-consumer_streams, snapshot, snapshot_model_state, restore_model, replay_rows,
-training_objective, training_domain, dependencies, publication_grants, inference_grants,
-training_grants, capacities, memory_bytes, max_material_bytes,
-max_total_material_bytes, max_evidence_bytes, refresh_snapshot)` performs a
-cold structural transfer from the current, successfully recomputed inference
-or training publication. This same transition can append original episodes to
-an already trained session; it does not reset the learning phase or parameters.
-The source must hold its original operation rights and training rights, and
-`replay_rows` must retain the complete existing roster as an unchanged prefix.
-The original pre-action `training_domain` must be unchanged. The method quiesces and seals
-the complete native/task/model checkpoint, restores it into a private session,
-then binds the larger training arena and current authority there. It preserves
-the saved model, optimizer, RNG, cache, learning-phase history, and native records;
-the new authority binding and
-publication have new identities and digests. `restore_model` has the same
-four-argument factory contract as ordinary restore. After that factory returns,
-`refresh_snapshot()` must return a newer authorized snapshot. Only after both
-sessions pass revalidation does the method revoke the source task use and return
-the single runnable `SemanticTransitionRestoredCheckpoint`. A preparation
-failure leaves the source runnable only when it can still be revalidated; it
-never grants execution to the unfinished candidate.
-
-Task import requires `proposal_capacity=original_limit` to bind the original
-whole-task nonnegative U64 nominal Proposal limit. It has no omitted or `None`
-unbounded mode. A fresh Session has no task bound until import; re-import must
-provide the same original bound and retains its already spent places. Neither
-the limit nor expense is inferred from fuel or effective RNG draws. This is
-not a phase-program budget. The native-issued `task_use.proposal_expense`
-returns `(capacity, spent)`.
-The complete nominal Proposal roster is charged before segment construction
-enters any producer callback, not from successful RNG draws or published
-results. The single-transition admission path charges its nominal Proposal
-before native admission as well. Failed construction, refused/skipped slots,
-failed submission and abandoned private candidates do not refund expense.
-Cold arena and phase successors share that original expense owner; ordinary
-restore reconstructs the exact saved value. This cold accounting adds no
-host/device observation inside a captured resident loop.
-
-The full checkpoint's task capsule uses format 5 and carries the original
-bound, nominal expense and checkpoint-source registration, separately from
-paired RNG/model coordinates. Earlier formats lack some of this information
-and are not silently upgraded or assigned fabricated values. A coherent
-source/artifact migration is required
-before consuming checkpoints made by the earlier format. The getter alone
-does not prove execution or resolve an unknown admitted operation. Durable
-pre/post-operation persistence and full private-program recovery remain
-separate requirements; an older final-result Python counter is not their
-replacement.
-
-`SemanticLearningPhaseRecipe(*, source, target, phase_index,
-completed_updates_index, views)` describes a cold learning-phase boundary.
-The supported pairs are `alignment` to `fast`, `fast` to `consolidation`, and
-`consolidation` to `fast`; construction grants no scientific acceptance.
-`views` must cover every actual model/learning view in native `(role, index)`
-order, exactly once. Each row is `(role, index, operation, source_role,
-source_index)`. Operations are `preserve`, `zero`, `master-from-effective`,
-and `phase`. Unused source coordinates are zero. The producer supplies the
-actual phase and cumulative-progress scalar indices, not assumed ordinals.
-`phase` addresses that role-23 I64 scalar. `zero` is restricted to optimizer,
-gradient, and gradient-delivery views; it cannot reset cumulative progress,
-masks, rates, loss scale, effective weights, replay cursor, RNG, or budgets.
-`master-from-effective` names a matching BF16 effective view and its FP32
-role-21 master. Native code converts its exact finite value without rounding.
-Full backing allocations, padding, strides, and shared storage are retained;
-conflicting effects on aliases refuse the entire private candidate.
-
-`controller.prepare_learning_phase_transition(task_use, *, parent, recipe, source_checkpoint,
-consumer_streams, snapshot, scientific_owner, source_model, execute_phase_instruction,
-resource_observer, feedback_interventions, learning_grant_ref,
-checkpoint_destination, snapshot_model_state, restore_model,
-snapshot_restored_model, retire_restored_model, refresh_snapshot, phase_record_owner, phase_record_limits,
-frozen_program_bytes)` takes the exact builtin full
-`source_checkpoint` bytes already used by the original scientific owner. It
-quiesces the successful recompute parent and verifies the supplied native state,
-task capsule, original Proposal expense, Session configuration, initial prefill
-and complete live model against that source. The existing checkpoint decoder and
-task encoder enforce these bindings. Fresh authority must advance both the saved
-source snapshot and the current task snapshot; it does not replace the source
-bytes or their digest. No omitted-source or newly serialized-source fallback is
-provided. `learning_grant_ref` selects an original `durable-slow-consolidation`
-grant covering the complete dependency closure; fast-adaptation permission alone
-cannot authorize this durable full checkpoint. Fresh publication, data-use,
-retention and revocation checks remain independent of scientific acceptance.
-The pending owner retains the exact original `source_model`, callable
-`execute_phase_instruction`, named `xlog.resource_observer.v1` capsule and
-`feedback_interventions` tuple before entering the original issuer/store callbacks.
-The tuple contains exactly two builtin bytes objects in real/control order, each
-`b"xlog.learning-feedback-intervention.v1\0"` followed by one byte: `0` for
-real identity, `1` for control positive zero. Both original materials enter the
-signed admission; native does not decode the scientific program to reconstruct them.
-Admission of this transport does not by itself select a private branch, apply a
-numerical intervention, certify observer coverage or establish final acceptance.
-The installed C header is `pyxlog/include/xlog_resource_observer.h`. Native
-captures the original capsule table, context and interval functions before
-external callbacks. Source preparation uses the original first lifecycle entry
-from `scientific_owner.next_operation`, checked by the same store's
-`decode_phase_instruction`; no native program JSON decoder is added. Its nonce
-is minted after durable admission, before source work. The original serializer
-return is retained before validation; the interval ends once after actual source
-joins, before cold trace delivery. Explicit `continue_preparation()` may read
-that same finished interval without repeating the serializer, joins or finish.
-
-`physical_peak_bytes` is usable only with `PHYSICAL_PEAK_VALID` and
-`ALLOCATOR_COMPLETED`, complete requested/enabled physical coverage without an
-unsupported gap, valid original boundaries/nonce/ordinal and no process
-loss/error/overflow. It is the absolute simultaneously occupied physical GPU
-peak of the entire original process, including the initial occupied baseline,
-driver backing and physical managed residency, not a reservation or delta.
-Trace completion alone does not establish physical memory. Unknown physical
-completion retains the original pending, capsule, interval, model and returned
-source bytes, without release, a numeric observation or subsequent execution.
-The header and consumer do not supply a physical producer, whole-operation work
-accounting or the complete private-trajectory executor.
-The private candidate uses the actual source Session's allocation provider and
-unchanged `memory_bytes` limit. Its graph and native state allocations share the
-source's live resource stack and serial stream; a clone does not receive a second
-native allocation budget or consume another permanent stream-pool slot. Its
-execution-domain marker and native graph owner remain distinct. This owner is
-acquired only after exact durable readback of the original
-signed admission. This native allocation bound is not whole-phase work, model
-allocation or cold-continuation qualification.
-The trusted original scientific owner must implement
-`accept_learning_phase(parent, recipe, source_checkpoint, original_grant,
-destination, snapshot, actual_final_parent, actual_final_model,
-verified_full_final_checkpoint, frozen_program_bytes, original_history_bytes)
--> bytes`. Its nonempty exact builtin bytes must contain
-the original frozen criteria, result, model lineage and destination acceptance.
-The owner must verify those inputs against its genuine scientific result; this
-privileged boundary is not a cryptographic issuer verifier and never interprets
-an arbitrary acceptance flag as that result. Native captures that original
-callable before issuer/store callbacks. It does not call it before private
-restoration or with the former six-argument preparation interface. Only the
-original complete measured prefix, with delivery as its next operation, permits
-the eleven-argument comparison. A candidate checkpoint alone is insufficient.
-The result or exception is retained before later validation; explicit cold
-continuation cannot repeat an entered comparison.
-
-Private copy/reset and folding instead consume the exact signed Admission
-after its original issuer pin and durable readback. The canonical restore
-checks the original pending, full source bytes, complete recipe and that same
-Admission before allocation. Native phase lineage retains those original
-Admission bytes, not an early assertion of scientific success. Native publication
-material now uses format 3; format 2 is not reinterpreted as admission-bearing
-material. The signed preparation outcome holds three length-prefixed materials:
-the unchanged full final checkpoint, its original scientific history, and the
-acceptance bytes. Acceptance stays outside the checkpoint whose bytes it binds.
-This boundary migration does not implement the still-required native schedule,
-whole-operation work/call measurements, private feedback binding or cold-process
-recovery; refusal of an incomplete prefix is not completion of that executor.
-
-Destination acceptance must be derived from the original durable-training
-permission's resolved scope, never merely from the caller's destination string,
-grant reference, or purpose. The original owner checks controller/tenant,
-repository, confidentiality, purpose, retention/deletion, cross-request reuse,
-and revocation restrictions for the full checkpoint and all derived weights;
-sealed-evaluation material is excluded. Returning serialized callback inputs
-does not establish this acceptance. Alignment acceptance concerns the actual
-jointly trained generation. Entering consolidation authorizes that phase, not
-its future result. Returning from consolidation requires an already accepted
-slow generation with absorbed residual, neutral adapters, retained accepted
-heads and a complete cache of that generation. Copy/reset neither performs
-nor proves absorption or the scientific retention and causality criteria.
-
-Restoration uses the same native Session allocation and task admission path as
-ordinary restore. For this transition only, the trusted factory is called once
-as `restore_model(controller, task_use, parent, None)`: reconstruct from the
-actual private native bank, including its new phase and reset optimizer values,
-not from the old model bytes. `snapshot_restored_model(returned_model) -> bytes`
-must serialize that complete real model, including physical aliases, optimizer
-and phase state. `snapshot_model_state()` verifies the unchanged source model
-against the supplied checkpoint; it does not create a replacement source.
-`refresh_snapshot()` supplies strictly newer original authority snapshots.
-These callbacks execute cold, on the creator thread, outside native/task locks.
-Both model snapshots and native banks are checked again before any handoff.
-
-`retire_restored_model(returned_model) -> None` is the original model/runtime
-owner's mandatory retirement callback, retained before the factory is entered.
-Abandonment calls it once with the exact factory model while source use is still
-private. It requires already canonically retired segment/evaluation consumers,
-then releases the original held residency and its native/model ownership.
-Native then positively verifies the original lease has
-no reader, retained step, unfinished evaluation or captured executable; `abort`,
-reader-only release and a failed identity lookup do not establish retirement.
-Only after known retirement does native drop its candidate owners and resume the
-unchanged source, without refunding expense. The full candidate checkpoint remains
-available as cold material. A callback failure or uncertain native release retains
-the same pending and candidate with `unknown` status; neither the callback nor a
-factory is repeated. If retirement is known but later source authority validation
-fails, resolution may finish that source validation without repeating retirement
-or the durable resolver. This is not fresh-process or frozen-program recovery.
-
-The source retains the native pending owner **before** its first serializer,
-scientific callback or restoration operation. During preparation its status is
-`preparing`; completion methods cannot be nested from those callbacks. Canonical
-restore retains the actual private Session before native phase writes, then its
-Controller, task use, parent and returned model as they are constructed. A callback,
-restore or verification exception leaves that same pending owner `unknown`, with
-the original callbacks and all constructed owners retained. It does not abort the
-private bank, repeat a callback, refund the shared original Proposal expense or
-resume the source merely because the source still matches its checkpoint. The
-application must recover the same object through
-`controller.pending_learning_phase_transition()` after an exception and retain its
-original model/runtime lifetime even when no complete candidate exists yet.
-`checkpoint_sha256` requires a complete candidate checkpoint; no synthetic digest
-is provided for an incomplete preparation. The resolver never treats absence of a
-final checkpoint as proof that private operations did not execute.
-`abandon_prepared()` cannot resolve an unknown preparation.
-
-The original application must supply `phase_record_owner` before preparation, with
-the explicit tuple `phase_record_limits=(max_record_bytes, max_total_record_bytes,
-max_records)` from its original run document. There are no default limits. Native
-requires `0 < max_record_bytes <= max_total_record_bytes <= sys.maxsize` and
-`0 < max_records <= sys.maxsize`, checks the complete initial record before copying
-its payload, and reserves a complete bounded preparation-outcome slot before
-admission. These storage bounds are not checkpoint-source limits, learning rights,
-or whole-execution resource accounting.
-
-Native binds the original complete source checkpoint, `frozen_program_bytes`, full
-five-field recipe, original grant, destination, both original feedback intervention
-materials and exact storage limits to a
-deterministic 32-byte `pending.phase_id`. The same inputs identify the same attempt.
-`frozen_program_bytes` must exactly match the scientific owner's `program_bytes`
-before the signed admission is issued;
-native neither synthesizes a program nor interprets a shorter program as equivalent.
-`pending.issuer_anchor` exposes only its independently generated Ed25519 public key;
-the private key remains in native memory and is never exported in a phase record.
-`pending.phase_record_limits` returns the exact original tuple.
-
-The same trusted store must implement:
-
-- `pin_phase_issuer(destination, phase_id, native_pending) -> bytes`: independently
-  pin the public key read from the actual native-issued pending under the original
-  exclusive lock, and return the exact durably read-back 32-byte public key. Enforce
-  the original run/attempt mapping; a new namespace cannot evade an unresolved attempt.
-- `resolve_phase_issuer(destination, phase_id) -> bytes | None`: read that same
-  original pin without repeating its write. A key taken only from submitted signed
-  bytes is not an independent anchor.
-- `commit_phase_record(destination, phase_id, ordinal, complete_native_bytes, sha256)
-  -> bytes`: single-attempt append-only storage and exact durable readback.
-- `resolve_phase_record(destination, phase_id, ordinal, expected_sha256)
-  -> bytes | None | False`: read the original attempt, never rewrite or replay it.
-
-The native owner captures these original callables once, before model or preparation
-callbacks. Before entering preparation it requires the independent issuer readback
-and exact readback of ordinal 0, the full signed admission. Ordinal 1 is the signed
-preparation outcome containing the actual complete candidate checkpoint and the
-scientific owner's full `history_bytes`. Each record binds its phase ID, issuer,
-ordinal, predecessor digest, cumulative serialized bytes and immutable limits.
-The signature covers the complete versioned record, not merely its payload digest.
-Exact readback is verified against the original native key before progress advances.
-
-An issuer/store exception or nonexact readback keeps that same pending `unknown`.
-Use `pending.resolve_checkpoint()` for readback: native selects early preparation-record
-readback or attempted final-checkpoint resolution from its retained state. The
-application must not guess the stage from `status == "unknown"`, try two resolvers,
-or select a fallback from an exception. Early readback uses only the captured
-issuer/record resolvers. It never repeats a pin, write, serializer, factory or
-restoration. Resolving admission alone cannot prove completion of preparation
-or resume the source. Only exact readback of the retained full preparation outcome
-can restore `prepared`; `None` remains unknown and early `False` never proves
-nonexecution. The public pending owner has no separate phase-record resolver.
-The store's `resolve_phase_record` callback is unchanged.
-
-For the same live pending, `pending.continue_preparation()` is a separate deliberate
-action, not part of resolution. Native permits it only after exact readback of the
-original issuer pin, with no unresolved record write. Before native/model entry it
-writes the initial Admission only if that original write was never attempted; a
-confirmed Admission is not written again. Both initial preparation and continuation
-use the same captured inputs, callbacks, immutable limits,
-store and shared irreversible expense. Fresh original data-use rights are checked
-before the remaining Admission or any native/model preparation. Successful continuation
-returns the identical pending in `prepared`, not a runnable checkpoint; publication
-remains a separate action. After entry, continuation is allowed only when the
-canonical save returned the complete original candidate and native retained its
-immutable checkpoint/history outcome before a late cold verification failure.
-It repeats fresh source/candidate verification and issues that original outcome
-once, without invoking the restore factory or scientific acceptance again. An
-already attempted outcome write must instead use the existing readback resolver;
-continuation cannot sign or send a replacement. Partial restoration, unknown model
-execution, or failure before the complete outcome was retained stays `unknown`
-and cannot be continued by this path. This live-owner path
-does not implement recovery after process loss or prove absence of earlier GPU work.
-
-The canonical resolver returns these distinct result/status pairs:
-
-| Result | `pending.status` | Meaning and required retention |
-| --- | --- | --- |
-| `None` | `unknown` | Keep the same pending, store, source, private owners and recovery fence; neither owner is runnable. |
-| `None` | `prepared` | The preparation outcome is known, but no model handoff or final publication occurred. Keep all owners and the fence. Repeated resolution returns the same pair without callbacks, commit or abandonment. |
-| `None` | `abandoned` | Native has revalidated and resumed the source after the retained final resolver proved absence before any exact durable checkpoint readback. Cleanup is permitted; expense is not refunded. |
-| `SemanticTransitionRestoredCheckpoint` | `committed` | The exact original controller/task/parent/model successor is durably published and activated. Retain this handoff before fallible application cleanup. |
-
-`prepared` permits a separate deliberate initial `commit_checkpoint` with the
-same original early store, or `abandon_prepared` before any final write attempt.
-Reading resolution must not choose either action. After a final write attempt,
-native never returns to `prepared` or permits another commit or explicit abandonment.
-If the original call raised before returning a candidate/model, those actual owners
-remain private in the same native pending; only durable activation returns their
-complete `SemanticTransitionRestoredCheckpoint`. Never reconstruct them from a
-digest or manufacture a replacement candidate. Exceptions preserve the original
-pending and owners, and inconsistent result/status pairs do not authorize cleanup.
-Final checkpoint publication must use this same original `phase_record_owner`.
-
-This interface supplies signed admission/outcome custody for preparation, not a
-complete frozen-program operation journal, cold continuation, issuer rotation, or
-a full private learning executor. It does not establish whole-chain freshness,
-executor/GPU fencing, all-branch storage capacity or whole-execution resource usage.
-The supported scientific acceptance callback takes exactly eleven arguments.
-Checking its complete scientific prefix does not implement the private executor
-or establish full GPU execution or cold recovery.
-
-The returned native-issued `SemanticLearningPhaseTransition` retains both
-owners privately. A fast successor resumes inference; consolidation resumes
-training, subject to its original rights. A later fast training segment requires
-`current-request-fast-adaptation` grants, while consolidation requires
-`durable-slow-consolidation` grants. Phase adoption does not issue those rights
-or make the resident fast Update a durable consolidation commit.
-The original Session blocks further import, execution and abort until resolution.
-`controller.pending_learning_phase_transition()` recovers that same retained
-object if the application loses its reference.
-
-Call `pending.commit_checkpoint(durable_owner)` exactly once. That original
-owner implements `commit(destination, complete_checkpoint, sha256) -> bytes`
-and `resolve(destination, sha256) -> bytes | None | False`. `commit` must
-atomically persist the full checkpoint in the accepted destination and return
-its exact durable readback. Only after readback and fresh revalidation does
-native code revoke the source task use and return the single runnable
-`SemanticTransitionRestoredCheckpoint`. Any uncertain completion leaves
-`pending.status == "unknown"`, retains both owners and forbids another commit.
-For an attempted final publication, `pending.resolve_checkpoint()` only calls the
-same retained final resolver: `None` remains unknown; exact checkpoint bytes allow
-activation; `False` must prove
-the write did not commit and permits revalidated source continuation only if
-native code has never observed exact durable readback. Once either callback has
-returned the complete original checkpoint bytes, that knowledge is retained
-before fresh authority and model/native revalidation. A later `False` is a
-contradiction: it leaves the same owners unknown, cannot authorize abandonment
-or source continuation, and does not refund expense or repeat the write.
-`pending.abandon_prepared()` is allowed only before a commit attempt.
-Ordinary save/restore and resident Update preserve this phase history and
-cumulative progress. The embedded native publication material uses version 2;
-older native material is not accepted by this phase-owning contract.
-
-For actor replay, retain the complete original pre-action checkpoint with its
-application owner and call `SemanticTransitionSession.checkpoint_referent(checkpoint)`
-to obtain the compact native record. Store the exact record bytes as the episode's
-`downstream-snapshot` material. `inspect_checkpoint_referent(record)` exposes its
-checkpoint SHA-256 and length, original publication, model and task identities,
-content and scoring identities, authority scope, the native `authority_root`,
-and saved phase. This root is the original task goal witness's domain-separated
-authority identity, not a raw hash of authority bytes. Referent records use
-version 2; version 1 records are rejected. The record is not a replacement for
-the complete checkpoint. The owner must check a retrieved
-source with `verify_checkpoint_referent(record, checkpoint)`; `restore_checkpoint`
-accepts `referent=record` and performs that same exact check before allocating a
-new owner.
-The complete checkpoint uses version 3 and the compact referent remains version 2;
-the embedded task capsule uses version 5 to retain the original training domain,
-whole-task nominal Proposal expense and checkpoint-source registration.
-Older complete checkpoints, task capsules and version 1 referent sources are not
-accepted by this contract.
-
-Initial and recovered starts keep their original `initial_prefill` child and
-`initial-prefill-bound` referent (phase 2). For a completed late Proposal whose
-`completed_action_projection(consumer_streams=...).initial_prefill` is `None`,
-call `step.save_checkpoint(consumer_streams=..., snapshot_model_state=callback)`.
-The callback is the original model owner's historical serializer for that same
-retained step; it returns exact builtin `bytes`, not a snapshot of the current
-model or a new forward. The native checkpoint contains that step's complete
-pre-action publication, model allocations, random state, semantic arena and task
-capsule. The full task capsule retains its original segment operation; its compact
-record uses the distinct `pre-action-bound` phase 3 with the same version 2 field
-order and extent. It contains no initial-prefill section payload.
-
-Read `step.completed_action_projection(...)` again after saving. Its
-`pre_action_checkpoint` is the same action's native-owned completed child, kind
-`pre-action-checkpoint`, ordinal zero, with the compact record as its payload.
-This child and `initial_prefill` are mutually exclusive. Keep the returned full
-checkpoint bytes and persist them through the application's immutable source owner
-before retiring the step. Full checkpoint bytes do not enter the episode's material
-closure. An actor episode's `downstream-snapshot` must be exactly this child's
-payload, not the first step's referent. Rebinding one action to another checkpoint
-is rejected. Saving the checkpoint does not publish an actor episode or perform
-the actor's same-publication atomic append.
-
-When importing actor replay, pass one `resolve_checkpoint(digest_bytes,
-item_limit) -> bytes` callback plus `max_checkpoint_bytes` and
-`max_total_checkpoint_bytes` to `SemanticTransitionController.import_task`.
-The native importer checks both limits before calling the resolver, validates the
-complete source against the record and the episode's original predecessor, then
-calls the existing `refresh_snapshot()` callback after each external read. That
-fresh snapshot must advance and still permit training. The callback and retained
-source are cold-path responsibilities; neither runs inside the resident segment.
-Missing or mismatched sources and revoked rights reject actor admission.
-This also applies when no replay row is selected: actor rows cannot enter the
-training arena until every resolved checkpoint has passed the fresh training-rights
-check. A fresh import may also preregister the complete resolver, both finite
-positive byte limits and callable authority refresh before any draw. An empty
-checkpoint-dependent row set validates this group without reading a source or
-executing any callback. The same group remains available to a later arena
-admission; it does not grant replay, restoration or execution rights.
-Native retains the original registration, including its absence. Same-Session
-re-import, arena admission and phase restoration cannot replace or drop its resolver,
-change either byte limit, or add a previously absent group. These checks precede
-source reads and candidate-model construction; they do not rely on the caller's
-retained argument dictionary.
-
-The same resolver also checks late children on non-actor rows: the resolved native
-section must equal that replay's full predecessor, including its original task
-identity and epoch. Late source rights use the original segment operation in that
-verified full task capsule, not an operation inferred from the Proposal opcode;
-actor rows additionally require current training rights.
-`admit_training_arena` and `prepare_learning_phase_transition`
-accept the same three resolver/limit arguments and use their existing
-`refresh_snapshot` callback. `SemanticTransitionSession.restore_checkpoint`
-accepts all four arguments to verify checkpoint-dependent rows retained inside the
-task capsule before creating a new CUDA owner. Pass the originally registered
-resolver and unchanged limits; these boundaries use the same checkpoint parser.
-With no referenced
-checkpoint sources, the complete preregistered group is allowed, or all source
-resolver/limit arguments may be absent. Partial groups are rejected.
-An already registered group remains required even when no source is referenced.
-Task capsule format 5 records the original registration and both byte limits along
-with nominal Proposal expense. Cold process restoration takes the trusted original
-file-owner callback with exactly those saved limits, validates them before any
-source read or CUDA-owner construction, and retains that callback for continuation.
-Python callables are not serialized. Earlier task capsules are not assigned new
-limits or rewritten implicitly; source, wheel and persisted-artifact migration must
-be coherent. The outer full-checkpoint format and compact referent format do not
-change.
-
-The checkpoint carries content, not current permissions. With `refresh_snapshot`,
-restore obtains another advancing authority snapshot after the model factory
-returns and checks the reconstructed native publication before activation. A callback
-error or final revalidation failure poisons the new native owner
-and returns no reachable carrier. Checkpoint creation and restoration are cold-path
-operations; they are not evidence of device-resident execution, training, or update
-publication.
-
-### Acquired model numerical identity
-
-The existing acquired parent's `model_context(consumer_stream=...)` returns
-`(parent_identity, descriptor_digest, semantic_root, prefix, ring, generations,
-contracts, capacities, numerical_state)`. Its final pair contains two 32-byte
-identities from the same acquisition: complete model memory geometry, and the
-device-sealed numerical state. Geometry includes allocation extents, independent
-storage objects, view-to-storage offsets and all model tensor layouts. The
-numerical identity folds that geometry with the typed-view and full-backing
-seals of model roles 18 through 25, including optimizer and gradient-presence
-state. It is independent of physical bank addresses.
-Cold restoration checks the stored geometry against the complete saved map and
-compares the device-recomputed numerical identity with the original saved value;
-it does not replace the saved identity to accept a different state.
-
-The numerical fold excludes the enclosing parent identity and ModelContract;
-the full ModelContract remains covered by the parent identity. Consequently this
-pair is not a replacement for model architecture, names, executable attributes,
-Tensor-object/version-counter classes, or their complete restoration contract.
-It confers no independent authority. This is a cold acquired-context projection,
-not a host read permitted inside the measured resident loop.
-
-For cold execution reconstruction, the same acquired parent also exposes
-`terminal_state(consumer_stream=...)`: a single-consumer CUDA DLPack capsule of
-dtype `U64`, shape `(1,)` and element stride `(1,)`. It contains the original
-acquired terminal flag (`0` active, `1` requires Drain), not a value inferred
-from tokens or supplied by the model. It shares the native private step-input
-owner used by `source()` and `model_context()`; it does not acquire another
-parent or change the nine-field context tuple. Keep the imported tensor alive
-until final use, treat its bytes as read-only and name all final consumer streams
-when releasing the parent. The existing current-task, live-reader and consumer
-stream checks apply. This export enables the existing model reconstruction
-consumer; it does not establish complete restoration or Update execution.
-
-Initial `bind_parent` metadata also requires `model_contract_layout`, the six
-byte coordinates `(S_begin, S_bytes, S_digest_offset, generation_offset,
-N_offset, identity_offset)` in the single producer-owned ModelContract (role 44).
-`S` contains the complete immutable model schema; XLOG does not parse its format.
-The schema span and four output spans must be nonempty, disjoint and bounded by
-the actual record length. Digests occupy 32 raw bytes, and the generation is an
-eight-byte little-endian integer; no alignment is required. The layout is retained
-in the existing native runtime contract and publication material.
-
-For a fresh parent, `task_use.initial_source_layout(prefix_capacity=...,
-feedback_capacity=..., max_position=..., pad_token=...,
-provenance_capacity_records=...)` returns `(source, prefix, prefill_tokens,
-ring_head)`. The source and prefix contain the eight-field rows accepted by
-`bind_parent`; `prefill_tokens` is the exact ordered admitted portion preceding
-the 32-row active ring. The task's observed payload and source mapping, not a
-second caller token list, determine these rows. Missing tokens, invalid mapping,
-capacity and text geometry are rejected. Use `ring_head` in initial metadata.
-
-When `prefill_tokens` is nonempty, instead issue the one-use
-`task_use.begin_initial_prefill(...)` with the same geometry and the actual
-`model_generation`; its `source_layout()` supplies the same tuple. At the
-original model wrapper boundary, call
-`stage.bind_model_content(tensors=..., model_allocations=..., consumer_stream=...)`
-before the forward and retain its model-content witness. The first rows
-are the exact role 18–25 model tensors, followed by role-zero backing allocations
-in the same order later passed to `bind_parent`. After model binding and before
-the forward, `stage.capture_tensor_content(tensors=..., consumer_stream=...)`
-may seal the original pre-call boundary and execution inputs. Their witnesses
-may be verified immediately, but do not replace input registration or authorize
-the forward. At the model's actual pre-hook, call
-`stage.record_input(token_tensor=..., consumer_stream=...)` on the contiguous
-I64 `[1, len(prefill_tokens)]` tensor passed to the model. Native checks its
-admitted token values on device and completes that check before returning.
-Verify the pre-call witnesses again before the first model embedding. During
-that one original forward, use `stage.capture_tensor_content(tensors=...,
-consumer_stream=...)` to seal each transient or autograd-saved roster at its
-original production point and retain the returned content witness. Before each
-dependent read, call `witness.verify(tensors=..., consumer_stream=...)` with the
-same original tensor storage, layout and interval and the actual dependent
-consumer stream; native events join it to the guard even when it differs from
-the prefill stream. The model witness verifies
-the complete pre-forward model roster; no witness may establish a new baseline
-after output recording. Execute the original model prefill once on that stream;
-at the final post-detach
-hook, call `stage.record_outputs(tensors=..., consumer_stream=...)` with all
-original cache, recurrent and accumulator tensors (roles 4–13). It returns a
-`SemanticInitialPrefillReceipt`. Pass that exact receipt as
-`prefill_receipt=...` to `controller.bind_parent` for the same task and Session,
-along with the original tensor and allocation rosters. The receipt is consumed
-once; a changed source, generation, tensor owner or sealed content is rejected.
-The native receipt authenticates the tensors observed at these wrapper hooks;
-it does not independently execute or audit the external model forward. A
-nonempty prefix cannot bind without it. An empty prefix needs no receipt. The
-one-use stage retires after the completed parent copy and publication join, but
-the Session retains the original model and transient seals for verification
-through the dependent backward reads. Retain the Python witnesses, stage,
-original producers and saved autograd graph until creator-thread cleanup.
-
-After sealing the numerical model ranges, native initialization computes
-`S_digest = SHA256(S)` and
-`identity = SHA256(b"xlog.semantic.model-identity.v1\0" + S_digest +
-LE64(actual_model_generation) + N)`. It fills those four output fields before
-sealing the complete ModelContract and parent. There is no separate record serial.
-The sampler's `u32` generation must equal the actual native model generation;
-conversion cannot truncate or wrap.
-
-Each publication bank owns a separate record-44 destination. The existing
-prepared-input producer copies the acquired record into private fixed storage,
-which `prepared_record` exports and the retained content guard checks. Ordinary
-model-preserving continuations copy the original record into the unpublished
-bank before the same finalizer and sole publication. Cold restore instead compares
-all saved fields against the device-recomputed values without rewriting them.
-The separate Update execution, producer restoration and subsequent forward still
-require their connected runtime implementation and full GPU evidence.
-
-### Original model work recording
-
-`controller.build_segment` requires the frozen `tensor_content_capacity`,
-`model_work_capacity`, `segment_capacity_bytes`, and
-`other_external_cuda_bytes` alongside the transition schedule and producer.
-The last two values bound the producer's CUDA slab and all later external
-CUDA allocation classes, respectively. Native compares their combined declared
-claim with free CUDA memory before the first segment allocation, then retains
-the logical reservation through segment retirement. The snapshot is a necessary
-cold refusal check. The instantiated graph is uploaded and completion-fenced on
-the original stream before installation; upload failure refuses the segment
-before draw. CUDA may later remap graph memory, so this does not establish a
-permanent graph-memory upper bound, bound external-library allocations, or prove
-that the full peak fits.
-Numerical domain payload and scratch are not included in this interface yet,
-so this claim alone does not admit a complete numerical execution.
-
-The prepared producer records logical work on its original `SemanticPreparedStep`.
-After the original `memory_scope.__enter__` succeeds and before graph capture,
-the builder calls `prepared.prepare_unpublished_successors()` exactly once on
-the creator thread. It must return `None` and create every unpublished Update
-successor and its retained learning inputs inside that same private allocation
-scope; preparing them before the scope would put their backing outside the
-required slab. A callback failure exits the scope through the original cleanup
-path and aborts the segment; the builder never retries it.
-Call `step.reserve_tensor_content(tensor_content_capacity)` and
-`step.reserve_model_work(model_work_capacity)` during `prepare_segment`, before
-capture. Each positive capacity must exactly match its frozen segment value.
-Native allocates both buffers from the retained segment claim, not separate
-late reservations. The work capacity bounds event occurrences, including every
-saved tensor; native does not run the model to discover a capacity.
-
-During the original `enqueue_step`, call
-`step.record_model_work(kind, dimensions)` for each executed operator occurrence.
-`kind` and every dimension must be exact unsigned integers, excluding booleans.
-The geometry contains at most eight factors; their checked product is the number
-of units. An empty geometry describes one scalar unit; any zero factor gives zero.
-
-| Kind | Unit |
-| --- | --- |
-| 1: pointwise | Result coordinates |
-| 2: reduction; 3: scan | Input elements |
-| 4: fill | Filled coordinates |
-| 5: contraction | Summands in one opaque linear, matrix, einsum or convolution operation |
-| 6: softmax; 7: log-softmax; 8: log-sum-exp | Input elements of one compound operation |
-| 9: scatter | Source elements |
-| 10: gather | Selected output elements |
-| 11: copy | Destination bytes; include element width in the geometry |
-| 12: cast | Converted coordinates |
-| 13: sort | Input keys, not internal comparisons |
-| 14: bucket queries | Query elements, not internal comparisons |
-
-For each original autograd save clone, call
-`step.record_saved_tensor_work(witness)` with that occurrence's original native
-content witness. Native derives shape and element width from its retained tensors.
-Different save occurrences count independently even when storage is shared;
-the same witness/tensor occurrence cannot be charged twice. Kind 15 is reserved
-for this witness-bound method and cannot be submitted as an ordinary operation.
-Views are not copies; masks do not discount executed dense geometry. Do not count
-an opaque operation and its assumed internal decomposition together.
-
-When `enqueue_step` returns, the native transition freezes the roster and checks
-its exact, nonzero model-work sum. An empty or entirely zero-work recording is
-not a valid model body. The immutable geometry is uploaded after capture,
-before submission, and consumed once inside the original executed IF body.
-Skipped bodies incur no model charge; later numerical refusal does not erase
-the forward. Counter overflow returns `work_counter_overflow` without publishing
-a successor. The original step retains the roster and allocation through
-completion and retirement. This port excludes cold preparation and later Update.
-
-This checked model-work sum is not the full attempt bound. Complete native-event
-accounting, its proved total bound, the full return consumer, and path-specific
-GPU evidence remain unfinished. The model receiver does not establish those gates.
-
-### Completed-step model inputs
-
-Before retiring a completed segment, call its original step's
-`completed_model_binding(consumer_streams=[...])` to authenticate that step's
-retained model inputs. With the semantic-policy feature enabled, the result is
-`(predecessor_identity, successor_identity_or_None, model_generation,
-model_geometry_digest, model_numerical_digest, carrier_or_None)`. Each identity
-has the four fields returned by `PublishedParent.identity()`. The generation and
-both 32-byte digests belong to the acquired predecessor, not the final segment
-bank.
-
-For a successfully published Proposal, `carrier_or_None` is a frozen
-`SemanticCompletedModelCarrier`. Its `numerical_realization`, `logits`, and
-`random_state` properties are three separate immutable
-`(native_owner_identity, canonical_bytes)` pairs. The first pair binds the
-completed step and action realization to the CUDA execution and typed launch
-identities that produced it. The second carries the retained conditional edit
-FP32 distributions and their placement from that execution; it never recomputes
-logits or runs a second forward. The third carries the invocation and training
-RNG header followed by the ordered native draw-receipt records.
-
-The carrier is a cold observation owned by the original completed step. It
-retains that step's native owners only until retirement; it neither reacquires a
-publication nor grants execution or publication authority. Native code validates
-the same completed binding before and after serializing the carrier. Recompute,
-Update, Drain, and refused steps return `None` for the carrier; a completed
-numerical refusal also has no successor. A skipped step, an uncompleted segment,
-or uncertain execution cannot return a binding. When the semantic-policy feature
-is disabled, the method raises its typed feature-required error instead of
-returning a six-field tuple with a fabricated `None` carrier.
-
-### Original Update measurements
-
-Before retirement, read `step.update_measurements` on the original completed
-step, between the original and repeated `completed_model_binding` checks. It
-returns a host-only dictionary for **both accepted and refused Updates**. A
-completed non-Update returns `None`; skipped, uncompleted, unknown, retired, or
-custody-invalid steps raise an error. This observation joins the original
-registered consumer streams and never reacquires a publication, runs a forward,
-recomputes a metric, or grants candidate execution authority.
-
-The dictionary contains `schema=1`, `predecessor`, `successor`, `bank`, the
-acquired `model_generation`, `model_geometry_digest`, `model_numerical_digest`,
-the original native `transition_status`, `selection`, `canaries`,
-`forward_receipts`, and `canary_refusal`. The identities and acquired model fields
-must equal the same completed binding; a refused Update has no successor.
-`selection` retains the native status, roster/selected-row coordinates, identities,
-training RNG and complete original replay-origin record.
-
-`canaries` is the original five-check tuple, in native kind order: symbolic utility,
-retained behavior, logit drift, goal chain, resource limits. Each check retains
-`evaluator_abi`, `kind`, `row_ordinal`, `identity`, `row_identity`,
-`row_content_identity`, `task_identity`, exact `lower_bound_bits` and
-`upper_bound_bits`, integer `memory_used`, `memory_limit`, `work_used`,
-`work_limit`, `obligation_positions`, `protected_member_offset`,
-`protected_member_count`, and `protected_positions`. These are original frozen
-inputs and original device counters, not phase acceptance thresholds.
-
-Each check's device-authored `availability` is `"not_executed"`, `"incomplete"`,
-or `"obtained"`. `measurement_bits` is an unsigned integer containing the
-original FP64 bits only for `"obtained"`; otherwise it is `None`, never an initial
-zero or a partial accumulator. An obtained measurement survives bounds,
-protected-retention, goal-chain, and resource refusals. The check's independent
-native `reason` is 0 for admissible, 1 non-finite, 2 outside bounds, 3 memory limit,
-4 work limit, 5 incomplete operands, 6 protected retention lost, 7 invalid goal
-witness, 8 work overflow, or 9 generation mismatch. `canary_refusal` separately
-retains the prioritized native reason, identities, bounds and counters, with the
-same `availability` and optional `measurement_bits` as its original check. It
-does not expose a partial accumulator as a complete measurement. `transition_status`
-and the original `execute_segment` refusal remain independent of individual
-availability; the existing segment-row format is unchanged.
-
-`forward_receipts` contains the original baseline and candidate records in that
-order. Each has `role` (0 or 1), the same availability vocabulary, and `material`
-(`None` if no complete receipt was obtained). Obtained material contains `role`,
-the **actual receipt's** `generation`, `work_sequence`, `scalar_type`, `dimensions`,
-`strides_bytes`, `model_geometry_digest`, `model_numerical_digest`, `logits_digest`,
-`identity`, and `canonical_bytes`. Native code validates the original logits
-owner/layout, receipt SHA-256, baseline binding, receipt order, and published
-candidate binding when present. The candidate generation is read from its receipt,
-not reconstructed as acquired generation plus one. Canonical bytes are the exact
-232-byte little-endian private receipt: ten scalar words, three stride words,
-then four 32-byte digests (geometry, numerics, logits, identity). The last digest
-seals the preceding 200 bytes. The original pointer word is inert evidence, not a
-CUDA alias or a replay capability. All returned dictionaries, tuples and bytes
-are host-owned and may outlive retirement; the getter itself may not.
-
-This port does not change the six native `execute_segment` row fields, objective
-reductions, canary algorithms, scientific acceptance, or the lifetime required
-for an unpublished multi-Update candidate.
-
-`controller.resolve_completed_segment(task_use, *, refresh_snapshot)` retrieves
-the original final parent and complete six-field ordered rows retained by the
-same `execute_segment`. Native retains them before refreshing authority for
-handoff. If that callback fails, the task remains in a private pending-result
-phase: it cannot submit another segment, publish, save an ordinary checkpoint,
-or retire its producers. `execute_segment` raises the native
-`SemanticCompletedSegmentPending` exception with the original exception as its
-cause. The owning Runtime must retain its producers and result-collection state
-instead of using its permanent abort path for this exception. Constructing that
-exception in Python grants no result or execution rights. A further authority
-callback or snapshot failure while resolving that same pending handoff raises
-the same native exception and leaves the original task pending. Wrong-owner,
-missing-roster and cold getter failures do not gain this continuation signal.
-Resolution refreshes
-original rights and returns those
-same owners; it does not launch, collect another device outcome, invoke model
-producers, reserve nominal Proposals, or reconstruct missing results. Returned
-refusal dictionaries are checked against the retained native evidence again.
-Only successful reconciliation of the entire original roster, work evidence,
-publication lineage and reader release establishes known completion. An
-integrity failure after a completed CUDA stream remains unknown and cannot use
-this resolver. These retained in-process results are not durable admission,
-private-program recovery, scientific acceptance, or process-restart evidence.
-
-Use the same step's `record(44, 0, consumer_stream=...)`, `tensor(...)` and
-`tensor_allocation(...)` exports to serialize the original model contract and
-complete model backings. Their private storage is preallocated before capture
-and populated by that step's recorded acquisition. The observation does not
-acquire an old publication bank or allocate another history of model states.
-Treat every export as read-only, retain it until final
-use, and include every original consumer stream in the binding call. Recheck the
-binding after serialization to authenticate the same original seals. Input
-corruption or unknown completion prevents further use of the session.
-
-This method joins consumers and reads device metadata on the host. Call it only
-outside capture and the measured resident loop, before `retire_segment`. It does
-not finish policy use or retire the step. Its returned identities are not live
-readers, complete predecessor/successor replay materials, or authorization for a
-new model invocation.
-
-### Completed-step action projection
-
-After capture finishes and before the first `execute_segment`, every original
-Proposal step exposes `completed_material_capacity`. It returns
-`((count, largest_bytes, total_bytes), (numerical_bytes, logits_bytes, random_bytes),
-attempt_receipt_bytes, publication_evidence_bytes)`, with every size in bytes.
-The first triple conservatively covers all projection children, the three raw
-model carriers, every raw feedback, statement, and provenance record, the complete
-predecessor publication, and its native reconstruction provenance. It
-counts possible materials before digest deduplication, NULL choices, lane
-refusals, or winner selection, including every possible structural delta and its
-evidence, task ground, scoring law, edit solution, and physical certificate.
-Both frozen input banks and their original recorded policies are inspected;
-future values, selected results, and device tensor bytes are not read.
-
-The carrier lengths use the order numerical realization, structural logits,
-random state. An external codec must additionally bound its real wrappers and
-model-owned materials. The AttemptReceipt child is already in the first triple;
-its separate size bounds consumers that retain that child. Replay-kit evidence
-must instead use full publication replay evidence, reported separately,
-using all six native records' complete allocation capacities. Neither evidence
-value substitutes for the other. Combine this native capacity with all external
-materials, record lines, views, anchors, and indexes under the same writer caps
-before allowing any submit. This getter is unavailable during capture or after
-submission and does not execute a forward, authorize replay, or enable an actor.
-
-### Replay materials from completed proposals
-
-Use `step.completed_replay_materials(consumer_streams=[...])` when you need to
-replay an earlier published Proposal after later steps have reused its device
-banks. Call it outside capture and the measured resident loop, after known
-completion and before retiring the original segment:
+The destination must be a new file. Saving streams tracked device reads in bounded
+chunks, syncs the completed temporary file, and publishes it atomically without
+replacing an existing destination. Temporary files created by a failed save are
+removed; cleanup or directory-sync failures report the affected path and whether
+publication occurred. Snapshot methods require the default `host-io` feature and
+perform cold host transfers.
+
+The native description uses `xlog.native-causal-snapshot.v3`. Restore reconstructs
+and validates the common function registry and resolves the saved entry point;
+it does not maintain an independent executable graph beside those definitions.
+Earlier snapshot schemas require their producing version for restore; they are
+not silently reinterpreted as acquired-state snapshots.
+
+Restore requires the expected 64-digit SHA256 and verifies the actual streamed
+header and payload before returning the model or application bytes. It checks the
+graph, tensor roster and layouts, and the optimizer's finite values, nonnegative
+second moments and forward/master agreement in the actual storage type. Original checkpoint shards are not
+needed. Parameter aliases, context bound and optimizer step are retained. The next
+`forward` or `fit_*` recomputes the supplied causal prefix; no KV cache or unfinished
+gradient accumulation is serialized. Each restore uses a fresh native provider
+with the explicitly supplied memory budget. Hardware equivalence and continuation
+must be qualified on the actual GPU, separately from source compilation.
+
+Applications comparing a base model with a candidate must retain both model
+snapshots or a durable identity-checked reference to the immutable base. Publish
+the application's joint manifest only after all required snapshots succeed;
+a candidate file alone does not preserve the paired base model. The returned
+snapshot identity describes the saved complete bytes, while `checkpoint_identity`
+continues to describe the original import even after training or restoration.
+The read-only `optimizer_steps` property returns a copy of the mapping from each
+canonical optimizer-owned parameter name to its completed native optimizer step.
+An unadapted import returns an empty mapping; a trained model retains counters
+even when used as a frozen base. Newly created parameter states have step zero.
+Use these native values to check application metadata after restore, rather than
+treating an application's candidate identifier as optimizer evidence.
+
+### Direct semantic sessions (`semantic-policy` feature)
+
+When built with `--features semantic-policy`, `pyxlog` exposes
+`DirectSemanticSession` — a two-slab GPU semantic-transition runtime with CUDA
+graph segment capture, standalone FP32 `mode == 0` policy backward, cold task
+diagnostics, rule-insertion encoding, shared frozen-member descriptors, and
+multi-generation checkpoint recovery.
+
+The legacy yield-loop and custody controller bindings
+(`SemanticTransitionController`, `SemanticTransitionSession`,
+`SemanticPublishedParent`, `SemanticTransitionTaskUse`, `SemanticPreparedStep`,
+`SemanticModelEvaluation`, `SemanticModelEvaluationPending`,
+`SemanticCompletedModelEvaluation`, `SemanticCompletedExecutionObservation`,
+`SemanticCancelledModelEvaluation`) were removed in v0.12.0.
+
+#### Constructing and inspecting a session
 
 ```python
-materials = step.completed_replay_materials(consumer_streams=original_streams)
-if materials is not None:
-    p_identity, s_identity, full_p, native_provenance, publication_evidence = materials
+session = pyxlog.DirectSemanticSession(
+    device=0,
+    memory_bytes=44 * 1024 * 1024 * 1024,
+    capacities=(16, 256, 512, 512),
+    admission_limits=(256, 4096, 4096, 65536),
+    predicates=predicates,
+    records=records,
+    supports=supports,
+    program_image=None,
+    context_source=None,
+    share_provider_from=None,
+    frozen_context_from=None,
+    frozen_member_index=None,
+)
 ```
 
-The tuple has the same format as `Controller.export_replay_materials` for held
-adjacent readers. These identities and bytes belong to this exact step, not the
-first parent or final successor of the segment. Native custody copies the full
-semantic arena and the selected model backings before reuse. It retains the
-successor's original records inside its publisher before publication. The full
-allocation roster is reserved before capture and its byte copies are charged as
-native work. An unpublished refusal returns `None`; unknown completion does not
-return material. A scheduled Proposal that actually publishes another transition
-must be handled using its observed transition, not exported as a Proposal.
+Key lifecycle, slab, and inspection methods:
 
-For every saved published Proposal, retain all five tuple parts using your
-existing replay format. Pass `full_p`, `native_provenance`, and
-`publication_evidence` to the corresponding replay roots. Neither the compact
-logical-state child nor an AttemptReceipt replaces any of them. This export does
-not issue a use grant, invoke a model, or retire the original step.
+- `close()`, `stream_ptr()`, `device_ordinal()`, `slab_bytes()`,
+  `active_slab_index()`, `candidate_slab_index()`, `ensure_candidate_slab()`,
+  `slab_dlpack(slab_index)` — manage the two device slabs and export DLPack views.
+- `policy_layout()`, `policy_layout_tuple()`, `policy_support_layout_tuple()`,
+  `feedback_schema()`, `feedback_schema_tuple()`, `structural_cost_descriptor()`,
+  `task_content()`, `published_state()` — read layout geometry, schema metadata,
+  and the current published state (`instance`, `logical_digest`,
+  `model_generation`, `authority_generation`, `prefix_extent`, `terminal`,
+  `fuel`, `proposal`, `active_bank`, `active_slab_slot`, `candidate_slab_slot`,
+  `slab_bytes`).
+- `observe_cold_task_content(statements, supports, source, ...)` and
+  `set_feedback_intervention(mode, seed=0, counterfactual_features=None, counterfactual_validity=None)`
+  — inspect cold task state and configure feedback interventions (with scratch
+  pre-allocated outside CUDA stream capture).
+- `encode_rule_insertion(head_pred, head_vars, body0_pred, body0_vars, body1_pred, body1_vars, block_ordinal=0) -> list[int]`
+  — encode a two-body binary rule insertion against the session's compiled rule library.
 
-Use `SemanticTransitionSession.inspect_publication_material(full_p)` to inspect
-the same complete native material without creating a CUDA session or introducing
-another parser. The host-only dictionary has `schema=1`, the original
-`publication=(instance, word, logical_digest, state_digest)`, `semantic_root`,
-`model_generation`, `model_geometry_digest`, `model_numerical_digest`,
-`neural_generation`, `cache_generation`, `prefix_extent`, `ring_head`, and
-`prefix_identity`. Identities are exact 32-byte values, not hexadecimal strings.
+#### Multi-context freezing, task binding, and checkpoints
 
-`prefix` contains exactly the committed extent and `source` the 32 physical ring
-slots. Each row is `(token, logical_position, kind, provenance, valid, committed,
-recomputed, provenance_record)`. `token_provenance` preserves the complete native
-ledger in original order. Its dictionaries retain `source_slot`,
-`logical_position`, `token`, `base_word`, `proposal`, `ordinal`,
-`authority_generation`, `action_receipt_digest`, `origin_logical_digest`,
-`authority_closure_digest`, and `record_digest`. Filled rows must resolve to their
-original token and position. SOURCE and GENERATED remain distinct; generated
-origins are not rewritten as admitted observations.
+- `DirectSemanticSession.freeze_model_contexts(sessions) -> (slab_bytes, metadata_bytes, hex_digest)` —
+  freeze shared model-context metadata and rule descriptors (`RulePredicate`,
+  `RuleVariable`, `RuleCell`) across two or more sessions sharing one model.
+  Secondary sessions can then attach via `frozen_context_from=` and
+  `frozen_member_index=` in `__init__` or `restore_checkpoint`.
+- `bind_task(...)`, `bind_parent_slab(...)`, `handoff_model_context(target, *, metadata, source, prefix, records, non_model_tensors, model_views, allocate_candidate_slab=True)`,
+  `bind_training_arena(*, rows, objective=None, canary_source_session=None, replay_capacity=None)`,
+  and `materialize_training_arena(*, rows, objective)` — bind tasks, transfer
+  frozen contexts across sessions, and materialize training arenas.
+- `save_checkpoint(path)` and
+  `DirectSemanticSession.restore_checkpoint(path, *, device=0, memory_bytes=..., capacities=(16, 256, 512, 512), statements, supports, source, queries, scoring, truth_masks, actor_eligible, task_ground, priority_levels, semantic_context, training_domain=None, initial_program_source=None, program_image=None, rule_library=None, allocate_candidate_slab=True, frozen_context_from=None, frozen_member_index=None, evaluation_intervention=None)`
+  — persist and restore multi-generation session checkpoints.
 
-`cache` is the complete original role/index roster for cache and running-state
-roles 4–13. Each dictionary retains `role`, `index`, `capacity_bytes`,
-`logical_begin`, `logical_end`, `identity`, `layout`, and `logical_bytes`.
-`layout` is `(role, index, element_bytes, scalar_type, rank, logical_axis,
-dimensions, strides_bytes)`, with both final fields four-element tuples.
-`logical_bytes` traverses logical coordinates, excluding padding and unused
-capacity, and is checked against the original CUDA tensor seal. The model owner
-must compare its actual source/cache operands and entry-boundary generations
-against this projection through its existing model codec. Historical origin
-records still require the original execution closure and rights checks; this
-inspection neither proves past publication nor enables an actor. Initial-prefill
-evidence remains separate and must not be discarded or fabricated.
+#### CUDA graph segment capture and policy backward
 
-After known completion, the existing `tensor` and `tensor_allocation` getters
-read that step's private acquired model backings, not the reused publication
-banks. They preserve the original allocation-sharing partition, complete backing
-capacity, typed layout, and byte offsets. The supplied bank must be the branch
-that actually executed. Prefix and cache aliases use the same custody in cold
-exports and input guards. During original construction these getters still
-expose the declared resident bank operands for capture. Content verification
-continues to require the exact original tensor owners, layouts, and intervals;
-for authentic native model aliases it checks the saved bytes against the
-original publication seals. Separately owned operands continue to verify their
-own retained bytes. No new baseline is sealed during cold observation.
+- `capture_segment(step_kinds, step_callback, authority_decisions=None, forward_stream_spec=None, phased_update=False) -> int`,
+  `launch_segment(segment_id, authority_decisions=None, observe_resources=True, operation_ordinal=0)`,
+  `observe_segment(segment_id) -> list[dict]`, `release_segment(segment_id)` —
+  record, launch, observe, and retire multi-step CUDA graph segments (`"proposal"`,
+  `"recompute"`, `"drain"`, `"update"`, `"control"`). Inside `step_callback`,
+  call `bind_step_policy`, `prepare_step_continuation`,
+  `copy_model_bank_to_candidate`, `prepare_forward_stream` / `record_forward_stream`,
+  `prepare_canary_stream` / `record_canary_stream`, `evaluate_update_canaries`,
+  and `reduce_group_critic`.
+- `compute_policy_vjp(...)`, `export_segment_proposal_diagnostics(segment_id)`,
+  and `clear_retained_policies()` — compute policy VJPs and export proposal diagnostics.
+- `stage_standalone_policy_rows(rows)`, `record_standalone_policy_backward(...)`,
+  `observe_standalone_policy_rows()`, and `release_standalone_policy_work()` —
+  execute standalone FP32 `mode == 0` policy backward outside active graph capture
+  (with fail-closed FP32 guards in `semantic_transition_policy.cu`).
+- `pending_output_intents()`, `acknowledge_delivery(...)`,
+  `acknowledge_replay_delivery(...)`, and
+  `transition_learning_phase(target_phase, assignments, copy_reset_record=None)`
+  — acknowledge output deliveries and apply learning-phase transitions.
 
-Original input custody belongs to every prepared Proposal, Recompute, and Update,
-not just exported Proposals. Later transitions cannot replace an earlier step's
-completed binding or Update measurement basis. Admission reserves all of these
-step owners before capture, including their full backing and semantic arena
-copies; actual device copies count as native work.
+### Retained semantic declarations, materials, and completed outputs
 
-For a successfully published Proposal, call
-`completed_action_projection(consumer_streams=[...])` before consuming the
-original policy tape or retiring the segment. Completion moves the executed
-policy and receipts into that tape; the projection follows its original
-publication bank, not the independently advancing model-weight bank. This
-export authenticates the retained completed schedule; it does not reopen the
-construction-only transition API or permit another capture. The
-typed cold projection returns the authenticated predecessor and
-successor, logical-state materials, proposal/stream/family/action-law/model
-coordinates, native winner and pre-draw actor eligibility, exact signed-return
-bits, the device-sealed batch receipt and root, the retained task-result material,
-and distinct action RNG base and successor materials. It exposes the native
-predecessor semantic-root digest but does not turn an application's source-text
-identity into that digest.
+The following supporting classes and functions remain part of `pyxlog._native`:
 
-`schema_generation` contains the exact retained admission-schema preimage;
-its SHA-256 is the native schema-generation identity. `action_law` is the
-generated catalogue's canonical declaration bytes with its
-SHA-256 catalogue identity. `edit_codebook` is the exact native codebook byte
-image used by this admission and completed action, with its admission-derived
-binding identity. `roster` is the canonical little-endian encoding of the 136
-actual components, including their admission-derived cardinalities and offsets;
-its bytes bind the codebook identity and hash to the roster identity. All four
-use the same byte-backed material interface as the other
-projection children (`identity`, `bytes`, and `bytes_sha256`). The codebook image
-is opaque: consumers bind its bytes and identity but must not decode private
-device offsets from it. Neither material claims that target, behavior, CDF,
-Philox, and hard-decode laws have separate native identities.
-`world_root` is the canonical native root material decoded from this original
-step's private pre-mutation semantic arena. Every saved published Proposal has
-its actual acquired root, including after Update, Recompute, and later requests;
-its identity equals `predecessor_semantic_root_digest`. The same decoder produces
-the graph in `completed_replay_materials`' full parent. This is not the initial
-admission's theory relabeled as a later predecessor.
-`predecessor_semantic_root_digest` always names the root in the authenticated
-predecessor publication header; it is distinct from the logical-state digest
-and from an application's source-text theory identity.
-
-`initial_prefill` is a completed-action child material for the original cold
-parent's nonempty model prefix. It is `None` for an empty prefix, a later
-predecessor, or a restored parent; none of those cases gains an inferred prefill
-witness. The native owner retains the prefill stage consumed by `bind_parent`,
-including its original model and output tensor seals. The material is bound to
-this completed action's `owner` and authenticates the same `predecessor`,
-semantic-root digest, model generation, task use, and three task-content
-identities. Its byte-backed interface is `identity`, `bytes`, and
-`bytes_sha256`; consumers must retain all three and reference the material
-from their durable episode record, not merely check it during live export.
-The child envelope uses `XLOG-COMPLETED-ACTION-CHILD\0`, version 1, owner
-identity, the length-prefixed `initial-prefill` kind, ordinal zero, and a
-length-prefixed payload. The payload is little-endian
-`XLOG-INITIAL-PREFILL\0`, version 1, the 104-byte predecessor publication
-identity (instance, word, logical digest, state digest), semantic-root digest,
-model generation, task-use identity and epoch, and query, theory-program, and
-result content identities. It then contains a token count and that many `u64`
-prefill tokens, a mapping count and that many `(UTF-8 source identity length,
-source identity bytes, token offset, logical position)` rows, followed by two
-tensor-seal groups: original model content and original output content. Each
-group has a count and `(role, index, four u64 digest words)` rows. Mapping rows
-are ordered by logical position, and the native parent join checks the full
-source-provenance ledger in addition to the original device input and tensor
-owners. This is a cold export; it adds no host transfer to the resident step.
-
-`estimator_bound` is the original pre-draw physical certificate for an
-actor-eligible Proposal with a physical parameter roster. It uses the same
-immutable `identity`, `bytes`, and `bytes_sha256` interface. Non-actor actions
-and models without that roster return `None`; refused or skipped Proposals and
-failed preflight do not produce a projection. A learned-lane refusal after a
-successful preflight does not remove this certificate. The native owner reads
-the retained FP64 snapshot, never the mutable producer tensor or a selected
-backward bound. The existing device preflight checks all six values per block
-for finiteness and nonnegativity and checks upward-rounded `100 * ordinary <=
-budget` separately for actor and full-step areas. A zero budget requires zero
-ordinary error; the separate underflow value is not forced to zero. Export
-neither changes that law nor enables actor eligibility.
-
-The completed-action child envelope has kind `estimator-bound` and ordinal
-zero. Its native identity binds the original completed-action owner and that
-kind; `bytes_sha256` independently hashes the complete envelope. The payload
-is little-endian `XLOG-ESTIMATOR-BOUND\0`, followed by `u64` format version 1,
-preflight-law version 1, multiplier 100, and original publication bank. Next
-come the 104-byte predecessor publication identity, model generation (`u64`),
-32-byte model geometry, model numerics, and native training-domain identities;
-then scoring-law and batch-receipt references, each consisting of its 32-byte
-native identity and 32-byte SHA-256 of its exact bytes. The batch receipt binds
-the original task content and successful completed-action preflight.
-
-The next two 32-byte fields are the original model-contract schema digest and
-model identity. Six `u64` model-contract layout fields follow in this order:
-schema begin, schema byte length, schema-digest offset, generation offset,
-numerical-digest offset, and identity offset. Two length-prefixed byte strings
-contain the complete original model-contract record and native runtime-contract
-profile. Finally, a `u64` physical-block count precedes rows in the original
-sorted physical-parameter order. Each row contains a `u64` UTF-8 name length,
-name bytes, and six original FP64 bit patterns encoded as `u64`: actor budget,
-ordinary error, underflow, then full-step budget, ordinary error, underflow.
-The block count and names are checked against the same frozen native model
-roster, including physical parameters but not buffers. Consumers retain the
-whole certificate in their episode or replay material, not just its identity.
-Its complete encoded size is `632 + M + P + 56*N + sum(name_utf8_bytes)`,
-where `M` and `P` are the original model-contract and runtime-profile byte
-lengths and `N` is the physical-parameter count. This is the certificate size,
-not a capacity bound for all other Proposal materials.
-
-`theory_deltas` contains one entry for each actual native insertion attempt,
-ordered by learned lane then edit slot. No-edit choices and actions stopped
-before insertion produce no entry. A duplicate graph support attachment is
-still an attempted edit. Each entry has `delta` (canonical owner-bound decoded
-insertion bytes), `verdict` (`accepted` or `rejected` for the whole lane), and
-`evidence` (the native hard-decode, lane-admission, and selected component
-receipts). `lane` and `slot` retain the native source coordinates. A losing
-admitted lane remains `accepted`; a later lane refusal does not erase an
-insertion attempt.
-
-For an editable positive binary program, `INSERT_RULE` decodes one
-range-restricted rule with exactly two binary body atoms. Its `kind="rule"`
-delta binds all ten rule fields and any preceding rule edit in that lane;
-`theory_generation` binds the admitted program and preceding rule. The task's
-three queries are evaluated against the resulting program closure on device.
-Graph support insertion is not offered in this mode because it does not alter
-that program closure. For a graph-support edit, `kind="fact"` and
-`theory_generation` names the acquired predecessor semantic-root digest.
-Neither mode currently emits a forest delta. The invocation's `result` also
-contains `program_rules`: two lanes of two optional flat ten-field rule tuples,
-including attempted rules in a lane rejected by a hard constraint. These are
-distinct from graph-support edit results. Its `truths` and `correct` entries
-each contain three ordered triples: base, first candidate, and second
-candidate, with all three task queries in every triple.
-
-The current semantic engine generation is the catalogue generation, so
-`engine_generation` returns the same material as `action_law`. `observation`
-returns the same native four-valued task-result material as `result_material`;
-its bytes bind the observer query and program identities, actual result bytes,
-and three expected truth values. These aliases do not mint new identities.
-
-The projection's `task_ground` is the one typed semantic ground retained by the
-same completed Proposal owner. It binds acquired base `B`, ordered query identity
-`Q`, expected observer results, the three actual base/no-op truth codes, and the
-bound goal-authority closure. Its two ordered lane outcomes are tagged
-`EXECUTED`, with the three actual lane truth codes, or `REFUSED`, with the
-canonical native refusal kind. `task_ground.facts` retains all three ordered
-truth-code vectors together with native agreement, eligibility, value, and work
-facts; a refused lane's terminal tag remains authoritative.
-Candidate program-closure exhaustion is typed as `fact-capacity` or
-`fuel-exhausted`; it does not discard the completed base or turn a native
-infrastructure failure into a task refusal.
-
-`task_ground.scoring_law` is a canonical native material bound to this
-completed owner, original task identity, and versioned structural-cost law.
-Its six `scoring_weights` are, in order, correct-query, all-correct,
-measured-work, improvement, refusal, and
-spent-work coefficients. For each candidate, measured work is the count of
-actual edit commands plus added supports (new materialized facts for an editable
-program) plus defined-truth changes; candidate
-value is `correct_weight * correct_count + all_correct_weight *
-solves_expected_truths - work_weight * measured_work`. Eligible candidates are
-selected by ordered task-priority progress, then exact query agreement, then
-lower measured work, retaining the earlier slot on ties. Value measures the
-return; it does not override this selection order.
-The final return is `improvement_weight * (selected_value - base_value) -
-refusal_weight * refused_lanes - spent_weight * spent_work`, where spent work is
-the executed query count plus edit-command and defined-truth-change counts for
-discarded lanes. `return_bound` is the admitted symmetric signed bound for
-this task return, using the resident fact capacity for an editable program
-instead of the smaller graph-support cap. It is not a bound for an external
-training objective. Cold projection
-checks these equations against the retained native facts and work counters
-before exposing the material.
-
-`controller.structural_cost_descriptor` returns `(unit_identity_bytes, cap)`
-before `import_task`: the native versioned structural-work law for this
-Session's graph-only or editable-program mode. The graph-only cap is 6; the
-editable-program cap is 4101, including at most 4096 new materialized facts.
-The unit is independent of task identity and sampled outcomes. Use
-`unit_identity_bytes.hex()` and `cap` as the objective's cost pair. Native cold
-binding rejects any different pair for the actual bound task. The completed
-`task_ground.structural_cost_descriptor` exposes the same pair for checking the
-terminal ground; slot-zero work is zero, while candidate raw work is exactly
-`edit_commands + added_supports + defined_truth_changes`.
-
-Learned attempted requests are not duplicated in the ground. Read them from the
-same projection's lane `decoded_text_actions` and `decoded_edit_actions`. The
-optional `edit_solution` is present only for the lowest-numbered admitted lane
-with a nonempty effective support delta that satisfies the complete bound goal
-while the base does not. It binds that lane's complete original 68-component
-prefix, both native decode receipts, sealed resulting-state receipt, actual
-truths, catalogue, and device-forward component materials. Its half-open edit
-component interval is `32..68` for lane 1 or `100..136` for lane 2; policy winner
-and score do not determine membership.
-
-For an authenticated episode row in the supervised-edit objective,
-`temporal_update_vjp(...)` derives that same minimal decisive lane on device from
-the original completed Proposal state and bound goal closure. Its direct edit
-cotangent covers only the selected lane's 36 edit components. Text components
-and the other lane receive zero direct edit cotangent; the native backward still
-walks the complete original edit recurrence and original categorical choices,
-masks, catalogue, and decode-bound tape. It does not resample, consume a
-historical score array, or invoke the model a second time.
-
-The projection also contains the admitted slot-zero record, learned lane slots 1
-and 2 with their native admission or refusal, exact non-NULL text actions and
-hard-decoded edits, and exactly
-136 ordered component objects. Each component retains its selected category,
-legal and active counts, exact 192-bit probability and cumulative-mass values,
-CDF interval, draw, rank, Philox address, and byte-backed final-mask, PWL-cell,
-active-set, selected-score VJP, component-receipt, and applicable hard-decode
-receipt materials. PWL-cell and VJP bytes are original device-forward records,
-not host reconstructions. The successor publication's native `AttemptReceipt`
-remains a separate evidence material.
-
-The method joins declared consumers and reads retained device storage outside
-the resident loop. Its opaque owner is the original retained completed-step
-carrier; typed children do not reinterpret that private ABI. It never runs a
-second forward or reacquires a current publication. Native rechecks the
-same completed binding after serialization; a changed owner, non-Proposal step,
-refusal, unknown completion, or malformed retained law closes the call.
-
-### Completed-step raw feedback
-
-Call the same retained step's
-`completed_feedback_records(consumer_streams=[...])` outside capture and the
-measured resident loop. It returns
-`(predecessor_identity, successor_identity_or_None, records)`, using the same
-identity and completion rules as `completed_model_binding`. The native input
-guard brackets the readback and joins the declared consumers. The call neither
-acquires another bank nor runs a new encoder or semantic query.
-
-Records are ordered by `(role, index)`. Each tuple contains
-`(role, index, generation, capacity_bytes, logical_begin, logical_end,
-native_identity, raw_bytes)`. Role 15 contains the complete fixed-capacity raw
-feedback slots, including validity and native query receipts; its logical extent
-retains the original occupied interval. Role 16 contains each original statement's
-bytes. Role 17 contains the original provenance records. These records are copied
-by the original device acquisition into preallocated private step storage and
-remain available until step retirement, independently of publication-bank reuse.
-
-Keep each native identity: it is the original role/index/extent/content seal,
-not SHA-256 of `raw_bytes` alone. A canonical carrier stores the byte hash
-separately. Do not replace the model identity from record 44 with a new hash of
-these records. The six tensors returned by `feedback()` are separate encoded
-features and projected service values, not this raw feedback material. This
-raw-feedback export does not supply the canonical logits or complete RNG state
-carried by `completed_model_binding`, does not supply complete
-predecessor/successor replay material, and grants no new execution authority.
+- **World & program declarations:** `SemanticProgramImage`,
+  `SemanticWorldDeclaration` (`from_material`, `capacity_requirements`,
+  `feedback_schema`), `SemanticWorldOwner` (`context_source`), and
+  `SemanticContextSource`.
+- **Bounded material custody:** `prepare_material_source`,
+  `SemanticMaterialSource` (`extend`, `prepare_checkpoint_writer`,
+  `resolve_stored`, `reserve_read_workspace`), `SemanticMaterialBytes`
+  (`slice`, `range_equals`, `reserve_read_workspace`), `SemanticMaterialWriter`
+  (`declare_spans`, `write`, `seal`), and `SemanticMaterialReadWorkspace`.
+- **Learning-phase recipes & resource observer:** `SemanticLearningPhaseRecipe`,
+  `register_process_resource_observer`, and `resource_observer_device_certificate`.
+- **Owned compiler diagnostics:** `_OwnedCompilerError` and
+  `_OwnedCompilerDiagnostic` (`text_utf8_bytes`, `format_workspace_bytes`,
+  `reserve_projection_workspace`).
+- **Immutable completed-proposal projections:** `SemanticCompletedActionProjection`
+  and its typed nested value classes (`SemanticCompletedMaterial`,
+  `SemanticCompletedActionComponent`, `SemanticCompletedTextAction`,
+  `SemanticCompletedDecodedEdit`, `SemanticCompletedActionLane`,
+  `SemanticCompletedTheoryDelta`, `SemanticCompletedTaskFacts`,
+  `SemanticCompletedLaneOutcome`, `SemanticCompletedTaskGround`,
+  `SemanticCompletedEditSolution`).
 
 ## Package Details
 
@@ -1881,6 +2635,11 @@ stored rows share one fact entry, repeated fact entries merge their records, exa
 duplicate records collapse, and facts and records are returned in deterministic
 canonical order.
 
+Floating-point fact identity preserves exact typed bits: positive and negative
+zero are distinct, as are distinct NaN encodings. XLOG relational comparisons
+use the same total ordering of typed bit patterns. Ordinary Python floating-point
+equality is not an appropriate substitute for this identity rule.
+
 Evidence follows the native relation lifecycle atomically:
 
 - `put_relation_with_provenance` replaces both rows and evidence;
@@ -2050,13 +2809,17 @@ handle = session.evaluate_async(memory_mb=512)
 result = handle.result(timeout=30)
 ```
 
-Large logic outputs can be consumed as DLPack-compatible CUDA tensor chunks:
+Logic outputs can be consumed as DLPack-compatible CUDA tensor chunks:
 
 ```python
 for chunk in session.evaluate_stream(memory_mb=512, chunk_rows=1024):
     cols = chunk.tensors  # torch CUDA tensor views, DLPack-compatible
     print(chunk.relation_name, chunk.offset, chunk.num_rows, cols)
 ```
+
+`evaluate_stream` completes the ordinary evaluation before yielding slices of
+its materialized CUDA columns. It does not bound query execution memory or
+produce rows before evaluation finishes. Tensor chunking requires PyTorch.
 
 The same chunking is available from an already materialized result:
 
@@ -2394,6 +3157,33 @@ grad_true0 = torch.from_dlpack(result.grad_true[0])   # f64 CUDA tensor, shape [
 grad_false0 = torch.from_dlpack(result.grad_false[0]) # f64 CUDA tensor, shape [num_vars]
 ```
 
+#### Differentiable Semirings and PyTorch Autograd (`exact_ddnnf` + `host-io`)
+
+Exact programs also expose `CompiledProgram.evaluate_semiring(semiring="log_prob", beta=1.0, return_grads=False, memory_mb=None) -> SemiringEvalResult`
+plus pure-Python PyTorch autograd wrappers re-exported from `pyxlog` (`pyxlog.autograd`):
+
+- `semiring` accepts `"log_prob"` (`"logprob"`, `"wmc"`), `"max_plus"` (`"tropical_max_plus"`, `"mpe"`, `"viterbi"`), `"min_plus"` (`"tropical_min_plus"`), `"smooth_max"` (`"smoothmax"`), and `"smooth_min"` (`"smoothmin"`). Smooth variants require finite `beta > 0.0`.
+- `pyxlog.parse_semiring_spec(semiring, beta=1.0) -> (canonical_name, beta)` validates and canonicalizes a semiring specification.
+- `pyxlog.SemiringAnnealingSchedule(beta_start=1.0, beta_end=16.0, total_steps=1000, mode="exponential")` computes `beta_at(step)` (`"exponential"` or `"linear"`).
+- `pyxlog.SemiringCircuitLayer(program, *, semiring="log_prob", beta=1.0, query_index=0, schedule=None)` wraps `evaluate_semiring(..., return_grads=True)` in a zero-copy DLPack `torch.autograd.Function` with `set_semiring(...)` and `step_annealing(step)`.
+
+```python
+from pyxlog import SemiringAnnealingSchedule, SemiringCircuitLayer
+
+sr = program.evaluate_semiring(semiring="smooth_max", beta=4.0, return_grads=True)
+cond = torch.from_dlpack(sr.conditional_values)      # f64 CUDA tensor, shape [num_queries]
+grad_t0 = torch.from_dlpack(sr.grad_true[0])         # f64 CUDA tensor, shape [num_vars]
+
+layer = SemiringCircuitLayer(
+    program,
+    semiring="smooth_max",
+    query_index=0,
+    schedule=SemiringAnnealingSchedule(beta_start=1.0, beta_end=32.0, total_steps=500),
+)
+```
+
+Calling `evaluate_semiring` on a Monte Carlo (`prob_engine="mc"`) program raises `ValueError`.
+
 #### Monte Carlo Inference (Device-Only)
 
 For device-result workflows, prefer `CompiledProgram.evaluate_device(...)`: result
@@ -2462,8 +3252,9 @@ This is experimental and currently rejects nulls; import does not yet support bi
 ### JointConstraintCarrier (joint constraint solving)
 
 `pyxlog.JointConstraintCarrier` picks one label per entity subject to pairwise
-constraints, entirely on the GPU. Its result buffers are handed back as DLPack
-capsules, so a caller never copies them to the host. Available since 0.11.0.
+constraints using GPU kernels. Its result buffers are handed back as DLPack
+capsules so the caller can consume them on CUDA. This output handoff alone does
+not establish ZERO TRANSFER for the solve. Available since 0.11.0.
 
 ```python
 import pyxlog
@@ -2674,22 +3465,37 @@ config = TrainConfig(
     seed=42,                       # reproducibility
 )
 
-# Train only (no promotion gates)
-result = train_only(source, "W", pos, neg, config)
-assert result.converged
-print(result.discovered_rule)      # e.g., "reach(X,Y) :- edge(X,Z), edge(Z,Y)."
+# Train only; strict_gpu_native=True is the default.
+strict_result = train_only(source, "W", pos, neg, config)
 
-# Train and promote (with gates)
-config = TrainConfig(check_ambiguity=True, max_novel_rate=0.05)
+# Explicit host summary, outside any measured resident interval.
+result = strict_result.export_compat_result()
+print(result.converged, result.discovered_rule)
+
+# Promotion uses host-side validation and requires this explicit mode.
+config = TrainConfig(
+    strict_gpu_native=False, check_ambiguity=True, max_novel_rate=0.05
+)
 promotion = train_and_promote(source, "W", pos, neg, config)
-print(promotion.status)            # PromotionStatus.PROMOTED
+print(promotion.status)  # inspect the actual gate outcome
 ```
+
+This promotion example supplies no held-out sets. Even if training converges and
+the ordinary gates pass, that call returns `MANUAL_REVIEW_REQUIRED`, not
+`PROMOTED`; provide separate held-out examples for automatic promotion.
+
+Default training returns `StrictTrainResult`, with device-owned learned state.
+Host convergence, precision/recall and JSON persistence require explicit export.
+`train_and_promote` rejects `strict_gpu_native=True`; its host validation gates
+are not part of a strict resident training interval. A finite training budget
+does not guarantee convergence or promotion.
 
 ### Artifact Persistence
 
 ```python
-# Save learned artifact
-result.artifact.save("artifact.json")
+# Materialize a persistable host artifact after strict training.
+artifact = strict_result.artifact.export_compat_artifact()
+artifact.save("artifact.json")
 
 # Load with hash verification
 loaded = LearnedArtifact.load("artifact.json", verify_hash=True)
@@ -2701,27 +3507,73 @@ print(loaded.logits)
 
 | Field | Default | Description |
 |-------|---------|-------------|
+| `global_step_limit` | 1000 | Total gradient-step limit across attempts |
 | `step_budget_per_attempt` | 150 | Max gradient steps per attempt |
 | `max_attempts` | 5 | Multi-start attempts |
 | `tau_start` | 2.0 | Initial Gumbel-softmax temperature |
 | `tau_floor` | 0.05 | Minimum temperature |
+| `plateau_window` | 10 | Window for temperature plateau detection |
+| `plateau_threshold` | 0.01 | Progress threshold for a plateau |
+| `warmup_increment` | 0.3 | Temperature increase during warmup |
+| `trap_disc_threshold` | 0.85 | Discreteness threshold for trap detection |
+| `trap_progress_window` | 15 | Window for trap-progress tracking |
+| `entropy_weight_start` | 0.1 | Initial entropy regularization coefficient |
+| `entropy_weight_end` | 0.0 | Final entropy regularization coefficient |
+| `random_reserve_fraction` | 0.2 | Retained configuration field; not consumed by the trainer |
+| `narrowing_top_fraction` | 0.5 | Retained configuration field; not consumed by the trainer |
+| `max_mined_negatives` | 0 | Maximum additional mined negative examples |
+| `max_active_rules` | 32 | Sparse active-rule limit |
 | `allow_recursive_candidates` | False | Enable body-references-head candidates |
 | `check_ambiguity` | False | Run ambiguity scan on convergence |
+| `exhaustive_ambiguity` | False | Request exhaustive ambiguity checking |
 | `max_novel_rate` | 0.0 | Max fraction of novel (non-example) derivations |
+| `protected_relations` | `()` | Relations protected during promotion |
+| `holdout_strategy` | `"kfold"` | Holdout-validation strategy |
+| `holdout_threshold` | 0.95 | Required holdout score |
+| `holdout_folds` | 5 | Number of holdout folds |
+| `typed_schema_required` | False | Require typed predicate schemas |
+| `waiver_untyped` | False | Explicit untyped-schema waiver |
 | `debug_dense_mask` | False | Force dense mask backend (for parity testing) |
 | `seed` | None | Random seed for reproducibility |
+| `deterministic` | False | Request deterministic training configuration |
+| `strict_gpu_native` | True | Require the native backend's strict GPU path |
 | `device` | 0 | CUDA device index |
 | `memory_mb` | 512 | GPU memory limit |
+| `telemetry_level` | 0 | Telemetry verbosity |
+| `max_telemetry_steps` | 1000 | Retained configuration field; not consumed by the trainer |
+| `telemetry_sink` | None | Retained path metadata; does not create a telemetry writer |
+| `persist_telemetry` | False | Include telemetry when persisting an artifact |
+| `telemetry_persist_limit` | 100 | Maximum persisted telemetry entries |
+| `max_numeric_failures` | 3 | Numerical-failure limit |
+
+Strict mode rejects CUDA-unavailable execution, host negative mining
+(`max_mined_negatives > 0`), telemetry collection (`telemetry_level > 0`), dense
+masks and recursive candidates. `strict_gpu_native` enforces the provider's
+device-to-host restrictions; it is not a measurement of every transfer by Python,
+PyTorch or an external model.
 
 The temperature fields (`tau_start`, `tau_floor`) control a Gumbel-softmax
 relaxation — a technique that makes discrete rule choices differentiable so they
 can be trained by gradient descent. Training starts hot (`tau_start`, soft and
-exploratory) and anneals toward `tau_floor` (sharp, near-discrete).
+exploratory) and anneals toward `tau_floor` (sharp, near-discrete). Strict mode
+uses a fixed linear schedule over the original attempt budget. Plateau and trap
+controls belong to the compatibility trainer's adaptive schedule.
 
 ### Result Types
 
 ```python
-# TrainResult
+# Default strict result
+strict_result.attempt_count        # int
+strict_result.total_steps          # int
+strict_result.single_attempt       # bool
+strict_result.winner_candidate_id  # int | None
+strict_result.discovered_rule      # str | None
+strict_result.artifact             # StrictLearnedArtifact
+strict_result.strict_gpu_native    # True
+strict_result.compat_materialized  # False
+
+# Explicitly exported TrainResult, or training with strict_gpu_native=False
+result = strict_result.export_compat_result()
 result.converged          # bool
 result.discovered_rule    # str | None
 result.attempt_count      # int
@@ -2744,6 +3596,13 @@ promotion.rule_inventory  # RuleInventory | None
 
 These helpers package the ILP audit surface for downstream applications ("external
 consumers") as reusable pyxlog utilities:
+
+`CudaExecutionAudit` observes selected Python/Torch calls and explicitly recorded
+events. It does not measure native CUDA transfers; a caller's
+`device_resident=True` assertion is not residency evidence. The numerical
+`compute_transfer_diagnostics` helper reports prediction metrics across domains,
+not host/device transfer counts. Neither utility certifies native ZERO TRANSFER
+or replaces a complete measured GPU run.
 
 ```python
 from pyxlog.ilp.neurosymbolic import (
@@ -2850,14 +3709,33 @@ result = induce_exact(
 ```
 
 The native backend scores each topology independently in one batched CUDA
-pass. The Python reference can be used for parity checks with
+pass, selects top-K on device, and downloads one compact selected-row allocation
+for a nontrivial call. Empty candidates, zero positives or zero K skip that export.
+The complete call therefore is not a ZERO TRANSFER operation. The Python reference
+requires `XLOG_ALLOW_PYTHON_ILP_REFERENCE=1` and can be used for parity checks with
 `backend="python", strict_per_topology=True`; leaving `strict_per_topology`
 at its default preserves legacy prototype behavior and is not semantically
 equivalent to native scoring.
 
 Exact induction accepts pair relations whose two columns share one of these
-scalar types: `u64`, `u32`, or `symbol`. Generated `ilp_exact.portable.ptx` and
-`.cubin` files are packaged build artifacts, not checked-in source files.
+scalar types: `u64`, `u32`, or `symbol`. For the `chain` topology, `ilp_exact.cu`
+accelerates large relations with a per-block 16,384-bit Bloom filter, a 4-tier
+lock-free 1,024-slot shared hash join, and ascending `R`-match caching
+(`XLOG_ILP_EXACT_CHAIN_SMEM`, `XLOG_ILP_EXACT_CHAIN_SMEM_MIN_ROWS`). Generated
+`ilp_exact.portable.ptx` and `.cubin` files are packaged build artifacts, not
+checked-in source files.
+
+#### Differentiable Soft-ILP (`induce_soft_native`)
+
+`CompiledIlpProgram.induce_soft_native(head_relation, candidate_relations, positive_arg0, positive_arg1, negative_arg0=None, negative_arg1=None, semantics="noisy_or", beta=1.0, k_per_topology=2) -> dict`
+scores all `4 * C * C` candidate two-body rules on GPU (`ilp_soft_score_f64`) over
+continuous probabilistic binary relations `(name, arg0_u64, arg1_u64, prob_f64)`.
+Supported `semantics` are `"noisy_or"`, `"godel"`, and `"smooth_max"` (finite
+`beta > 0.0`). Each ranked entry in `result["candidates"]` reports `topology`,
+`head_relation`, `left_relation`, `right_relation`, `expected_positives`,
+`expected_negatives`, `soft_precision`, `soft_recall`, `soft_f1`, `mean_bce`, and
+`local_rank`. See [Bounded exact induction and soft-ILP](/neural/exact-induction)
+for a full runnable example.
 
 ### Sparse Mask APIs
 
@@ -2893,6 +3771,11 @@ For Python consumers that need an auditable GPU-native ILP inner loop, the inten
   and any host-output API gated behind `host-io`
 - Use `host_transfer_stats()` / `reset_host_transfer_stats()` to audit the provider-tracked
   transfer behavior of the chosen path
+
+These guarantees concern the named provider's device-to-host counters. They do
+not establish end-to-end ZERO TRANSFER: Python-list query inputs still need
+uploading, and transfers by an external model or library require their own
+measurement over the same interval.
 
 ---
 
@@ -3037,6 +3920,18 @@ result.samples       # Optional[int]
 result.evidence_samples # Optional[int]
 result.seed          # Optional[int]
 result.confidence    # Optional[float]
+
+# Differentiable semiring evaluation (exact_ddnnf + host-io):
+sr = program.evaluate_semiring(semiring="smooth_max", beta=4.0, return_grads=True)
+sr.semiring            # str: canonical semiring name
+sr.beta                # float: inverse temperature (1.0 when unused)
+sr.atoms               # list[str]: query atoms
+sr.evidence_value      # float: semiring evidence value
+sr.joint_values        # PyCapsule: DLPack f64 vector (len = num_queries)
+sr.conditional_values  # PyCapsule: DLPack f64 vector (len = num_queries)
+sr.num_vars            # int: number of CNF variables
+sr.grad_true           # Optional[list[PyCapsule]]: per-query DLPack f64 vector (when return_grads=True)
+sr.grad_false          # Optional[list[PyCapsule]]: per-query DLPack f64 vector (when return_grads=True)
 ```
 
 ### Device-Only MC Results
@@ -3155,87 +4050,6 @@ for batch in data_loader:
     })
     # Process results...
 ```
-
-## Read-only semantic model evaluation
-
-The `semantic-policy` native build provides
-`SemanticTransitionController.prepare_model_evaluation(task_use, parent,
-model_work_capacity=..., cohort=None)` for an already admitted training operation
-and its genuine acquired parent. It does not construct an Update, run backward,
-draw randomness, update an optimizer, or publish a successor.
-
-The returned `SemanticModelEvaluation` owns one recording. Export its
-`training_view(consumer_stream=...)` and `model_work_buffer(consumer_stream=...)`
-before `begin()`, then use the existing model content scope on the same parent
-and the existing numerical/work registrar on the evaluation's `consumer_stream`.
-`record_model_work(kind, dimensions)` and
-`record_model_device_work(kind, upper_dimensions)` use the same native recording,
-geometry rules, scratch layout, and device work consumer as prepared execution.
-Saved-autograd-copy recording is intentionally unavailable: this invocation is
-forward/objective-only.
-
-Retain `evaluation.cohort` separately for later observations. Passing that native
-object as `cohort=` reuses the exact original seventeen ports and their private
-content seals, including across full checkpoint restoration; no final-model RNG
-selects another group. The cohort does not retain a Python Runtime or model.
-The trusted phase owner must still bind the original source checkpoint and all
-private branches; this API alone is not scientific phase acceptance.
-
-`finish(output_witness, consumer_streams=...)` consumes the original parent's
-native content witness containing exactly three tensor rows, with role zero and
-indices zero, one, and two: contiguous FP32 `[6]` losses in the numerical
-producer's canonical order, Bool `[1]` numerical admissibility, and the original
-contiguous UInt8 slab backing. Outputs must lie in that actual CUDA allocation,
-which must not alias publication storage. Native joins all consumers, validates
-the original cohort and witness, consumes actual work, and rechecks the complete
-original publication, including model allocations and RNG. It then returns
-`status`, six `loss_bits`, `model_work`, `operation_count`, `work_bound`, and
-`retained_allocation_bytes`. Status zero means the cohort, numerical outputs, and
-work recording passed their native checks. Status one is a completed refusal:
-the original selection refused, numerical admissibility is false, or at least
-one loss is nonfinite. Status two means work overflow, an incomplete event count,
-or a work-bound mismatch; it takes precedence over numerical refusal and does
-not certify complete work. Neither nonzero status is a loss certificate. Do not
-record status two as an ordinary numerical refusal or retry the invocation.
-Operation count is registrar occurrences, not model forward calls.
-
-These statuses exist only when completion returns its result. A witness validation,
-consumer join, content-integrity, or full-publication recheck exception is not a
-returned refusal status and does not establish reusable state or known completion.
-It retains the existing cancellation or quarantine requirements.
-
-`finish` accepts an output witness exactly once and retains the complete original
-consumer-stream roster before submitting the result kernel. If a late cold
-completion or observation-allocation failure occurs while that original native
-submission remains unpoisoned, it raises `SemanticModelEvaluationPending`, with
-the original exception as its cause. Keep the original Runtime, cold objective,
-evaluation, output witness, tensors and content owners alive. Do not execute
-another forward, call `finish` again, replace streams, cancel that submission,
-or prepare a replacement evaluation.
-
-Use `evaluation.resolve_completion()` without arguments to complete that same
-submitted report through its retained streams and full-publication check. It
-never begins recording or launches the numerical result kernel again. Once the
-immutable observation is issued, resolution returns that identical Python
-object; a late delivery failure cannot manufacture a replacement observation.
-Further resolvable cold failure raises the same pending exception. CUDA/context
-failure still poisons and retains the original Session; this resolver does not
-clear quarantine or make that failure recoverable. Known incomplete work never
-issues a completed observation or the resolvable pending signal.
-
-Memory accounting includes the live native managers and the queried slab backing
-allocation. It is not a time-sampled whole-process peak and does not cover unrelated
-external allocations. The consumer's original bounded memory scope and full-system
-peak measurement remain necessary. Preparation and completion export full native
-material and metadata cold; neither belongs inside a claimed zero-transfer loop.
-
-Successful completion restores the original task phase without changing its
-authority snapshot. Before output submission, `cancel(consumer_streams=...)` does
-so only after joining actual consumers and revalidating the original full
-publication. Cancellation is forbidden after output submission. Unknown
-completion keeps native buffers retained and blocks mutation/release. Dropping an unfinished owner
-quarantines its Session; it is not cancellation or proof of completion. Keep all
-Python producers and aliases alive until known completion and creator-thread cleanup.
 
 ## Limitations
 

@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["analyze_stratification","build_dependency_graph","find_sccs_for_lowering","stratify"],"struct":["DependencyGraph","StratificationResult","Stratum"]};
+window.SIDEBAR_ITEMS = {"fn":["analyze_stratification","analyze_stratification_with_allocation_owner","build_dependency_graph","find_sccs_for_lowering","stratify","stratify_with_allocation_owner"],"struct":["DependencyGraph","StratificationResult","Stratum"]};

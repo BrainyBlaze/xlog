@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"mod":["biokg","logic"]};
+window.SIDEBAR_ITEMS = {"mod":["logic"]};

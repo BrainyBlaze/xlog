@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["ACQUIRED_NODES","ACQUIRED_SCALARS","ACQUIRED_SOURCE_BYTES","ACQUIRED_WIDTH","FEATURE_OUTPUT_CONTRACT"],"fn":["definition_output_dependencies","definition_output_feature_dependencies","definition_output_predicate_dependencies","definition_output_value_dependencies","definition_usage"],"struct":["DefinitionUsage"]};

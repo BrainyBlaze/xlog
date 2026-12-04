@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["run","run_kclique_specs"],"struct":["HelperRelationSpec"]};
+window.SIDEBAR_ITEMS = {"fn":["run","run_kclique_specs","run_kclique_specs_with_allocation_owner","run_with_allocation_owner"],"struct":["HelperRelationSpec"]};

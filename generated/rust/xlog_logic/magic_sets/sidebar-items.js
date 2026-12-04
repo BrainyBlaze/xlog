@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["MagicSetStatus"],"fn":["rewrite_magic_sets","rewrite_magic_sets_owned"],"struct":["MagicSetReport","MagicSetRewrite"]};
+window.SIDEBAR_ITEMS = {"enum":["MagicSetStatus"],"fn":["rewrite_magic_sets","rewrite_magic_sets_owned","rewrite_magic_sets_owned_with_allocation_owner"],"struct":["MagicSetReport","MagicSetRewrite"]};

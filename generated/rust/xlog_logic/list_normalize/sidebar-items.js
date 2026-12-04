@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["normalize_list_builtins","normalize_list_builtins_owned"]};
+window.SIDEBAR_ITEMS = {"fn":["normalize_list_builtins","normalize_list_builtins_owned","normalize_list_builtins_owned_with_allocation_owner"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["semantic_measure_capacity_requirements"],"struct":["GpuCircuitBuilder","GpuCircuitLayout","GpuXgcf"]};

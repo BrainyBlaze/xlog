@@ -4,7 +4,7 @@ Generated rustdoc entry points for the xlog workspace, plus docs.rs fallbacks fo
 
 This page links to the generated Rust API documentation for every crate in the xlog workspace, plus hosted fallbacks for the crates published to crates.io. "rustdoc" is Rust's standard tool for turning source comments into browsable HTML API reference.
 
-The docs build generates rustdoc for the full workspace in a temporary build directory, then attaches it to the exported site at `/generated/rust/` after the Mintlify export step. This keeps the generated Rustdoc HTML out of the Mintlify source tree while still publishing the generated API with the site. The CI docs build uses a rustdoc-only CUDA artifact mode: it documents the Rust API surface without compiling PTX or cubin files (the two compiled GPU-code formats that a release build would normally emit).
+The explicitly dispatched manual docs build generates rustdoc for the full workspace in a temporary build directory, then attaches it to the exported site at `/generated/rust/` after the Mintlify export step. This keeps the generated Rustdoc HTML out of the Mintlify source tree. Its rustdoc-only CUDA artifact mode documents the Rust API without compiling PTX or cubin files (the two compiled GPU-code formats that a release build would normally emit). Ordinary source CI does not run this full documentation build, and neither source CI nor manual Actions build GPU artifacts.
 
 <CardGroup cols={2}>
   <Card title="Workspace rustdoc" href="https://xlog.md/generated/rust/index.html">
@@ -22,18 +22,19 @@ Every crate in the xlog source tree, with a link to its generated API docs and a
 | Crate | Generated API | Responsibility |
 |-------|---------------|----------------|
 | `xlog-core` | [rustdoc](https://xlog.md/generated/rust/xlog_core/index.html) | Shared types (`ScalarType`, `Schema`, `AggOp`), strict configuration parsing, memory budgets, floating-point ordering, and common errors. |
-| `xlog-ir` | [rustdoc](https://xlog.md/generated/rust/xlog_ir/index.html) | Relational intermediate-representation nodes — the query plan xlog builds internally (`RirNode`) — plus expressions (`Expr`) and execution plans. |
-| `xlog-cuda` | [rustdoc](https://xlog.md/generated/rust/xlog_cuda/index.html) | CUDA provider, GPU buffers, PTX embedding (bundling compiled GPU code into the binary), Arrow IPC/C Data interop (exchanging Apache Arrow columnar data with other tools), and DLPack support (a standard for sharing tensors across frameworks). |
+| `xlog-ir` | [rustdoc](https://xlog.md/generated/rust/xlog_ir/index.html) | Relational intermediate-representation nodes (`RirNode`), expressions (`Expr`), execution plans, and `XGCF` differentiable semiring types (`SemiringKind`, batched evaluation). |
+| `xlog-cuda` | [rustdoc](https://xlog.md/generated/rust/xlog_cuda/index.html) | CUDA provider (lazy module loading, `CUmemoryPool`, pinned staging pool), GPU buffers, PTX embedding, `DirectSemanticSession`, Arrow IPC/C Data interop, and DLPack support. |
 | `xlog-stats` | [rustdoc](https://xlog.md/generated/rust/xlog_stats/index.html) | Runtime and compiler feedback through `StatsManager` and `StatsSnapshot`. |
-| `xlog-runtime` | [rustdoc](https://xlog.md/generated/rust/xlog_runtime/index.html) | Host-side executor, relation stores, profiling, incremental maintenance (updating results as data changes instead of recomputing), and join index caches. |
-| `xlog-logic` | [rustdoc](https://xlog.md/generated/rust/xlog_logic/index.html) | Parser, stratification (ordering rules into evaluation layers so negation and recursion are handled in the right sequence), AST-to-RIR lowering (translating the parsed syntax tree into the relational intermediate representation above), optimization, and neural predicate syntax. |
+| `xlog-runtime` | [rustdoc](https://xlog.md/generated/rust/xlog_runtime/index.html) | Host-side executor, relation stores, profiling, GPU-native Delete-and-Rederive (DRed) incremental maintenance, and join index caches. |
+| `xlog-logic` | [rustdoc](https://xlog.md/generated/rust/xlog_logic/index.html) | Parser, stratification, AST-to-RIR lowering, memoized epistemic invariance analysis, optimization, and neural predicate syntax. |
 | `xlog-solve` | [rustdoc](https://xlog.md/generated/rust/xlog_solve/index.html) | Solver services, including GPU CDCL verification (conflict-driven clause learning, the standard algorithm for deciding Boolean satisfiability) and CLS SAT/MaxSAT paths (SAT = is a Boolean formula satisfiable; MaxSAT = satisfy as many clauses as possible). |
-| `xlog-gpu` | [rustdoc](https://xlog.md/generated/rust/xlog_gpu/index.html) | High-level GPU execution API and integration buffers. |
-| `xlog-prob` | [rustdoc](https://xlog.md/generated/rust/xlog_prob/index.html) | Probabilistic provenance (tracking which input facts support each answer), CNF lowering (rewriting a formula into conjunctive normal form, a standard Boolean-formula shape), Decision-DNNF compilation (a compiled form of the formula that makes exact probability counting tractable), exact inference, and sampling. |
+| `xlog-gpu` | [rustdoc](https://xlog.md/generated/rust/xlog_gpu/index.html) | High-level GPU execution API, bounded in-process LRU compile cache, and integration buffers. |
+| `xlog-prob` | [rustdoc](https://xlog.md/generated/rust/xlog_prob/index.html) | Probabilistic provenance, CNF lowering, Decision-DNNF compilation, exact and differentiable semiring inference (single and batched multi-world), and Monte Carlo sampling. |
 | `xlog-cli` | [rustdoc](https://xlog.md/generated/rust/xlog/index.html) | Command-line execution surface for deterministic and probabilistic runs. The package renders under the Rust crate root `xlog`. |
 | `pyxlog` | [rustdoc](https://xlog.md/generated/rust/pyxlog/index.html) | Native Python extension crate. It is built for the Python package rather than published to crates.io. |
 | `xlog-neural` | [rustdoc](https://xlog.md/generated/rust/xlog_neural/index.html) | Neural-symbolic rule learning implementation. It is not a published crates.io package. |
-| `xlog-induce` | [rustdoc](https://xlog.md/generated/rust/xlog_induce/index.html) | Exact induction implementation. It is not a published crates.io package. |
+| `xlog-induce` | [rustdoc](https://xlog.md/generated/rust/xlog_induce/index.html) | Bounded exact induction and differentiable soft-ILP (`induce_soft_gpu`, `evaluate_ensemble_and_grads`, `fit_soft_rule_ensemble`). Not published to crates.io. |
+| `xlog-world-model` | [rustdoc](https://xlog.md/generated/rust/xlog_world_model/index.html) | Checkpoint-backed causal decoder (`NativeCausalModel`), SafeTensors snapshots (`CausalDecoderCheckpoint`), and `NativeGridWorldModel`. Not published to crates.io. |
 | `xlog-cuda-tests` | [rustdoc](https://xlog.md/generated/rust/xlog_cuda_tests/index.html) | CUDA-facing workspace test crate. It is not a published crates.io package. |
 | `xlog-integration` | [rustdoc](https://xlog.md/generated/rust/xlog_integration/index.html) | Integration test crate. It is not a published crates.io package. |
 
@@ -74,32 +75,76 @@ An empty assumptions vector requests GPU-derived assumptions. Conditioned
 source, parsed-program, gradient, and reusable-preparation methods retain only
 derived assumptions that have a matching provenance formula in the target
 program. Caller-supplied assumptions are explicit and are not silently discarded.
-Both FAEEL and acyclic G91 evidence use this boundary; no
+Both FAEEL and acyclic Gelfond 1991 (G91) evidence use this boundary; no
 unconditioned or CPU fallback is substituted when validation fails.
+
+## Differentiable semirings, GPU DRed, soft-ILP, and world models
+
+Recent workspace additions extend the public Rust surfaces across four crates:
+
+- **Differentiable `XGCF` semirings & batched multi-world evaluation** (`xlog-ir`, `xlog-prob`):
+  `xlog_ir::SemiringKind` (`LogProb`, `TropicalMaxPlus`, `TropicalMinPlus`,
+  `SmoothMax { beta }`, `SmoothMin { beta }`) drives both CPU reference evaluators
+  (`eval_semiring`, `eval_semiring_and_grads`, `eval_semiring_batched`,
+  `eval_semiring_and_grads_batched`) and GPU evaluators on `ExactDdnnfProgram`
+  (`evaluate_semiring`, `evaluate_semiring_with_grads`) plus cached multi-world
+  kernels (`eval_semiring_grads_inplace_fused_batched`).
+- **GPU-native Delete-and-Rederive (DRed)** (`xlog-runtime`):
+  `Executor::apply_deltas_and_recompute` automatically maintains positive monotone
+  SCCs incrementally under deletions (`over-delete → subtract → rederive + insert`),
+  while falling back cleanly to exact full-SCC recomputation for non-monotone SCCs
+  or when `XLOG_DISABLE_DRED_IVM=1` is set.
+- **Differentiable soft-ILP** (`xlog-induce`):
+  `SoftLogicSemantics` (`ProbabilisticNoisyOr`, `GodelMaxMin`,
+  `SmoothMaxProduct { beta }`), `score_soft_candidate_rules`, `induce_soft_gpu`,
+  `evaluate_ensemble_and_grads` (exact `∂L/∂θ`, `∂L/∂logit`, `∂L/∂p_fact`), and
+  `fit_soft_rule_ensemble` (Adam over smoothed BCE + L1).
+- **Modular world models** (`xlog-world-model`):
+  re-exports `NativeCausalModel`, `NativeLogits`, `CausalDecoderCheckpoint`, and
+  `NativeGridWorldModel` (including 2D spatial RoPE, symbolic attention modulation,
+  recurrent episode-state truncated-BPTT `fit_sequence_with_scope`, `parameter_norms`,
+  and `attention_kl`).
+- **Direct semantic session** (`xlog-cuda`, feature `semantic-policy`):
+  `DirectSemanticSession` and `SemanticFrozenModelContext::for_member` provide the
+  two-slab GPU runtime, CUDA graph segment capture, shared frozen-member rule
+  descriptors, standalone FP32 `mode == 0` policy backward, and multi-generation
+  checkpoint restore.
 
 ## Semantic task programs
 
-`xlog_cuda::SemanticTaskEvaluationSpec` binds two ordered admitted statement
-records, their allowed supports, a native `SemanticTaskProgram`, explicit
+`xlog_cuda::SemanticTaskEvaluationSpec` binds a nonempty ordered query roster of
+admitted statement records, their allowed supports, a native `SemanticTaskProgram`, explicit
 `SemanticTaskScoring` coefficients, ordered task-local priority levels, and
-three truth-eligibility masks. XLOG does
+one truth-eligibility mask per query. XLOG does
 not prescribe the statement predicate, arguments, task answers, or reward
-weights. The resident transition ABI has three query slots and two candidate
-lanes; this is a capacity limit, not a task definition.
+weights. The roster retains its original order and may select the same statement
+more than once. The resident transition has two candidate lanes; each evaluates
+the complete admitted query roster.
 
 Use `xlog_gpu::logic::SemanticLogicTaskProgram::compile(source, query_ordinals)`
-for a self-contained XLOG source program with three selected zero-arity queries.
+for a self-contained XLOG source program with a nonempty selection of zero-arity
+queries, meaning queries that return truth rather than columns of answer values.
 Source facts provide its concrete inputs. During cold task binding, the native
-owner runs the canonical GPU evaluator and derives expected Boolean truth from
-the completed query results. Python cannot inject an expected-answer array.
+owner runs the canonical GPU evaluator. Logical tasks derive reference Boolean
+truth from those completed queries; Coding tasks retain actual initial results
+without a reference-answer vector. Python cannot inject an expected-answer array.
 This adapter does not resolve imports or accept external relation buffers.
 
-Selection first excludes candidates outside the three hard truth masks. It then
+The same specification retains `task_ground`, including Coding observation
+bindings and the ordered dependency requirements for every query. It also
+freezes the application's ex-ante `actor_eligible` decision. Query truth alone
+does not satisfy a Coding goal whose required observations or prerequisites
+are absent.
+
+Selection first excludes candidates outside any query's hard truth mask. It then
 compares ordered `SemanticTaskPriorityLevel` values lexicographically. Each
 `SemanticTaskPriorityGoal` names one native query, target truth and positive
-weight; its normalized truth-match progress is the candidate's zero-or-one
-match minus the acquired base's match for the current step. At most three
-levels and three distinct query goals fit the bank. Predictive query agreement,
+weight. Progress is the candidate's zero-or-one attainment minus the acquired
+base's attainment for the current step. Logical tasks match each goal's target
+truth; Coding tasks also require their protected goal dependencies. With `Q` queries,
+there may be at most `Q` nonempty levels and `Q` distinct query goals in total;
+each query can appear in only one goal. Coding tasks require a target for every
+query. Predictive query agreement,
 lower measured work, then earlier candidate index break ties. The six
 `SemanticTaskScoring` coefficients remain measurement and return inputs, not
 priority levels: return separately prices improvement, refusals and spent work.
@@ -131,6 +176,11 @@ arbitrary-width decimal training seed, and mask-policy identity. Native binding
 validates and retains this domain before actions. `None` explicitly denotes no
 prospective arena; training admission cannot invent a domain afterwards.
 `task_training_domain()` reads the same retained owner without a device transfer.
+`task_actor_eligible()` reads the original ex-ante actor decision from the bound
+task as `Option<bool>` (`None` only when no task is bound). This decision is sealed
+into task identity and restored from the original checkpoint, without deriving
+new eligibility from current rights or completed actions. Reading it performs no
+device transfer and grants no training use.
 The task and checkpoint scoring identities seal the entire domain. Initial and
 restored arena admission check the real rows against its manifest/seed/mask and
 packed geometry, separate episode/anchor record bounds, and each group's actual
@@ -151,7 +201,7 @@ Its typed result is `SemanticTransitionLane::program_rules`; graph support
 insertions remain in `SemanticTransitionLane::edits`. A rule attempt is retained
 in `program_rules` even if its lane later fails a hard constraint. Graph support
 insertion is unavailable for editable-program tasks because it would not change
-their program closure. Three task queries are evaluated from each candidate's
+their program closure. All admitted task queries are evaluated from each candidate's
 actual closure, with rule and query receipts checked at observation.
 
 ### Supplied numerical policy
@@ -179,6 +229,29 @@ arbitrary model architecture. The selected header digest and namespace are
 included in restoration compatibility identity. Integrity and ABI checks do
 not establish numerical correctness or GPU equivalence. Older header versions
 and three-field domains are rejected, not converted.
+
+## Retained learning-phase admission
+
+Use `SemanticLearningPhaseAdmission::from_loaded(material, budget)` to move an
+original guarded, nonempty signed Admission into a native learning transition.
+The constructor checks the original memory pool and keeps the same byte owner,
+range and reservation. It does not copy the bytes or create another permission.
+
+`SemanticLearningPhaseTransition::admission` is `None` for an unbound recipe and
+`Some(admission)` only after its original signed record is confirmed. Applying the
+transition requires that Admission; the receiving Session also checks its own
+memory pool. `SemanticLearningPhaseRecord` retains the real owner and exposes its
+ordered operations and retained Admission through the borrowed `recipe()` and
+`admission()` getters. Neither retained field can be replaced to detach the
+original allocation guard while the other remains live. Cloning records
+or checkpoint proofs shares Admission, and bounded history decoding keeps a
+checked view of the original checkpoint. The serialized history and signed-byte
+comparisons are unchanged. Recipe and other metadata allocations still require
+their original reservations; shared Admission is not a whole-process memory or
+zero-transfer certificate.
+
+See the [Python learning-phase contract](/reference/python) for original issuer
+pinning, durable readback, unknown completion and cold recovery.
 
 ## Breaking changes
 
@@ -271,7 +344,8 @@ Two edits fix a call site:
 
 ```rust
 // Construct: start from Default and override the fields you set.
-let stats = ExecutionStats { ..Default::default() };
+let mut stats = ExecutionStats::default();
+stats.total_duration_us = 42;
 
 // Match: add a `..` arm so future fields do not break the pattern.
 let ExecutionStats { total_duration_us, .. } = stats;
@@ -352,7 +426,7 @@ These crates are published on crates.io and also have hosted docs.rs pages:
 | `xlog-cli` | [docs.rs](https://docs.rs/xlog-cli) |
 
 <Note>
-  docs.rs builds can omit CUDA-gated modules because the hosted build environment has no CUDA toolkit or GPU. The generated site rustdoc is built from the current checkout with `XLOG_RUSTDOC_NO_CUDA=1 cargo doc --workspace --no-deps --locked`, so it is the reference API surface for this documentation site. Release builds still require `nvcc` and CUDA Toolkit 13.x to compile kernel artifacts.
+  docs.rs builds can omit CUDA-gated modules because the hosted build environment has no CUDA toolkit or GPU. The generated site rustdoc is built from the current checkout with `XLOG_RUSTDOC_NO_CUDA=1 cargo doc --workspace --no-deps --locked`, so it is the reference API surface for this documentation site. Release builds still require `nvcc` and CUDA Toolkit 12.x or 13.x to compile kernel artifacts.
 </Note>
 
 See the [architecture overview](/architecture/overview) for how these crates fit together, and the [CLI Reference](/reference/cli) for the command-line surface built on top of them.
