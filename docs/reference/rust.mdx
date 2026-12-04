@@ -104,9 +104,12 @@ Recent workspace additions extend the public Rust surfaces across four crates:
   re-exports `NativeCausalModel`, `NativeLogits`, `CausalDecoderCheckpoint`,
   `NativeGridWorldModel` (including 2D spatial RoPE, symbolic attention modulation,
   recurrent episode-state truncated-BPTT `fit_sequence_with_scope`, `parameter_norms`,
-  and `attention_kl`), and native GPU Datalog/DRed relational definitions
+  and `attention_kl`), native GPU Datalog/DRed relational definitions
   (`RelationalDefinition`, `RelationalRuleProvenance`, `RelationalProofTrace`,
-  `RelationalActivationReport`, `SceneFacts`, `SceneRelationData`, `DisabledScope`).
+  `RelationalActivationReport`, `SceneFacts`, `SceneRelationData`, `DisabledScope`),
+  executable meta-Datalog language constraints (`LanguageConstraint::DatalogConstraint`,
+  `ast_predicate_hash`), and versioned Datalog acquisition rules
+  (`RelationalAcquisitionRule`, `RelationalAcquisitionEvaluation`).
 - **Direct semantic session** (`xlog-cuda`, feature `semantic-policy`):
   `DirectSemanticSession` and `SemanticFrozenModelContext::for_member` provide the
   two-slab GPU runtime, CUDA graph segment capture, shared frozen-member rule

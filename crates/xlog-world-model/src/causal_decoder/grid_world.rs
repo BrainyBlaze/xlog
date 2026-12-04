@@ -12,6 +12,7 @@ use xlog_cuda::tensor::{
 mod edits;
 mod encoding;
 mod graph;
+pub mod meta_datalog;
 pub mod relational;
 pub use edits::{
     LanguageConstraint, LanguageVersion, SpatialEdit, SpatialEditOperand, SpatialEditOperation,
@@ -19,6 +20,10 @@ pub use edits::{
 };
 use encoding::{patch_coordinate, ActionFeatures, GridEncoding};
 use graph::{GridGraphOptions, DEPTHS, ENCODE, MAX_EPISODE_STATE_SLOTS, REFINE, WORLD};
+pub use meta_datalog::{
+    ast_predicate_hash, RelationalAcquisitionEvaluation, RelationalAcquisitionRule,
+    BUILTIN_INITIAL_ACQUISITION_RULE,
+};
 pub use relational::{
     DisabledScope, RelationalActivationReport, RelationalDefinition, RelationalProofTrace,
     RelationalRuleProvenance, SceneFacts, SceneRelationData, GRID_PATCHES,
@@ -219,6 +224,8 @@ struct Configuration {
     active_trainable: Option<Vec<usize>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     relational_definitions: Vec<RelationalDefinition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    relational_acquisition_rules: Vec<RelationalAcquisitionRule>,
 }
 
 impl Configuration {
@@ -415,6 +422,7 @@ impl NativeGridWorldModel {
             extra_parameters: Vec::new(),
             active_trainable: None,
             relational_definitions: Vec::new(),
+            relational_acquisition_rules: Vec::new(),
         };
         let functions = Arc::new(graph::definitions_with_options(
             loops,
@@ -476,6 +484,18 @@ impl NativeGridWorldModel {
                 &config.relational_definitions,
                 config.action_role_width,
             )?;
+        }
+        for constraint in &config.language_version.constraints {
+            if let LanguageConstraint::DatalogConstraint {
+                constraint_id,
+                source,
+            } = constraint
+            {
+                let _ = meta_datalog::compile_datalog_constraint(constraint_id, source)?;
+            }
+        }
+        if !config.relational_acquisition_rules.is_empty() {
+            meta_datalog::validate_acquisition_rule_registry(&config.relational_acquisition_rules)?;
         }
         let feature_abi = TensorSignature::Spatial {
             input_widths: vec![config.encoding.width(), config.encoding.width()],
@@ -555,12 +575,54 @@ impl NativeGridWorldModel {
         }
     }
 
+    /// Deterministic 64-bit hash of a predicate name compatible with `uses_pred_hash(EditId, Hash)`.
+    pub fn ast_predicate_hash(name: &str) -> u64 {
+        meta_datalog::ast_predicate_hash(name)
+    }
+
     /// Registered GPU Datalog/DRed relational definitions persisted in this model version.
     pub fn relational_definitions(&self) -> &[RelationalDefinition] {
         &self.config.relational_definitions
     }
 
-    /// Fork and register a validated Datalog definition bound to `role_slot`, updating `program_id()`.
+    /// Check whether a candidate relational definition is syntactically valid, compiles with
+    /// existing definitions, and is admissible under all active T3 meta-Datalog language constraints.
+    pub fn check_relational_edit_admissible(
+        &self,
+        rule_id: &str,
+        source: &str,
+        role_slot: usize,
+        parent_rule_ids: Vec<String>,
+    ) -> Result<()> {
+        if self.model.functions.numerical(rule_id).is_ok() {
+            return Err(invalid(format!(
+                "relational definition rule_id {rule_id:?} conflicts with an existing numerical definition"
+            )));
+        }
+        let _ = relational::validate_new_definition(
+            &self.config.relational_definitions,
+            rule_id,
+            source,
+            role_slot,
+            parent_rule_ids.clone(),
+            self.config.action_role_width,
+        )?;
+        let ast_facts = meta_datalog::extract_datalog_edit_ast_facts(
+            source,
+            meta_datalog::EDIT_KIND_RELATIONAL_DEFINITION,
+            Some(role_slot),
+            &parent_rule_ids,
+        )?;
+        meta_datalog::evaluate_datalog_constraints_on_gpu(
+            self.model.device,
+            self.memory_budget_bytes,
+            &self.config.language_version.constraints,
+            &ast_facts,
+        )
+    }
+
+    /// Fork and register a validated Datalog definition bound to `role_slot`, enforcing active
+    /// T3 meta-Datalog constraints and updating `program_id()`.
     pub fn add_relational_definition(
         &self,
         rule_id: &str,
@@ -568,11 +630,7 @@ impl NativeGridWorldModel {
         role_slot: usize,
         parent_rule_ids: Vec<String>,
     ) -> Result<Self> {
-        if self.model.functions.numerical(rule_id).is_ok() {
-            return Err(invalid(format!(
-                "relational definition rule_id {rule_id:?} conflicts with an existing numerical definition"
-            )));
-        }
+        self.check_relational_edit_admissible(rule_id, source, role_slot, parent_rule_ids.clone())?;
         let definition = relational::validate_new_definition(
             &self.config.relational_definitions,
             rule_id,
@@ -586,6 +644,81 @@ impl NativeGridWorldModel {
         child.model.checkpoint_identity =
             Sha256::digest(serde_json::to_vec(&child.config).map_err(invalid)?).into();
         Ok(child)
+    }
+
+    /// Registered versioned Datalog acquisition rules persisted in this model version.
+    pub fn relational_acquisition_rules(&self) -> &[RelationalAcquisitionRule] {
+        &self.config.relational_acquisition_rules
+    }
+
+    /// Fork and register a validated versioned Datalog acquisition rule (`A0 -> A' -> A''`),
+    /// enforcing active T3 meta-Datalog constraints and updating `program_id()`.
+    pub fn add_relational_acquisition_rule(
+        &self,
+        rule_id: &str,
+        source: &str,
+        parent_rule_ids: Vec<String>,
+        abstain_margin: f64,
+    ) -> Result<Self> {
+        let rule = meta_datalog::validate_new_acquisition_rule(
+            &self.config.relational_acquisition_rules,
+            rule_id,
+            source,
+            parent_rule_ids.clone(),
+            abstain_margin,
+        )?;
+        let ast_facts = meta_datalog::extract_datalog_edit_ast_facts(
+            source,
+            meta_datalog::EDIT_KIND_RELATIONAL_ACQUISITION_RULE,
+            None,
+            &parent_rule_ids,
+        )?;
+        meta_datalog::evaluate_datalog_constraints_on_gpu(
+            self.model.device,
+            self.memory_budget_bytes,
+            &self.config.language_version.constraints,
+            &ast_facts,
+        )?;
+        let mut child = self.fork();
+        child.config.relational_acquisition_rules.push(rule);
+        child.model.checkpoint_identity =
+            Sha256::digest(serde_json::to_vec(&child.config).map_err(invalid)?).into();
+        Ok(child)
+    }
+
+    /// Evaluate an immutable relational acquisition rule (`"A0"` or registered `rule_id`) on GPU
+    /// over `candidate_facts` and optional `history_facts`, `editor_scores`, and `disabled_definition`.
+    pub fn evaluate_relational_acquisition_rule(
+        &self,
+        rule_id: &str,
+        candidate_facts: &SceneFacts,
+        history_facts: Option<&SceneFacts>,
+        editor_scores: Option<&BTreeMap<u64, f64>>,
+        disabled_definition: Option<&str>,
+    ) -> Result<RelationalAcquisitionEvaluation> {
+        if let Some(disabled) = disabled_definition {
+            let known = disabled == BUILTIN_INITIAL_ACQUISITION_RULE
+                || self
+                    .config
+                    .relational_acquisition_rules
+                    .iter()
+                    .any(|r| r.rule_id == disabled)
+                || self.is_relational_definition(disabled)
+                || self.model.functions.numerical(disabled).is_ok();
+            if !known {
+                return Err(invalid(format!("unknown definition {disabled:?}")));
+            }
+        }
+        meta_datalog::evaluate_acquisition_rule_on_gpu(
+            self.model.device,
+            self.memory_budget_bytes,
+            &self.config.relational_acquisition_rules,
+            rule_id,
+            candidate_facts,
+            history_facts,
+            editor_scores,
+            disabled_definition,
+        )
     }
 
     /// Toggle a relational definition's active flag in place, applying GPU DRed delta retraction
@@ -1949,6 +2082,7 @@ mod config_tests {
             extra_parameters: Vec::new(),
             active_trainable: None,
             relational_definitions: Vec::new(),
+            relational_acquisition_rules: Vec::new(),
         };
         let encoded = serde_json::to_string(&legacy_config).unwrap();
         for omitted in [
@@ -1957,6 +2091,7 @@ mod config_tests {
             "spatial_rope_2d",
             "episode_state_slots",
             "relational_definitions",
+            "relational_acquisition_rules",
         ] {
             assert!(
                 !encoded.contains(omitted),
@@ -1969,6 +2104,7 @@ mod config_tests {
         assert!(!decoded.spatial_rope_2d);
         assert_eq!(decoded.episode_state_slots, 0);
         assert!(decoded.relational_definitions.is_empty());
+        assert!(decoded.relational_acquisition_rules.is_empty());
         assert_eq!(decoded.graph_options(), GridGraphOptions::default());
 
         let def_digest = RelationalDefinition::compute_digest(
@@ -1978,11 +2114,23 @@ mod config_tests {
             &[],
         )
         .unwrap();
+        let acq_src = "pred cand(u64).\npred cand_gain_bp(u64, u64).\naccept_cand(C) :- cand(C), cand_gain_bp(C, G), G >= 100.";
+        let acq_digest =
+            RelationalAcquisitionRule::compute_digest("A1", acq_src, &["A0".to_string()], 0.05)
+                .unwrap();
+        let lang_v1 = LanguageVersion::default()
+            .extended(LanguageConstraint::DatalogConstraint {
+                constraint_id: "require_join".to_string(),
+                source: "reject_edit(E) :- edit_id(E), edit_kind(E, 2), not uses_join_var(E)."
+                    .to_string(),
+            })
+            .unwrap();
         let extended = Configuration {
             symbolic_attention_modulation: true,
             insertion_depth: Some(2),
             spatial_rope_2d: true,
             episode_state_slots: 1,
+            language_version: lang_v1.clone(),
             relational_definitions: vec![RelationalDefinition {
                 rule_id: "push_rule".to_string(),
                 source: "pred obj_color(u64, u64).\nfires(O) :- obj_color(O, 2).".to_string(),
@@ -1991,13 +2139,27 @@ mod config_tests {
                 active: true,
                 digest: def_digest,
             }],
+            relational_acquisition_rules: vec![RelationalAcquisitionRule {
+                rule_id: "A1".to_string(),
+                source: acq_src.to_string(),
+                parent_rule_ids: vec!["A0".to_string()],
+                abstain_margin: 0.05,
+                active: true,
+                digest: acq_digest,
+            }],
             ..legacy_config
         };
         let encoded_ext = serde_json::to_string(&extended).unwrap();
+        assert!(encoded_ext.contains("\"kind\":\"datalog_constraint\""));
         let decoded_ext: Configuration = serde_json::from_str(&encoded_ext).unwrap();
+        assert_eq!(decoded_ext.language_version, lang_v1);
         assert_eq!(
             decoded_ext.relational_definitions,
             extended.relational_definitions
+        );
+        assert_eq!(
+            decoded_ext.relational_acquisition_rules,
+            extended.relational_acquisition_rules
         );
         assert_eq!(
             decoded_ext.graph_options(),

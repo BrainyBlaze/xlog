@@ -275,7 +275,7 @@ fn is_valid_xlog_ident(name: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn def_schema_pred(name: impl Into<String>, types: Vec<ScalarType>) -> PredDecl {
+pub(super) fn def_schema_pred(name: impl Into<String>, types: Vec<ScalarType>) -> PredDecl {
     let type_refs: Vec<TypeRef> = types.into_iter().map(TypeRef::Scalar).collect();
     let columns = type_refs
         .iter()
@@ -1154,7 +1154,7 @@ pub(super) fn extract_rule_proof_traces(
     traces
 }
 
-fn download_relation_rows(
+pub(super) fn download_relation_rows(
     provider: &CudaKernelProvider,
     buf: &CudaBuffer,
 ) -> Result<Option<Vec<Vec<i128>>>> {
@@ -1229,7 +1229,7 @@ pub(super) fn role_patch_diff_mask(action_role_width: usize, lhs: &[u8], rhs: &[
         .collect()
 }
 
-fn pack_rows_for_schema(
+pub(super) fn pack_rows_for_schema(
     provider: &CudaKernelProvider,
     relation_name: &str,
     rows: &[Vec<i128>],

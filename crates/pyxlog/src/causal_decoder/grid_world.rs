@@ -7,9 +7,9 @@ use std::collections::BTreeMap;
 use xlog_world_model::causal_decoder::grid_world::{
     DisabledScope, GridPriorCounts, GridWorldActionInputs, GridWorldAttentionKl, GridWorldCellLoss,
     GridWorldExample, GridWorldFit, GridWorldFrame, GridWorldPrediction, GridWorldPrior,
-    GridWorldReadout, LanguageConstraint, NativeGridWorldModel, RelationalActivationReport,
-    RelationalRuleProvenance, SceneFacts, SceneRelationData, SpatialEdit, SpatialEditScore,
-    SpatialPreferenceFit,
+    GridWorldReadout, LanguageConstraint, NativeGridWorldModel, RelationalAcquisitionEvaluation,
+    RelationalActivationReport, RelationalRuleProvenance, SceneFacts, SceneRelationData,
+    SpatialEdit, SpatialEditScore, SpatialPreferenceFit,
 };
 
 type FitMetrics = (f32, Option<f64>, Option<f64>, f32, u64);
@@ -70,6 +70,27 @@ fn provenance_list<'py>(
         list.append(entry)?;
     }
     Ok(list)
+}
+
+fn acquisition_eval_dict(
+    py: Python<'_>,
+    value: RelationalAcquisitionEvaluation,
+) -> PyResult<Bound<'_, PyDict>> {
+    let result = PyDict::new(py);
+    result.set_item("rule_invoked", value.rule_invoked)?;
+    result.set_item(
+        "invoked_acquisition_rule_id",
+        value.invoked_acquisition_rule_id,
+    )?;
+    result.set_item("digest", value.digest)?;
+    result.set_item("selected_candidate_id", value.selected_candidate_id)?;
+    result.set_item("abstained", value.abstained)?;
+    result.set_item("accepted_ids", value.accepted_ids)?;
+    result.set_item("rejected_ids", value.rejected_ids)?;
+    result.set_item("candidate_scores", value.candidate_scores)?;
+    result.set_item("disabled_calls", value.disabled_calls)?;
+    result.set_item("provenance", provenance_list(py, value.provenance)?)?;
+    Ok(result)
 }
 
 fn activation_report_dict(
@@ -608,10 +629,43 @@ impl PyNativeGridWorldModel {
         self.inner.acquisition_rules()
     }
 
+    /// Deterministic 64-bit hash of a predicate name compatible with `uses_pred_hash`.
+    #[staticmethod]
+    fn ast_predicate_hash(name: &str) -> u64 {
+        NativeGridWorldModel::ast_predicate_hash(name)
+    }
+
     /// Registered GPU Datalog/DRed relational definitions and their SHA-256 digests.
     #[getter]
     fn relational_definitions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         to_py_json(py, self.inner.relational_definitions())
+    }
+
+    /// Registered versioned Datalog acquisition rules and their SHA-256 digests.
+    #[getter]
+    fn relational_acquisition_rules<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        to_py_json(py, self.inner.relational_acquisition_rules())
+    }
+
+    /// Test whether a candidate relational definition is admissible under active T3 constraints.
+    /// Returns `(True, None)` if admissible or `(False, reason)` if rejected.
+    #[pyo3(signature = (rule_id, source, role_slot, parent_rule_ids=None))]
+    fn check_relational_edit_admissible(
+        &self,
+        py: Python<'_>,
+        rule_id: String,
+        source: String,
+        role_slot: usize,
+        parent_rule_ids: Option<Vec<String>>,
+    ) -> PyResult<(bool, Option<String>)> {
+        let parents = parent_rule_ids.unwrap_or_default();
+        match py.detach(|| {
+            self.inner
+                .check_relational_edit_admissible(&rule_id, &source, role_slot, parents)
+        }) {
+            Ok(()) => Ok((true, None)),
+            Err(error) => Ok((false, Some(error.to_string()))),
+        }
     }
 
     /// Fork and register a validated Datalog definition bound to `role_slot`, updating `program_id`.
@@ -631,6 +685,52 @@ impl PyNativeGridWorldModel {
         })
         .map(|inner| Self { inner })
         .map_err(xlog_err)
+    }
+
+    /// Fork and register a versioned Datalog acquisition rule (`A0 -> A' -> A''`), updating `program_id`.
+    #[pyo3(signature = (rule_id, source, parent_rule_ids=None, abstain_margin=0.0))]
+    fn add_relational_acquisition_rule(
+        &self,
+        py: Python<'_>,
+        rule_id: String,
+        source: String,
+        parent_rule_ids: Option<Vec<String>>,
+        abstain_margin: f64,
+    ) -> PyResult<Self> {
+        let parents = parent_rule_ids.unwrap_or_default();
+        py.detach(|| {
+            self.inner
+                .add_relational_acquisition_rule(&rule_id, &source, parents, abstain_margin)
+        })
+        .map(|inner| Self { inner })
+        .map_err(xlog_err)
+    }
+
+    /// Evaluate an immutable relational acquisition rule (`"A0"` or registered `rule_id`) on GPU.
+    #[pyo3(signature = (rule_id, candidate_facts, history_facts=None, *, editor_scores=None, disabled_definition=None))]
+    fn evaluate_relational_acquisition_rule<'py>(
+        &self,
+        py: Python<'py>,
+        rule_id: String,
+        candidate_facts: &Bound<'py, PyAny>,
+        history_facts: Option<&Bound<'py, PyAny>>,
+        editor_scores: Option<BTreeMap<u64, f64>>,
+        disabled_definition: Option<String>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let parsed_candidates = parse_scene_facts(candidate_facts)?;
+        let parsed_history = history_facts.map(parse_scene_facts).transpose()?;
+        let eval = py
+            .detach(|| {
+                self.inner.evaluate_relational_acquisition_rule(
+                    &rule_id,
+                    &parsed_candidates,
+                    parsed_history.as_ref(),
+                    editor_scores.as_ref(),
+                    disabled_definition.as_deref(),
+                )
+            })
+            .map_err(xlog_err)?;
+        acquisition_eval_dict(py, eval)
     }
 
     /// Toggle a relational definition's active flag via live GPU DRed without model recompilation.

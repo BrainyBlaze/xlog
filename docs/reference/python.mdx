@@ -308,6 +308,25 @@ through the same `FunctionRegistry` and snapshot path:
     (`"all" | "memory" | "readout"`, default `"all"`) alongside unified
     `disabled_definition` (supporting both spatial and relational definitions) so ablation
     can target both paths, episode-state (`h_ep`) updates only, or current-step readout only.
+- **Executable meta-Datalog language constraints (`T3`) and versioned acquisition rules (`T4`):**
+  - `revise_language({"kind": "datalog_constraint", "constraint_id": ..., "source": ...})`
+    compiles stratified Datalog constraints deriving `reject_edit(1)` over canonical
+    candidate AST EDB facts (`edit_id`, `edit_kind`, `body_atom_count`, `rule_count`,
+    `role_slot`, `parent_count`, `uses_pred_hash`, `uses_join_var`, `uses_negation`),
+    enforced on GPU during `check_relational_edit_admissible`, `add_relational_definition`,
+    `add_relational_acquisition_rule`, `check_spatial_edit_admissible`, and
+    `apply_spatial_edit`. `NativeGridWorldModel.ast_predicate_hash(name)` returns the
+    deterministic 64-bit hash used in `uses_pred_hash`.
+  - `add_relational_acquisition_rule(rule_id, source, parent_rule_ids=None, abstain_margin=0.0)`
+    forks the model with an immutable versioned Datalog acquisition rule (`A0 -> A' -> A''`)
+    persisted in SafeTensors snapshots and exposed via `relational_acquisition_rules`.
+  - `evaluate_relational_acquisition_rule(rule_id, candidate_facts, history_facts=None, *, editor_scores=None, disabled_definition=None)`
+    evaluates `"A0"` (built-in zero delta) or a registered rule on GPU with additive ranking
+    `editor_score(e) + (rule_bonus_bp - rule_penalty_bp) / 10000`, explicit
+    `accept_cand`/`reject_cand`/`abstain`, `abstain_margin`, and unified
+    `disabled_definition` ablation (returning `rule_invoked`,
+    `invoked_acquisition_rule_id`, `digest`, `selected_candidate_id`, `abstained`,
+    `accepted_ids`, `rejected_ids`, `candidate_scores`, `disabled_calls`, and `provenance`).
 
 ### Native causal decoder
 
