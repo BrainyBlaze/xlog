@@ -115,6 +115,7 @@ pub const KERNEL_MODULES: &[KernelModuleSpec] = &[
             "tensor_grid_distribution_f32",
             "tensor_dense_grid_loss_f32",
             "tensor_grid_loss_totals_f32",
+            "tensor_scalar_huber_loss_f32",
             "tensor_sum_squares_f32",
             "tensor_sum_f32",
             "tensor_adam_f32",

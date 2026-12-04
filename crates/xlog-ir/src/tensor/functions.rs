@@ -199,7 +199,7 @@ impl TensorOperation {
             | Finite { input }
             | Row { input, .. } => vec![*input],
             Multiply { left, right }
-            | MatMul { left, right }
+            | MatMul { left, right, .. }
             | Subtract { left, right }
             | Divide { left, right } => {
                 vec![*left, *right]
@@ -266,7 +266,7 @@ impl TensorOperation {
             }
             Add { left, right }
             | Multiply { left, right }
-            | MatMul { left, right }
+            | MatMul { left, right, .. }
             | Subtract { left, right }
             | Divide { left, right } => {
                 *left = values[*left];
@@ -473,9 +473,25 @@ impl TensorProgram {
                 float32: false,
                 ..float(*id)?
             },
-            MatMul { left, right } => {
-                let shape = related_shape("matmul", [float(*left)?, float(*right)?], tokens, None)?;
-                fp32(shape.rows, shape.columns)?
+            MatMul {
+                left,
+                right,
+                transpose_left,
+            } => {
+                if *transpose_left {
+                    let lhs = float(*left)?;
+                    let rhs = float(*right)?;
+                    if lhs.rows != rhs.rows {
+                        return Err(invalid(
+                            "transposed matmul operands have different row counts",
+                        ));
+                    }
+                    fp32(lhs.columns, rhs.columns)?
+                } else {
+                    let shape =
+                        related_shape("matmul", [float(*left)?, float(*right)?], tokens, None)?;
+                    fp32(shape.rows, shape.columns)?
+                }
             }
             Add { left, right }
             | Multiply { left, right }

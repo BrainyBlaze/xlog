@@ -103,8 +103,11 @@ Recent workspace additions extend the public Rust surfaces across four crates:
 - **Modular world models** (`xlog-world-model`):
   re-exports `NativeCausalModel`, `NativeLogits`, `CausalDecoderCheckpoint`,
   `NativeGridWorldModel` (including 2D spatial RoPE, symbolic attention modulation,
-  recurrent episode-state truncated-BPTT `fit_sequence_with_scope`, `parameter_norms`,
-  and `attention_kl`), native GPU Datalog/DRed relational definitions
+  up to 8 recurrent episode-state slots with optional per-patch slot-routed spatial
+  memory `spatial_episode_state` and detached carry/return truncated-BPTT
+  `fit_sequence_with_options`, separate signed `V(s)`/`Q(s, a)` heads `signed_value_head`,
+  multi-step open-loop / scheduled-sampling rollout training `GridWorldRollout`,
+  `parameter_norms`, and `attention_kl`), native GPU Datalog/DRed relational definitions
   (`RelationalDefinition`, `RelationalRuleProvenance`, `RelationalProofTrace`,
   `RelationalActivationReport`, `SceneFacts`, `SceneRelationData`, `DisabledScope`),
   executable meta-Datalog language constraints (`LanguageConstraint::DatalogConstraint`,

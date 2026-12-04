@@ -13,9 +13,11 @@ pub(super) const REFINE: &str = "predict_grid_transition";
 pub(super) const WORLD: &str = "grid_world";
 pub(super) const ACTION_ROLE_WEIGHT: &str = "grid.action_role.weight";
 pub(super) const EPISODE_IN_WEIGHT: &str = "grid.episode_in.weight";
+pub(super) const STATE_VALUE_WEIGHT: &str = "grid.state_value.outcome.weight";
+pub(super) const ACTION_Q_WEIGHT: &str = "grid.action_q.outcome.weight";
 const HEAD: &str = "grid.outcome.weight";
 pub(super) const DEPTHS: usize = 4;
-pub(super) const MAX_EPISODE_STATE_SLOTS: usize = 4;
+pub(super) const MAX_EPISODE_STATE_SLOTS: usize = 8;
 const HEAD_DIM: usize = 64;
 const LOCAL_WIDTH: usize = 64;
 const PATCH_GRID_SIDE: usize = GRID_SIDE / 2;
@@ -27,6 +29,8 @@ pub(super) struct GridGraphOptions {
     pub insertion_depth: usize,
     pub spatial_rope_2d: bool,
     pub episode_state_slots: usize,
+    pub spatial_episode_state: bool,
+    pub signed_value_head: bool,
 }
 
 impl Default for GridGraphOptions {
@@ -36,6 +40,8 @@ impl Default for GridGraphOptions {
             insertion_depth: DEPTHS,
             spatial_rope_2d: false,
             episode_state_slots: 0,
+            spatial_episode_state: false,
+            signed_value_head: false,
         }
     }
 }
@@ -546,6 +552,11 @@ pub(super) fn definitions_with_options(
             "episode_state_slots must be at most {MAX_EPISODE_STATE_SLOTS}"
         )));
     }
+    if options.spatial_episode_state && options.episode_state_slots == 0 {
+        return Err(invalid(
+            "spatial_episode_state requires episode_state_slots > 0",
+        ));
+    }
     if role_width.is_some_and(|width| {
         width == 0
             || u32::try_from(width).is_err()
@@ -558,6 +569,7 @@ pub(super) fn definitions_with_options(
     let width = encoding.width();
     let action_width = encoding.action_width();
     let episode_width = options.episode_state_slots * width;
+    let value_width = if options.signed_value_head { 2 } else { 0 };
     let frames = [
         encoding.frame_width(),
         encoding.frame_width(),
@@ -599,7 +611,6 @@ pub(super) fn definitions_with_options(
     }
     state = add(&mut encoder, state, 3);
     if episode_width > 0 {
-        let ep_in = weight(&mut encoder, EPISODE_IN_WEIGHT.into(), width, episode_width);
         let ep_row = append(
             &mut encoder,
             Op::Row {
@@ -607,14 +618,49 @@ pub(super) fn definitions_with_options(
                 row: 0,
             },
         );
-        let ep_projected = linear(&mut encoder, ep_row, ep_in);
-        let ep_broadcast = append(
-            &mut encoder,
-            Op::Broadcast {
-                input: ep_projected,
-            },
-        );
-        state = add(&mut encoder, state, ep_broadcast);
+        if options.spatial_episode_state {
+            let slots = options.episode_state_slots;
+            let slot_rows: Vec<usize> = (0..slots)
+                .map(|slot| {
+                    gather(
+                        &mut encoder,
+                        ep_row,
+                        (slot * width..(slot + 1) * width).collect(),
+                    )
+                })
+                .collect();
+            let slots_mat = append(&mut encoder, Op::Stack { inputs: slot_rows });
+            let ep_in = weight(&mut encoder, EPISODE_IN_WEIGHT.into(), width, width);
+            let route_w = weight(
+                &mut encoder,
+                "grid.episode_read_route.weight".into(),
+                slots,
+                width,
+            );
+            let state_norm = layer_norm(&mut encoder, state);
+            let patch_route = linear(&mut encoder, state_norm, route_w);
+            let patch_weights = append(&mut encoder, Op::Tanh { input: patch_route });
+            let slot_vals = linear(&mut encoder, slots_mat, ep_in);
+            let spatial_mem = append(
+                &mut encoder,
+                Op::MatMul {
+                    left: patch_weights,
+                    right: slot_vals,
+                    transpose_left: false,
+                },
+            );
+            state = add(&mut encoder, state, spatial_mem);
+        } else {
+            let ep_in = weight(&mut encoder, EPISODE_IN_WEIGHT.into(), width, episode_width);
+            let ep_projected = linear(&mut encoder, ep_row, ep_in);
+            let ep_broadcast = append(
+                &mut encoder,
+                Op::Broadcast {
+                    input: ep_projected,
+                },
+            );
+            state = add(&mut encoder, state, ep_broadcast);
+        }
     }
     for layer in 0..encoding.history_blocks() {
         let block = Block::new(&mut encoder, &format!("grid.encoder.{layer}"), width, None);
@@ -639,7 +685,7 @@ pub(super) fn definitions_with_options(
     if episode_width > 0 {
         decoder_widths.push(episode_width);
     }
-    let decoder_output_width = stages * GRID_READOUT + episode_width;
+    let decoder_output_width = stages * GRID_READOUT + value_width + episode_width;
     let mut decoder = spatial(&decoder_widths, decoder_output_width);
     let action = weight(
         &mut decoder,
@@ -707,25 +753,53 @@ pub(super) fn definitions_with_options(
         }
     }
     let episode_weights = if episode_width > 0 {
-        let state_w = weight(
-            &mut decoder,
-            "grid.episode_state.weight".into(),
-            episode_width,
-            width,
-        );
-        let prev_w = weight(
-            &mut decoder,
-            "grid.episode_prev.weight".into(),
-            episode_width,
-            episode_width,
-        );
-        Some((state_w, prev_w))
+        if options.spatial_episode_state {
+            let slots = options.episode_state_slots;
+            let state_w = weight(
+                &mut decoder,
+                "grid.episode_state.weight".into(),
+                width,
+                width,
+            );
+            let prev_w = weight(
+                &mut decoder,
+                "grid.episode_prev.weight".into(),
+                width,
+                width,
+            );
+            let write_route_w = weight(
+                &mut decoder,
+                "grid.episode_write_route.weight".into(),
+                slots,
+                width,
+            );
+            Some((state_w, prev_w, Some(write_route_w)))
+        } else {
+            let state_w = weight(
+                &mut decoder,
+                "grid.episode_state.weight".into(),
+                episode_width,
+                width,
+            );
+            let prev_w = weight(
+                &mut decoder,
+                "grid.episode_prev.weight".into(),
+                episode_width,
+                episode_width,
+            );
+            Some((state_w, prev_w, None))
+        }
     } else {
         None
     };
+    let signed_value_weights = options.signed_value_head.then(|| {
+        let v_weight = weight(&mut decoder, STATE_VALUE_WEIGHT.into(), 1, width);
+        let q_weight = weight(&mut decoder, ACTION_Q_WEIGHT.into(), 1, width);
+        (v_weight, q_weight)
+    });
     decoder.parameters.extend_from_slice(extra_parameters);
     let enc_param_len = encoder.parameters.len();
-    let mut outputs = Vec::with_capacity(stages + usize::from(episode_width > 0));
+    let mut outputs = Vec::with_capacity(stages + value_width + usize::from(episode_width > 0));
     if supervised_local {
         outputs.push(prior);
     }
@@ -781,14 +855,26 @@ pub(super) fn definitions_with_options(
             ));
         }
     }
-    if let Some((state_w, prev_w)) = episode_weights {
-        let cls_out = append(
+    if let Some((v_weight, q_weight)) = signed_value_weights {
+        // State value V(s): read purely from encoded state (argument 0, before action conditioning).
+        let state_cls = append(&mut decoder, Op::Row { input: 0, row: 0 });
+        let state_norm = layer_norm(&mut decoder, state_cls);
+        let state_val = linear(&mut decoder, state_norm, v_weight);
+        outputs.push(append(&mut decoder, Op::Broadcast { input: state_val }));
+
+        // Action value Q(s, a): read from the final action-conditioned refinement state.
+        let q_cls = append(
             &mut decoder,
             Op::Row {
                 input: state,
                 row: 0,
             },
         );
+        let q_norm = layer_norm(&mut decoder, q_cls);
+        let q_val = linear(&mut decoder, q_norm, q_weight);
+        outputs.push(append(&mut decoder, Op::Broadcast { input: q_val }));
+    }
+    if let Some((state_w, prev_w, write_route_w)) = episode_weights {
         let ep_prev = append(
             &mut decoder,
             Op::Row {
@@ -796,13 +882,65 @@ pub(super) fn definitions_with_options(
                 row: 0,
             },
         );
-        let from_cls = linear(&mut decoder, cls_out, state_w);
-        let from_prev = linear(&mut decoder, ep_prev, prev_w);
-        let joined = add(&mut decoder, from_cls, from_prev);
-        let delta = append(&mut decoder, Op::Tanh { input: joined });
-        let updated = add(&mut decoder, ep_prev, delta);
-        let normalized = layer_norm(&mut decoder, updated);
-        outputs.push(append(&mut decoder, Op::Broadcast { input: normalized }));
+        if let Some(route_w) = write_route_w {
+            let slots = options.episode_state_slots;
+            let prev_rows: Vec<usize> = (0..slots)
+                .map(|slot| {
+                    gather(
+                        &mut decoder,
+                        ep_prev,
+                        (slot * width..(slot + 1) * width).collect(),
+                    )
+                })
+                .collect();
+            let prev_slots = append(&mut decoder, Op::Stack { inputs: prev_rows });
+            let state_norm = layer_norm(&mut decoder, state);
+            let write_route = linear(&mut decoder, state_norm, route_w);
+            let write_weights = append(&mut decoder, Op::Tanh { input: write_route });
+            let write_val = linear(&mut decoder, state_norm, state_w);
+            let pooled = append(
+                &mut decoder,
+                Op::MatMul {
+                    left: write_weights,
+                    right: write_val,
+                    transpose_left: true,
+                },
+            );
+            let from_patches = layer_norm(&mut decoder, pooled);
+            let from_prev = linear(&mut decoder, prev_slots, prev_w);
+            let joined = add(&mut decoder, from_patches, from_prev);
+            let delta = append(&mut decoder, Op::Tanh { input: joined });
+            let updated = add(&mut decoder, prev_slots, delta);
+            let normalized = layer_norm(&mut decoder, updated);
+            let flat_slots: Vec<usize> = (0..slots)
+                .map(|slot| {
+                    append(
+                        &mut decoder,
+                        Op::Row {
+                            input: normalized,
+                            row: slot,
+                        },
+                    )
+                })
+                .collect();
+            let flat_row = append(&mut decoder, Op::ConcatColumns { inputs: flat_slots });
+            outputs.push(append(&mut decoder, Op::Broadcast { input: flat_row }));
+        } else {
+            let cls_out = append(
+                &mut decoder,
+                Op::Row {
+                    input: state,
+                    row: 0,
+                },
+            );
+            let from_cls = linear(&mut decoder, cls_out, state_w);
+            let from_prev = linear(&mut decoder, ep_prev, prev_w);
+            let joined = add(&mut decoder, from_cls, from_prev);
+            let delta = append(&mut decoder, Op::Tanh { input: joined });
+            let updated = add(&mut decoder, ep_prev, delta);
+            let normalized = layer_norm(&mut decoder, updated);
+            outputs.push(append(&mut decoder, Op::Broadcast { input: normalized }));
+        }
     }
     decoder.output = append(&mut decoder, Op::ConcatColumns { inputs: outputs });
 
@@ -996,6 +1134,8 @@ mod tests {
             insertion_depth: 2,
             spatial_rope_2d: true,
             episode_state_slots: 1,
+            spatial_episode_state: false,
+            signed_value_head: false,
         };
         // Reject slots > MAX_EPISODE_STATE_SLOTS.
         assert!(definitions_with_options(
@@ -1133,5 +1273,191 @@ mod tests {
             assert_eq!(base_n, expected_base);
             assert_eq!(ext_n, expected_ext);
         }
+    }
+
+    #[test]
+    fn eight_episode_state_slots_spatial_memory_and_signed_value_heads_compile() {
+        let encoding = GridEncoding::SharedCellHead;
+        let width = encoding.width();
+        let options = GridGraphOptions {
+            symbolic_attention_modulation: true,
+            insertion_depth: 2,
+            spatial_rope_2d: true,
+            episode_state_slots: MAX_EPISODE_STATE_SLOTS,
+            spatial_episode_state: true,
+            signed_value_head: true,
+        };
+        assert_eq!(MAX_EPISODE_STATE_SLOTS, 8);
+        assert!(definitions_with_options(
+            1,
+            encoding,
+            Some(16),
+            &[],
+            &[],
+            GridGraphOptions {
+                episode_state_slots: MAX_EPISODE_STATE_SLOTS + 1,
+                ..options
+            },
+        )
+        .is_err());
+        assert!(definitions_with_options(
+            1,
+            encoding,
+            Some(16),
+            &[],
+            &[],
+            GridGraphOptions {
+                episode_state_slots: 0,
+                spatial_episode_state: true,
+                ..Default::default()
+            },
+        )
+        .is_err());
+
+        let without_value = definitions_with_options(
+            1,
+            encoding,
+            Some(16),
+            &[],
+            &[],
+            GridGraphOptions {
+                signed_value_head: false,
+                ..options
+            },
+        )
+        .unwrap();
+        let with_value =
+            definitions_with_options(1, encoding, Some(16), &[], &[], options).unwrap();
+
+        let base_world = without_value.numerical(WORLD).unwrap();
+        let val_world = with_value.numerical(WORLD).unwrap();
+        assert_eq!(val_world.parameters.len(), base_world.parameters.len() + 2);
+        assert!(val_world
+            .parameters
+            .iter()
+            .any(|p| p.name == STATE_VALUE_WEIGHT && p.shape == vec![1, width]));
+        assert!(val_world
+            .parameters
+            .iter()
+            .any(|p| p.name == ACTION_Q_WEIGHT && p.shape == vec![1, width]));
+
+        let enc = with_value
+            .compile_numerical(ENCODE, GRID_TOKENS, 0, None)
+            .unwrap();
+        let dec = with_value
+            .compile_numerical(REFINE, GRID_TOKENS, 0, None)
+            .unwrap();
+        let world = with_value
+            .compile_numerical(WORLD, GRID_TOKENS, 0, None)
+            .unwrap();
+        // Snapshot validation probe (`tokens = 1`) must pass with spatial slot cross-projection.
+        with_value
+            .compile_numerical(WORLD, 1, 0, Some((0, 1)))
+            .unwrap();
+
+        // Spatial episode memory must NOT globally broadcast row 0 across all 1024 patches in encoder.
+        assert!(!enc
+            .operations
+            .iter()
+            .any(|op| matches!(op, Op::Broadcast { .. })));
+        assert!(enc.operations.iter().any(|op| matches!(
+            op,
+            Op::MatMul {
+                transpose_left: false,
+                ..
+            }
+        )));
+        assert!(dec.operations.iter().any(|op| matches!(
+            op,
+            Op::MatMul {
+                transpose_left: true,
+                ..
+            }
+        )));
+        assert_eq!(
+            enc.parameters
+                .iter()
+                .find(|p| p.name == EPISODE_IN_WEIGHT)
+                .unwrap()
+                .shape,
+            vec![width, width]
+        );
+        assert_eq!(
+            enc.parameters
+                .iter()
+                .find(|p| p.name == "grid.episode_read_route.weight")
+                .unwrap()
+                .shape,
+            vec![MAX_EPISODE_STATE_SLOTS, width]
+        );
+
+        let expected_ep_width = 8 * width;
+        let expected_out_width = (DEPTHS + 1) * GRID_READOUT + 2 + expected_ep_width;
+        assert_eq!(
+            dec.signature
+                .output(GRID_TOKENS, GRID_COLORS)
+                .unwrap()
+                .columns,
+            expected_out_width
+        );
+        assert_eq!(
+            world
+                .signature
+                .output(GRID_TOKENS, GRID_COLORS)
+                .unwrap()
+                .columns,
+            expected_out_width
+        );
+
+        // Legacy broadcast episode mode with 8 slots still preserves [width, 8*width] projection.
+        let legacy_8 = definitions_with_options(
+            1,
+            encoding,
+            Some(16),
+            &[],
+            &[],
+            GridGraphOptions {
+                spatial_episode_state: false,
+                ..options
+            },
+        )
+        .unwrap();
+        let legacy_enc = legacy_8
+            .compile_numerical(ENCODE, GRID_TOKENS, 0, None)
+            .unwrap();
+        assert_eq!(
+            legacy_enc
+                .parameters
+                .iter()
+                .find(|p| p.name == EPISODE_IN_WEIGHT)
+                .unwrap()
+                .shape,
+            vec![width, expected_ep_width]
+        );
+
+        // Signed value head without episode state slots compiles cleanly with +2 output columns.
+        let value_only = definitions_with_options(
+            1,
+            encoding,
+            Some(16),
+            &[],
+            &[],
+            GridGraphOptions {
+                signed_value_head: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let vo_world = value_only
+            .compile_numerical(WORLD, GRID_TOKENS, 0, None)
+            .unwrap();
+        assert_eq!(
+            vo_world
+                .signature
+                .output(GRID_TOKENS, GRID_COLORS)
+                .unwrap()
+                .columns,
+            (DEPTHS + 1) * GRID_READOUT + 2
+        );
     }
 }

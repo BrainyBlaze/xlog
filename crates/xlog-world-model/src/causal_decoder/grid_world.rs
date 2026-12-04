@@ -32,6 +32,7 @@ use xlog_ir::tensor::TensorParameter;
 
 /// Maximum number of sequential transitions per chunk in `fit_sequence`.
 pub const MAX_SEQUENCE_CHUNK_LEN: usize = 16;
+const VALUE_HUBER_DELTA: f32 = 1.0;
 
 /// Last public frame of one observation, in raster order; 16 is padding.
 pub type GridWorldFrame = [u8; GRID_CELLS];
@@ -71,8 +72,12 @@ pub struct GridWorldReadout {
     pub insertion_depth: Option<usize>,
     /// Apply 2D spatial rotary embeddings on the 32x32 patch grid (CLS unrotated) in attention.
     pub spatial_rope_2d: bool,
-    /// Number of recurrent episode-state slots (`0..=4`, width `slots * hidden_width`).
+    /// Number of recurrent episode-state slots (`0..=8`, width `slots * hidden_width`).
     pub episode_state_slots: usize,
+    /// Use slot-routed per-patch cross-projection instead of global row-0 broadcast for episode state.
+    pub spatial_episode_state: bool,
+    /// Add zero-initialized signed scalar value heads (`expected_value` for `V(s)` and `action_q` for `Q(s, a)`).
+    pub signed_value_head: bool,
 }
 
 impl From<bool> for GridWorldReadout {
@@ -86,16 +91,20 @@ impl From<bool> for GridWorldReadout {
             insertion_depth: None,
             spatial_rope_2d: false,
             episode_state_slots: 0,
+            spatial_episode_state: false,
+            signed_value_head: false,
         }
     }
 }
 
-/// Per-update weighting for the fact of change and its conditional colour.
+/// Per-update weighting for the fact of change, conditional colour, and optional scalar value head.
 pub struct GridWorldCellLoss {
     /// Optional fixed fraction of the loss assigned to all changed cells in the batch.
     pub changed_weight: Option<f32>,
     /// Positive calibrated multiplier on the binary change loss under per-cell weighting.
     pub change_loss_scale: f32,
+    /// Nonnegative multiplier on the smooth Huber value loss when `value_target` is provided.
+    pub value_loss_scale: f32,
 }
 
 impl<T: Into<Option<f32>>> From<T> for GridWorldCellLoss {
@@ -103,6 +112,7 @@ impl<T: Into<Option<f32>>> From<T> for GridWorldCellLoss {
         Self {
             changed_weight: changed_weight.into(),
             change_loss_scale: 1.0,
+            value_loss_scale: 1.0,
         }
     }
 }
@@ -136,6 +146,10 @@ pub struct GridWorldExample {
     pub next_frame: Box<GridWorldFrame>,
     /// Observed nonnegative progress, absent when the outcome horizon is censored.
     pub progress: Option<f32>,
+    /// Optional signed finite state-value target `V(s)`, requires `signed_value_head=true`.
+    pub value_target: Option<f32>,
+    /// Optional signed finite action-value target `Q(s, a)`, requires `signed_value_head=true`.
+    pub q_target: Option<f32>,
     /// Optional aligned additive features, one row per patch in raster order.
     pub role_features: Option<Vec<Vec<f32>>>,
     /// Public prior and roles at the decision boundary for the played action.
@@ -150,6 +164,10 @@ pub struct GridWorldPrediction {
     pub color_log_probs: Vec<[f32; GRID_COLORS]>,
     /// Nonnegative prediction read from the global action token.
     pub expected_progress: f32,
+    /// Signed state-value prediction `V(s)` (pre-action) when created with `signed_value_head=true`.
+    pub expected_value: Option<f32>,
+    /// Signed action-value prediction `Q(s, a)` (post-refinement) when created with `signed_value_head=true`.
+    pub action_q: Option<f32>,
     /// Number of calls or relational derivations suppressed when `disabled_definition` was requested.
     pub disabled_calls: usize,
     /// Updated recurrent episode state as little-endian FP32 bytes when `episode_state_slots > 0`.
@@ -188,6 +206,25 @@ pub struct GridWorldFit {
     pub step: u64,
 }
 
+/// Configuration for multi-step rollout / scheduled-sampling training on predicted frames.
+#[derive(Clone, Copy, Debug)]
+pub struct GridWorldRollout {
+    /// Maximum consecutive steps before resetting the 3-frame window to ground truth (`1..=16`).
+    pub rollout_horizon: usize,
+    /// Probability of feeding `argmax(color_log_probs_{t-1})` at steps `t >= 1` (`0.0..=1.0`).
+    pub scheduled_sampling_prob: f32,
+    /// Deterministic seed used when `0.0 < scheduled_sampling_prob < 1.0`.
+    pub seed: u64,
+}
+
+/// Result of one sequence or rollout update, optionally carrying detached final episode states.
+pub struct GridWorldSequenceFit {
+    /// Standard published minibatch metrics.
+    pub fit: GridWorldFit,
+    /// Detached final episode states (one per chunk) when requested with `return_final_states=true`.
+    pub final_episode_states: Vec<Option<Vec<u8>>>,
+}
+
 fn is_zero(value: &usize) -> bool {
     *value == 0
 }
@@ -212,6 +249,10 @@ struct Configuration {
     spatial_rope_2d: bool,
     #[serde(default, skip_serializing_if = "is_zero")]
     episode_state_slots: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    spatial_episode_state: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    signed_value_head: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     spatial_insertions: Vec<SpatialInsertion>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -235,6 +276,8 @@ impl Configuration {
             insertion_depth: self.insertion_depth.unwrap_or(DEPTHS),
             spatial_rope_2d: self.spatial_rope_2d,
             episode_state_slots: self.episode_state_slots,
+            spatial_episode_state: self.spatial_episode_state,
+            signed_value_head: self.signed_value_head,
         }
     }
 
@@ -404,6 +447,11 @@ impl NativeGridWorldModel {
                 "episode_state_slots must be at most {MAX_EPISODE_STATE_SLOTS}"
             )));
         }
+        if readout.spatial_episode_state && readout.episode_state_slots == 0 {
+            return Err(invalid(
+                "spatial_episode_state requires episode_state_slots > 0",
+            ));
+        }
         let config = Configuration {
             seed,
             loops,
@@ -416,6 +464,8 @@ impl NativeGridWorldModel {
             insertion_depth: (insertion_depth != DEPTHS).then_some(insertion_depth),
             spatial_rope_2d: readout.spatial_rope_2d,
             episode_state_slots: readout.episode_state_slots,
+            spatial_episode_state: readout.spatial_episode_state,
+            signed_value_head: readout.signed_value_head,
             spatial_insertions: Vec::new(),
             spatial_editor: None,
             language_version: LanguageVersion::default(),
@@ -896,7 +946,7 @@ impl NativeGridWorldModel {
             .collect())
     }
 
-    fn episode_state_input(&self, state: Option<&[u8]>) -> Result<Option<NativeTensor>> {
+    fn upload_episode_state_row(&self, state: Option<&[u8]>) -> Result<Option<NativeTensor>> {
         let ep_width = self.config.episode_state_width();
         if ep_width == 0 {
             if state.is_some() {
@@ -906,27 +956,34 @@ impl NativeGridWorldModel {
             }
             return Ok(None);
         }
-        let row = if let Some(bytes) = state {
-            let expected_bytes = ep_width * size_of::<f32>();
-            if bytes.len() != expected_bytes
-                || bytes
-                    .chunks_exact(4)
-                    .any(|word| !encoding::read_f32(word).is_finite())
-            {
-                return Err(invalid(format!(
-                    "episode_state requires {ep_width} finite little-endian float32 values ({expected_bytes} bytes)"
-                )));
-            }
-            let mut row = self.model.executor.allocate_tensor(TensorValueShape {
-                rows: 1,
-                columns: ep_width,
-                float32: true,
-            })?;
-            self.model.executor.write_tensor(&mut row, 0, bytes)?;
-            Some(row)
-        } else {
-            None
+        let Some(bytes) = state else {
+            return Ok(None);
         };
+        let expected_bytes = ep_width * size_of::<f32>();
+        if bytes.len() != expected_bytes
+            || bytes
+                .chunks_exact(4)
+                .any(|word| !encoding::read_f32(word).is_finite())
+        {
+            return Err(invalid(format!(
+                "episode_state requires {ep_width} finite little-endian float32 values ({expected_bytes} bytes)"
+            )));
+        }
+        let mut row = self.model.executor.allocate_tensor(TensorValueShape {
+            rows: 1,
+            columns: ep_width,
+            float32: true,
+        })?;
+        self.model.executor.write_tensor(&mut row, 0, bytes)?;
+        Ok(Some(row))
+    }
+
+    fn episode_state_input(&self, state: Option<&[u8]>) -> Result<Option<NativeTensor>> {
+        let ep_width = self.config.episode_state_width();
+        let row = self.upload_episode_state_row(state)?;
+        if ep_width == 0 {
+            return Ok(None);
+        }
         Ok(Some(self.model.executor.state_prefix(
             GRID_TOKENS,
             ep_width,
@@ -945,6 +1002,16 @@ impl NativeGridWorldModel {
             return Err(invalid("nonfinite episode_state produced by transition"));
         }
         Ok(bytes)
+    }
+
+    fn read_scalar_head(&self, value_col: &NativeTensor, label: &str) -> Result<f32> {
+        let mut bytes = [0u8; size_of::<f32>()];
+        self.model.executor.read_tensor(value_col, 0, &mut bytes)?;
+        let value = encoding::read_f32(&bytes);
+        if !value.is_finite() {
+            return Err(invalid(format!("nonfinite {label} produced by transition")));
+        }
+        Ok(value)
     }
 
     fn history_inputs(
@@ -1247,24 +1314,46 @@ impl NativeGridWorldModel {
             Ok(output)
         };
 
-        let split_decoder_output = |prog: &TensorProgram,
-                                    output: NativeTensor|
-         -> Result<(NativeTensor, Option<Vec<u8>>)> {
-            if ep_width > 0 {
-                let output_cols = prog.signature.output(GRID_TOKENS, GRID_COLORS)?.columns;
-                let logits_cols = output_cols
-                    .checked_sub(ep_width)
-                    .ok_or_else(|| invalid("decoder output narrower than episode_state"))?;
-                let logits = self.model.executor.slice_columns(&output, 0, logits_cols)?;
-                let tail = self
-                    .model
-                    .executor
-                    .slice_columns(&output, logits_cols, ep_width)?;
-                Ok((logits, Some(self.read_episode_state(&tail)?)))
-            } else {
-                Ok((output, None))
-            }
-        };
+        let value_cols = if self.config.signed_value_head { 2 } else { 0 };
+        let split_decoder_output =
+            |prog: &TensorProgram,
+             output: NativeTensor|
+             -> Result<(NativeTensor, Option<(f32, f32)>, Option<Vec<u8>>)> {
+                let total_tail = value_cols + ep_width;
+                if total_tail > 0 {
+                    let output_cols = prog.signature.output(GRID_TOKENS, GRID_COLORS)?.columns;
+                    let logits_cols = output_cols.checked_sub(total_tail).ok_or_else(|| {
+                        invalid("decoder output narrower than value/episode tail")
+                    })?;
+                    let logits = self.model.executor.slice_columns(&output, 0, logits_cols)?;
+                    let signed_values = if value_cols > 0 {
+                        let v_col = self.model.executor.slice_columns(&output, logits_cols, 1)?;
+                        let q_col =
+                            self.model
+                                .executor
+                                .slice_columns(&output, logits_cols + 1, 1)?;
+                        Some((
+                            self.read_scalar_head(&v_col, "expected_value")?,
+                            self.read_scalar_head(&q_col, "action_q")?,
+                        ))
+                    } else {
+                        None
+                    };
+                    let episode_state = if ep_width > 0 {
+                        let tail = self.model.executor.slice_columns(
+                            &output,
+                            logits_cols + value_cols,
+                            ep_width,
+                        )?;
+                        Some(self.read_episode_state(&tail)?)
+                    } else {
+                        None
+                    };
+                    Ok((logits, signed_values, episode_state))
+                } else {
+                    Ok((output, None, None))
+                }
+            };
 
         actions
             .iter()
@@ -1350,7 +1439,7 @@ impl NativeGridWorldModel {
                 };
 
                 let (action_tensor, component) = action.upload(&self.model.executor)?;
-                let (logits, next_episode_state) = if disabled_definition.is_none() {
+                let (logits, signed_values, next_episode_state) = if disabled_definition.is_none() {
                     let out = run_decoder(
                         &self.decoder,
                         &action_tensor,
@@ -1379,7 +1468,8 @@ impl NativeGridWorldModel {
                                 &component,
                                 &roles_enabled,
                             )?;
-                            let (logits_on, _) = split_decoder_output(&self.decoder, out_on)?;
+                            let (logits_on, values_on, _) =
+                                split_decoder_output(&self.decoder, out_on)?;
                             let out_off = run_decoder(
                                 &ablated_decoder,
                                 &action_tensor,
@@ -1387,8 +1477,8 @@ impl NativeGridWorldModel {
                                 &component,
                                 &roles_ablated,
                             )?;
-                            let (_, ep_off) = split_decoder_output(&ablated_decoder, out_off)?;
-                            (logits_on, ep_off)
+                            let (_, _, ep_off) = split_decoder_output(&ablated_decoder, out_off)?;
+                            (logits_on, values_on, ep_off)
                         }
                         DisabledScope::Readout => {
                             let out_off = run_decoder(
@@ -1398,7 +1488,8 @@ impl NativeGridWorldModel {
                                 &component,
                                 &roles_ablated,
                             )?;
-                            let (logits_off, _) = split_decoder_output(&ablated_decoder, out_off)?;
+                            let (logits_off, values_off, _) =
+                                split_decoder_output(&ablated_decoder, out_off)?;
                             let ep_on = if ep_width > 0 {
                                 let out_on = run_decoder(
                                     &self.decoder,
@@ -1407,13 +1498,17 @@ impl NativeGridWorldModel {
                                     &component,
                                     &roles_enabled,
                                 )?;
-                                split_decoder_output(&self.decoder, out_on)?.1
+                                split_decoder_output(&self.decoder, out_on)?.2
                             } else {
                                 None
                             };
-                            (logits_off, ep_on)
+                            (logits_off, values_off, ep_on)
                         }
                     }
+                };
+                let (expected_value, action_q) = match signed_values {
+                    Some((v, q)) => (Some(v), Some(q)),
+                    None => (None, None),
                 };
                 let values = self.model.executor.grid_distribution(&logits, current)?;
                 let mut p_changed = Vec::with_capacity(GRID_CELLS);
@@ -1432,6 +1527,8 @@ impl NativeGridWorldModel {
                     p_changed,
                     color_log_probs,
                     expected_progress: cells.remainder()[0],
+                    expected_value,
+                    action_q,
                     disabled_calls,
                     episode_state: next_episode_state,
                     fired_rule_ids,
@@ -1806,12 +1903,87 @@ impl NativeGridWorldModel {
         weight_decay: f32,
         trainable_only: bool,
     ) -> Result<GridWorldFit> {
+        self.fit_sequence_with_options(
+            chunks,
+            learning_rate,
+            cell_loss,
+            weight_decay,
+            trainable_only,
+            None,
+            false,
+            None,
+        )
+        .map(|out| out.fit)
+    }
+
+    fn build_step_base_inputs(
+        &self,
+        frames: [&GridWorldFrame; 3],
+        example: &GridWorldExample,
+    ) -> Result<Vec<NativeTensor>> {
+        let current = frames[2];
+        let mut inputs = self.history_inputs(frames, example.role_features.as_deref())?;
+        let (action, component) = ActionFeatures::new(
+            self.config.encoding,
+            current,
+            &example.available_actions,
+            example.action,
+        )?
+        .upload(&self.model.executor)?;
+        inputs.push(action);
+        inputs.push(self.prior_input(current, example.action_inputs.prior_log_probs.as_deref())?);
+        inputs.extend(component);
+        let role_tensor = if !self.config.relational_definitions.is_empty()
+            && !example.action_inputs.disable_role_features
+        {
+            if let Some(facts) = example.action_inputs.scene_facts.as_ref() {
+                let pair = self.evaluate_relational_scene(
+                    facts,
+                    example.action_inputs.action_role_features.as_deref(),
+                    None,
+                    false,
+                )?;
+                let width = self.config.action_role_width.expect("validated > 0");
+                Some(encoding::upload_action_roles(
+                    &self.model.executor,
+                    width,
+                    Some(&pair.enabled.role_bytes),
+                )?)
+            } else {
+                self.action_role_input(&example.action_inputs)?
+            }
+        } else {
+            self.action_role_input(&example.action_inputs)?
+        };
+        inputs.extend(role_tensor);
+        Ok(inputs)
+    }
+
+    /// Backpropagate across sequential episode chunks (`1..=16` steps each) with optional
+    /// detached `initial_episode_states`, optional `return_final_states` extraction, optional
+    /// signed `value_target` supervision, and optional open-loop / scheduled-sampling `rollout`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fit_sequence_with_options(
+        &mut self,
+        chunks: &[&[GridWorldExample]],
+        learning_rate: f32,
+        cell_loss: impl Into<GridWorldCellLoss>,
+        weight_decay: f32,
+        trainable_only: bool,
+        initial_episode_states: Option<&[Option<&[u8]>]>,
+        return_final_states: bool,
+        rollout: Option<GridWorldRollout>,
+    ) -> Result<GridWorldSequenceFit> {
         let GridWorldCellLoss {
             changed_weight,
             change_loss_scale,
+            value_loss_scale,
         } = cell_loss.into();
         if !change_loss_scale.is_finite() || change_loss_scale <= 0.0 {
             return Err(invalid("change_loss_scale must be finite and positive"));
+        }
+        if !value_loss_scale.is_finite() || value_loss_scale < 0.0 {
+            return Err(invalid("value_loss_scale must be finite and nonnegative"));
         }
         if changed_weight.is_some() && change_loss_scale != 1.0 {
             return Err(invalid(
@@ -1837,74 +2009,230 @@ impl NativeGridWorldModel {
                 "learning rate must be finite and positive and weight decay finite and nonnegative",
             ));
         }
+        if let Some(cfg) = rollout {
+            if cfg.rollout_horizon == 0 || cfg.rollout_horizon > MAX_SEQUENCE_CHUNK_LEN {
+                return Err(invalid(format!(
+                    "rollout_horizon must be in 1..={MAX_SEQUENCE_CHUNK_LEN}"
+                )));
+            }
+            if !cfg.scheduled_sampling_prob.is_finite()
+                || !(0.0..=1.0).contains(&cfg.scheduled_sampling_prob)
+            {
+                return Err(invalid(
+                    "scheduled_sampling_prob must be finite and in [0, 1]",
+                ));
+            }
+        }
+        let initial_rows: Vec<Option<NativeTensor>> = if let Some(init) = initial_episode_states {
+            if init.len() != chunks.len() {
+                return Err(invalid(
+                    "initial_episode_states must match the number of chunks",
+                ));
+            }
+            init.iter()
+                .map(|state| self.upload_episode_state_row(*state))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            vec![None; chunks.len()]
+        };
+
         let total_steps = chunks
             .iter()
             .try_fold(0usize, |acc, chunk| acc.checked_add(chunk.len()))
             .ok_or_else(|| invalid("sequence step count overflow"))?;
-        let mut counts = [0usize; 2];
         let mut progress_count = 0usize;
-        let mut chunk_observations = Vec::with_capacity(chunks.len());
+        let mut value_count = 0usize;
+        let mut q_count = 0usize;
         for &chunk in chunks {
-            let mut observations = Vec::with_capacity(chunk.len());
             for example in chunk {
-                let current = example.frames[2].as_ref();
                 if let Some(progress) = example.progress {
                     if !progress.is_finite() || progress < 0.0 {
                         return Err(invalid("observed progress must be finite and nonnegative"));
                     }
                     progress_count += 1;
                 }
-                for (&before, &after) in current.iter().zip(example.next_frame.iter()) {
-                    if after as usize > GRID_COLORS {
-                        return Err(invalid("next frame contains an unknown colour or pad code"));
+                if let Some(value) = example.value_target {
+                    if !self.config.signed_value_head {
+                        return Err(invalid(
+                            "value_target requires a model created with signed_value_head=true",
+                        ));
                     }
-                    if (before as usize) < GRID_COLORS && (after as usize) < GRID_COLORS {
-                        counts[usize::from(before == after)] += 1;
+                    if !value.is_finite() {
+                        return Err(invalid("observed value_target must be finite"));
                     }
+                    value_count += 1;
                 }
-                let mut inputs = self.history_inputs(
-                    example.frames.each_ref().map(Box::as_ref),
-                    example.role_features.as_deref(),
-                )?;
-                let (action, component) = ActionFeatures::new(
-                    self.config.encoding,
-                    current,
-                    &example.available_actions,
-                    example.action,
-                )?
-                .upload(&self.model.executor)?;
-                inputs.push(action);
-                inputs.push(
-                    self.prior_input(current, example.action_inputs.prior_log_probs.as_deref())?,
-                );
-                inputs.extend(component);
-                let role_tensor = if !self.config.relational_definitions.is_empty()
-                    && !example.action_inputs.disable_role_features
-                {
-                    if let Some(facts) = example.action_inputs.scene_facts.as_ref() {
-                        let pair = self.evaluate_relational_scene(
-                            facts,
-                            example.action_inputs.action_role_features.as_deref(),
-                            None,
-                            false,
-                        )?;
-                        let width = self.config.action_role_width.expect("validated > 0");
-                        Some(encoding::upload_action_roles(
-                            &self.model.executor,
-                            width,
-                            Some(&pair.enabled.role_bytes),
-                        )?)
-                    } else {
-                        self.action_role_input(&example.action_inputs)?
+                if let Some(q_val) = example.q_target {
+                    if !self.config.signed_value_head {
+                        return Err(invalid(
+                            "q_target requires a model created with signed_value_head=true",
+                        ));
                     }
-                } else {
-                    self.action_role_input(&example.action_inputs)?
-                };
-                inputs.extend(role_tensor);
-                observations.push(inputs);
+                    if !q_val.is_finite() {
+                        return Err(invalid("observed q_target must be finite"));
+                    }
+                    q_count += 1;
+                }
+                if example
+                    .next_frame
+                    .iter()
+                    .any(|&after| after as usize > GRID_COLORS)
+                {
+                    return Err(invalid("next frame contains an unknown colour or pad code"));
+                }
             }
-            chunk_observations.push(observations);
         }
+
+        let ep_width = self.config.episode_state_width();
+        let value_cols = if self.config.signed_value_head { 2 } else { 0 };
+        let mut counts = [0usize; 2];
+        let mut chunk_observations: Vec<Vec<Vec<NativeTensor>>> = Vec::with_capacity(chunks.len());
+        let mut rollout_currents: Vec<Vec<Box<GridWorldFrame>>> = Vec::new();
+        let mut precomputed_carried: Option<Vec<Vec<Option<NativeTensor>>>> = None;
+
+        if let Some(rollout_cfg) = rollout {
+            rollout_currents.reserve(chunks.len());
+            let mut carried_all = if ep_width > 0 {
+                Vec::with_capacity(chunks.len())
+            } else {
+                Vec::new()
+            };
+            for (ci, &chunk) in chunks.iter().enumerate() {
+                let mut observations = Vec::with_capacity(chunk.len());
+                let mut currents = Vec::with_capacity(chunk.len());
+                let mut carried_chunk = if ep_width > 0 {
+                    Vec::with_capacity(chunk.len())
+                } else {
+                    Vec::new()
+                };
+                let mut window: [Box<GridWorldFrame>; 3] = [
+                    chunk[0].frames[0].clone(),
+                    chunk[0].frames[1].clone(),
+                    chunk[0].frames[2].clone(),
+                ];
+                let mut current_row = initial_rows[ci].clone();
+                let mut prev_predicted: Option<Box<GridWorldFrame>> = None;
+                for (t, example) in chunk.iter().enumerate() {
+                    if t > 0 {
+                        if rollout_use_predicted(rollout_cfg, ci, t) {
+                            let predicted = prev_predicted
+                                .take()
+                                .ok_or_else(|| invalid("missing predicted rollout frame"))?;
+                            let f1 = std::mem::replace(&mut window[2], predicted);
+                            window[0] = std::mem::replace(&mut window[1], f1);
+                        } else {
+                            prev_predicted = None;
+                            window = [
+                                example.frames[0].clone(),
+                                example.frames[1].clone(),
+                                example.frames[2].clone(),
+                            ];
+                        }
+                    }
+                    let model_current = window[2].clone();
+                    for (&before, &after) in model_current.iter().zip(example.next_frame.iter()) {
+                        if (before as usize) < GRID_COLORS && (after as usize) < GRID_COLORS {
+                            counts[usize::from(before == after)] += 1;
+                        }
+                    }
+                    let base_inputs =
+                        self.build_step_base_inputs(window.each_ref().map(Box::as_ref), example)?;
+                    if ep_width > 0 {
+                        carried_chunk.push(current_row.clone());
+                    }
+                    let next_needs_pred =
+                        t + 1 < chunk.len() && rollout_use_predicted(rollout_cfg, ci, t + 1);
+                    let next_needs_ep = t + 1 < chunk.len() && ep_width > 0;
+                    if next_needs_pred || next_needs_ep {
+                        let mut step_inputs =
+                            Vec::with_capacity(base_inputs.len() + usize::from(ep_width > 0));
+                        step_inputs.extend(base_inputs.iter().cloned());
+                        if ep_width > 0 {
+                            step_inputs.push(self.model.executor.state_prefix(
+                                GRID_TOKENS,
+                                ep_width,
+                                current_row.as_ref(),
+                            )?);
+                        }
+                        let (output, _) = self.model.executor.execute_inputs(
+                            &self.training,
+                            &self.model.parameters,
+                            TensorInputs::Observations(&step_inputs),
+                            0,
+                            None,
+                            None,
+                        )?;
+                        if next_needs_pred {
+                            let total_tail = value_cols + ep_width;
+                            let logits = if total_tail > 0 {
+                                let output_cols = self
+                                    .training
+                                    .signature
+                                    .output(GRID_TOKENS, GRID_COLORS)?
+                                    .columns;
+                                let logits_cols =
+                                    output_cols.checked_sub(total_tail).ok_or_else(|| {
+                                        invalid("rollout output narrower than value/episode tail")
+                                    })?;
+                                self.model.executor.slice_columns(&output, 0, logits_cols)?
+                            } else {
+                                output.clone()
+                            };
+                            let dist = self
+                                .model
+                                .executor
+                                .grid_distribution(&logits, &model_current)?;
+                            prev_predicted =
+                                Some(argmax_frame_from_distribution(&model_current, &dist)?);
+                        }
+                        if next_needs_ep {
+                            let output_cols = self
+                                .training
+                                .signature
+                                .output(GRID_TOKENS, GRID_COLORS)?
+                                .columns;
+                            let tail_start =
+                                output_cols.checked_sub(ep_width).ok_or_else(|| {
+                                    invalid("rollout output narrower than episode_state")
+                                })?;
+                            let tail = self
+                                .model
+                                .executor
+                                .slice_columns(&output, tail_start, ep_width)?;
+                            current_row = Some(self.model.executor.extract_row(&tail, 0)?);
+                        }
+                    }
+                    observations.push(base_inputs);
+                    currents.push(model_current);
+                }
+                chunk_observations.push(observations);
+                rollout_currents.push(currents);
+                if ep_width > 0 {
+                    carried_all.push(carried_chunk);
+                }
+            }
+            if ep_width > 0 {
+                precomputed_carried = Some(carried_all);
+            }
+        } else {
+            for &chunk in chunks {
+                let mut observations = Vec::with_capacity(chunk.len());
+                for example in chunk {
+                    let current = example.frames[2].as_ref();
+                    for (&before, &after) in current.iter().zip(example.next_frame.iter()) {
+                        if (before as usize) < GRID_COLORS && (after as usize) < GRID_COLORS {
+                            counts[usize::from(before == after)] += 1;
+                        }
+                    }
+                    observations.push(self.build_step_base_inputs(
+                        example.frames.each_ref().map(Box::as_ref),
+                        example,
+                    )?);
+                }
+                chunk_observations.push(observations);
+            }
+        }
+
         let batch_size = total_steps as f64;
         let weights = if let Some(changed) = changed_weight {
             let group_mass = [changed, 1.0 - changed];
@@ -1930,7 +2258,10 @@ impl NativeGridWorldModel {
             };
             [per_cell; 2]
         };
-        if weights == [0.0; 2] && progress_count == 0 {
+        if weights == [0.0; 2]
+            && progress_count == 0
+            && ((value_count == 0 && q_count == 0) || value_loss_scale == 0.0)
+        {
             return Err(invalid(
                 "minibatch contains no positively weighted observed target",
             ));
@@ -1966,8 +2297,7 @@ impl NativeGridWorldModel {
             .completed_updates
             .checked_add(1)
             .ok_or_else(|| invalid("training step overflow"))?;
-        let ep_width = self.config.episode_state_width();
-        let (updates, result) = if ep_width > 0 {
+        let (updates, result, final_episode_states) = if ep_width > 0 {
             let state_argument = self
                 .training
                 .signature
@@ -1977,14 +2307,21 @@ impl NativeGridWorldModel {
                 .ok_or_else(|| invalid("missing episode state argument"))?;
             let seq_chunks: Vec<Vec<(Vec<NativeTensor>, DenseGridTarget<'_>)>> = chunks
                 .iter()
+                .enumerate()
                 .zip(chunk_observations)
-                .map(|(&chunk, observations)| {
+                .map(|((ci, &chunk), observations)| {
                     chunk
                         .iter()
+                        .enumerate()
                         .zip(observations)
-                        .map(|(example, inputs)| {
+                        .map(|((t, example), inputs)| {
+                            let current: &GridWorldFrame = if rollout.is_some() {
+                                rollout_currents[ci][t].as_ref()
+                            } else {
+                                example.frames[2].as_ref()
+                            };
                             let target = DenseGridTarget {
-                                current: &example.frames[2],
+                                current,
                                 next: &example.next_frame,
                                 progress: example.progress.unwrap_or_default(),
                                 progress_weight: example.progress.map_or(0.0, |_| {
@@ -1993,54 +2330,114 @@ impl NativeGridWorldModel {
                                 changed_weight: weights[0],
                                 kept_weight: weights[1],
                                 change_loss_scale,
+                                has_signed_value_head: self.config.signed_value_head,
+                                value: example.value_target.unwrap_or_default(),
+                                value_weight: example.value_target.map_or(0.0, |_| {
+                                    if value_loss_scale == 0.0 {
+                                        0.0
+                                    } else {
+                                        value_loss_scale * batch_size as f32 / value_count as f32
+                                    }
+                                }),
+                                q_value: example.q_target.unwrap_or_default(),
+                                q_weight: example.q_target.map_or(0.0, |_| {
+                                    if value_loss_scale == 0.0 {
+                                        0.0
+                                    } else {
+                                        value_loss_scale * batch_size as f32 / q_count as f32
+                                    }
+                                }),
+                                value_huber_delta: VALUE_HUBER_DELTA,
                             };
                             (inputs, target)
                         })
                         .collect()
                 })
                 .collect();
-            self.model.executor.train_sequences_with_weight_decay(
+            let (updates, result, final_rows) = self.model.executor.train_sequences_with_options(
                 &self.training,
                 &self.model.parameters,
                 &states,
                 &seq_chunks,
                 state_argument,
                 ep_width,
+                if precomputed_carried.is_none() {
+                    Some(&initial_rows)
+                } else {
+                    None
+                },
+                precomputed_carried.as_deref(),
+                return_final_states,
                 weight_decay,
-            )?
+            )?;
+            let final_bytes = if return_final_states {
+                final_rows
+                    .iter()
+                    .map(|row| Ok(Some(self.read_episode_state(row)?)))
+                    .collect::<Result<Vec<_>>>()?
+            } else {
+                Vec::new()
+            };
+            (updates, result, final_bytes)
         } else {
-            let batch = chunks
-                .iter()
-                .zip(&chunk_observations)
-                .flat_map(|(&chunk, observations)| {
-                    chunk.iter().zip(observations).map(|(example, inputs)| {
-                        let loss = TensorLoss::DenseGrid(DenseGridTarget {
-                            current: &example.frames[2],
-                            next: &example.next_frame,
-                            progress: example.progress.unwrap_or_default(),
-                            progress_weight: example
-                                .progress
-                                .map_or(0.0, |_| 0.05 * batch_size as f32 / progress_count as f32),
-                            changed_weight: weights[0],
-                            kept_weight: weights[1],
-                            change_loss_scale,
-                        });
-                        (
-                            self.training.as_ref(),
-                            TensorInputs::Observations(inputs),
-                            0,
-                            None,
-                            loss,
-                        )
-                    })
-                })
-                .collect::<Vec<_>>();
-            self.model.executor.train_inputs_with_weight_decay(
+            let mut batch = Vec::with_capacity(total_steps);
+            for ((ci, &chunk), observations) in chunks.iter().enumerate().zip(&chunk_observations) {
+                for ((t, example), inputs) in chunk.iter().enumerate().zip(observations) {
+                    let current: &GridWorldFrame = if rollout.is_some() {
+                        rollout_currents[ci][t].as_ref()
+                    } else {
+                        example.frames[2].as_ref()
+                    };
+                    let loss = TensorLoss::DenseGrid(DenseGridTarget {
+                        current,
+                        next: &example.next_frame,
+                        progress: example.progress.unwrap_or_default(),
+                        progress_weight: example
+                            .progress
+                            .map_or(0.0, |_| 0.05 * batch_size as f32 / progress_count as f32),
+                        changed_weight: weights[0],
+                        kept_weight: weights[1],
+                        change_loss_scale,
+                        has_signed_value_head: self.config.signed_value_head,
+                        value: example.value_target.unwrap_or_default(),
+                        value_weight: example.value_target.map_or(0.0, |_| {
+                            if value_loss_scale == 0.0 {
+                                0.0
+                            } else {
+                                value_loss_scale * batch_size as f32 / value_count as f32
+                            }
+                        }),
+                        q_value: example.q_target.unwrap_or_default(),
+                        q_weight: example.q_target.map_or(0.0, |_| {
+                            if value_loss_scale == 0.0 {
+                                0.0
+                            } else {
+                                value_loss_scale * batch_size as f32 / q_count as f32
+                            }
+                        }),
+                        value_huber_delta: VALUE_HUBER_DELTA,
+                    });
+                    batch.push((
+                        self.training.as_ref(),
+                        TensorInputs::Observations(inputs),
+                        0,
+                        None,
+                        loss,
+                    ));
+                }
+            }
+            let (updates, result) = self.model.executor.train_inputs_with_weight_decay(
                 &self.model.parameters,
                 &states,
                 &batch,
                 weight_decay,
-            )?
+            )?;
+            let final_bytes = if return_final_states {
+                vec![None; chunks.len()]
+            } else {
+                Vec::new()
+            };
+            (updates, result, final_bytes)
         };
         let result = self.model.publish_update(updates, result, next);
         self.last_gradient_norms = result
@@ -2049,14 +2446,83 @@ impl NativeGridWorldModel {
             .map(|&(i, norm)| (self.training.parameters[i].name.clone(), norm))
             .collect();
         let mean = |i: usize| (counts[i] != 0).then(|| result.grid_nll_sums[i] / counts[i] as f64);
-        Ok(GridWorldFit {
-            total_loss: result.mean_loss,
-            changed_nll: mean(0),
-            kept_nll: mean(1),
-            grad_norm: result.gradient_norm,
-            step: result.step,
+        Ok(GridWorldSequenceFit {
+            fit: GridWorldFit {
+                total_loss: result.mean_loss,
+                changed_nll: mean(0),
+                kept_nll: mean(1),
+                grad_norm: result.gradient_norm,
+                step: result.step,
+            },
+            final_episode_states,
         })
     }
+}
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+fn rollout_use_predicted(rollout: GridWorldRollout, chunk_index: usize, step_index: usize) -> bool {
+    if step_index == 0 || step_index % rollout.rollout_horizon == 0 {
+        return false;
+    }
+    if rollout.scheduled_sampling_prob <= 0.0 {
+        return false;
+    }
+    if rollout.scheduled_sampling_prob >= 1.0 {
+        return true;
+    }
+    let mixed = splitmix64(
+        rollout
+            .seed
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .wrapping_add((chunk_index as u64).wrapping_mul(0x517c_c1b7_2722_0a95))
+            .wrapping_add(step_index as u64),
+    );
+    let uniform = ((mixed >> 11) as f64) / ((1u64 << 53) as f64);
+    uniform < f64::from(rollout.scheduled_sampling_prob)
+}
+
+fn argmax_frame_from_distribution(
+    current: &GridWorldFrame,
+    values: &[f32],
+) -> Result<Box<GridWorldFrame>> {
+    let expected = GRID_CELLS * (GRID_COLORS + 1) + 1;
+    if values.len() != expected {
+        return Err(invalid(format!(
+            "unexpected grid distribution length {} (expected {expected})",
+            values.len()
+        )));
+    }
+    let mut frame = Box::new([GRID_COLORS as u8; GRID_CELLS]);
+    for (cell, (&before, row)) in current
+        .iter()
+        .zip(values[..GRID_CELLS * (GRID_COLORS + 1)].chunks_exact(GRID_COLORS + 1))
+        .enumerate()
+    {
+        if before as usize == GRID_COLORS {
+            frame[cell] = GRID_COLORS as u8;
+            continue;
+        }
+        let log_probs = &row[1..];
+        let mut best_color = 0usize;
+        let mut best_logp = f32::NEG_INFINITY;
+        for (color, &logp) in log_probs.iter().enumerate() {
+            if !logp.is_finite() {
+                return Err(invalid("nonfinite colour log probability in rollout"));
+            }
+            if logp > best_logp {
+                best_logp = logp;
+                best_color = color;
+            }
+        }
+        frame[cell] = best_color as u8;
+    }
+    Ok(frame)
 }
 
 #[cfg(test)]
@@ -2076,6 +2542,8 @@ mod config_tests {
             insertion_depth: None,
             spatial_rope_2d: false,
             episode_state_slots: 0,
+            spatial_episode_state: false,
+            signed_value_head: false,
             spatial_insertions: Vec::new(),
             spatial_editor: None,
             language_version: LanguageVersion::default(),
@@ -2090,6 +2558,8 @@ mod config_tests {
             "insertion_depth",
             "spatial_rope_2d",
             "episode_state_slots",
+            "spatial_episode_state",
+            "signed_value_head",
             "relational_definitions",
             "relational_acquisition_rules",
         ] {
@@ -2103,6 +2573,8 @@ mod config_tests {
         assert_eq!(decoded.insertion_depth, None);
         assert!(!decoded.spatial_rope_2d);
         assert_eq!(decoded.episode_state_slots, 0);
+        assert!(!decoded.spatial_episode_state);
+        assert!(!decoded.signed_value_head);
         assert!(decoded.relational_definitions.is_empty());
         assert!(decoded.relational_acquisition_rules.is_empty());
         assert_eq!(decoded.graph_options(), GridGraphOptions::default());
@@ -2129,7 +2601,9 @@ mod config_tests {
             symbolic_attention_modulation: true,
             insertion_depth: Some(2),
             spatial_rope_2d: true,
-            episode_state_slots: 1,
+            episode_state_slots: 8,
+            spatial_episode_state: true,
+            signed_value_head: true,
             language_version: lang_v1.clone(),
             relational_definitions: vec![RelationalDefinition {
                 rule_id: "push_rule".to_string(),
@@ -2167,8 +2641,75 @@ mod config_tests {
                 symbolic_attention_modulation: true,
                 insertion_depth: 2,
                 spatial_rope_2d: true,
-                episode_state_slots: 1,
+                episode_state_slots: 8,
+                spatial_episode_state: true,
+                signed_value_head: true,
             }
         );
+    }
+
+    #[test]
+    fn argmax_frame_preserves_padding_breaks_ties_deterministically_and_rejects_nonfinite() {
+        let mut current = Box::new([GRID_COLORS as u8; GRID_CELLS]);
+        current[0] = 3;
+        current[1] = 7;
+        current[2] = GRID_COLORS as u8;
+        let mut values = vec![-10.0f32; GRID_CELLS * (GRID_COLORS + 1) + 1];
+        // Cell 0: clear winner colour 9.
+        values[1 + 9] = -0.1;
+        // Cell 1: tie between colours 4 and 11 -> smallest index 4 wins deterministically.
+        values[(GRID_COLORS + 1) + 1 + 4] = -0.5;
+        values[(GRID_COLORS + 1) + 1 + 11] = -0.5;
+        // Cell 2 is padding -> even if colour 5 has high log_prob, padding (16) is preserved.
+        values[2 * (GRID_COLORS + 1) + 1 + 5] = 0.0;
+
+        let predicted = argmax_frame_from_distribution(&current, &values).unwrap();
+        assert_eq!(predicted[0], 9);
+        assert_eq!(predicted[1], 4);
+        assert_eq!(predicted[2], GRID_COLORS as u8);
+        assert_eq!(predicted[GRID_CELLS - 1], GRID_COLORS as u8);
+
+        values[1 + 2] = f32::NAN;
+        assert!(argmax_frame_from_distribution(&current, &values).is_err());
+    }
+
+    #[test]
+    fn rollout_sampling_schedule_respects_horizon_and_determinism() {
+        let open_loop = GridWorldRollout {
+            rollout_horizon: 4,
+            scheduled_sampling_prob: 1.0,
+            seed: 7,
+        };
+        assert!(!rollout_use_predicted(open_loop, 0, 0));
+        assert!(rollout_use_predicted(open_loop, 0, 1));
+        assert!(rollout_use_predicted(open_loop, 0, 2));
+        assert!(rollout_use_predicted(open_loop, 0, 3));
+        // Resets to ground-truth window at every rollout_horizon boundary.
+        assert!(!rollout_use_predicted(open_loop, 0, 4));
+        assert!(rollout_use_predicted(open_loop, 0, 5));
+
+        let teacher = GridWorldRollout {
+            rollout_horizon: 4,
+            scheduled_sampling_prob: 0.0,
+            seed: 7,
+        };
+        for step in 0..8 {
+            assert!(!rollout_use_predicted(teacher, 0, step));
+        }
+
+        let mixed = GridWorldRollout {
+            rollout_horizon: 16,
+            scheduled_sampling_prob: 0.5,
+            seed: 12345,
+        };
+        let first: Vec<bool> = (1..16)
+            .map(|t| rollout_use_predicted(mixed, 0, t))
+            .collect();
+        let second: Vec<bool> = (1..16)
+            .map(|t| rollout_use_predicted(mixed, 0, t))
+            .collect();
+        assert_eq!(first, second);
+        let hits = first.iter().filter(|&&b| b).count();
+        assert!(hits > 0 && hits < first.len());
     }
 }

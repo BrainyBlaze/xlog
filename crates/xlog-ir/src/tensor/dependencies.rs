@@ -155,7 +155,7 @@ impl TensorProgram {
         let mut zero_or_nan = dependencies.value_identity == Some(TensorValueIdentity::Zero);
         zero_or_nan |= match operation {
             TensorOperation::Multiply { left, right }
-            | TensorOperation::MatMul { left, right }
+            | TensorOperation::MatMul { left, right, .. }
             | TensorOperation::Add { left, right } => {
                 let left = value(*left)?.zero_or_nan;
                 let right = value(*right)?.zero_or_nan;

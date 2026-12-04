@@ -30,6 +30,18 @@ pub struct DenseGridTarget<'a> {
     pub kept_weight: f32,
     /// Binary positive-class weight multiplier. Its log shifts the training logit.
     pub change_loss_scale: f32,
+    /// Whether the program output appends two signed scalar columns (`expected_value`, `action_q`).
+    pub has_signed_value_head: bool,
+    /// Optional signed scalar state-value target `V(s)`, finite when `value_weight > 0`.
+    pub value: f32,
+    /// Batch-normalized weight on the `V(s)` loss, zero when unobserved.
+    pub value_weight: f32,
+    /// Optional signed scalar action-value target `Q(s, a)`, finite when `q_weight > 0`.
+    pub q_value: f32,
+    /// Batch-normalized weight on the `Q(s, a)` loss, zero when unobserved.
+    pub q_weight: f32,
+    /// Smooth Huber transition threshold (`> 0` for Huber, `0.0` for pure MSE).
+    pub value_huber_delta: f32,
 }
 
 impl TensorExecutor {
@@ -162,5 +174,56 @@ impl TensorExecutor {
             ),
         )?;
         Ok(seed)
+    }
+
+    pub(super) fn dense_grid_scalar_loss(
+        &self,
+        logits: &NativeTensor,
+        seed: &NativeTensor,
+        total_loss: &DeviceMemoryView<f32>,
+        column: usize,
+        target: f32,
+        weight: f32,
+        huber_delta: f32,
+    ) -> Result<()> {
+        if logits.device != self.provider.device().ordinal()
+            || seed.device != logits.device
+            || !logits.shape.float32
+            || !seed.shape.float32
+            || logits.shape != seed.shape
+            || column >= logits.shape.columns
+        {
+            return Err(failure("unexpected dense grid value head shape or device"));
+        }
+        if !weight.is_finite() || weight < 0.0 || !huber_delta.is_finite() || huber_delta < 0.0 {
+            return Err(failure("invalid dense grid value loss weight or delta"));
+        }
+        if weight == 0.0 {
+            return Ok(());
+        }
+        if !target.is_finite() {
+            return Err(failure("dense grid value target must be finite"));
+        }
+        let offset = dimension(column)?;
+        let mut recorder = LaunchRecorder::new_strict(self.stream);
+        recorder
+            .read(logits.storage.as_ref())
+            .read_write(seed.storage.as_ref())
+            .read_write(total_loss);
+        self.launch(
+            recorder,
+            "tensor_scalar_huber_loss_f32",
+            grid(1)?,
+            (
+                logits.pointer(),
+                seed.pointer(),
+                *total_loss.device_ptr(),
+                offset,
+                offset,
+                target,
+                weight,
+                huber_delta,
+            ),
+        )
     }
 }

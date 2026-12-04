@@ -135,13 +135,16 @@ pub enum TensorOperation {
         /// Second FP32 value with the same extent.
         right: usize,
     },
-    /// FP32 matrix product A[M,K] times B[K,N], without implicit transposition.
+    /// FP32 matrix product A[M,K] times B[K,N], or A^T[K,M] times B[M,N] when `transpose_left` is true.
     #[serde(rename = "matmul")]
     MatMul {
         /// First preceding FP32 matrix.
         left: usize,
-        /// Second preceding FP32 matrix whose rows match the first's columns.
+        /// Second preceding FP32 matrix.
         right: usize,
+        /// Multiply by the transpose of `left` (`left^T * right`, matching row counts).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        transpose_left: bool,
     },
     /// FP32 elementwise subtraction.
     Subtract {
@@ -673,5 +676,83 @@ mod tests {
         assert!(spatial_rotary_program(1026, 4, 64, Some(32))
             .shapes(1026, 0)
             .is_err());
+    }
+
+    #[test]
+    fn matmul_transpose_left_shapes_and_legacy_json_compat() {
+        let legacy = TensorOperation::MatMul {
+            left: 0,
+            right: 1,
+            transpose_left: false,
+        };
+        let encoded = serde_json::to_string(&legacy).expect("serialize legacy matmul");
+        assert!(
+            !encoded.contains("transpose_left"),
+            "default matmul JSON must omit transpose_left: {encoded}"
+        );
+        let decoded: TensorOperation =
+            serde_json::from_str(&encoded).expect("deserialize legacy matmul");
+        assert_eq!(decoded, legacy);
+
+        let transposed = TensorProgram {
+            signature: TensorSignature::Observations {
+                input_widths: vec![8, 64],
+                output_rows: 8,
+                output_width: 64,
+            },
+            parameters: Vec::new(),
+            operations: vec![
+                TensorOperation::Argument { argument: 0 },
+                TensorOperation::Argument { argument: 1 },
+                TensorOperation::MatMul {
+                    left: 0,
+                    right: 1,
+                    transpose_left: true,
+                },
+            ],
+            output: 2,
+            vocabulary: 16,
+            max_context: 1025,
+        };
+        // Works for both full spatial token count and single-token snapshot probe.
+        assert_eq!(
+            transposed.shapes(1025, 0).expect("1025 tokens")[2],
+            TensorValueShape {
+                rows: 8,
+                columns: 64,
+                float32: true,
+            }
+        );
+        assert_eq!(
+            transposed.shapes(1, 0).expect("1 token")[2],
+            TensorValueShape {
+                rows: 8,
+                columns: 64,
+                float32: true,
+            }
+        );
+
+        let mismatched = TensorProgram {
+            signature: TensorSignature::Observations {
+                input_widths: vec![8, 64],
+                output_rows: 8,
+                output_width: 64,
+            },
+            parameters: Vec::new(),
+            operations: vec![
+                TensorOperation::Argument { argument: 0 },
+                TensorOperation::Argument { argument: 1 },
+                TensorOperation::Row { input: 0, row: 0 },
+                TensorOperation::MatMul {
+                    left: 2,
+                    right: 1,
+                    transpose_left: true,
+                },
+            ],
+            output: 3,
+            vocabulary: 16,
+            max_context: 1025,
+        };
+        assert!(mismatched.shapes(4, 0).is_err());
     }
 }
