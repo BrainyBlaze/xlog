@@ -119,6 +119,26 @@ class _RelationalActivationReport(TypedDict):
     incremental_sccs: int
     recomputed_sccs: int
 
+class _RelationalAcquisitionRule(TypedDict):
+    rule_id: str
+    source: str
+    parent_rule_ids: list[str]
+    abstain_margin: float
+    active: bool
+    digest: str
+
+class _RelationalAcquisitionEvaluation(TypedDict):
+    rule_invoked: str
+    invoked_acquisition_rule_id: str
+    digest: str
+    selected_candidate_id: Optional[int]
+    abstained: bool
+    accepted_ids: list[int]
+    rejected_ids: list[int]
+    candidate_scores: dict[int, float]
+    disabled_calls: int
+    provenance: list[_RelationalRuleProvenance]
+
 class _GridWorldExample(_GridWorldExampleRequired, total=False):
     role_features: Optional[Sequence[Sequence[float]]]
     prior_log_probs: Optional[bytes]
@@ -197,11 +217,28 @@ class NativeGridWorldModel:
     def spatial_definitions(self) -> list[str]: ...
     @property
     def acquisition_rules(self) -> list[str]: ...
+    @staticmethod
+    def ast_predicate_hash(name: str) -> int: ...
     @property
     def relational_definitions(self) -> list[_RelationalDefinition]: ...
+    @property
+    def relational_acquisition_rules(self) -> list[_RelationalAcquisitionRule]: ...
+    def check_relational_edit_admissible(
+        self, rule_id: str, source: str, role_slot: int, parent_rule_ids: Optional[Sequence[str]] = None,
+    ) -> tuple[bool, Optional[str]]: ...
     def add_relational_definition(
         self, rule_id: str, source: str, role_slot: int, parent_rule_ids: Optional[Sequence[str]] = None,
     ) -> NativeGridWorldModel: ...
+    def add_relational_acquisition_rule(
+        self, rule_id: str, source: str, parent_rule_ids: Optional[Sequence[str]] = None,
+        abstain_margin: float = 0.0,
+    ) -> NativeGridWorldModel: ...
+    def evaluate_relational_acquisition_rule(
+        self, rule_id: str, candidate_facts: _SceneFacts,
+        history_facts: Optional[_SceneFacts] = None, *,
+        editor_scores: Optional[dict[int, float]] = None,
+        disabled_definition: Optional[str] = None,
+    ) -> _RelationalAcquisitionEvaluation: ...
     def set_relational_definition_active(self, rule_id: str, active: bool) -> _RelationalActivationReport: ...
     @property
     def initial_rule_id(self) -> str: ...

@@ -66,6 +66,14 @@ pub enum LanguageConstraint {
         /// Exclusive end coordinate.
         end: usize,
     },
+    /// Executable stratified Datalog meta-constraint over candidate AST EDB facts deriving
+    /// `reject_edit(1)` to refuse inadmissible edits.
+    DatalogConstraint {
+        /// Unique identifier of this meta-Datalog constraint.
+        constraint_id: String,
+        /// Stratified Datalog source deriving unary `reject_edit(u64)`.
+        source: String,
+    },
 }
 
 /// Immutable version of the spatial edit language stored in model snapshots.
@@ -537,13 +545,22 @@ impl NativeGridWorldModel {
     }
 
     /// Structural SHA-256 identity of the active function registry, language version,
-    /// and any registered relational definitions.
+    /// registered relational definitions, and versioned relational acquisition rules.
     pub fn program_id(&self) -> Result<String> {
-        if self.config.relational_definitions.is_empty() {
+        if self.config.relational_definitions.is_empty()
+            && self.config.relational_acquisition_rules.is_empty()
+        {
             spatial_digest(&(
                 &self.model.entrypoint,
                 self.model.functions.as_ref(),
                 &self.config.language_version,
+            ))
+        } else if self.config.relational_acquisition_rules.is_empty() {
+            spatial_digest(&(
+                &self.model.entrypoint,
+                self.model.functions.as_ref(),
+                &self.config.language_version,
+                &self.config.relational_definitions,
             ))
         } else {
             spatial_digest(&(
@@ -551,6 +568,7 @@ impl NativeGridWorldModel {
                 self.model.functions.as_ref(),
                 &self.config.language_version,
                 &self.config.relational_definitions,
+                &self.config.relational_acquisition_rules,
             ))
         }
     }
@@ -604,8 +622,31 @@ impl NativeGridWorldModel {
                 return Err(invalid("forbidden coordinate band is outside state width"));
             }
         }
+        if let LanguageConstraint::DatalogConstraint {
+            constraint_id,
+            source,
+        } = &constraint
+        {
+            let duplicate_id = self.config.language_version.constraints.iter().any(|c| {
+                matches!(
+                    c,
+                    LanguageConstraint::DatalogConstraint {
+                        constraint_id: existing_id,
+                        ..
+                    } if existing_id == constraint_id
+                )
+            });
+            if duplicate_id {
+                return Err(invalid(format!(
+                    "datalog language constraint {constraint_id:?} is already active"
+                )));
+            }
+            let _ = meta_datalog::compile_datalog_constraint(constraint_id, source)?;
+        }
         let mut child = self.fork();
         child.config.language_version = self.config.language_version.extended(constraint)?;
+        child.model.checkpoint_identity =
+            Sha256::digest(serde_json::to_vec(&child.config).map_err(invalid)?).into();
         child.model.version = Arc::new(());
         Ok(child)
     }
@@ -802,6 +843,13 @@ impl NativeGridWorldModel {
                     "acquisition rule term must nonlinearly couple board history with edit descriptor",
                 ));
             }
+            let ast_facts = meta_datalog::extract_spatial_edit_ast_facts(edit, true);
+            meta_datalog::evaluate_datalog_constraints_on_gpu(
+                self.model.device,
+                self.memory_budget_bytes,
+                &self.config.language_version.constraints,
+                &ast_facts,
+            )?;
             return Ok(());
         }
         for constraint in &self.config.language_version.constraints {
@@ -835,8 +883,16 @@ impl NativeGridWorldModel {
                         )));
                     }
                 }
+                LanguageConstraint::DatalogConstraint { .. } => {}
             }
         }
+        let ast_facts = meta_datalog::extract_spatial_edit_ast_facts(edit, false);
+        meta_datalog::evaluate_datalog_constraints_on_gpu(
+            self.model.device,
+            self.memory_budget_bytes,
+            &self.config.language_version.constraints,
+            &ast_facts,
+        )?;
         Ok(())
     }
 
