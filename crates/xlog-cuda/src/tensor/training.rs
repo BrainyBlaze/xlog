@@ -481,8 +481,9 @@ impl TensorExecutor {
             0,
             None,
             None,
+            false,
         )
-        .map(|(grads, _)| grads)
+        .map(|(grads, _, _)| grads)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -499,7 +500,12 @@ impl TensorExecutor {
         trailing_state_columns: usize,
         extra_output_cotangent: Option<&NativeTensor>,
         input_cotangent_arg: Option<usize>,
-    ) -> Result<(Vec<NativeTensor>, Option<NativeTensor>)> {
+        capture_final_state: bool,
+    ) -> Result<(
+        Vec<NativeTensor>,
+        Option<NativeTensor>,
+        Option<NativeTensor>,
+    )> {
         let mut trainable_active = vec![false; program.operations.len()];
         let mut active = vec![false; program.operations.len()];
         for (id, operation) in program.operations.iter().enumerate() {
@@ -543,21 +549,64 @@ impl TensorExecutor {
             .as_ref()
             .ok_or_else(|| failure("missing training logits"))?;
         self.flag_nonfinite(logits, &scalars.slice(3..4))?;
+        let captured_final_state = if capture_final_state {
+            if trailing_state_columns == 0 {
+                return Err(failure(
+                    "final state capture requires positive trailing_state_columns",
+                ));
+            }
+            let tail_start = logits
+                .shape
+                .columns
+                .checked_sub(trailing_state_columns)
+                .ok_or_else(|| failure("trailing state columns exceed output width"))?;
+            let tail = self.slice_columns(logits, tail_start, trailing_state_columns)?;
+            Some(self.extract_row(&tail, 0)?)
+        } else {
+            None
+        };
         let losses = scalars.slice(..3);
         let seed = if let TensorLoss::DenseGrid(target) = loss {
-            if trailing_state_columns > 0 {
+            let value_columns: usize = if target.has_signed_value_head { 2 } else { 0 };
+            let tail_columns = value_columns
+                .checked_add(trailing_state_columns)
+                .ok_or_else(|| failure("trailing column count overflow"))?;
+            if tail_columns > 0 {
                 let logits_columns = logits
                     .shape
                     .columns
-                    .checked_sub(trailing_state_columns)
+                    .checked_sub(tail_columns)
                     .filter(|&cols| cols > 0)
-                    .ok_or_else(|| failure("trailing state columns exceed output width"))?;
+                    .ok_or_else(|| {
+                        failure("trailing value or state columns exceed output width")
+                    })?;
                 let logits_slice = self.slice_columns(logits, 0, logits_columns)?;
                 let loss_seed = self.dense_grid_loss(&logits_slice, target, &losses)?;
                 let full_seed = self.zeros(logits.shape)?;
                 self.copy_columns(&loss_seed, 0, &full_seed, 0, logits_columns)?;
+                if value_columns > 0 {
+                    self.dense_grid_scalar_loss(
+                        logits,
+                        &full_seed,
+                        &losses.slice(..1),
+                        logits_columns,
+                        target.value,
+                        target.value_weight,
+                        target.value_huber_delta,
+                    )?;
+                    self.dense_grid_scalar_loss(
+                        logits,
+                        &full_seed,
+                        &losses.slice(..1),
+                        logits_columns + 1,
+                        target.q_value,
+                        target.q_weight,
+                        target.value_huber_delta,
+                    )?;
+                }
                 if let Some(extra) = extra_output_cotangent {
-                    if extra.shape.rows != logits.shape.rows
+                    if trailing_state_columns == 0
+                        || extra.shape.rows != logits.shape.rows
                         || extra.shape.columns != trailing_state_columns
                         || !extra.shape.float32
                         || extra.device != self.provider.device().ordinal()
@@ -568,7 +617,7 @@ impl TensorExecutor {
                         extra,
                         0,
                         &full_seed,
-                        logits_columns,
+                        logits_columns + value_columns,
                         trailing_state_columns,
                     )?;
                 }
@@ -577,6 +626,11 @@ impl TensorExecutor {
                 if extra_output_cotangent.is_some() {
                     return Err(failure(
                         "trailing state cotangent supplied without trailing state columns",
+                    ));
+                }
+                if target.value_weight != 0.0 || target.q_weight != 0.0 {
+                    return Err(failure(
+                        "value or q target supplied without signed_value_head",
                     ));
                 }
                 self.dense_grid_loss(logits, target, &losses)?
@@ -821,7 +875,7 @@ impl TensorExecutor {
             .zip(trainable)
             .map(|(gradient, &id)| gradient.map_or_else(|| self.zeros(parameters[id].shape), Ok))
             .collect::<Result<Vec<_>>>()?;
-        Ok((grads, input_cotangent))
+        Ok((grads, input_cotangent, captured_final_state))
     }
 
     /// Initialize an FP32 master and zero moments from the actual physical parameter.
@@ -1211,6 +1265,43 @@ impl TensorExecutor {
         Vec<(usize, NativeTensor, TensorAdamState)>,
         TensorTrainingResult,
     )> {
+        let (updates, result, _) = self.train_sequences_with_options(
+            program,
+            parameters,
+            states,
+            chunks,
+            state_argument,
+            state_columns,
+            None,
+            None,
+            false,
+            weight_decay,
+        )?;
+        Ok((updates, result))
+    }
+
+    /// Apply one AdamW update using exact checkpointed truncated-BPTT across chunks,
+    /// with optional per-chunk detached initial states (or precomputed carried states from
+    /// an open-loop rollout forward pass) and optional extraction of each chunk's final
+    /// detached `[1, state_columns]` state row without an extra forward pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn train_sequences_with_options(
+        &self,
+        program: &TensorProgram,
+        parameters: &[NativeTensor],
+        states: &[(&TensorAdamState, f32)],
+        chunks: &[Vec<(Vec<NativeTensor>, DenseGridTarget<'_>)>],
+        state_argument: usize,
+        state_columns: usize,
+        initial_states: Option<&[Option<NativeTensor>]>,
+        precomputed_carried_rows: Option<&[Vec<Option<NativeTensor>>]>,
+        return_final_states: bool,
+        weight_decay: f32,
+    ) -> Result<(
+        Vec<(usize, NativeTensor, TensorAdamState)>,
+        TensorTrainingResult,
+        Vec<NativeTensor>,
+    )> {
         if chunks.is_empty() || chunks.iter().any(Vec::is_empty) {
             return Err(failure("sequence training requires nonempty chunks"));
         }
@@ -1218,6 +1309,49 @@ impl TensorExecutor {
             return Err(failure(
                 "sequence training with recurrent state requires positive state_columns",
             ));
+        }
+        if initial_states.is_some() && precomputed_carried_rows.is_some() {
+            return Err(failure(
+                "initial_states and precomputed_carried_rows cannot both be supplied",
+            ));
+        }
+        let expected_state_shape = TensorValueShape {
+            rows: 1,
+            columns: state_columns,
+            float32: true,
+        };
+        let validate_state_row = |row: &NativeTensor| -> Result<()> {
+            if row.shape != expected_state_shape || row.device != self.provider.device().ordinal() {
+                return Err(failure(
+                    "carried sequence state row differs from expected shape or device",
+                ));
+            }
+            Ok(())
+        };
+        if let Some(init) = initial_states {
+            if init.len() != chunks.len() {
+                return Err(failure("initial_states length differs from chunks length"));
+            }
+            for row in init.iter().flatten() {
+                validate_state_row(row)?;
+            }
+        }
+        if let Some(precomputed) = precomputed_carried_rows {
+            if precomputed.len() != chunks.len() {
+                return Err(failure(
+                    "precomputed_carried_rows length differs from chunks length",
+                ));
+            }
+            for (chunk, carried) in chunks.iter().zip(precomputed) {
+                if carried.len() != chunk.len() {
+                    return Err(failure(
+                        "precomputed_carried_rows chunk length differs from chunk length",
+                    ));
+                }
+                for row in carried.iter().flatten() {
+                    validate_state_row(row)?;
+                }
+            }
         }
         let ids = Self::validate_optimizer_states(parameters, states, weight_decay)?;
         let total_steps = chunks
@@ -1247,51 +1381,75 @@ impl TensorExecutor {
         )?;
 
         let mut sums: Vec<Option<NativeTensor>> = vec![None; ids.len()];
+        let mut final_states: Vec<NativeTensor> = if return_final_states {
+            Vec::with_capacity(chunks.len())
+        } else {
+            Vec::new()
+        };
         let mut step_offset = 0usize;
-        for chunk in chunks {
-            // Forward pass retaining only the [1, state_columns] carried row per step (O(1) VRAM).
-            let mut carried_rows: Vec<Option<NativeTensor>> = Vec::with_capacity(chunk.len());
-            let mut current_row: Option<NativeTensor> = None;
-            for (t, (base_inputs, _)) in chunk.iter().enumerate() {
-                if base_inputs.len() != state_argument {
-                    return Err(failure(
-                        "sequence step base inputs differ from state_argument index",
-                    ));
-                }
-                let rows = base_inputs
-                    .first()
-                    .ok_or_else(|| failure("sequence step requires at least one observation"))?
-                    .shape
-                    .rows;
-                carried_rows.push(current_row.clone());
-                if t + 1 < chunk.len() {
-                    let mut step_inputs = Vec::with_capacity(base_inputs.len() + 1);
-                    step_inputs.extend(base_inputs.iter().cloned());
-                    step_inputs.push(self.state_prefix(
-                        rows,
-                        state_columns,
-                        current_row.as_ref(),
-                    )?);
-                    let (output, _) = self.execute_inputs(
-                        program,
-                        parameters,
-                        TensorInputs::Observations(&step_inputs),
-                        0,
-                        None,
-                        None,
-                    )?;
-                    let tail_start = output
-                        .shape
-                        .columns
-                        .checked_sub(state_columns)
-                        .ok_or_else(|| failure("sequence output narrower than state_columns"))?;
-                    let tail = self.slice_columns(&output, tail_start, state_columns)?;
-                    current_row = Some(self.extract_row(&tail, 0)?);
-                }
-            }
+        for (chunk_idx, chunk) in chunks.iter().enumerate() {
+            let carried_rows: Vec<Option<NativeTensor>> =
+                if let Some(pre) = precomputed_carried_rows {
+                    for (base_inputs, _) in chunk {
+                        if base_inputs.len() != state_argument {
+                            return Err(failure(
+                                "sequence step base inputs differ from state_argument index",
+                            ));
+                        }
+                        if base_inputs.is_empty() {
+                            return Err(failure("sequence step requires at least one observation"));
+                        }
+                    }
+                    pre[chunk_idx].clone()
+                } else {
+                    // Forward pass retaining only the [1, state_columns] carried row per step (O(1) VRAM).
+                    let mut rows_out: Vec<Option<NativeTensor>> = Vec::with_capacity(chunk.len());
+                    let mut current_row: Option<NativeTensor> =
+                        initial_states.and_then(|init| init[chunk_idx].clone());
+                    for (t, (base_inputs, _)) in chunk.iter().enumerate() {
+                        if base_inputs.len() != state_argument {
+                            return Err(failure(
+                                "sequence step base inputs differ from state_argument index",
+                            ));
+                        }
+                        let rows = base_inputs
+                            .first()
+                            .ok_or_else(|| {
+                                failure("sequence step requires at least one observation")
+                            })?
+                            .shape
+                            .rows;
+                        rows_out.push(current_row.clone());
+                        if t + 1 < chunk.len() {
+                            let mut step_inputs = Vec::with_capacity(base_inputs.len() + 1);
+                            step_inputs.extend(base_inputs.iter().cloned());
+                            step_inputs.push(self.state_prefix(
+                                rows,
+                                state_columns,
+                                current_row.as_ref(),
+                            )?);
+                            let (output, _) = self.execute_inputs(
+                                program,
+                                parameters,
+                                TensorInputs::Observations(&step_inputs),
+                                0,
+                                None,
+                                None,
+                            )?;
+                            let tail_start =
+                                output.shape.columns.checked_sub(state_columns).ok_or_else(
+                                    || failure("sequence output narrower than state_columns"),
+                                )?;
+                            let tail = self.slice_columns(&output, tail_start, state_columns)?;
+                            current_row = Some(self.extract_row(&tail, 0)?);
+                        }
+                    }
+                    rows_out
+                };
 
             // Reverse pass recomputing one step at a time and propagating dh_{t+1} -> dh_t.
             let mut dh_next: Option<NativeTensor> = None;
+            let mut chunk_final_state: Option<NativeTensor> = None;
             for (t, (base_inputs, target)) in chunk.iter().enumerate().rev() {
                 let rows = base_inputs[0].shape.rows;
                 let mut step_inputs = Vec::with_capacity(base_inputs.len() + 1);
@@ -1302,7 +1460,8 @@ impl TensorExecutor {
                     carried_rows[t].as_ref(),
                 )?);
                 let slot = step_offset + t;
-                let (step_grads, dx_ep) = self.gradients_with_io(
+                let capture_final = return_final_states && t + 1 == chunk.len();
+                let (step_grads, dx_ep, captured) = self.gradients_with_io(
                     program,
                     parameters,
                     &ids,
@@ -1314,15 +1473,25 @@ impl TensorExecutor {
                     state_columns,
                     dh_next.as_ref(),
                     (t > 0).then_some(state_argument),
+                    capture_final,
                 )?;
+                if capture_final {
+                    chunk_final_state = captured;
+                }
                 for (sum, gradient) in sums.iter_mut().zip(step_grads) {
                     self.accumulate(sum, gradient)?;
                 }
                 dh_next = dx_ep;
             }
+            if return_final_states {
+                final_states.push(
+                    chunk_final_state
+                        .ok_or_else(|| failure("missing captured final sequence state"))?,
+                );
+            }
             step_offset += chunk.len();
         }
-        self.finalize_adam_update(
+        let (updates, result) = self.finalize_adam_update(
             parameters,
             states,
             &ids,
@@ -1331,6 +1500,7 @@ impl TensorExecutor {
             loss_slots,
             inverse_mass,
             weight_decay,
-        )
+        )?;
+        Ok((updates, result, final_states))
     }
 }

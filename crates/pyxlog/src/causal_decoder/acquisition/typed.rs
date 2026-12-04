@@ -1954,9 +1954,16 @@ impl Program {
                     .any(|weight| check(Op::Linear { input, weight }, None))
             }),
             "matmul" => refs("left").into_iter().any(|left| {
-                refs("right")
-                    .into_iter()
-                    .any(|right| check(Op::MatMul { left, right }, None))
+                refs("right").into_iter().any(|right| {
+                    check(
+                        Op::MatMul {
+                            left,
+                            right,
+                            transpose_left: false,
+                        },
+                        None,
+                    )
+                })
             }),
             "add" | "subtract" | "multiply" | "divide" => refs("left").into_iter().any(|left| {
                 refs("right").into_iter().any(|right| {

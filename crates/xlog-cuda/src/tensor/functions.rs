@@ -148,20 +148,39 @@ impl TensorExecutor {
                 }
                 Ok(())
             }
-            Op::MatMul { left, right } => {
+            Op::MatMul {
+                left,
+                right,
+                transpose_left,
+            } => {
                 let (left, right) = (input(*left)?, input(*right)?);
-                // Row-major C=A*B is column-major C^T=B^T*A^T on the same bytes.
-                self.gemm(
-                    right,
-                    left,
-                    output,
-                    false,
-                    false,
-                    right.shape.columns,
-                    left.shape.rows,
-                    left.shape.columns,
-                    1,
-                )
+                if *transpose_left {
+                    // Row-major C = A^T * B is column-major C^T = B^T * A.
+                    self.gemm(
+                        right,
+                        left,
+                        output,
+                        false,
+                        true,
+                        right.shape.columns,
+                        left.shape.columns,
+                        left.shape.rows,
+                        1,
+                    )
+                } else {
+                    // Row-major C=A*B is column-major C^T=B^T*A^T on the same bytes.
+                    self.gemm(
+                        right,
+                        left,
+                        output,
+                        false,
+                        false,
+                        right.shape.columns,
+                        left.shape.rows,
+                        left.shape.columns,
+                        1,
+                    )
+                }
             }
             Op::Multiply { left, right }
             | Op::Subtract { left, right }
@@ -436,32 +455,62 @@ impl TensorExecutor {
                     contributions.push((id, dx));
                 }
             }
-            Op::MatMul { left, right } => {
+            Op::MatMul {
+                left,
+                right,
+                transpose_left,
+            } => {
                 let (a, b) = (input(*left)?, input(*right)?);
                 let (da, db) = (self.float_shape(a.shape)?, self.float_shape(b.shape)?);
-                // dA=dC*B^T and dB=A^T*dC, using the forward row-major storage.
-                self.gemm(
-                    b,
-                    dy,
-                    &da,
-                    true,
-                    false,
-                    a.shape.columns,
-                    a.shape.rows,
-                    b.shape.columns,
-                    1,
-                )?;
-                self.gemm(
-                    dy,
-                    a,
-                    &db,
-                    false,
-                    true,
-                    b.shape.columns,
-                    a.shape.columns,
-                    a.shape.rows,
-                    1,
-                )?;
+                if *transpose_left {
+                    // For C = A^T * B: dA = B * dC^T and dB = A * dC.
+                    self.gemm(
+                        dy,
+                        b,
+                        &da,
+                        true,
+                        false,
+                        a.shape.columns,
+                        a.shape.rows,
+                        b.shape.columns,
+                        1,
+                    )?;
+                    self.gemm(
+                        dy,
+                        a,
+                        &db,
+                        false,
+                        false,
+                        b.shape.columns,
+                        a.shape.rows,
+                        a.shape.columns,
+                        1,
+                    )?;
+                } else {
+                    // dA=dC*B^T and dB=A^T*dC, using the forward row-major storage.
+                    self.gemm(
+                        b,
+                        dy,
+                        &da,
+                        true,
+                        false,
+                        a.shape.columns,
+                        a.shape.rows,
+                        b.shape.columns,
+                        1,
+                    )?;
+                    self.gemm(
+                        dy,
+                        a,
+                        &db,
+                        false,
+                        true,
+                        b.shape.columns,
+                        a.shape.columns,
+                        a.shape.rows,
+                        1,
+                    )?;
+                }
                 contributions.extend([(*left, da), (*right, db)]);
             }
             Op::Multiply { left, right }

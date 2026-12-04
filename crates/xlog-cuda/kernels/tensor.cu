@@ -785,6 +785,28 @@ extern "C" __global__ void tensor_grid_loss_totals_f32(const float* partials, fl
     if (threadIdx.x == 0) totals[group] = total;
 }
 
+extern "C" __global__ void tensor_scalar_huber_loss_f32(
+    const float* pred, float* grad, float* total_loss,
+    uint32_t pred_offset, uint32_t grad_offset,
+    float target, float weight, float huber_delta
+) {
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    if (weight <= 0.0f) return;
+    const float err = pred[pred_offset] - target;
+    const float abs_err = fabsf(err);
+    float loss = 0.0f;
+    float d_err = 0.0f;
+    if (huber_delta > 0.0f && abs_err > huber_delta) {
+        loss = huber_delta * (abs_err - 0.5f * huber_delta);
+        d_err = err > 0.0f ? huber_delta : -huber_delta;
+    } else {
+        loss = 0.5f * err * err;
+        d_err = err;
+    }
+    grad[grad_offset] = weight * d_err;
+    total_loss[0] += weight * loss;
+}
+
 // Full categorical row, binary margin, or a categorical row followed by a regression coordinate.
 extern "C" __global__ void tensor_loss_f32(
     const float* logits, float* cotangent, float* loss,

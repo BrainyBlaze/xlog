@@ -7,9 +7,10 @@ use std::collections::BTreeMap;
 use xlog_world_model::causal_decoder::grid_world::{
     DisabledScope, GridPriorCounts, GridWorldActionInputs, GridWorldAttentionKl, GridWorldCellLoss,
     GridWorldExample, GridWorldFit, GridWorldFrame, GridWorldPrediction, GridWorldPrior,
-    GridWorldReadout, LanguageConstraint, NativeGridWorldModel, RelationalAcquisitionEvaluation,
-    RelationalActivationReport, RelationalRuleProvenance, SceneFacts, SceneRelationData,
-    SpatialEdit, SpatialEditScore, SpatialPreferenceFit,
+    GridWorldReadout, GridWorldRollout, GridWorldSequenceFit, LanguageConstraint,
+    NativeGridWorldModel, RelationalAcquisitionEvaluation, RelationalActivationReport,
+    RelationalRuleProvenance, SceneFacts, SceneRelationData, SpatialEdit, SpatialEditScore,
+    SpatialPreferenceFit,
 };
 
 type FitMetrics = (f32, Option<f64>, Option<f64>, f32, u64);
@@ -44,6 +45,25 @@ fn fit_metrics(value: GridWorldFit) -> FitMetrics {
         value.grad_norm,
         value.step,
     )
+}
+
+fn sequence_fit_result(
+    py: Python<'_>,
+    outcome: GridWorldSequenceFit,
+    return_final_states: bool,
+) -> PyResult<Py<PyAny>> {
+    let metrics = fit_metrics(outcome.fit);
+    if !return_final_states {
+        return Ok(metrics.into_pyobject(py)?.into_any().unbind());
+    }
+    let states = PyList::empty(py);
+    for state in outcome.final_episode_states {
+        match state {
+            Some(bytes) => states.append(PyBytes::new(py, &bytes))?,
+            None => states.append(py.None())?,
+        }
+    }
+    Ok((metrics, states).into_pyobject(py)?.into_any().unbind())
 }
 
 fn provenance_list<'py>(
@@ -236,6 +256,12 @@ fn prediction_dict(py: Python<'_>, value: GridWorldPrediction) -> PyResult<Bound
     result.set_item("p_changed", value.p_changed)?;
     result.set_item("color_log_probs", value.color_log_probs)?;
     result.set_item("expected_progress", value.expected_progress)?;
+    if let Some(expected_value) = value.expected_value {
+        result.set_item("expected_value", expected_value)?;
+    }
+    if let Some(action_q) = value.action_q {
+        result.set_item("action_q", action_q)?;
+    }
     result.set_item("disabled_calls", value.disabled_calls)?;
     result.set_item("fired_rule_ids", value.fired_rule_ids)?;
     result.set_item("fired_patch_mask", value.fired_patch_mask)?;
@@ -287,6 +313,10 @@ struct Example {
     next_frame: Vec<u8>,
     progress: Option<f32>,
     #[pyo3(default)]
+    value_target: Option<f32>,
+    #[pyo3(default)]
+    q_target: Option<f32>,
+    #[pyo3(default)]
     role_features: Option<Vec<Vec<f32>>>,
     #[pyo3(default)]
     prior_log_probs: Option<Vec<u8>>,
@@ -313,6 +343,8 @@ impl Example {
             available_actions: self.available_actions,
             next_frame: frame(self.next_frame)?,
             progress: self.progress,
+            value_target: self.value_target,
+            q_target: self.q_target,
             role_features: self.role_features,
             action_inputs: GridWorldActionInputs {
                 prior_log_probs: self.prior_log_probs,
@@ -335,7 +367,7 @@ impl PyNativeGridWorldModel {
     /// Initialize four independent or tied refinements, optionally with a local cell readout.
     #[staticmethod]
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (*, device, seed, loops, prior_counts=None, symmetric_prior=false, local_residual=false, neighbor_copy=false, supervised_local=false, shared_cell_head=false, action_role_width=0, symbolic_attention_modulation=false, insertion_depth=None, spatial_rope_2d=false, episode_state_slots=0, memory_budget_bytes=8_589_934_592))]
+    #[pyo3(signature = (*, device, seed, loops, prior_counts=None, symmetric_prior=false, local_residual=false, neighbor_copy=false, supervised_local=false, shared_cell_head=false, action_role_width=0, symbolic_attention_modulation=false, insertion_depth=None, spatial_rope_2d=false, episode_state_slots=0, spatial_episode_state=false, signed_value_head=false, memory_budget_bytes=8_589_934_592))]
     fn create(
         py: Python<'_>,
         device: usize,
@@ -352,6 +384,8 @@ impl PyNativeGridWorldModel {
         insertion_depth: Option<usize>,
         spatial_rope_2d: bool,
         episode_state_slots: usize,
+        spatial_episode_state: bool,
+        signed_value_head: bool,
         memory_budget_bytes: u64,
     ) -> PyResult<Self> {
         py.detach(|| {
@@ -373,6 +407,8 @@ impl PyNativeGridWorldModel {
                     insertion_depth,
                     spatial_rope_2d,
                     episode_state_slots,
+                    spatial_episode_state,
+                    signed_value_head,
                 },
                 supervised_local,
             )
@@ -487,7 +523,7 @@ impl PyNativeGridWorldModel {
 
     /// Fit played transitions with one AdamW update. NLL is absent for unobserved cell groups.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (examples, *, learning_rate, changed_weight=None, change_loss_scale=1.0, weight_decay=0.01, enable_role_features=true, trainable_only=false))]
+    #[pyo3(signature = (examples, *, learning_rate, changed_weight=None, change_loss_scale=1.0, value_loss_scale=1.0, weight_decay=0.01, enable_role_features=true, trainable_only=false))]
     fn fit_batch(
         &mut self,
         py: Python<'_>,
@@ -495,6 +531,7 @@ impl PyNativeGridWorldModel {
         learning_rate: f32,
         changed_weight: Option<f32>,
         change_loss_scale: f32,
+        value_loss_scale: f32,
         weight_decay: f32,
         enable_role_features: bool,
         trainable_only: bool,
@@ -510,6 +547,7 @@ impl PyNativeGridWorldModel {
                 GridWorldCellLoss {
                     changed_weight,
                     change_loss_scale,
+                    value_loss_scale,
                 },
                 weight_decay,
                 trainable_only,
@@ -520,49 +558,86 @@ impl PyNativeGridWorldModel {
     }
 
     /// Fit sequential episode chunks (1..=16 steps each) with exact checkpointed truncated-BPTT
-    /// through carried episode state when `episode_state_slots > 0`.
+    /// through carried episode state when `episode_state_slots > 0`, optionally seeded with
+    /// detached `initial_episode_states` and returning `(metrics, final_episode_states)` when
+    /// `return_final_states=True`.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (chunks, *, learning_rate, changed_weight=None, change_loss_scale=1.0, weight_decay=0.01, enable_role_features=true, trainable_only=false))]
+    #[pyo3(signature = (chunks, *, learning_rate, initial_episode_states=None, changed_weight=None, change_loss_scale=1.0, value_loss_scale=1.0, weight_decay=0.01, enable_role_features=true, trainable_only=false, return_final_states=false))]
     fn fit_sequence(
         &mut self,
         py: Python<'_>,
         chunks: Vec<Vec<Example>>,
         learning_rate: f32,
+        initial_episode_states: Option<ActionBuffers>,
         changed_weight: Option<f32>,
         change_loss_scale: f32,
+        value_loss_scale: f32,
         weight_decay: f32,
         enable_role_features: bool,
         trainable_only: bool,
-    ) -> PyResult<FitMetrics> {
-        let parsed: Vec<Vec<GridWorldExample>> = chunks
-            .into_iter()
-            .map(|chunk| {
-                chunk
-                    .into_iter()
-                    .map(|example| example.into_example(py, enable_role_features))
-                    .collect::<PyResult<Vec<_>>>()
-            })
-            .collect::<PyResult<Vec<_>>>()?;
-        py.detach(|| {
-            let chunk_slices: Vec<&[GridWorldExample]> = parsed.iter().map(Vec::as_slice).collect();
-            self.inner.fit_sequence_with_scope(
-                &chunk_slices,
-                learning_rate,
-                GridWorldCellLoss {
-                    changed_weight,
-                    change_loss_scale,
-                },
-                weight_decay,
-                trainable_only,
-            )
-        })
-        .map(fit_metrics)
-        .map_err(xlog_err)
+        return_final_states: bool,
+    ) -> PyResult<Py<PyAny>> {
+        self.run_sequence_fit(
+            py,
+            chunks,
+            learning_rate,
+            initial_episode_states,
+            changed_weight,
+            change_loss_scale,
+            value_loss_scale,
+            weight_decay,
+            enable_role_features,
+            trainable_only,
+            return_final_states,
+            None,
+        )
+    }
+
+    /// Fit multi-step episode chunks on the model's own predicted frames (`argmax(color_log_probs)`
+    /// at steps `t >= 1` with scheduled sampling and carried `episode_state`), directly training
+    /// against multi-step open-loop rollout drift on GPU.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (sequences, *, learning_rate, rollout_horizon=4, scheduled_sampling_prob=1.0, seed=0, initial_episode_states=None, changed_weight=None, change_loss_scale=1.0, value_loss_scale=1.0, weight_decay=0.01, enable_role_features=true, trainable_only=false, return_final_states=false))]
+    fn fit_rollout(
+        &mut self,
+        py: Python<'_>,
+        sequences: Vec<Vec<Example>>,
+        learning_rate: f32,
+        rollout_horizon: usize,
+        scheduled_sampling_prob: f32,
+        seed: u64,
+        initial_episode_states: Option<ActionBuffers>,
+        changed_weight: Option<f32>,
+        change_loss_scale: f32,
+        value_loss_scale: f32,
+        weight_decay: f32,
+        enable_role_features: bool,
+        trainable_only: bool,
+        return_final_states: bool,
+    ) -> PyResult<Py<PyAny>> {
+        self.run_sequence_fit(
+            py,
+            sequences,
+            learning_rate,
+            initial_episode_states,
+            changed_weight,
+            change_loss_scale,
+            value_loss_scale,
+            weight_decay,
+            enable_role_features,
+            trainable_only,
+            return_final_states,
+            Some(GridWorldRollout {
+                rollout_horizon,
+                scheduled_sampling_prob,
+                seed,
+            }),
+        )
     }
 
     /// Fit one played action through the same whole-frame minibatch objective.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (frames, available_actions, action, next_frame, progress, *, learning_rate, role_features=None, changed_weight=None, change_loss_scale=1.0, weight_decay=0.01, prior_log_probs=None, action_role_features=None, scene_facts=None, enable_role_features=true, trainable_only=false))]
+    #[pyo3(signature = (frames, available_actions, action, next_frame, progress, *, learning_rate, value_target=None, q_target=None, role_features=None, changed_weight=None, change_loss_scale=1.0, value_loss_scale=1.0, weight_decay=0.01, prior_log_probs=None, action_role_features=None, scene_facts=None, enable_role_features=true, trainable_only=false))]
     fn fit(
         &mut self,
         py: Python<'_>,
@@ -572,9 +647,12 @@ impl PyNativeGridWorldModel {
         next_frame: Vec<u8>,
         progress: Option<f32>,
         learning_rate: f32,
+        value_target: Option<f32>,
+        q_target: Option<f32>,
         role_features: Option<Vec<Vec<f32>>>,
         changed_weight: Option<f32>,
         change_loss_scale: f32,
+        value_loss_scale: f32,
         weight_decay: f32,
         prior_log_probs: Option<Vec<u8>>,
         action_role_features: Option<Vec<u8>>,
@@ -588,6 +666,8 @@ impl PyNativeGridWorldModel {
             action,
             next_frame,
             progress,
+            value_target,
+            q_target,
             role_features,
             prior_log_probs,
             action_role_features,
@@ -599,6 +679,7 @@ impl PyNativeGridWorldModel {
             learning_rate,
             changed_weight,
             change_loss_scale,
+            value_loss_scale,
             weight_decay,
             enable_role_features,
             trainable_only,
@@ -1001,5 +1082,61 @@ impl PyNativeGridWorldModel {
         py.detach(|| NativeGridWorldModel::restore(&path, digest, device, memory_budget_bytes))
             .map(|inner| Self { inner })
             .map_err(xlog_err)
+    }
+}
+
+impl PyNativeGridWorldModel {
+    #[allow(clippy::too_many_arguments)]
+    fn run_sequence_fit(
+        &mut self,
+        py: Python<'_>,
+        chunks: Vec<Vec<Example>>,
+        learning_rate: f32,
+        initial_episode_states: Option<ActionBuffers>,
+        changed_weight: Option<f32>,
+        change_loss_scale: f32,
+        value_loss_scale: f32,
+        weight_decay: f32,
+        enable_role_features: bool,
+        trainable_only: bool,
+        return_final_states: bool,
+        rollout: Option<GridWorldRollout>,
+    ) -> PyResult<Py<PyAny>> {
+        let parsed: Vec<Vec<GridWorldExample>> = chunks
+            .into_iter()
+            .map(|chunk| {
+                chunk
+                    .into_iter()
+                    .map(|example| example.into_example(py, enable_role_features))
+                    .collect::<PyResult<Vec<_>>>()
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let outcome = py
+            .detach(|| {
+                let chunk_slices: Vec<&[GridWorldExample]> =
+                    parsed.iter().map(Vec::as_slice).collect();
+                let init_refs: Option<Vec<Option<&[u8]>>> =
+                    initial_episode_states.as_ref().map(|rows| {
+                        rows.iter()
+                            .map(|state| state.as_deref())
+                            .collect::<Vec<_>>()
+                    });
+                self.inner.fit_sequence_with_options(
+                    &chunk_slices,
+                    learning_rate,
+                    GridWorldCellLoss {
+                        changed_weight,
+                        change_loss_scale,
+                        value_loss_scale,
+                    },
+                    weight_decay,
+                    trainable_only,
+                    init_refs.as_deref(),
+                    return_final_states,
+                    rollout,
+                )
+            })
+            .map_err(xlog_err)?;
+        sequence_fit_result(py, outcome, return_final_states)
     }
 }

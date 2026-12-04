@@ -342,7 +342,7 @@ fn analyze_call_sources(
                 analyze_call_sources(functions, function, supplied, cache)?
             }
             Op::Tanh { input } => values[*input].nonlinear(),
-            Op::Multiply { left, right } | Op::MatMul { left, right } => {
+            Op::Multiply { left, right } | Op::MatMul { left, right, .. } => {
                 values[*left].product(values[*right])
             }
             Op::Divide { left, right } => values[*left].product(values[*right].nonlinear()),

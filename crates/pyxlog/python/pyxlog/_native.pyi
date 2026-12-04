@@ -140,6 +140,8 @@ class _RelationalAcquisitionEvaluation(TypedDict):
     provenance: list[_RelationalRuleProvenance]
 
 class _GridWorldExample(_GridWorldExampleRequired, total=False):
+    value_target: Optional[float]
+    q_target: Optional[float]
     role_features: Optional[Sequence[Sequence[float]]]
     prior_log_probs: Optional[bytes]
     action_role_features: Optional[bytes]
@@ -149,6 +151,8 @@ class _GridWorldPrediction(TypedDict, total=False):
     p_changed: list[float]
     color_log_probs: list[list[float]]
     expected_progress: float
+    expected_value: float
+    action_q: float
     disabled_calls: int
     fired_rule_ids: list[str]
     fired_patch_mask: list[bool]
@@ -171,6 +175,7 @@ class NativeGridWorldModel:
         supervised_local: bool = False, shared_cell_head: bool = False, action_role_width: int = 0,
         symbolic_attention_modulation: bool = False, insertion_depth: Optional[int] = None,
         spatial_rope_2d: bool = False, episode_state_slots: int = 0,
+        spatial_episode_state: bool = False, signed_value_head: bool = False,
         memory_budget_bytes: int = 8589934592,
     ) -> NativeGridWorldModel: ...
     def predict_batch(
@@ -193,18 +198,34 @@ class NativeGridWorldModel:
     ) -> _GridWorldPrediction: ...
     def fit_batch(
         self, examples: Sequence[_GridWorldExample], *, learning_rate: float,
-        changed_weight: Optional[float] = None, change_loss_scale: float = 1.0, weight_decay: float = 0.01,
+        changed_weight: Optional[float] = None, change_loss_scale: float = 1.0,
+        value_loss_scale: float = 1.0, weight_decay: float = 0.01,
         enable_role_features: bool = True, trainable_only: bool = False,
     ) -> _GridWorldFit: ...
     def fit_sequence(
         self, chunks: Sequence[Sequence[_GridWorldExample]], *, learning_rate: float,
-        changed_weight: Optional[float] = None, change_loss_scale: float = 1.0, weight_decay: float = 0.01,
+        initial_episode_states: Optional[Sequence[Optional[bytes]]] = None,
+        changed_weight: Optional[float] = None, change_loss_scale: float = 1.0,
+        value_loss_scale: float = 1.0, weight_decay: float = 0.01,
         enable_role_features: bool = True, trainable_only: bool = False,
-    ) -> _GridWorldFit: ...
+        return_final_states: bool = False,
+    ) -> Union[_GridWorldFit, tuple[_GridWorldFit, list[Optional[bytes]]]]: ...
+    def fit_rollout(
+        self, sequences: Sequence[Sequence[_GridWorldExample]], *, learning_rate: float,
+        rollout_horizon: int = 4, scheduled_sampling_prob: float = 1.0, seed: int = 0,
+        initial_episode_states: Optional[Sequence[Optional[bytes]]] = None,
+        changed_weight: Optional[float] = None, change_loss_scale: float = 1.0,
+        value_loss_scale: float = 1.0, weight_decay: float = 0.01,
+        enable_role_features: bool = True, trainable_only: bool = False,
+        return_final_states: bool = False,
+    ) -> Union[_GridWorldFit, tuple[_GridWorldFit, list[Optional[bytes]]]]: ...
     def fit(
         self, frames: Sequence[bytes], available_actions: Sequence[int], action: dict[str, int],
-        next_frame: bytes, progress: Optional[float], *, learning_rate: float, role_features: Optional[Sequence[Sequence[float]]] = None,
-        changed_weight: Optional[float] = None, change_loss_scale: float = 1.0, weight_decay: float = 0.01,
+        next_frame: bytes, progress: Optional[float], *, learning_rate: float,
+        value_target: Optional[float] = None, q_target: Optional[float] = None,
+        role_features: Optional[Sequence[Sequence[float]]] = None,
+        changed_weight: Optional[float] = None, change_loss_scale: float = 1.0,
+        value_loss_scale: float = 1.0, weight_decay: float = 0.01,
         prior_log_probs: Optional[bytes] = None, action_role_features: Optional[bytes] = None,
         scene_facts: Optional[_SceneFacts] = None,
         enable_role_features: bool = True, trainable_only: bool = False,

@@ -102,7 +102,7 @@ python scripts/install_pyxlog_for_python.py --python /usr/local/bin/python \
 
 ### Native whole-frame grid model
 
-`NativeGridWorldModel.create(device=0, seed=seed, loops=4, prior_counts=counts, symmetric_prior=False, local_residual=False, neighbor_copy=False, supervised_local=False, shared_cell_head=False, action_role_width=0, symbolic_attention_modulation=False, insertion_depth=None, spatial_rope_2d=False, episode_state_slots=0, memory_budget_bytes=8_589_934_592)`
+`NativeGridWorldModel.create(device=0, seed=seed, loops=4, prior_counts=counts, symmetric_prior=False, local_residual=False, neighbor_copy=False, supervised_local=False, shared_cell_head=False, action_role_width=0, symbolic_attention_modulation=False, insertion_depth=None, spatial_rope_2d=False, episode_state_slots=0, spatial_episode_state=False, signed_value_head=False, memory_budget_bytes=8_589_934_592)`
 initializes a native spatial transformer. Each input frame is 4,096 bytes in row-major
 order. Supply three frames from oldest to newest, using colour 16 for padding or
 missing history. Colours 0 through 15 are observable. The optional `prior_counts`
@@ -272,10 +272,27 @@ through the same `FunctionRegistry` and snapshot path:
     selected depth.
   - `spatial_rope_2d=True` enables 2D spatial rotary positional embeddings
     (`tensor_rotary_2d_bf16` / `tensor_rotary_2d_vjp_f32`) across patch grids.
-  - `episode_state_slots > 0` adds persistent recurrent episode-state tokens carried
+  - `episode_state_slots` (`0..=8`) adds persistent recurrent episode-state tokens carried
     across steps via `episode_state` bytes in `predict` / `predict_batch`, and trained
     over 1..=16-step trajectory chunks using exact checkpointed truncated-BPTT via
-    `fit_sequence(chunks, *, learning_rate, changed_weight=None, change_loss_scale=1.0, weight_decay=0.01, enable_role_features=True, trainable_only=False)`.
+    `fit_sequence(chunks, *, learning_rate, initial_episode_states=None, changed_weight=None, change_loss_scale=1.0, value_loss_scale=1.0, weight_decay=0.01, enable_role_features=True, trainable_only=False, return_final_states=False)`.
+    Passing `initial_episode_states` seeds each chunk with a detached carried state, and
+    `return_final_states=True` returns `(metrics, final_episode_states)` for multi-chunk
+    long-episode TBPTT without extra forward passes. Setting `spatial_episode_state=True`
+    replaces the global row-0 broadcast with per-patch slot-routed cross-projection for
+    both encoder reads and decoder updates (`grid.episode_read_route.weight`,
+    `grid.episode_write_route.weight`, zero-initialized `grid.episode_in.weight`).
+  - `signed_value_head=True` adds two zero-initialized signed linear scalar heads
+    persisted in SafeTensors snapshots and `program_id`: `expected_value` (`V(s)`,
+    `grid.state_value.outcome.weight`, pre-action from encoded state) and `action_q`
+    (`Q(s, a)`, `grid.action_q.outcome.weight`, post-refinement with action). Both are
+    exposed in `predict` / `predict_batch` without Softplus clipping and supervised via
+    optional signed `value_target` and `q_target` using smooth Huber loss scaled by
+    `value_loss_scale` in `fit`, `fit_batch`, `fit_sequence`, and `fit_rollout`.
+  - `fit_rollout(sequences, *, learning_rate, rollout_horizon=4, scheduled_sampling_prob=1.0, seed=0, initial_episode_states=None, changed_weight=None, change_loss_scale=1.0, value_loss_scale=1.0, weight_decay=0.01, enable_role_features=True, trainable_only=False, return_final_states=False)`
+    trains directly on the model's own predicted frames (`argmax(color_log_probs)` with
+    padding preserved) across multi-step open-loop or scheduled-sampling horizons while
+    carrying `episode_state` and supporting `scene_facts`, `value_target`, and `q_target`.
   - `parameter_norms()` returns `{param_name: l2_norm}` for every physical parameter
     tensor on device.
   - `attention_kl(frames, available_actions, action, *, fired_patch_mask=None, target_patch_mask=None, role_features=None, prior_log_probs=None, action_role_features=None, baseline_action_role_features=None, scene_facts=None, episode_state=None, disabled_definition=None, disabled_scope="all")`
