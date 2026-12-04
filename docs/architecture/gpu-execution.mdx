@@ -54,12 +54,12 @@ buffer:
 | RIR work | GPU behavior |
 | --- | --- |
 | Scan | Return the current relation buffer from the store. |
-| Filter | Build boolean masks with typed comparison, arithmetic, and boolean kernels, then compact selected rows. |
+| Filter | Build boolean masks with typed comparison, arithmetic, and boolean kernels (using warp-cooperative paths where eligible), then compact selected rows. |
 | Project | Select, reorder, or compute output columns. |
-| Join | Dispatch hash join, nested-loop join, WCOJ (worst-case-optimal join — computes multiway patterns directly instead of building large intermediates), Free Join (a multiway join algorithm), or retain the ordinary route depending on shape and runtime gates. |
+| Join | Dispatch hash join, nested-loop join, WCOJ (worst-case-optimal join — computes multiway patterns directly instead of building large intermediates), Free Join (a multiway join algorithm), or retain the ordinary route depending on shape and runtime gates; sorting uses a host-sync-free GPU radix sort (`sort.cu`). |
 | Groupby | Run recorded aggregate kernels for supported key/value widths. |
 | Rule union | Merge same-head contributions through a chunked multiway concat-and-dedup fold. `XLOG_UNION_CHUNK_BYTES` (default 1 GiB) guides input grouping, not total physical memory: inputs remain live, the accumulator and sort workspace add storage, and a pass always takes at least one input even if it exceeds that target. A pass rejects an output or per-column extent that exceeds its `u32` representation. |
-| Recursive SCC | Execute semi-naive seed and delta variants until convergence or a configured iteration limit. |
+| Recursive SCC | Execute semi-naive seed and delta variants until convergence or a configured iteration limit; monotone SCCs handle base deletions incrementally via GPU-native Delete-and-Rederive (DRed). |
 
 "Semi-naive" here means each recursive rule variant reads the previous round's
 new rows through one recursive scan; other scans can still read full relations.
@@ -104,10 +104,33 @@ can route to a faster specialized kernel instead:
 The Free Join and factorized recursive-delta routes have been available since
 0.10.0.
 
+### GPU-native Delete-and-Rederive (DRed)
+
+When a persistent session applies deletions to base relations
+(`Executor::apply_deltas_and_recompute`), monotone SCCs — both non-recursive and
+recursive — run GPU-native Delete-and-Rederive (`crates/xlog-runtime/src/executor/dred.rs`)
+instead of clearing and recomputing the whole affected stratum from scratch:
+
+1. **Over-delete** — propagate base deletion deltas through rule bodies against
+   the pre-update state (`R_old`) to a fixpoint to bound every derived tuple
+   whose derivation tree was broken.
+2. **Subtract** — compute surviving extensions `R_surviving = R_old \ O` on GPU.
+3. **Rederive and insert** — rederive over-deleted tuples that still have an
+   alternative proof from `(R_new, R_surviving)` and propagate new insertions to
+   fixpoint.
+
+Non-monotone SCCs (containing `Anti` join, `LeftOuter` join, `Diff`, or
+`GroupBy`) and their downstream dependents automatically fall back to exact full
+SCC recomputation. Set `XLOG_DISABLE_DRED_IVM=1` to disable DRed and force full
+SCC recomputation for A/B parity or performance comparisons.
+
 ### Automatic resident recursion
 
 For an eligible ordinary query plan, `xlog-gpu` certifies the complete
-dependency-closed plan and automatically prepares one resident conditional graph.
+dependency-closed plan and automatically prepares one resident conditional graph
+(reusing cached resident-graph and WCOJ dispatch streams on `CudaKernelProvider`,
+and hitting the bounded in-process LRU compile cache in `xlog-gpu` for repeated
+`compile` / `compile_file` calls).
 The graph performs recursive control flow on the device with zero host iterations,
 zero allocations in the measured core, and zero tracked or metadata transfers in
 that core. After terminal synchronization, the runtime reads one bounded pinned

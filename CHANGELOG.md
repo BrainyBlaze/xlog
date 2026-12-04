@@ -4,6 +4,22 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- *(grid-world)* add symbolic attention modulation (`symbolic_attention_modulation`, `insertion_depth`), 2D spatial rotary embeddings (`spatial_rope_2d`), recurrent episode-state truncated-BPTT training (`episode_state_slots`, `fit_sequence`), and diagnostics (`parameter_norms`, `attention_kl` baseline override) to `NativeGridWorldModel` ([#632](https://github.com/BrainyBlaze/xlog/pull/632))
+- *(cuda)* share `RulePredicate`, `RuleVariable`, and `RuleCell` descriptors across frozen model contexts (`SemanticFrozenModelContext::for_member`) and expose `frozen_member_index` selection in `DirectSemanticSession` ([#630](https://github.com/BrainyBlaze/xlog/pull/630), [#633](https://github.com/BrainyBlaze/xlog/pull/633))
+
+### Performance
+
+- *(cuda)* accelerate exact and soft ILP `CHAIN` scoring in `ilp_exact.cu` with per-block 16,384-bit Bloom filters, a 4-tier lock-free 1,024-slot shared hash join using `__syncthreads_or`, and 0-ULP ascending `R`-match caching ([#635](https://github.com/BrainyBlaze/xlog/pull/635))
+- *(semantic-transition)* vectorize publication state copies cooperatively across 256 threads ([#633](https://github.com/BrainyBlaze/xlog/pull/633))
+
+### Fixed
+
+- *(cuda)* enforce strictly convergent same-PC `__syncthreads()` in cooperative publication copies to eliminate `sm_89` Warp 0 SIMT deadlocks ([#634](https://github.com/BrainyBlaze/xlog/pull/634))
+- *(runtime)* cache resident conditional-graph and WCOJ dispatch streams on `CudaKernelProvider` to avoid repeated per-dispatch stream creation overhead ([#631](https://github.com/BrainyBlaze/xlog/pull/631))
+- *(direct-session)* fix rule library retention, multi-context freezing, and frozen context handoff in `DirectSemanticSession` ([#629](https://github.com/BrainyBlaze/xlog/pull/629))
+
 ## [0.12.0](https://github.com/BrainyBlaze/xlog/compare/xlog-cli-v0.11.0...xlog-cli-v0.12.0) - 2026-12-03
 
 ### Added

@@ -38,7 +38,7 @@ The engine is organized into five layers, each owned by a small set of crates.
 | Language frontend | `xlog-logic`, `xlog-ir` | Parse XLOG source, normalize safe language constructs, analyze dependencies, lower deterministic and epistemic programs to RIR/EIR, and build execution plans. |
 | Runtime control | `xlog-runtime`, `xlog-stats` | Interpret RIR, maintain relation state, collect statistics, choose opportunistic dispatch routes (an optimized kernel is used only when a rule's shape makes it applicable), and expose telemetry. |
 | CUDA substrate | `xlog-cuda` | Own device buffers, load CUDA artifacts, launch recorded kernels, and provide join/groupby/WCOJ/solver primitives. |
-| Reasoning engines and solver service | `xlog-prob`, `xlog-gpu`, `xlog-solve` | Build and evaluate PIR/XGCF, execute EIR-backed plans, and provide the shared `GpuCnf`/CDCL service over the CUDA substrate. |
+| Reasoning engines, induction & world models | `xlog-prob`, `xlog-gpu`, `xlog-solve`, `xlog-induce`, `xlog-world-model` | Build and evaluate PIR/XGCF (including differentiable semirings and batched multi-world circuits), execute EIR-backed plans, provide the shared `GpuCnf`/CDCL service, run exact and differentiable soft-ILP induction, and execute native causal/grid world models over the CUDA substrate. |
 | User surfaces | `xlog-cli`, `pyxlog` | Provide CLI commands and Python bindings. `pyxlog` is distributed as a Python package, not as a crates.io package. |
 
 Three reasoning-IR abbreviations appear above. RIR is the relational
@@ -60,10 +60,11 @@ expanded again below where it matters.
 
 Ten Rust packages are publishable on crates.io: `xlog-cli`, `xlog-core`,
 `xlog-cuda`, `xlog-gpu`, `xlog-ir`, `xlog-logic`, `xlog-prob`,
-`xlog-runtime`, `xlog-solve`, and `xlog-stats`. Five more packages are
-workspace-only — `pyxlog`, `xlog-neural`, `xlog-induce`, `xlog-cuda-tests`, and
-`xlog-integration` — and cover Python packaging, internal development,
-validation, or integration coverage.
+`xlog-runtime`, `xlog-solve`, and `xlog-stats`. Six more packages are
+workspace-only — `pyxlog`, `xlog-neural`, `xlog-induce`, `xlog-world-model`,
+`xlog-cuda-tests`, and `xlog-integration` — and cover Python packaging,
+neural-symbolic induction, native world models, internal development,
+validation, or integration coverage (16 workspace crates in total).
 
 ## Compile Pipeline
 
@@ -120,27 +121,28 @@ engine as a whole.
 
 ## Execution Families
 
-### Owned semantic transitions
+### Direct semantic transitions
 
-The source tree also exposes an owner-bearing semantic transition API through
-`pyxlog.SemanticTransitionSession` and `SemanticTransitionController`, backed by
-the native session in `xlog-cuda`. This is distinct from an ordinary relational
-`Executor`. An acquired `SemanticPublishedParent` identifies the published bank;
-`SemanticTransitionTaskUse` and `SemanticPreparedStep` retain the original task,
-session, and prepared continuation for proposal, recompute, update, and drain work.
-The controller consumes genuine instruction admissions rather than accepting an
-arbitrary replacement parent or publication setter.
+When built with `--features semantic-policy`, XLOG exposes
+`DirectSemanticSession` (in `xlog-cuda` and `pyxlog`) — a two-slab GPU runtime
+distinct from the ordinary relational `Executor`. A session manages active and
+candidate device slabs, captures resident CUDA graph segments
+(`capture_segment`, `launch_segment`, `observe_segment`, `release_segment`),
+runs standalone FP32 `mode == 0` policy backward passes, encodes rule
+insertions (`encode_rule_insertion`), shares frozen rule descriptors across
+member contexts (`freeze_model_contexts`, `handoff_model_context`,
+`frozen_member_index`), and supports multi-generation checkpoint save/restore
+(`save_checkpoint`, `restore_checkpoint`). Cooperative publication copies run
+vectorized across 256 threads with strictly convergent same-PC
+`__syncthreads()`.
 
-Checkpoint restore authenticates the closure before native/model allocation and
-returns the connected session/controller/task/model handoff. Pending or unknown
-completion retains the original owners and must follow their resolution path;
-it does not authorize resubmission or execution against a fabricated parent.
-The learning-phase API connects preparation, private execution and restore,
-evaluation, scientific acceptance or refusal, and delivery accounting in source.
-
-See the [Python semantic transition API](/reference/python) for the public owner
-types and lifecycle. Source connectivity and packaged API availability do not by
-themselves establish a complete downstream native GPU run, fresh-process recovery,
+The legacy yield-loop and custody controller bindings
+(`SemanticTransitionController`, `SemanticModelEvaluation`,
+`SemanticPublishedParent`, `SemanticTransitionTaskUse`) were removed in
+v0.12.0. See the [Python semantic transition API](/reference/python) for the
+current `DirectSemanticSession` and immutable `SemanticCompleted*` surfaces.
+Source connectivity and packaged API availability do not by themselves
+establish a complete downstream native GPU run, fresh-process recovery,
 scientific success, or measured ZERO TRANSFER.
 
 XLOG runs work through several execution families. Each has its own kernels and
@@ -148,9 +150,12 @@ its own user-facing documentation.
 
 | Family | What runs | Primary docs |
 | --- | --- | --- |
-| Deterministic Datalog | RIR scans, filters, joins, groupby, recursion, and arithmetic over CUDA buffers. | [GPU Execution](/architecture/gpu-execution), [Query Optimizer](/architecture/query-optimizer) |
+| Deterministic Datalog | RIR scans, filters, joins, groupby, recursion, GPU-native Delete-and-Rederive (DRed) incremental deletions, and arithmetic over CUDA buffers (with bounded in-process LRU compile caching). | [GPU Execution](/architecture/gpu-execution), [Query Optimizer](/architecture/query-optimizer) |
 | Multiway joins | Dedicated WCOJ kernels for recognized graph shapes and opportunistic Free Join routes for broader multiway bodies. | [Worst-Case Optimal Joins](/architecture/wcoj) |
-| Device resource management | Provider-owned stream-aware allocator stack with byte budgets and deferred frees. | [Device Runtime](/architecture/device-runtime) |
+| Probabilistic & semiring circuits | Exact Decision-DNNF compilation to `XGCF`, differentiable semirings (`LogProb`, tropical, smooth-max/min), batched multi-world evaluation with PyTorch DLPack autograd, and resident Monte Carlo sampling. | [Probabilistic Engines](/probabilistic/engines) |
+| Rule induction | Differentiable ILP (`ilp.cu`), bounded exact induction with Bloom-filter + 4-tier shared hash join `CHAIN` scoring, and differentiable soft-ILP (`ilp_exact.cu`). | [dILP Training](/architecture/dilp-training), [Exact Induction](/neural/exact-induction) |
+| Native world models | `xlog-world-model` causal decoder, SafeTensors snapshots, and `NativeGridWorldModel` over `tensor.cu` and cuBLAS. | [Python Reference](/reference/python#native-whole-frame-grid-model) |
+| Device resource management | Provider-owned stream-aware `CUmemoryPool` allocator stack, reusable pinned staging pool, lazy CUDA module loader, byte budgets, and deferred frees. | [Device Runtime](/architecture/device-runtime) |
 | Persistent join reuse | Build-side hash-index cache keyed by relation generation, schema, keys, and CUDA device. | [Adaptive Indexing](/architecture/adaptive-indexing) |
 | Solver services | GPU CNF representation and CDCL workspace used by probabilistic and epistemic verification paths. | [Solver Services](/architecture/solver-services) |
 

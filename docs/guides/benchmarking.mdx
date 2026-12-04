@@ -172,7 +172,7 @@ worlds and averaging, trading exactness for speed on larger problems.
 - An NVIDIA GPU supported by the selected kernel artifacts and workload.
   The reported development device was an RTX PRO 3000 Blackwell, `SM120`, 12 GB;
   that is not a minimum-memory guarantee for every training run.
-- CUDA Toolkit 13.x, with `nvcc` on `PATH`, to compile kernels, and a compatible
+- CUDA Toolkit 12.x or 13.x, with `nvcc` on `PATH`, to compile kernels, and a compatible
   NVIDIA driver. Portable PTX packaging does not by itself prove that every
   kernel or conditional-graph API runs on an older driver.
 - Enough GPU memory for the selected fixture, output and workspaces. Record the

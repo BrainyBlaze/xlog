@@ -1672,7 +1672,7 @@ unless the caller already selected a host-readable API.
 
 ### Delta And Temporal Diagnostics
 
-- [x] Add native biomedical graph streaming through `xlog_gpu::biokg`, covering
+- [x] Add native biomedical graph streaming through `xlog_gpu::biokg` *(subsequently removed in the modular cleanup)*, covering
       JSONL/CSV/N-Triples edge streams, typed edge sinks, row hashes, relation
       histograms, split provenance, and bounded-memory chunk diagnostics.
 - [x] Extend persistent-session delta reports with `changed_relation_names` and
@@ -2230,6 +2230,18 @@ on the GPU and hands its result buffers back to the caller without a host copy.
       match them exhaustively. The field names and values `--stats` prints are
       unchanged (`crates/xlog-runtime/src/profiler.rs:128`).
 
+## v0.12.0+ — Differentiable Semirings, GPU DRed, Soft-ILP, World Models & Runtime Performance
+
+- [x] Full-workspace host-only CPU CI (`XLOG_NO_CUDA_CHECK=1`) and pure-CPU crate test suites (`#604`).
+- [x] Lazy-load all 39 CUDA kernel modules on demand, default to multi-architecture cubins (`sm_80,sm_89,sm_90[,sm_120]`), support `XLOG_SKIP_SEMANTIC_KERNELS`, and auto-gate `--frandom-seed` on NVCC >= 13.0 for CUDA 12.x/13.x compatibility (`#609`, `#620`).
+- [x] Stream-ordered `CUmemoryPool` async allocator (`#612`), warp-cooperative relational kernels with host-sync-free radix sort (`#613`), reusable 64 KiB pinned host staging pool (`#614`), and cached resident/WCOJ dispatch streams (`#631`).
+- [x] Epistemic invariance DAG memoization, elimination of redundant stratified compilation, and bounded in-process LRU compile cache for `LogicProgram::compile` and `compile_file` (`#615`, `#621`).
+- [x] First-class differentiable XGCF semirings (`LogProb`, `TropicalMaxPlus`, `TropicalMinPlus`, `SmoothMax`, `SmoothMin`) and batched multi-world semiring circuits with PyTorch DLPack autograd (`SemiringCircuitLayer`, `SemiringAnnealingSchedule`) (`#616`, `#618`).
+- [x] GPU-native Delete-and-Rederive (DRed) incremental deletion maintenance for monotone SCCs (`#617`).
+- [x] Differentiable soft-ILP (`induce_soft_native`, `ilp_soft_score_f64`) and 4-tier Bloom-filter + shared hash join `CHAIN` scoring for exact and soft ILP (`#619`, `#635`).
+- [x] Modular `xlog-world-model` crate (`NativeCausalModel`, `NativeGridWorldModel` with 2D RoPE, symbolic attention modulation, recurrent episode-state BPTT, and attention-KL / parameter-norm diagnostics) behind default `world-model` feature (`#610`, `#632`).
+- [x] `DirectSemanticSession` 2-slab GPU runtime replacing legacy yield-loop Python bindings, with shared frozen-member descriptors, vectorized convergent cooperative publication copies, and standalone FP32 `mode == 0` policy backward (`#623`–`#630`, `#633`, `#634`).
+
 ## Future session and reasoning capabilities
 
 - [ ] Add selective query evaluation through `evaluate(query_indices=[...])` so
@@ -2262,7 +2274,7 @@ on the GPU and hands its result buffers back to the caller without a host copy.
 - [ ] Add out-of-core execution for relations exceeding GPU memory.
 - [ ] Add checkpointing and recovery.
 - [ ] Add out-of-core spilling.
-- [ ] Add memory-pool allocation reuse.
+- [x] Add memory-pool allocation reuse (stream-ordered `CUmemoryPool` + pinned host staging pool shipped in v0.12.0).
 - [ ] Add memory defragmentation.
 - [ ] Add memory-budget-aware index eviction policy.
 

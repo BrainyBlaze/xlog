@@ -263,6 +263,11 @@ For acyclic components, split execution reuses
 component. There is no separate split-only runtime. Recursive programs are
 classified before the single-pass split planner.
 
+During compilation, epistemic invariance analysis memoizes its dependency DAG
+traversal (avoiding redundant exponential re-walks on deep rule graphs) and
+eliminates duplicate stratified compilation passes before lowering into the
+selected route.
+
 ## Boundaries added with the recursive rewrite
 
 The 0.12.0 rewrite that preserved predicate unions and recursive epistemic

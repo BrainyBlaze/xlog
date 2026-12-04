@@ -23,7 +23,7 @@ The layers below run in different places and prove different things.
 
 | Layer | Where it runs | What it proves |
 | --- | --- | --- |
-| Source CI | GitHub-hosted runners, automatically on pull requests and `main` | Formatting, workflow/shell hygiene, and compilation of `xlog-core`, `xlog-ir`, `xlog-stats`, `xlog-logic`, and default-feature `xlog-neural`. No tests or GPU builds. |
+| Source CI | GitHub-hosted runners, automatically on pull requests and `main` | Formatting (`cargo fmt --all --check`), workflow/shell hygiene (`actionlint`, `shellcheck`, tracked-ignore check), full-workspace host-only Rust compilation (`XLOG_NO_CUDA_CHECK=1`, including `pyxlog` with `extension-module` and `host-io`), and pure-CPU crate test suites (`xlog-core`, `xlog-ir`, `xlog-stats`, `xlog-logic`, `xlog-neural`, `xlog-world-model`, `xlog-induce`, and `xlog-gpu::test_compile_cache`). No CUDA kernel builds or GPU runtime tests. |
 | CPU fuzzing | Bounded manual Actions dispatch | One selected parser/compiler target with AddressSanitizer; not native GPU acceptance. |
 | Docs build | Manual Actions dispatch | Rust API documentation without PTX/cubin compilation, Mintlify validation, broken-link checks, and static export. Publication is a separate explicit option from reviewed `main`. |
 | GPU release validation | Explicit manual operation with LOCAL GPU builds | Actual CUDA behavior through `scripts/validate_release_gpu.sh`, subject to existing runtime/resource authority. |
@@ -43,7 +43,7 @@ reusing a developer checkout:
 
 ```bash
 PINNED_CORPUS_SHA=74f2895486737b4caa42229389d309994e7ad3ea
-PINNED_CORPUS_URL=https://github.com/BrainyBlaze/mistaber-xlog.git
+PINNED_CORPUS_URL=<pinned-corpus-git-url>
 corpus_parent="$(mktemp -d)"
 export XLOG_PINNED_CORPUS_ROOT="$corpus_parent/pinned-corpus"
 

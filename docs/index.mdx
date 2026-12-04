@@ -4,8 +4,10 @@ description: "A GPU-native logic programming language for unified symbolic reaso
 ---
 
 XLOG is a full typed logic programming language with a shared compiler and provider-owned CUDA
-runtime services supporting four reasoning paradigms: deterministic Datalog, exact and approximate
-probabilistic inference, epistemic reasoning, and differentiable neural-symbolic training.
+runtime services supporting four reasoning paradigms: deterministic Datalog (with GPU-native
+Delete-and-Rederive incremental maintenance), exact and approximate probabilistic inference (with
+differentiable semirings and batched multi-world circuits), epistemic reasoning, and differentiable
+neural-symbolic training and rule induction (dILP, bounded exact induction, and soft-ILP).
 SAT/MaxSAT verification is available through a shared GPU-resident solver service, not as a
 paradigm of its own.
 
@@ -30,8 +32,8 @@ speedup; host and CPU-quota confounding prevented a controlled timing claim.
   <Card title="Language Reference" icon="book" href="/reference/language">
     The full language surface: types, predicates, rules, modules, aggregation, and pragmas.
   </Card>
-  <Card title="Probabilistic Programming" icon="dice" href="/probabilistic/engines">
-    Exact inference via GPU knowledge compilation, plus Monte Carlo sampling with confidence intervals.
+  <Card title="Probabilistic & Semiring Reasoning" icon="dice" href="/probabilistic/engines">
+    Exact inference via GPU knowledge compilation, differentiable semirings with PyTorch DLPack autograd, and Monte Carlo sampling.
   </Card>
   <Card title="Architecture" icon="microchip" href="/architecture/overview">
     How the compiler, IR stack, and CUDA runtime fit together.
