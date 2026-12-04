@@ -22,6 +22,7 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- *(direct-session)* copy expanded `PrefixKeys`/`PrefixValues` (`role 4 | 5`) publications with `tensor_copy_plan` and zero-fill unused capacity padding in `upload_and_initialize_publication` to prevent multi-head KV misalignment and uninitialized VRAM `NaN`s on buffer reuse, and derive `selected_active` diagnostics directly from exact U192 receipt floor comparison (`legal_count <= 1 || p > shifted(active_count, 118)`)
 - *(cuda)* enforce strictly convergent same-PC `__syncthreads()` in cooperative publication copies to eliminate `sm_89` Warp 0 SIMT deadlocks ([#634](https://github.com/BrainyBlaze/xlog/pull/634))
 - *(runtime)* cache resident conditional-graph and WCOJ dispatch streams on `CudaKernelProvider` to avoid repeated per-dispatch stream creation overhead ([#631](https://github.com/BrainyBlaze/xlog/pull/631))
 - *(direct-session)* fix rule library retention, multi-context freezing, and frozen context handoff in `DirectSemanticSession` ([#629](https://github.com/BrainyBlaze/xlog/pull/629))

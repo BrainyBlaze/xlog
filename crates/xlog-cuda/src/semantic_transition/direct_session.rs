@@ -770,6 +770,85 @@ fn u192_prob_to_log_f64(p: [u64; 3], q: [u64; 3], legal_count: u32) -> f64 {
     (num / den).min(1.0).ln()
 }
 
+fn u192_shifted(n: u64, bits: u32) -> [u64; 3] {
+    let mut out = [0u64; 3];
+    let word = (bits / 64) as usize;
+    let shift = bits % 64;
+    if word < 3 {
+        out[word] = n << shift;
+    }
+    if shift != 0 && word + 1 < 3 {
+        out[word + 1] = n >> (64 - shift);
+    }
+    out
+}
+
+fn u192_gt(a: [u64; 3], b: [u64; 3]) -> bool {
+    (a[2], a[1], a[0]) > (b[2], b[1], b[0])
+}
+
+/// True iff the selected category lies strictly above the sparsemax `2^-31` floor
+/// (or is a singleton legal choice `legal_count <= 1`), bit-identical to
+/// `semantic_conditional_policy.cuh` and `semantic_transition_policy.cu`.
+fn receipt_selected_active(receipt: &SemanticTransitionReceipt) -> bool {
+    receipt.legal_count <= 1
+        || u192_gt(
+            receipt.p,
+            u192_shifted(u64::from(receipt.active_count), 118),
+        )
+}
+
+fn publication_tensor_copy_plan(
+    src_layout: &SemanticTensorLayout,
+    dst_layout: Option<&SemanticTensorLayout>,
+    src_limit_bytes: usize,
+    dst_len_bytes: usize,
+) -> Result<(bool, Vec<(u64, u64, usize)>), SemanticTransitionError> {
+    let src_bytes = tensor_layout_bytes(src_layout)?;
+    let Some(dst_layout) = dst_layout else {
+        // Model backing slab allocations (`role == 0`) are contiguous 1D U8 vectors
+        // outside `storage.layouts` (which tracks logical semantic roles >= 1).
+        if src_layout.role != 0 {
+            return Err(SemanticTransitionError::ObservationMismatch);
+        }
+        if src_bytes > src_limit_bytes || src_bytes > dst_len_bytes {
+            return Err(publication_input_error(
+                "model backing slab copy exceeds source or destination allocation",
+            ));
+        }
+        let needs_zero = dst_len_bytes > src_bytes;
+        let chunks = if src_bytes > 0 {
+            vec![(0u64, 0u64, src_bytes)]
+        } else {
+            Vec::new()
+        };
+        return Ok((needs_zero, chunks));
+    };
+    let dst_layout_bytes = tensor_layout_bytes(dst_layout)?;
+    if dst_layout_bytes > dst_len_bytes {
+        return Err(publication_input_error(
+            "publication tensor destination layout exceeds destination allocation",
+        ));
+    }
+    let needs_zero =
+        dst_len_bytes > 0 && (dst_len_bytes > src_bytes || matches!(src_layout.role, 4 | 5));
+    let chunks = tensor_copy_plan(src_layout, dst_layout)?;
+    for &(src_off, dst_off, chunk) in &chunks {
+        if src_off
+            .checked_add(chunk as u64)
+            .is_none_or(|end| end > src_limit_bytes as u64)
+            || dst_off
+                .checked_add(chunk as u64)
+                .is_none_or(|end| end > dst_len_bytes as u64)
+        {
+            return Err(publication_input_error(
+                "publication tensor copy chunk exceeds source or destination allocation",
+            ));
+        }
+    }
+    Ok((needs_zero, chunks))
+}
+
 struct RetainedDirectPolicy {
     policy: Arc<PolicyBuffers>,
     support: TrackedCudaSlice<u8>,
@@ -2291,8 +2370,29 @@ impl DirectSemanticSession {
                     async_htod_slice(&stream, bytes.as_ref(), dst_ptr)?;
                 }
                 PublicationPayload::Tensor(tensor) => {
-                    let copy_bytes = tensor_layout_bytes(&tensor.layout)?.min(dst_slice.len());
-                    async_dtod(&stream, dst_ptr, tensor.data, copy_bytes)?;
+                    let dst_layout = storage
+                        .layouts
+                        .get(&(tensor.layout.role, tensor.layout.index));
+                    let src_limit = tensor.source.as_ref().map_or(0, DeviceMemoryView::len);
+                    let (needs_zero, copy_chunks) = publication_tensor_copy_plan(
+                        &tensor.layout,
+                        dst_layout,
+                        src_limit,
+                        dst_slice.len(),
+                    )?;
+                    if needs_zero {
+                        async_memset_zero(&stream, dst_ptr, dst_slice.len())?;
+                    }
+                    for (src_off, dst_off, chunk) in copy_chunks {
+                        let src = tensor
+                            .data
+                            .checked_add(src_off)
+                            .ok_or(SemanticTransitionError::ObservationMismatch)?;
+                        let dst = dst_ptr
+                            .checked_add(dst_off)
+                            .ok_or(SemanticTransitionError::ObservationMismatch)?;
+                        async_dtod(&stream, dst, src, chunk)?;
+                    }
                 }
             }
         }
@@ -6605,11 +6705,6 @@ impl DirectSemanticSession {
                 })
                 .ok_or(SemanticTransitionError::NotBound)?;
 
-            let vjps = sync_dtoh_vec::<SemanticPolicySelectedScoreVjp>(
-                &stream,
-                policy_arc.selected_score_vjps.device_ptr_value(),
-                COMPONENT_COUNT,
-            )?;
             let baselines = sync_dtoh_vec::<f32>(
                 &stream,
                 policy_arc.component_baselines.device_ptr_value(),
@@ -6674,12 +6769,11 @@ impl DirectSemanticSession {
             }
             for ordinal in 0..COMPONENT_COUNT {
                 let r = receipts[ordinal];
-                let v = vjps[ordinal];
                 let c = components[ordinal];
                 choices.push(u64::from(r.choice));
                 legal_counts.push(r.legal_count);
                 active_counts.push(r.active_count);
-                let sel_act = v.selected_active != 0;
+                let sel_act = receipt_selected_active(&r);
                 selected_active.push(u8::from(sel_act));
                 selected_ranks.push(r.selected_rank);
                 let lp = u192_prob_to_log_f64(r.p, r.q, r.legal_count);
@@ -7778,11 +7872,6 @@ impl DirectSemanticSession {
                 staged.last_receipts.device_ptr_value(),
                 COMPONENT_COUNT,
             )?;
-            let vjps = sync_dtoh_vec::<SemanticPolicySelectedScoreVjp>(
-                &stream,
-                staged.last_selected_vjps.device_ptr_value(),
-                COMPONENT_COUNT,
-            )?;
             let mut legal_counts = Vec::with_capacity(COMPONENT_COUNT);
             let mut active_counts = Vec::with_capacity(COMPONENT_COUNT);
             let mut selected_active = Vec::with_capacity(COMPONENT_COUNT);
@@ -7790,7 +7879,7 @@ impl DirectSemanticSession {
             for i in 0..COMPONENT_COUNT {
                 legal_counts.push(receipts[i].legal_count);
                 active_counts.push(receipts[i].active_count);
-                selected_active.push(u8::from(vjps[i].selected_active != 0));
+                selected_active.push(u8::from(receipt_selected_active(&receipts[i])));
                 log_probs.push(u192_prob_to_log_f64(
                     receipts[i].p,
                     receipts[i].q,
@@ -7808,5 +7897,28 @@ impl DirectSemanticSession {
             });
         }
         Ok(out)
+    }
+
+    #[doc(hidden)]
+    pub fn prefix_capacity_layout_for_test(
+        layout: SemanticTensorLayout,
+        capacity: u64,
+    ) -> Result<SemanticTensorLayout, SemanticTransitionError> {
+        prefix_capacity_layout(layout, capacity)
+    }
+
+    #[doc(hidden)]
+    pub fn publication_tensor_copy_plan_for_test(
+        src_layout: &SemanticTensorLayout,
+        dst_layout: Option<&SemanticTensorLayout>,
+        src_limit_bytes: usize,
+        dst_len_bytes: usize,
+    ) -> Result<(bool, Vec<(u64, u64, usize)>), SemanticTransitionError> {
+        publication_tensor_copy_plan(src_layout, dst_layout, src_limit_bytes, dst_len_bytes)
+    }
+
+    #[doc(hidden)]
+    pub fn receipt_selected_active_for_test(receipt: &SemanticTransitionReceipt) -> bool {
+        receipt_selected_active(receipt)
     }
 }
