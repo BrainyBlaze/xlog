@@ -6,6 +6,7 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- *(grid-world,pyxlog)* integrate native GPU Datalog/DRed relational definitions (`RelationalDefinition`, `add_relational_definition`, `set_relational_definition_active`, `relational_definitions` property), strictly object-local patch role projection on `scene_facts` (tuples or CUDA DLPack), grounded `rule_provenance` with `digest` and `proof_traces`, unified `disabled_definition` with `disabled_scope` (`all`/`memory`/`readout`), and native relational `attention_kl` into `NativeGridWorldModel` and SafeTensors snapshots
 - *(grid-world)* add symbolic attention modulation (`symbolic_attention_modulation`, `insertion_depth`), 2D spatial rotary embeddings (`spatial_rope_2d`), recurrent episode-state truncated-BPTT training (`episode_state_slots`, `fit_sequence`), and diagnostics (`parameter_norms`, `attention_kl` baseline override) to `NativeGridWorldModel` ([#632](https://github.com/BrainyBlaze/xlog/pull/632))
 - *(cuda)* share `RulePredicate`, `RuleVariable`, and `RuleCell` descriptors across frozen model contexts (`SemanticFrozenModelContext::for_member`) and expose `frozen_member_index` selection in `DirectSemanticSession` ([#630](https://github.com/BrainyBlaze/xlog/pull/630), [#633](https://github.com/BrainyBlaze/xlog/pull/633))
 

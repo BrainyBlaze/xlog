@@ -86,16 +86,53 @@ class _GridWorldExampleRequired(TypedDict):
     next_frame: bytes
     progress: Optional[float]
 
+_SceneFacts = dict[str, Any]
+_DisabledScope = Literal["all", "memory", "readout"]
+
+class _RelationalProofTrace(TypedDict):
+    object_id: int
+    patches: list[int]
+    supporting_facts: list[str]
+
+class _RelationalRuleProvenance(TypedDict):
+    rule_id: str
+    digest: str
+    role_slot: int
+    object_ids: list[int]
+    proof_count: int
+    proof_traces: list[_RelationalProofTrace]
+
+class _RelationalDefinition(TypedDict):
+    rule_id: str
+    source: str
+    role_slot: int
+    parent_rule_ids: list[str]
+    active: bool
+    digest: str
+
+class _RelationalActivationReport(TypedDict):
+    rule_id: str
+    active: bool
+    effective_active_rules: list[str]
+    dred_applied: bool
+    affected_sccs: int
+    incremental_sccs: int
+    recomputed_sccs: int
+
 class _GridWorldExample(_GridWorldExampleRequired, total=False):
     role_features: Optional[Sequence[Sequence[float]]]
     prior_log_probs: Optional[bytes]
     action_role_features: Optional[bytes]
+    scene_facts: Optional[_SceneFacts]
 
 class _GridWorldPrediction(TypedDict, total=False):
     p_changed: list[float]
     color_log_probs: list[list[float]]
     expected_progress: float
     disabled_calls: int
+    fired_rule_ids: list[str]
+    fired_patch_mask: list[bool]
+    rule_provenance: list[_RelationalRuleProvenance]
     episode_state: bytes
 
 class _GridWorldAttentionKl(TypedDict):
@@ -120,15 +157,19 @@ class NativeGridWorldModel:
         self, frames: Sequence[bytes], available_actions: Sequence[int], actions: Sequence[dict[str, int]],
         *, role_features: Optional[Sequence[Sequence[float]]] = None,
         prior_log_probs: Optional[Sequence[Optional[bytes]]] = None,
-        action_role_features: Optional[Sequence[Optional[bytes]]] = None, enable_role_features: bool = True,
+        action_role_features: Optional[Sequence[Optional[bytes]]] = None,
+        scene_facts: Optional[Union[_SceneFacts, Sequence[Optional[_SceneFacts]]]] = None,
+        enable_role_features: bool = True,
         episode_state: Optional[bytes] = None, disabled_definition: Optional[str] = None,
+        disabled_scope: _DisabledScope = "all",
     ) -> list[_GridWorldPrediction]: ...
     def predict(
         self, frames: Sequence[bytes], available_actions: Sequence[int], action: dict[str, int],
         *, role_features: Optional[Sequence[Sequence[float]]] = None,
         prior_log_probs: Optional[bytes] = None, action_role_features: Optional[bytes] = None,
+        scene_facts: Optional[_SceneFacts] = None,
         enable_role_features: bool = True, episode_state: Optional[bytes] = None,
-        disabled_definition: Optional[str] = None,
+        disabled_definition: Optional[str] = None, disabled_scope: _DisabledScope = "all",
     ) -> _GridWorldPrediction: ...
     def fit_batch(
         self, examples: Sequence[_GridWorldExample], *, learning_rate: float,
@@ -145,6 +186,7 @@ class NativeGridWorldModel:
         next_frame: bytes, progress: Optional[float], *, learning_rate: float, role_features: Optional[Sequence[Sequence[float]]] = None,
         changed_weight: Optional[float] = None, change_loss_scale: float = 1.0, weight_decay: float = 0.01,
         prior_log_probs: Optional[bytes] = None, action_role_features: Optional[bytes] = None,
+        scene_facts: Optional[_SceneFacts] = None,
         enable_role_features: bool = True, trainable_only: bool = False,
     ) -> _GridWorldFit: ...
     @property
@@ -155,6 +197,12 @@ class NativeGridWorldModel:
     def spatial_definitions(self) -> list[str]: ...
     @property
     def acquisition_rules(self) -> list[str]: ...
+    @property
+    def relational_definitions(self) -> list[_RelationalDefinition]: ...
+    def add_relational_definition(
+        self, rule_id: str, source: str, role_slot: int, parent_rule_ids: Optional[Sequence[str]] = None,
+    ) -> NativeGridWorldModel: ...
+    def set_relational_definition_active(self, rule_id: str, active: bool) -> _RelationalActivationReport: ...
     @property
     def initial_rule_id(self) -> str: ...
     def install_spatial_editor(self, *, seed: int) -> NativeGridWorldModel: ...
@@ -180,10 +228,14 @@ class NativeGridWorldModel:
     def parameter_norms(self) -> dict[str, float]: ...
     def attention_kl(
         self, frames: Sequence[bytes], available_actions: Sequence[int], action: dict[str, int],
-        *, fired_patch_mask: Sequence[bool], role_features: Optional[Sequence[Sequence[float]]] = None,
+        *, fired_patch_mask: Optional[Sequence[bool]] = None,
+        target_patch_mask: Optional[Sequence[bool]] = None,
+        role_features: Optional[Sequence[Sequence[float]]] = None,
         prior_log_probs: Optional[bytes] = None, action_role_features: Optional[bytes] = None,
         baseline_action_role_features: Optional[bytes] = None,
+        scene_facts: Optional[_SceneFacts] = None,
         episode_state: Optional[bytes] = None, disabled_definition: Optional[str] = None,
+        disabled_scope: _DisabledScope = "all",
     ) -> _GridWorldAttentionKl: ...
     def fork(self, *, reset_optimizer: bool = False) -> NativeGridWorldModel: ...
     def save(self, path: Union[str, PathLike[str]]) -> str: ...

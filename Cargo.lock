@@ -2576,8 +2576,10 @@ dependencies = [
  "sha2 0.11.1",
  "xlog-core",
  "xlog-cuda",
+ "xlog-gpu",
  "xlog-ir",
  "xlog-logic",
+ "xlog-runtime",
 ]
 
 [[package]]

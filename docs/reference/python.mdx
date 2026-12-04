@@ -278,11 +278,36 @@ through the same `FunctionRegistry` and snapshot path:
     `fit_sequence(chunks, *, learning_rate, changed_weight=None, change_loss_scale=1.0, weight_decay=0.01, enable_role_features=True, trainable_only=False)`.
   - `parameter_norms()` returns `{param_name: l2_norm}` for every physical parameter
     tensor on device.
-  - `attention_kl(frames, available_actions, action, *, fired_patch_mask, role_features=None, prior_log_probs=None, action_role_features=None, baseline_action_role_features=None, episode_state=None, disabled_definition=None)`
+  - `attention_kl(frames, available_actions, action, *, fired_patch_mask=None, target_patch_mask=None, role_features=None, prior_log_probs=None, action_role_features=None, baseline_action_role_features=None, scene_facts=None, episode_state=None, disabled_definition=None, disabled_scope="all")`
     measures per-layer refinement attention KL divergence between enabled action role
-    features and either disabled roles (`baseline_action_role_features=None`) or an
-    explicit baseline buffer, returning `attn_kl_fired`, `attn_kl_other`,
-    `per_layer_fired`, and `per_layer_other`.
+    features (or native GPU Datalog/DRed `scene_facts`) and disabled roles, an explicit
+    baseline buffer, or a retracted relational `disabled_definition`, aggregated over
+    `target_patch_mask`, `fired_patch_mask`, or the automatically derived relational patch
+    mask, returning `attn_kl_fired`, `attn_kl_other`, `per_layer_fired`, and
+    `per_layer_other`.
+- **Native GPU Datalog/DRed relational definitions and scoped ablation:**
+  - `add_relational_definition(rule_id, source, role_slot, parent_rule_ids=None)` forks
+    the model and registers a validated stratified Datalog definition (deriving a unary
+    `fires(Obj)` or `<rule_id>(Obj)` predicate) bound to `role_slot` inside
+    `0..action_role_width`, updating `program_id` deterministically and persisting inside
+    atomic SafeTensors `save()` / `restore()` snapshots.
+  - `set_relational_definition_active(rule_id, active)` toggles rule activity in place via
+    GPU-native Delete-and-Rederive (DRed) without recompiling the neural model, cascading
+    inactivation to transitive `parent_rule_ids` descendants and returning DRed telemetry.
+  - `relational_definitions` exposes the registered definition dicts (`rule_id`,
+    `source`, `role_slot`, `parent_rule_ids`, `active`, `digest`).
+  - Passing optional `scene_facts` (mapping EDB predicate names such as `obj_patch` to
+    row tuples or CUDA DLPack column tensors) to `predict`, `predict_batch`, `attention_kl`,
+    `fit`, or per-example dicts in `fit_batch` / `fit_sequence` executes active relational
+    definitions on GPU and writes `1.0` strictly into derived `(Obj, Patch)` slots
+    `1 + Patch` (keeping CLS row `0` zero, with no global broadcast).
+  - Predictions expose `fired_rule_ids`, `fired_patch_mask` (length `1024`),
+    `rule_provenance` (`rule_id`, `digest`, `role_slot`, `object_ids`, `proof_count`,
+    grounded `proof_traces`), and unified `disabled_calls`.
+  - `predict`, `predict_batch`, and `attention_kl` accept `disabled_scope`
+    (`"all" | "memory" | "readout"`, default `"all"`) alongside unified
+    `disabled_definition` (supporting both spatial and relational definitions) so ablation
+    can target both paths, episode-state (`h_ep`) updates only, or current-step readout only.
 
 ### Native causal decoder
 
