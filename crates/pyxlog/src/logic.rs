@@ -188,6 +188,41 @@ fn compiled_logic_program(
     })
 }
 
+pub(crate) fn parse_logic_dlpack_inputs(
+    program: &xlog_gpu::logic::LogicProgram,
+    provider: &xlog_cuda::CudaKernelProvider,
+    dlpack_inputs: Option<&Bound<'_, PyDict>>,
+) -> PyResult<HashMap<String, xlog_cuda::CudaBuffer>> {
+    let mut inputs: HashMap<String, xlog_cuda::CudaBuffer> = HashMap::new();
+    if let Some(dict) = dlpack_inputs {
+        for (k, v) in dict.iter() {
+            let name: String = k.extract()?;
+            let schema = program.schema(&name).ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "Unknown input relation {} (not present in compiled schemas)",
+                    name
+                ))
+            })?;
+
+            let tensors = collect_dlpack_columns(
+                &v,
+                schema.arity(),
+                &format!(
+                    "Input relation {} must be a sequence of DLPack columns",
+                    name
+                ),
+            )?;
+
+            let buffer = provider
+                .from_dlpack_tensors_with_schema(schema.clone(), tensors)
+                .map_err(types::xlog_err)?;
+
+            inputs.insert(name, buffer);
+        }
+    }
+    Ok(inputs)
+}
+
 #[pymethods]
 impl CompiledLogicProgram {
     #[pyo3(signature = (dlpack_inputs=None, memory_mb=None))]
@@ -198,35 +233,7 @@ impl CompiledLogicProgram {
         memory_mb: Option<u64>,
     ) -> PyResult<LogicEvalResult> {
         enforce_call_memory_limit(&self.provider, memory_mb)?;
-        let mut inputs: HashMap<String, xlog_cuda::CudaBuffer> = HashMap::new();
-
-        if let Some(dict) = dlpack_inputs {
-            for (k, v) in dict.iter() {
-                let name: String = k.extract()?;
-                let schema = self.program.schema(&name).ok_or_else(|| {
-                    PyValueError::new_err(format!(
-                        "Unknown input relation {} (not present in compiled schemas)",
-                        name
-                    ))
-                })?;
-
-                let tensors = collect_dlpack_columns(
-                    &v,
-                    schema.arity(),
-                    &format!(
-                        "Input relation {} must be a sequence of DLPack columns",
-                        name
-                    ),
-                )?;
-
-                let buffer = self
-                    .provider
-                    .from_dlpack_tensors_with_schema(schema.clone(), tensors)
-                    .map_err(types::xlog_err)?;
-
-                inputs.insert(name, buffer);
-            }
-        }
+        let inputs = parse_logic_dlpack_inputs(&self.program, &self.provider, dlpack_inputs)?;
 
         let program = self.program.clone();
         let provider = self.provider.clone();

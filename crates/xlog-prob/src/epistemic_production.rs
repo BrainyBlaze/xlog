@@ -1302,6 +1302,13 @@ impl PreparedConditionedProgram {
         state.exact.checked_prob_var_map()
     }
 
+    /// Return the number of CNF variables in the prepared conditioned circuit.
+    pub fn num_vars(&self) -> Result<usize> {
+        let state = self.lock_state()?;
+        state.snapshot()?;
+        Ok(state.exact.num_vars())
+    }
+
     /// Return the immutable exact-state identity and lifetime preparation count.
     pub fn circuit_witness(&self) -> Result<ConditionedCircuitWitness> {
         let state = self.lock_state()?;

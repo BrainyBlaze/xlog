@@ -1174,6 +1174,12 @@ pub struct EpistemicEvalResult {
     pub log_z_e: f64,
     #[pyo3(get)]
     pub trace: Py<PyAny>,
+    #[pyo3(get)]
+    pub num_vars: Option<usize>,
+    #[pyo3(get)]
+    pub grad_true: Option<Vec<Py<PyAny>>>,
+    #[pyo3(get)]
+    pub grad_false: Option<Vec<Py<PyAny>>>,
 }
 
 /// Summary of one accepted epistemic GPU execution.
