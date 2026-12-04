@@ -2828,6 +2828,44 @@ class CompiledIlpProgram:
         """Append *rule_source* to the base program and recompile."""
         ...
 
+    def induce_exact_native(
+        self,
+        head_relation: str,
+        candidate_relations: Sequence[str],
+        positive_arg0: Any,
+        positive_arg1: Any,
+        negative_arg0: Any | None = None,
+        negative_arg1: Any | None = None,
+        k_per_topology: int = 2,
+        deterministic: bool = True,
+    ) -> dict[str, Any]:
+        """Score binary 2-body candidate rules across the four canonical topologies on GPU."""
+        ...
+
+    def induce_exact_nary_native(
+        self,
+        head_relation: str,
+        candidate_relations: Sequence[Union[str, tuple[str, Any]]],
+        positives: Any,
+        negatives: Any | None = None,
+        max_body_atoms: int = 2,
+        max_join_vars: int = 1,
+        max_patterns: int = 10_000,
+        max_traversal_nodes: int = 1_000_000,
+        k: int = 10,
+    ) -> dict[str, Any]:
+        """Score bounded exact n-ary candidate rules (`head_arity` in 1..=8, multi-atom bodies) on GPU.
+
+        *candidate_relations* may be a sequence of relation names loaded in the program
+        store or a sequence of ``(name, columns)`` pairs supplying all-``u64`` DLPack
+        column tensor(s) or host integer row tuples. Returns a deterministic dict with
+        ``candidates`` (``head_relation``, ``head_rel_idx``, ``body_rel_idxs``,
+        ``body_relations``, ``pattern``, ``rule_text``, ``positives_covered``,
+        ``negatives_covered``, ``local_rank``, ``next_positives_covered``,
+        ``next_negatives_covered``, ``tie_class_size``) and aggregate counts.
+        """
+        ...
+
     def induce_soft_native(
         self,
         head_relation: str,

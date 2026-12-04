@@ -338,3 +338,38 @@ def _induce_exact_native(
         positive_count=raw["positive_count"],
         negative_count=raw["negative_count"],
     )
+
+
+def induce_exact_nary(
+    prog,
+    *,
+    head_relation: str,
+    candidate_relations,
+    positives,
+    negatives=None,
+    max_body_atoms: int = 2,
+    max_join_vars: int = 1,
+    max_patterns: int = 10_000,
+    max_traversal_nodes: int = 1_000_000,
+    k: int = 10,
+) -> dict:
+    """Dispatch to native GPU bounded exact n-ary induction (`head_arity` in 1..=8).
+
+    Returns a deterministic dict with ``candidates`` (each containing
+    ``head_relation``, ``head_rel_idx``, ``body_rel_idxs``, ``body_relations``,
+    ``pattern``, ``rule_text``, ``positives_covered``, ``negatives_covered``,
+    ``local_rank``, ``next_positives_covered``, ``next_negatives_covered``, and
+    ``tie_class_size``) plus ``total_scored``, ``candidate_count``,
+    ``positive_count``, and ``negative_count``.
+    """
+    return prog.induce_exact_nary_native(
+        head_relation=head_relation,
+        candidate_relations=candidate_relations,
+        positives=positives,
+        negatives=negatives,
+        max_body_atoms=max_body_atoms,
+        max_join_vars=max_join_vars,
+        max_patterns=max_patterns,
+        max_traversal_nodes=max_traversal_nodes,
+        k=k,
+    )
