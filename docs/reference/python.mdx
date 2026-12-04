@@ -3186,12 +3186,14 @@ grad_false0 = torch.from_dlpack(result.grad_false[0]) # f64 CUDA tensor, shape [
 #### Differentiable Semirings and PyTorch Autograd (`exact_ddnnf` + `host-io`)
 
 Exact programs also expose `CompiledProgram.evaluate_semiring(semiring="log_prob", beta=1.0, return_grads=False, memory_mb=None) -> SemiringEvalResult`
+and `CompiledProgram.evaluate_semiring_with_weights(log_weights_true, log_weights_false, semiring="log_prob", beta=1.0, return_grads=False, memory_mb=None) -> SemiringEvalResult`
 plus pure-Python PyTorch autograd wrappers re-exported from `pyxlog` (`pyxlog.autograd`):
 
 - `semiring` accepts `"log_prob"` (`"logprob"`, `"wmc"`), `"max_plus"` (`"tropical_max_plus"`, `"mpe"`, `"viterbi"`), `"min_plus"` (`"tropical_min_plus"`), `"smooth_max"` (`"smoothmax"`), and `"smooth_min"` (`"smoothmin"`). Smooth variants require finite `beta > 0.0`.
+- `evaluate_semiring_with_weights` takes 1D FP64 CUDA DLPack tensors or float sequences of length `max_var + 1` (matching `len(prob_var_map())`, indexing `1..=max_var` with unused slot `0`) and atomically restores static circuit weights on completion or error.
 - `pyxlog.parse_semiring_spec(semiring, beta=1.0) -> (canonical_name, beta)` validates and canonicalizes a semiring specification.
 - `pyxlog.SemiringAnnealingSchedule(beta_start=1.0, beta_end=16.0, total_steps=1000, mode="exponential")` computes `beta_at(step)` (`"exponential"` or `"linear"`).
-- `pyxlog.SemiringCircuitLayer(program, *, semiring="log_prob", beta=1.0, query_index=0, schedule=None)` wraps `evaluate_semiring(..., return_grads=True)` in a zero-copy DLPack `torch.autograd.Function` with `set_semiring(...)` and `step_annealing(step)`.
+- `pyxlog.SemiringCircuitLayer(program, *, semiring="log_prob", beta=1.0, query_index=0, schedule=None)` wraps `evaluate_semiring_with_weights(..., return_grads=True)` in a DLPack `torch.autograd.Function` forwarding caller-supplied `log_weights_true`/`log_weights_false` tensors with `set_semiring(...)` and `step_annealing(step)`.
 
 ```python
 from pyxlog import SemiringAnnealingSchedule, SemiringCircuitLayer

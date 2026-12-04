@@ -2615,14 +2615,295 @@ impl ExactDdnnfProgram {
     }
 
     #[cfg(feature = "host-io")]
-    fn eval_semiring_gpu(&self, semiring: SemiringKind, query_true: Option<u32>) -> Result<f64> {
+    /// Evaluates all compiled queries under [`SemiringKind`] using caller-supplied
+    /// per-variable literal log-weights without mutating the circuit's static weights.
+    ///
+    /// Both `log_weights_true` and `log_weights_false` must have length `self.num_vars()`
+    /// (`max_var + 1` for circuits with variables, indexing `1..=max_var` with unused slot `0`).
+    /// Finite values and `-inf` are accepted; `NaN` and `+inf` are rejected fail-closed.
+    pub fn evaluate_semiring_with_weights(
+        &self,
+        semiring: SemiringKind,
+        log_weights_true: &[f64],
+        log_weights_false: &[f64],
+    ) -> Result<ExactSemiringResult> {
+        Self::validate_exact_program_semiring(semiring)?;
+        let weights_len =
+            validate_semiring_weight_tables(self.max_var, log_weights_true, log_weights_false)?;
+        if self.gpu.is_none() {
+            if self.count_lift_gpu.is_some() {
+                return Err(XlogError::UnsupportedEpistemicConstruct {
+                    construct: "GPU semiring evaluation".to_string(),
+                    context: "GPU count-lift exact backend does not expose generalized semiring \
+                              evaluation; use a compiled GPU-native Decision-DNNF exact backend"
+                        .to_string(),
+                });
+            }
+            let query_values = self
+                .queries
+                .iter()
+                .map(|query| QuerySemiringValue {
+                    atom: query.atom.clone(),
+                    joint_value: semiring.zero(),
+                    conditional_value: semiring.zero(),
+                })
+                .collect();
+            return Ok(ExactSemiringResult {
+                semiring,
+                evidence_value: semiring.one(),
+                query_values,
+            });
+        }
+        self.with_temporary_semiring_weights(
+            weights_len,
+            log_weights_true,
+            log_weights_false,
+            |state, cache, slot_start| {
+                let evidence_value =
+                    self.eval_semiring_gpu_locked(state, cache, slot_start, semiring, None)?;
+                if semiring.is_zero(evidence_value) {
+                    return Err(XlogError::Execution(
+                        "Exact semiring inference error: evidence is inconsistent (V(E)=0)"
+                            .to_string(),
+                    ));
+                }
+
+                let mut query_values = Vec::with_capacity(self.queries.len());
+                for query in &self.queries {
+                    let (joint_value, conditional_value) = match query.var {
+                        None => (semiring.zero(), semiring.zero()),
+                        Some(var) => {
+                            let v_eq = self.eval_semiring_gpu_locked(
+                                state,
+                                cache,
+                                slot_start,
+                                semiring,
+                                Some(var),
+                            )?;
+                            let cond = if semiring.is_zero(v_eq) {
+                                semiring.zero()
+                            } else {
+                                v_eq - evidence_value
+                            };
+                            (v_eq, cond)
+                        }
+                    };
+                    query_values.push(QuerySemiringValue {
+                        atom: query.atom.clone(),
+                        joint_value,
+                        conditional_value,
+                    });
+                }
+
+                Ok(ExactSemiringResult {
+                    semiring,
+                    evidence_value,
+                    query_values,
+                })
+            },
+        )
+    }
+
+    #[cfg(feature = "host-io")]
+    /// Evaluates all compiled queries and literal-log-weight gradients under [`SemiringKind`]
+    /// using caller-supplied per-variable literal log-weights without mutating static weights.
+    pub fn evaluate_semiring_with_weights_and_grads(
+        &self,
+        semiring: SemiringKind,
+        log_weights_true: &[f64],
+        log_weights_false: &[f64],
+    ) -> Result<ExactSemiringResultWithGrads> {
+        Self::validate_exact_program_semiring(semiring)?;
+        let weights_len =
+            validate_semiring_weight_tables(self.max_var, log_weights_true, log_weights_false)?;
+        if self.gpu.is_none() {
+            if self.count_lift_gpu.is_some() {
+                return Err(XlogError::UnsupportedEpistemicConstruct {
+                    construct: "GPU semiring gradient evaluation".to_string(),
+                    context: "GPU count-lift exact backend does not expose generalized semiring \
+                              gradient evaluation; use a compiled GPU-native Decision-DNNF exact backend"
+                        .to_string(),
+                });
+            }
+            return Ok(ExactSemiringResultWithGrads {
+                semiring,
+                evidence_value: semiring.one(),
+                query_grads: Vec::new(),
+            });
+        }
+        self.with_temporary_semiring_weights(
+            weights_len,
+            log_weights_true,
+            log_weights_false,
+            |state, cache, slot_start| {
+                let (evidence_value, grad_true_e, grad_false_e) = self
+                    .eval_semiring_and_grads_gpu_locked(
+                        state,
+                        cache,
+                        slot_start,
+                        weights_len,
+                        semiring,
+                        None,
+                    )?;
+                if semiring.is_zero(evidence_value) {
+                    return Err(XlogError::Execution(
+                        "Exact semiring inference error: evidence is inconsistent (V(E)=0)"
+                            .to_string(),
+                    ));
+                }
+
+                let mut query_grads = Vec::with_capacity(self.queries.len());
+                for query in &self.queries {
+                    let Some(var) = query.var else {
+                        query_grads.push(QuerySemiringGradients {
+                            atom: query.atom.clone(),
+                            joint_value: semiring.zero(),
+                            conditional_value: semiring.zero(),
+                            grad_true: vec![0.0; weights_len],
+                            grad_false: vec![0.0; weights_len],
+                        });
+                        continue;
+                    };
+
+                    let (joint_value, mut grad_true, mut grad_false) = self
+                        .eval_semiring_and_grads_gpu_locked(
+                            state,
+                            cache,
+                            slot_start,
+                            weights_len,
+                            semiring,
+                            Some(var),
+                        )?;
+                    let conditional_value = if semiring.is_zero(joint_value) {
+                        semiring.zero()
+                    } else {
+                        joint_value - evidence_value
+                    };
+
+                    if grad_true.len() != grad_true_e.len()
+                        || grad_false.len() != grad_false_e.len()
+                    {
+                        return Err(XlogError::Execution(
+                            "Exact semiring inference error: gradient length mismatch".to_string(),
+                        ));
+                    }
+                    for i in 0..grad_true.len() {
+                        grad_true[i] -= grad_true_e[i];
+                        grad_false[i] -= grad_false_e[i];
+                    }
+
+                    query_grads.push(QuerySemiringGradients {
+                        atom: query.atom.clone(),
+                        joint_value,
+                        conditional_value,
+                        grad_true,
+                        grad_false,
+                    });
+                }
+
+                Ok(ExactSemiringResultWithGrads {
+                    semiring,
+                    evidence_value,
+                    query_grads,
+                })
+            },
+        )
+    }
+
+    #[cfg(feature = "host-io")]
+    fn with_temporary_semiring_weights<T>(
+        &self,
+        weights_len: usize,
+        log_weights_true: &[f64],
+        log_weights_false: &[f64],
+        run: impl FnOnce(&GpuExactState, &mut GpuCircuitCache, usize) -> Result<T>,
+    ) -> Result<T> {
         let state = self.gpu_state()?;
         state.ensure_usable()?;
         let mut cache = state
             .cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let var_stride = cache.var_stride()? as usize;
+        let slot_start = (state.handle().slot_index() as usize)
+            .checked_mul(var_stride)
+            .ok_or_else(|| XlogError::Compilation("semiring weight slot overflow".to_string()))?;
+        let slot_end = slot_start
+            .checked_add(weights_len)
+            .ok_or_else(|| XlogError::Compilation("semiring weight range overflow".to_string()))?;
 
+        let mut saved_true = None;
+        let mut saved_false = None;
+        if weights_len > 0 {
+            let mut backup_true = state.provider.memory().alloc::<f64>(weights_len)?;
+            let mut backup_false = state.provider.memory().alloc::<f64>(weights_len)?;
+            {
+                let device = state.provider.device().inner();
+                let (var_log_true, var_log_false) = cache.var_log_weights_mut();
+                let src_true = var_log_true.slice(slot_start..slot_end);
+                let src_false = var_log_false.slice(slot_start..slot_end);
+                device.dtod_copy(&src_true, &mut backup_true).map_err(|e| {
+                    XlogError::Kernel(format!("Failed to save static log_true weights: {}", e))
+                })?;
+                device
+                    .dtod_copy(&src_false, &mut backup_false)
+                    .map_err(|e| {
+                        XlogError::Kernel(format!("Failed to save static log_false weights: {}", e))
+                    })?;
+            }
+            saved_true = Some(backup_true);
+            saved_false = Some(backup_false);
+
+            let upload_res: Result<()> = (|| {
+                let (var_log_true, var_log_false) = cache.var_log_weights_mut();
+                let mut dst_true = var_log_true.slice_mut(slot_start..slot_end);
+                state
+                    .provider
+                    .htod_sync_copy_into_tracked(log_weights_true, &mut dst_true)?;
+                let mut dst_false = var_log_false.slice_mut(slot_start..slot_end);
+                state
+                    .provider
+                    .htod_sync_copy_into_tracked(log_weights_false, &mut dst_false)?;
+                Ok(())
+            })();
+            if let Err(upload_err) = upload_res {
+                let _ = restore_saved_slot_weights(
+                    &state,
+                    &mut cache,
+                    slot_start,
+                    slot_end,
+                    saved_true.as_ref(),
+                    saved_false.as_ref(),
+                );
+                return Err(upload_err);
+            }
+        }
+
+        let eval_result = run(&state, &mut cache, slot_start);
+        let restore_result = restore_saved_slot_weights(
+            &state,
+            &mut cache,
+            slot_start,
+            slot_end,
+            saved_true.as_ref(),
+            saved_false.as_ref(),
+        );
+        match (eval_result, restore_result) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Err(eval_err), Ok(())) => Err(eval_err),
+            (_, Err(restore_err)) => Err(restore_err),
+        }
+    }
+
+    #[cfg(feature = "host-io")]
+    fn eval_semiring_gpu_locked(
+        &self,
+        state: &GpuExactState,
+        cache: &mut GpuCircuitCache,
+        slot_start: usize,
+        semiring: SemiringKind,
+        query_true: Option<u32>,
+    ) -> Result<f64> {
         if let Some(var) = query_true {
             if var == 0 || var > self.max_var {
                 return Err(XlogError::Compilation(format!(
@@ -2634,21 +2915,24 @@ impl ExactDdnnfProgram {
 
         let mut restore = None;
         if let Some(var) = query_true {
+            let var_offset = u32::try_from(slot_start + var as usize).map_err(|_| {
+                XlogError::Compilation("semiring query var offset overflow".to_string())
+            })?;
             let mut buf = state.provider.memory().alloc::<f64>(1)?;
             {
                 let (_, var_log_false) = cache.var_log_weights_mut();
-                force_query_var_false(state.provider(), var_log_false, var, &mut buf)?;
+                force_query_var_false(state.provider(), var_log_false, var_offset, &mut buf)?;
             }
-            restore = Some((var, buf));
+            restore = Some((var_offset, buf));
         }
 
         let mut out_val = state.provider.memory().alloc::<f64>(1)?;
         let eval_result = cache.eval_semiring_device_only(state.handle(), semiring, &mut out_val);
 
-        if let Some((var, buf)) = restore {
+        if let Some((var_offset, buf)) = restore {
             let (_, var_log_false) = cache.var_log_weights_mut();
             let restore_result =
-                restore_query_var_false(state.provider(), var_log_false, var, &buf);
+                restore_query_var_false(state.provider(), var_log_false, var_offset, &buf);
             if let Err(err) = eval_result {
                 restore_result?;
                 return Err(err);
@@ -2669,18 +2953,15 @@ impl ExactDdnnfProgram {
     }
 
     #[cfg(feature = "host-io")]
-    fn eval_semiring_and_grads_gpu_cached(
+    fn eval_semiring_and_grads_gpu_locked(
         &self,
+        state: &GpuExactState,
+        cache: &mut GpuCircuitCache,
+        slot_start: usize,
+        weights_len: usize,
         semiring: SemiringKind,
         query_true: Option<u32>,
     ) -> Result<(f64, Vec<f64>, Vec<f64>)> {
-        let state = self.gpu_state()?;
-        state.ensure_usable()?;
-        let mut cache = state
-            .cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
         if let Some(var) = query_true {
             if var == 0 || var > self.max_var {
                 return Err(XlogError::Compilation(format!(
@@ -2692,20 +2973,23 @@ impl ExactDdnnfProgram {
 
         let mut restore = None;
         if let Some(var) = query_true {
+            let var_offset = u32::try_from(slot_start + var as usize).map_err(|_| {
+                XlogError::Compilation("semiring query var offset overflow".to_string())
+            })?;
             let mut buf = state.provider.memory().alloc::<f64>(1)?;
             {
                 let (_, var_log_false) = cache.var_log_weights_mut();
-                force_query_var_false(state.provider(), var_log_false, var, &mut buf)?;
+                force_query_var_false(state.provider(), var_log_false, var_offset, &mut buf)?;
             }
-            restore = Some((var, buf));
+            restore = Some((var_offset, buf));
         }
 
         let eval_result = cache.eval_semiring_grads_inplace_fused(state.handle(), semiring);
 
-        if let Some((var, buf)) = restore {
+        if let Some((var_offset, buf)) = restore {
             let (_, var_log_false) = cache.var_log_weights_mut();
             let restore_result =
-                restore_query_var_false(state.provider(), var_log_false, var, &buf);
+                restore_query_var_false(state.provider(), var_log_false, var_offset, &buf);
             if let Err(err) = eval_result {
                 restore_result?;
                 return Err(err);
@@ -2714,12 +2998,6 @@ impl ExactDdnnfProgram {
         } else {
             eval_result?;
         }
-
-        let weights_len = if self.max_var == 0 {
-            0
-        } else {
-            (self.max_var as usize) + 1
-        };
 
         let device = state.provider.device().inner();
         let mut host_grad_true: Vec<f64> = vec![0.0; weights_len];
@@ -2735,21 +3013,124 @@ impl ExactDdnnfProgram {
             .map_err(|e| XlogError::Kernel(format!("Failed to read semiring root: {}", e)))?;
         let root_val = validate_circuit_value(root_val[0])?;
 
-        let var_stride = cache.var_stride()? as usize;
-        let grad_start = slot * var_stride;
-        let grad_end = grad_start + weights_len;
-        let grad_true_slot = cache.grad_true().slice(grad_start..grad_end);
-        let grad_false_slot = cache.grad_false().slice(grad_start..grad_end);
-        device
-            .dtoh_sync_copy_into(&grad_true_slot, &mut host_grad_true)
-            .map_err(|e| XlogError::Kernel(format!("Failed to download grad_true: {}", e)))?;
-        device
-            .dtoh_sync_copy_into(&grad_false_slot, &mut host_grad_false)
-            .map_err(|e| XlogError::Kernel(format!("Failed to download grad_false: {}", e)))?;
-        validate_circuit_gradient_values(&host_grad_true, &host_grad_false)?;
+        if weights_len > 0 {
+            let grad_end = slot_start + weights_len;
+            let grad_true_slot = cache.grad_true().slice(slot_start..grad_end);
+            let grad_false_slot = cache.grad_false().slice(slot_start..grad_end);
+            device
+                .dtoh_sync_copy_into(&grad_true_slot, &mut host_grad_true)
+                .map_err(|e| XlogError::Kernel(format!("Failed to download grad_true: {}", e)))?;
+            device
+                .dtoh_sync_copy_into(&grad_false_slot, &mut host_grad_false)
+                .map_err(|e| XlogError::Kernel(format!("Failed to download grad_false: {}", e)))?;
+            validate_circuit_gradient_values(&host_grad_true, &host_grad_false)?;
+        }
 
         Ok((root_val, host_grad_true, host_grad_false))
     }
+
+    #[cfg(feature = "host-io")]
+    fn eval_semiring_gpu(&self, semiring: SemiringKind, query_true: Option<u32>) -> Result<f64> {
+        let state = self.gpu_state()?;
+        state.ensure_usable()?;
+        let mut cache = state
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let var_stride = cache.var_stride()? as usize;
+        let slot_start = (state.handle().slot_index() as usize) * var_stride;
+        self.eval_semiring_gpu_locked(&state, &mut cache, slot_start, semiring, query_true)
+    }
+
+    #[cfg(feature = "host-io")]
+    fn eval_semiring_and_grads_gpu_cached(
+        &self,
+        semiring: SemiringKind,
+        query_true: Option<u32>,
+    ) -> Result<(f64, Vec<f64>, Vec<f64>)> {
+        let state = self.gpu_state()?;
+        state.ensure_usable()?;
+        let mut cache = state
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let var_stride = cache.var_stride()? as usize;
+        let slot_start = (state.handle().slot_index() as usize) * var_stride;
+        let weights_len = self.num_vars();
+        self.eval_semiring_and_grads_gpu_locked(
+            &state,
+            &mut cache,
+            slot_start,
+            weights_len,
+            semiring,
+            query_true,
+        )
+    }
+}
+
+#[cfg(feature = "host-io")]
+fn restore_saved_slot_weights(
+    state: &GpuExactState,
+    cache: &mut GpuCircuitCache,
+    slot_start: usize,
+    slot_end: usize,
+    saved_true: Option<&TrackedCudaSlice<f64>>,
+    saved_false: Option<&TrackedCudaSlice<f64>>,
+) -> Result<()> {
+    let (Some(src_true), Some(src_false)) = (saved_true, saved_false) else {
+        return Ok(());
+    };
+    let device = state.provider.device().inner();
+    let (var_log_true, var_log_false) = cache.var_log_weights_mut();
+    let mut dst_true = var_log_true.slice_mut(slot_start..slot_end);
+    device.dtod_copy(src_true, &mut dst_true).map_err(|e| {
+        XlogError::Kernel(format!("Failed to restore static log_true weights: {}", e))
+    })?;
+    let mut dst_false = var_log_false.slice_mut(slot_start..slot_end);
+    device.dtod_copy(src_false, &mut dst_false).map_err(|e| {
+        XlogError::Kernel(format!("Failed to restore static log_false weights: {}", e))
+    })?;
+    Ok(())
+}
+
+/// Validate caller-supplied literal log-weight tables for `evaluate_semiring_with_weights*`.
+pub(crate) fn validate_semiring_weight_tables(
+    max_var: u32,
+    log_weights_true: &[f64],
+    log_weights_false: &[f64],
+) -> Result<usize> {
+    let expected_len = if max_var == 0 {
+        0
+    } else {
+        (max_var as usize) + 1
+    };
+    if log_weights_true.len() != expected_len {
+        return Err(XlogError::Compilation(format!(
+            "log_weights_true length {} does not match expected table length {} (max_var + 1, matching prob_var_map and grad_true)",
+            log_weights_true.len(),
+            expected_len
+        )));
+    }
+    if log_weights_false.len() != expected_len {
+        return Err(XlogError::Compilation(format!(
+            "log_weights_false length {} does not match expected table length {} (max_var + 1, matching prob_var_map and grad_false)",
+            log_weights_false.len(),
+            expected_len
+        )));
+    }
+    for (name, slice) in [
+        ("log_weights_true", log_weights_true),
+        ("log_weights_false", log_weights_false),
+    ] {
+        for (idx, &w) in slice.iter().enumerate() {
+            if w.is_nan() || (w.is_infinite() && w.is_sign_positive()) {
+                return Err(XlogError::Compilation(format!(
+                    "{name}[{idx}] must be finite or -inf, got {w}"
+                )));
+            }
+        }
+    }
+    Ok(expected_len)
 }
 
 #[cfg(feature = "host-io")]
@@ -3342,6 +3723,24 @@ pub(crate) fn validated_evidence_entries(
 mod tests {
     use super::*;
     use xlog_cuda::CudaDevice;
+
+    #[test]
+    fn validate_semiring_weight_tables_enforces_length_and_numeric_bounds() {
+        assert_eq!(validate_semiring_weight_tables(0, &[], &[]).unwrap(), 0);
+        assert!(validate_semiring_weight_tables(0, &[0.0], &[0.0]).is_err());
+
+        let ok_t = [0.0, (-0.5f64), f64::NEG_INFINITY];
+        let ok_f = [0.0, (-0.9f64), 0.0];
+        assert_eq!(validate_semiring_weight_tables(2, &ok_t, &ok_f).unwrap(), 3);
+
+        // Wrong lengths rejected fail-closed.
+        assert!(validate_semiring_weight_tables(2, &[0.0, 0.0], &ok_f).is_err());
+        assert!(validate_semiring_weight_tables(2, &ok_t, &[0.0, 0.0]).is_err());
+
+        // NaN and +inf rejected fail-closed.
+        assert!(validate_semiring_weight_tables(2, &[0.0, f64::NAN, 0.0], &ok_f).is_err());
+        assert!(validate_semiring_weight_tables(2, &ok_t, &[0.0, f64::INFINITY, 0.0]).is_err());
+    }
 
     #[test]
     fn fact_weight_updates_match_compile_kernel_and_preserve_fixed_evidence() {

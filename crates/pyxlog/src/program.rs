@@ -9,7 +9,7 @@
 
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyBytes, PyDict, PyString};
 
 #[cfg(feature = "host-io")]
 use xlog_core::symbol;
@@ -17,13 +17,15 @@ use xlog_core::{ScalarType, Schema};
 use xlog_logic::ast::Term;
 use xlog_prob::exact::ExactDdnnfProgram;
 #[cfg(feature = "host-io")]
-use xlog_prob::exact::{ExactResultWithGrads, QueryProbability};
+use xlog_prob::exact::{
+    ExactResultWithGrads, ExactSemiringResult, ExactSemiringResultWithGrads, QueryProbability,
+};
 use xlog_prob::mc::{McEvalConfig, McEvalOverrides, McProgram, McSamplingMethod};
 use xlog_prob::neural_fast_path::GpuWeightSlots;
 
 use super::neural_registry::NeuralPredicateInfo;
 use super::{
-    dlpack_capsule_from_tensor, enforce_call_memory_limit, pack_query_proof_traces,
+    dlpack_capsule_from_tensor, dlpack_from_py, enforce_call_memory_limit, pack_query_proof_traces,
     pack_rule_provenance, provider_memory_stats, types, CompiledProgram, EpochStats, EvalResult,
     McDeviceEvalResult, SemiringEvalResult, TrainingHistory,
 };
@@ -347,6 +349,161 @@ impl CompiledProgram {
     }
 
     #[cfg(feature = "host-io")]
+    fn parse_f64_weight_vector(&self, obj: &Bound<'_, PyAny>, label: &str) -> PyResult<Vec<f64>> {
+        if obj.is_instance_of::<PyString>() || obj.is_instance_of::<PyBytes>() {
+            return Err(PyValueError::new_err(format!(
+                "{label} must be a 1D FP64 CUDA DLPack tensor or sequence of floats"
+            )));
+        }
+        if obj.hasattr("__dlpack__")? {
+            let dmt = dlpack_from_py(obj)?;
+            let schema = Schema::new(vec![("col0".to_string(), ScalarType::F64)]);
+            let buf = self
+                .output_provider
+                .from_dlpack_tensors_with_schema(schema, vec![dmt])
+                .map_err(types::xlog_err)?;
+            return self
+                .output_provider
+                .download_column::<f64>(&buf, 0)
+                .map_err(types::xlog_err);
+        }
+        let iter = obj.try_iter().map_err(|_| {
+            PyValueError::new_err(format!(
+                "{label} must be a 1D FP64 CUDA DLPack tensor or sequence of floats"
+            ))
+        })?;
+        let mut values = Vec::new();
+        for item_res in iter {
+            let item = item_res?;
+            let val: f64 = item.extract().map_err(|_| {
+                PyValueError::new_err(format!("{label} elements must be float64 values"))
+            })?;
+            values.push(val);
+        }
+        Ok(values)
+    }
+
+    #[cfg(feature = "host-io")]
+    fn pack_semiring_result(
+        &self,
+        py: Python<'_>,
+        canonical_name: &str,
+        beta: f64,
+        num_vars: usize,
+        result: ExactSemiringResult,
+    ) -> PyResult<SemiringEvalResult> {
+        let schema = Schema::new(vec![("col0".to_string(), ScalarType::F64)]);
+        let mut atoms = Vec::with_capacity(result.query_values.len());
+        let mut joint_vals = Vec::with_capacity(result.query_values.len());
+        let mut cond_vals = Vec::with_capacity(result.query_values.len());
+        for q in result.query_values {
+            atoms.push(atom_to_string(&q.atom));
+            joint_vals.push(q.joint_value);
+            cond_vals.push(q.conditional_value);
+        }
+        let joint_buf = self
+            .output_provider
+            .create_buffer_from_slice::<f64>(&joint_vals, schema.clone())
+            .map_err(types::xlog_err)?;
+        let cond_buf = self
+            .output_provider
+            .create_buffer_from_slice::<f64>(&cond_vals, schema)
+            .map_err(types::xlog_err)?;
+        let joint_tensor = self
+            .output_provider
+            .to_dlpack_table(joint_buf)
+            .column(0)
+            .map_err(types::xlog_err)?;
+        let cond_tensor = self
+            .output_provider
+            .to_dlpack_table(cond_buf)
+            .column(0)
+            .map_err(types::xlog_err)?;
+        Ok(SemiringEvalResult {
+            semiring: canonical_name.to_string(),
+            beta,
+            atoms,
+            evidence_value: result.evidence_value,
+            joint_values: dlpack_capsule_from_tensor(py, joint_tensor)?,
+            conditional_values: dlpack_capsule_from_tensor(py, cond_tensor)?,
+            num_vars,
+            grad_true: None,
+            grad_false: None,
+        })
+    }
+
+    #[cfg(feature = "host-io")]
+    fn pack_semiring_result_with_grads(
+        &self,
+        py: Python<'_>,
+        canonical_name: &str,
+        beta: f64,
+        num_vars: usize,
+        result: ExactSemiringResultWithGrads,
+    ) -> PyResult<SemiringEvalResult> {
+        let schema = Schema::new(vec![("col0".to_string(), ScalarType::F64)]);
+        let mut atoms = Vec::with_capacity(result.query_grads.len());
+        let mut joint_vals = Vec::with_capacity(result.query_grads.len());
+        let mut cond_vals = Vec::with_capacity(result.query_grads.len());
+        let mut grad_true_caps = Vec::with_capacity(result.query_grads.len());
+        let mut grad_false_caps = Vec::with_capacity(result.query_grads.len());
+        for q in result.query_grads {
+            atoms.push(atom_to_string(&q.atom));
+            joint_vals.push(q.joint_value);
+            cond_vals.push(q.conditional_value);
+            let gt_buf = self
+                .output_provider
+                .create_buffer_from_slice::<f64>(&q.grad_true, schema.clone())
+                .map_err(types::xlog_err)?;
+            let gf_buf = self
+                .output_provider
+                .create_buffer_from_slice::<f64>(&q.grad_false, schema.clone())
+                .map_err(types::xlog_err)?;
+            let gt_tensor = self
+                .output_provider
+                .to_dlpack_table(gt_buf)
+                .column(0)
+                .map_err(types::xlog_err)?;
+            let gf_tensor = self
+                .output_provider
+                .to_dlpack_table(gf_buf)
+                .column(0)
+                .map_err(types::xlog_err)?;
+            grad_true_caps.push(dlpack_capsule_from_tensor(py, gt_tensor)?);
+            grad_false_caps.push(dlpack_capsule_from_tensor(py, gf_tensor)?);
+        }
+        let joint_buf = self
+            .output_provider
+            .create_buffer_from_slice::<f64>(&joint_vals, schema.clone())
+            .map_err(types::xlog_err)?;
+        let cond_buf = self
+            .output_provider
+            .create_buffer_from_slice::<f64>(&cond_vals, schema)
+            .map_err(types::xlog_err)?;
+        let joint_tensor = self
+            .output_provider
+            .to_dlpack_table(joint_buf)
+            .column(0)
+            .map_err(types::xlog_err)?;
+        let cond_tensor = self
+            .output_provider
+            .to_dlpack_table(cond_buf)
+            .column(0)
+            .map_err(types::xlog_err)?;
+        Ok(SemiringEvalResult {
+            semiring: canonical_name.to_string(),
+            beta,
+            atoms,
+            evidence_value: result.evidence_value,
+            joint_values: dlpack_capsule_from_tensor(py, joint_tensor)?,
+            conditional_values: dlpack_capsule_from_tensor(py, cond_tensor)?,
+            num_vars,
+            grad_true: Some(grad_true_caps),
+            grad_false: Some(grad_false_caps),
+        })
+    }
+
+    #[cfg(feature = "host-io")]
     fn pack_result_probs(
         &self,
         py: Python<'_>,
@@ -626,112 +783,29 @@ impl CompiledProgram {
             CompiledProbProgram::Exact(_program) => {
                 #[cfg(feature = "host-io")]
                 {
-                    let schema = Schema::new(vec![("col0".to_string(), ScalarType::F64)]);
                     let num_vars = _program.num_vars();
                     if return_grads {
                         let result = py
                             .detach(|| _program.evaluate_semiring_with_grads(kind))
                             .map_err(types::xlog_err)?;
-                        let mut atoms = Vec::with_capacity(result.query_grads.len());
-                        let mut joint_vals = Vec::with_capacity(result.query_grads.len());
-                        let mut cond_vals = Vec::with_capacity(result.query_grads.len());
-                        let mut grad_true_caps = Vec::with_capacity(result.query_grads.len());
-                        let mut grad_false_caps = Vec::with_capacity(result.query_grads.len());
-                        for q in result.query_grads {
-                            atoms.push(atom_to_string(&q.atom));
-                            joint_vals.push(q.joint_value);
-                            cond_vals.push(q.conditional_value);
-                            let gt_buf = self
-                                .output_provider
-                                .create_buffer_from_slice::<f64>(&q.grad_true, schema.clone())
-                                .map_err(types::xlog_err)?;
-                            let gf_buf = self
-                                .output_provider
-                                .create_buffer_from_slice::<f64>(&q.grad_false, schema.clone())
-                                .map_err(types::xlog_err)?;
-                            let gt_tensor = self
-                                .output_provider
-                                .to_dlpack_table(gt_buf)
-                                .column(0)
-                                .map_err(types::xlog_err)?;
-                            let gf_tensor = self
-                                .output_provider
-                                .to_dlpack_table(gf_buf)
-                                .column(0)
-                                .map_err(types::xlog_err)?;
-                            grad_true_caps.push(dlpack_capsule_from_tensor(py, gt_tensor)?);
-                            grad_false_caps.push(dlpack_capsule_from_tensor(py, gf_tensor)?);
-                        }
-                        let joint_buf = self
-                            .output_provider
-                            .create_buffer_from_slice::<f64>(&joint_vals, schema.clone())
-                            .map_err(types::xlog_err)?;
-                        let cond_buf = self
-                            .output_provider
-                            .create_buffer_from_slice::<f64>(&cond_vals, schema)
-                            .map_err(types::xlog_err)?;
-                        let joint_tensor = self
-                            .output_provider
-                            .to_dlpack_table(joint_buf)
-                            .column(0)
-                            .map_err(types::xlog_err)?;
-                        let cond_tensor = self
-                            .output_provider
-                            .to_dlpack_table(cond_buf)
-                            .column(0)
-                            .map_err(types::xlog_err)?;
-                        Ok(SemiringEvalResult {
-                            semiring: canonical_name.to_string(),
-                            beta: kind.kernel_beta(),
-                            atoms,
-                            evidence_value: result.evidence_value,
-                            joint_values: dlpack_capsule_from_tensor(py, joint_tensor)?,
-                            conditional_values: dlpack_capsule_from_tensor(py, cond_tensor)?,
+                        self.pack_semiring_result_with_grads(
+                            py,
+                            canonical_name,
+                            kind.kernel_beta(),
                             num_vars,
-                            grad_true: Some(grad_true_caps),
-                            grad_false: Some(grad_false_caps),
-                        })
+                            result,
+                        )
                     } else {
                         let result = py
                             .detach(|| _program.evaluate_semiring(kind))
                             .map_err(types::xlog_err)?;
-                        let mut atoms = Vec::with_capacity(result.query_values.len());
-                        let mut joint_vals = Vec::with_capacity(result.query_values.len());
-                        let mut cond_vals = Vec::with_capacity(result.query_values.len());
-                        for q in result.query_values {
-                            atoms.push(atom_to_string(&q.atom));
-                            joint_vals.push(q.joint_value);
-                            cond_vals.push(q.conditional_value);
-                        }
-                        let joint_buf = self
-                            .output_provider
-                            .create_buffer_from_slice::<f64>(&joint_vals, schema.clone())
-                            .map_err(types::xlog_err)?;
-                        let cond_buf = self
-                            .output_provider
-                            .create_buffer_from_slice::<f64>(&cond_vals, schema)
-                            .map_err(types::xlog_err)?;
-                        let joint_tensor = self
-                            .output_provider
-                            .to_dlpack_table(joint_buf)
-                            .column(0)
-                            .map_err(types::xlog_err)?;
-                        let cond_tensor = self
-                            .output_provider
-                            .to_dlpack_table(cond_buf)
-                            .column(0)
-                            .map_err(types::xlog_err)?;
-                        Ok(SemiringEvalResult {
-                            semiring: canonical_name.to_string(),
-                            beta: kind.kernel_beta(),
-                            atoms,
-                            evidence_value: result.evidence_value,
-                            joint_values: dlpack_capsule_from_tensor(py, joint_tensor)?,
-                            conditional_values: dlpack_capsule_from_tensor(py, cond_tensor)?,
+                        self.pack_semiring_result(
+                            py,
+                            canonical_name,
+                            kind.kernel_beta(),
                             num_vars,
-                            grad_true: None,
-                            grad_false: None,
-                        })
+                            result,
+                        )
                     }
                 }
                 #[cfg(not(feature = "host-io"))]
@@ -742,6 +816,82 @@ impl CompiledProgram {
             }
             CompiledProbProgram::Mc(_) => Err(PyValueError::new_err(
                 "evaluate_semiring is supported only for exact Decision-DNNF programs (prob_engine='exact_ddnnf')",
+            )),
+        }
+    }
+
+    /// Evaluate compiled queries (and optional gradients) under a differentiable semiring
+    /// using caller-supplied per-variable literal log-weight tables without mutating static
+    /// circuit weights.
+    ///
+    /// Both `log_weights_true` and `log_weights_false` accept a 1D FP64 CUDA DLPack tensor
+    /// or a sequence of floats with length equal to `num_vars` (`max_var + 1`, matching
+    /// `len(prob_var_map())`, indexing `1..=max_var` with slot `0` unused).
+    #[pyo3(signature = (log_weights_true, log_weights_false, semiring="log_prob", beta=1.0, return_grads=false, memory_mb=None))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the Python semiring weight-override API exposes weight tables and semiring options explicitly"
+    )]
+    pub fn evaluate_semiring_with_weights(
+        &self,
+        py: Python<'_>,
+        log_weights_true: &Bound<'_, PyAny>,
+        log_weights_false: &Bound<'_, PyAny>,
+        semiring: &str,
+        beta: f64,
+        return_grads: bool,
+        memory_mb: Option<u64>,
+    ) -> PyResult<SemiringEvalResult> {
+        enforce_call_memory_limit(&self.output_provider, memory_mb)?;
+        let (canonical_name, kind) = parse_semiring_spec(semiring, beta)?;
+        match &self.program {
+            CompiledProbProgram::Exact(_program) => {
+                #[cfg(feature = "host-io")]
+                {
+                    let wt = self.parse_f64_weight_vector(log_weights_true, "log_weights_true")?;
+                    let wf =
+                        self.parse_f64_weight_vector(log_weights_false, "log_weights_false")?;
+                    let num_vars = _program.num_vars();
+                    if return_grads {
+                        let result = py
+                            .detach(|| {
+                                _program.evaluate_semiring_with_weights_and_grads(kind, &wt, &wf)
+                            })
+                            .map_err(types::xlog_err)?;
+                        self.pack_semiring_result_with_grads(
+                            py,
+                            canonical_name,
+                            kind.kernel_beta(),
+                            num_vars,
+                            result,
+                        )
+                    } else {
+                        let result = py
+                            .detach(|| _program.evaluate_semiring_with_weights(kind, &wt, &wf))
+                            .map_err(types::xlog_err)?;
+                        self.pack_semiring_result(
+                            py,
+                            canonical_name,
+                            kind.kernel_beta(),
+                            num_vars,
+                            result,
+                        )
+                    }
+                }
+                #[cfg(not(feature = "host-io"))]
+                {
+                    let _ = (
+                        log_weights_true,
+                        log_weights_false,
+                        canonical_name,
+                        kind,
+                        return_grads,
+                    );
+                    Err(types::host_io_disabled_pyerr())
+                }
+            }
+            CompiledProbProgram::Mc(_) => Err(PyValueError::new_err(
+                "evaluate_semiring_with_weights is supported only for exact Decision-DNNF programs (prob_engine='exact_ddnnf')",
             )),
         }
     }
