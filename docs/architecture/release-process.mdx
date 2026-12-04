@@ -30,17 +30,18 @@ push, tag, or publish; merging the preparation pull request is not release
 acceptance.
 
 XLOG separates source integration from release acceptance. GitHub Actions check
-source hygiene and compile only CUDA-independent libraries. GPU builds are
-explicit manual LOCAL operations, never CI jobs; integration/end-to-end suites,
-benchmarks, and certifications are manual. Release preparation and publication
-are maintainer procedures, not automatic main-push workflows.
+source hygiene, compile the full Rust workspace in host-only no-CUDA mode
+(`XLOG_NO_CUDA_CHECK=1`), and run pure-CPU crate test suites. GPU builds are
+explicit manual LOCAL operations, never CI jobs; CUDA runtime/integration
+suites, benchmarks, and certifications are manual. Release preparation and
+publication are maintainer procedures, not automatic main-push workflows.
 
 ## Published Artifacts
 
 Public releases target:
 
 - Linux `x86_64`;
-- NVIDIA CUDA Toolkit 13.x;
+- NVIDIA CUDA Toolkit 12.x or 13.x;
 - crates.io packages for the public Rust crates;
 - `pyxlog` Python wheels;
 - GitHub release CLI archives for `xlog`.
@@ -72,6 +73,7 @@ Workspace packages that are not published to crates.io:
 - `pyxlog`
 - `xlog-neural`
 - `xlog-induce`
+- `xlog-world-model`
 - `xlog-cuda-tests`
 - `xlog-integration`
 

@@ -109,12 +109,13 @@ magic sets, probabilistic aggregates, approximate inference, epistemic reasoning
 | **Arithmetic** | `is` expressions, `+ - * / %`, builtins (`abs`, `min`, `max`, `pow`, `cast`), `if/then/else` |
 | **Lists & meta-predicates** | Finite `list<T>` and `term` values, safe `findall` / `maplist` / term-inspection predicates, deterministic negation-as-failure |
 | **Aggregation** | Head-positional `count`, `sum`, `min`, `max`, `logsumexp`, aggregate lifting |
-| **Probabilistic inference** | Exact inference via knowledge compilation (compiling the program to decision-DNNF — a circuit form that turns exact probability into one arithmetic pass — then evaluating it as a GPU arithmetic circuit), Monte Carlo sampling, well-founded-semantics negation, approximate-inference pragmas |
+| **Probabilistic inference** | Exact inference via knowledge compilation (compiling the program to decision-DNNF — a circuit form that turns exact probability into one arithmetic pass — then evaluating it as a GPU arithmetic circuit), differentiable semirings (`log_prob`, `max_plus`, `min_plus`, `smooth_max`, `smooth_min`) with batched multi-world circuits and PyTorch DLPack autograd (`SemiringCircuitLayer`, `SemiringAnnealingSchedule`), Monte Carlo sampling, well-founded-semantics negation, approximate-inference pragmas |
 | **Epistemic reasoning** | Epistemic operators with finite nested modal chains; two selectable semantics — `faeel` (the default: a fact counts only if the program derives it) and `g91` (the classical 1991 reading, which also accepts a self-supporting cycle); Generate-Propagate-Test for acyclic programs; a GPU-backed descending tuple-compatibility fixpoint for supported `g91` `possible` cycles; GPU-backed well-founded evaluation for supported cycles through negation; epistemic splitting; probabilistic epistemic evidence |
 | **SAT / MaxSAT** | GPU CDCL verifier with on-device model and proof validation, MaxSAT, portfolio solving, continuous local search |
 | **Neural-symbolic training** | Neural predicates (`nn/k`), PyTorch autograd integration, circuit caching across iterations, term embeddings, joint neural + symbolic rule-weight training |
-| **Rule induction** | Differentiable ILP with sparse GPU masks, deterministic mode, promotion pipeline, holdout validation, and bounded exact induction (`xlog-induce`) with top-K CUDA scoring |
-| **GPU execution** | Custom CUDA kernels for hash joins, radix sort, filter, dedup, union, difference, group-by; worst-case-optimal joins; delta coalescing; runtime CSE; adaptive re-optimization; persistent hash-index reuse |
+| **Rule induction** | Differentiable ILP with sparse GPU masks, deterministic mode, promotion pipeline, holdout validation, bounded exact induction (`xlog-induce`) with Bloom-filter + 4-tier shared hash join `CHAIN` scoring and top-K CUDA selection, and differentiable soft-ILP (`induce_soft_native` / `ilp_soft_score_f64`) over continuous probabilistic relations |
+| **GPU execution** | Custom CUDA kernels for hash joins, host-sync-free radix sort, warp-cooperative relational operators, filter, dedup, union, difference, group-by; GPU-native Delete-and-Rederive (DRed) incremental view maintenance; worst-case-optimal joins; lazy CUDA module loading; stream-ordered `CUmemoryPool` and reusable pinned host staging pool; LRU compile cache; delta coalescing; runtime CSE; adaptive re-optimization; persistent hash-index reuse |
+| **World models & semantic sessions** | Modular `xlog-world-model` crate (`NativeCausalModel`, `NativeGridWorldModel` with 2D RoPE, symbolic attention modulation, and recurrent episode-state BPTT) behind the default `world-model` feature in `pyxlog`, plus `DirectSemanticSession` 2-slab GPU runtime (`semantic-policy`) |
 | **Float semantics** | Deterministic IEEE 754 total ordering for `f32`/`f64`, including signed zeros and the sign and payload ordering of NaNs |
 | **Diagnostics & provenance** | Rule and fact provenance, proof traces, planner telemetry, host-transfer audits, module-boundary diagnostics, `--stats` per-stratum timing and memory accounting |
 | **Interop** | CUDA-backed DLPack producers and capsules, Arrow C Device interface (zero-copy transient/device views; owned device snapshots for persistent Python relations), Arrow IPC (host serialization), PyTorch, JAX, cuDF, Python bindings (`pyxlog`) |
@@ -156,7 +157,7 @@ For the design rationale, see the [technical whitepaper](paper/main.pdf).
 
 ## Supported platform
 
-Public releases of XLOG are supported on Linux `x86_64` with an NVIDIA GPU and CUDA Toolkit 13.x:
+Public releases of XLOG are supported on Linux `x86_64` with an NVIDIA GPU and CUDA Toolkit 12.x or 13.x:
 
 - Linux `x86_64`
 - `nvidia-smi` sees the GPU
@@ -240,12 +241,19 @@ release archives and local builds can use architecture-specific cubins first.
 ### CUDA kernel artifact model
 
 XLOG does not track generated `.ptx` or `.cubin` files in git. Kernel artifacts are produced from
-`kernels/*.cu` by the Rust build and are resolved at runtime in this order:
+`crates/xlog-cuda/kernels/*.cu` by the Rust build (defaulting to multi-architecture cubins for
+`sm_80,sm_89,sm_90`, plus `sm_120` on CUDA 12.8+, with `--frandom-seed` auto-gated on NVCC >= 13.0)
+and are resolved at runtime in this order:
 
 1. `XLOG_CUBIN_DIR`
 2. a package- or binary-adjacent `kernels/` directory
 3. Cargo build output for source-tree builds
 4. embedded portable PTX compiled into the Cargo-installed binary
+
+All 39 CUDA kernel modules lazy-load on first kernel lookup (or via `ensure_modules_loaded` before
+CUDA graph capture); set `XLOG_EAGER_CUDA_MODULES=1` to preload all non-semantic modules at provider
+startup. Consumers that do not need semantic-transition kernels can build with
+`XLOG_SKIP_SEMANTIC_KERNELS=1` for faster source compilation.
 
 This means `cargo install xlog-cli --features host-io` works without a sidecar `kernels/` directory,
 while GitHub release archives and PyPI wheels still ship staged kernel artifacts for faster,
@@ -327,40 +335,47 @@ The documentation website is **[xlog.md](https://xlog.md)**. Key references in t
 ```text
 xlog/
 ├── crates/
-│   ├── xlog-core/         # Foundation types and traits
-│   ├── xlog-ir/           # Intermediate representations (RIR nodes)
-│   ├── xlog-logic/        # Language frontend: parser, stratifier, lowerer, optimizer
-│   ├── xlog-runtime/      # Deterministic query executor
-│   ├── xlog-cuda/         # GPU kernels and memory management
-│   ├── xlog-stats/        # Runtime statistics and optimizer feedback
-│   ├── xlog-prob/         # Probabilistic inference (exact + MC)
-│   ├── xlog-neural/       # Neural-symbolic integration
-│   ├── xlog-solve/        # SAT/MaxSAT solver services
-│   ├── xlog-gpu/          # High-level Rust API
-│   ├── xlog-induce/       # Native exact-induction engine and scorer
-│   ├── pyxlog/            # Python bindings + training API
-│   ├── xlog-cli/          # Command-line interface
-│   └── xlog-cuda-tests/   # CUDA certification suite
-├── kernels/               # CUDA kernel sources (.cu)
-├── examples/              # Example .xlog programs + Python neural-symbolic demos
-├── docs/                  # Documentation site source (published to xlog.md)
-└── paper/                 # Technical whitepaper (LaTeX source)
+│   ├── xlog-core/             # Foundation types and traits
+│   ├── xlog-ir/               # Intermediate representations (RIR, PIR, EIR, XGCF semirings)
+│   ├── xlog-logic/            # Language frontend: parser, stratifier, lowerer, optimizer
+│   ├── xlog-runtime/          # Deterministic query executor and GPU-native DRed IVM
+│   ├── xlog-cuda/             # CUDA kernel sources (39 .cu modules in kernels/), device runtime, and memory management
+│   ├── xlog-stats/            # Runtime statistics and optimizer feedback
+│   ├── xlog-prob/             # Probabilistic inference (exact d-DNNF, semirings, MC)
+│   ├── xlog-neural/           # Neural-symbolic integration
+│   ├── xlog-solve/            # SAT/MaxSAT solver services
+│   ├── xlog-gpu/              # High-level Rust API and LRU compile cache
+│   ├── xlog-induce/           # Native exact and differentiable soft-ILP induction engine
+│   ├── xlog-world-model/      # Causal decoder, SafeTensors snapshots, and NativeGridWorldModel
+│   ├── pyxlog/                # Python bindings, autograd helpers, and training API
+│   ├── xlog-cli/              # Command-line interface
+│   ├── xlog-cuda-tests/       # CUDA certification suite
+│   └── xlog-integration/      # Cross-crate integration tests and benchmarks
+├── examples/                  # Example .xlog programs + Python neural-symbolic demos
+├── docs/                      # Documentation site source (published to xlog.md)
+└── paper/                     # Technical whitepaper (LaTeX source)
 ```
 
 ---
 
 ## Development
 
-Automatic CI runs source checks only. GPU builds are manual and LOCAL; full tests,
-benchmarks, and certification are explicit manual procedures under the
+Automatic CI runs host-only source checks across the full Rust workspace (via
+`XLOG_NO_CUDA_CHECK=1`) plus pure-CPU crate test suites. GPU builds are manual and LOCAL;
+CUDA runtime tests, benchmarks, and certification are explicit manual procedures under the
 [engineering policy](ENGINEERING.md#source-ci-and-manual-validation).
 
 ```bash
-# Fast source compilation: no CUDA dependency or test execution
-cargo check --locked --lib \
+# Fast host-only workspace compilation and pure-CPU tests (matches CI; no CUDA toolkit required)
+XLOG_NO_CUDA_CHECK=1 cargo check --locked --workspace --lib --bins --exclude pyxlog
+XLOG_NO_CUDA_CHECK=1 cargo check --locked -p pyxlog --lib --features extension-module
+XLOG_NO_CUDA_CHECK=1 cargo test --locked \
   -p xlog-core -p xlog-ir -p xlog-stats -p xlog-logic -p xlog-neural
+XLOG_NO_CUDA_CHECK=1 cargo test --locked -p xlog-world-model --lib
+XLOG_NO_CUDA_CHECK=1 cargo test --locked -p xlog-induce --lib
+XLOG_NO_CUDA_CHECK=1 cargo test --locked -p xlog-gpu --test test_compile_cache
 
-# Manual full suite on an authorized execution host, never automatic CI
+# Manual full suite on an authorized GPU host, never automatic CI
 cargo test --workspace --all-targets --exclude pyxlog --release
 
 # Manual CUDA certification; does not replace complete runtime/release acceptance

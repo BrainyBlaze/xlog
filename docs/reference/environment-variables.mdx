@@ -191,7 +191,7 @@ for validation.
 
 | Variable | Effect | Values / Default |
 |---|---|---|
-| `XLOG_ILP_EXACT_CHAIN_SMEM` | Shared-memory tiling for the chain topology in the exact-induction scoring kernel. On by default; set `0`/`false`/`off`/`no` to disable. | default on |
+| `XLOG_ILP_EXACT_CHAIN_SMEM` | Per-block 16,384-bit Bloom filter + 4-tier lock-free 1,024-slot shared-memory hash join and ascending `R`-match caching for the `chain` topology in `ilp_exact.cu` (exact and soft ILP). On by default; set `0`/`false`/`off`/`no` to disable. | default on |
 | `XLOG_ILP_EXACT_CHAIN_SMEM_MIN_ROWS` | Minimum row count before the shared-memory chain path engages. Zero is accepted; malformed/unreadable values use the default. | trimmed `u32`; default `256` |
 | `XLOG_ALLOW_PYTHON_ILP_REFERENCE` | Permit `induce_exact(backend="python")`, the host-orchestrated reference scorer. Without it the Python backend raises a config error — it exists only for explicit parity or compatibility validation, never as a production path. | `1` to allow; default rejected |
 

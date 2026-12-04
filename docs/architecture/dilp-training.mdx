@@ -123,7 +123,8 @@ soft mask toward a one-hot selection.
 
 | File | Purpose |
 |------|---------|
-| `kernels/ilp.cu` | `extract_nonzero_indices()` — N³ mask → sparse index extraction |
+| `crates/xlog-cuda/kernels/ilp.cu` | `extract_nonzero_indices()` — N³ mask → sparse index extraction |
+| `crates/xlog-cuda/kernels/ilp_exact.cu` | Bounded exact 2-body rule scoring (`ilp_exact_score`, `ilp_exact_score_chain_smem` with Bloom filter + 4-tier shared hash join, `ilp_exact_select_topk`) and differentiable soft-ILP scoring (`ilp_soft_score_f64`) — see [Bounded exact induction and soft-ILP](/neural/exact-induction) |
 
 ## Mask Backends
 

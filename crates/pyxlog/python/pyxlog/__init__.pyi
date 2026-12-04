@@ -35,6 +35,15 @@ from pyxlog._native import (
     prepare_material_source as prepare_material_source,
     SemanticLearningPhaseRecipe as SemanticLearningPhaseRecipe,
     SemanticCompletedMaterial as SemanticCompletedMaterial,
+    SemanticCompletedActionComponent as SemanticCompletedActionComponent,
+    SemanticCompletedTextAction as SemanticCompletedTextAction,
+    SemanticCompletedDecodedEdit as SemanticCompletedDecodedEdit,
+    SemanticCompletedActionLane as SemanticCompletedActionLane,
+    SemanticCompletedTheoryDelta as SemanticCompletedTheoryDelta,
+    SemanticCompletedTaskFacts as SemanticCompletedTaskFacts,
+    SemanticCompletedLaneOutcome as SemanticCompletedLaneOutcome,
+    SemanticCompletedTaskGround as SemanticCompletedTaskGround,
+    SemanticCompletedEditSolution as SemanticCompletedEditSolution,
     SemanticCompletedActionProjection as SemanticCompletedActionProjection,
     SOLVER_ABI_IDENTITY as SOLVER_ABI_IDENTITY,
     CarrierRefused as CarrierRefused,
@@ -55,6 +64,7 @@ from pyxlog._native import (
     Program as Program,
     CompiledProgram as CompiledProgram,
     EvalResult as EvalResult,
+    SemiringEvalResult as SemiringEvalResult,
     McDeviceEvalResult as McDeviceEvalResult,
     DifferentiableProofTraceMap as DifferentiableProofTraceMap,
     # Training
@@ -71,6 +81,11 @@ from pyxlog._native import (
     dlpack_is_cuda as dlpack_is_cuda,
     intern_symbols as intern_symbols,
     resolve_symbols as resolve_symbols,
+)
+from pyxlog.autograd import (
+    SemiringAnnealingSchedule as SemiringAnnealingSchedule,
+    SemiringCircuitLayer as SemiringCircuitLayer,
+    parse_semiring_spec as parse_semiring_spec,
 )
 
 # Arrow imports are feature-gated; expose them for type checkers but they may

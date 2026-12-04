@@ -25,10 +25,16 @@ Two versions have followed. 0.11.0 added a device-resident joint-constraint
 solver — a GPU handle that picks one label per entity under pairwise constraints
 and hands its result buffers back without a host copy — plus a memoized
 dynamic-programming solve stage for chain components too large to enumerate.
-0.12.0 added exact log-evidence and the CNF-variable-to-fact map on probabilistic
-results (`EvalResult.log_z_e`, `CompiledProgram.prob_var_map`), native n-ary
-relation provenance, batched same-head rule unions, and imported-module pragma
-warnings.
+0.12.0 added first-class differentiable `XGCF` semirings and batched multi-world
+circuits with PyTorch DLPack autograd, GPU-native Delete-and-Rederive (DRed)
+incremental deletion maintenance, differentiable soft-ILP scoring, the modular
+`xlog-world-model` crate, lazy CUDA module loading with multi-arch cubins and
+CUDA 12.x/13.x compatibility, stream-ordered `CUmemoryPool` and pinned host
+staging pools, warp-cooperative relational kernels and host-sync-free radix sort,
+in-process LRU compile caching, `DirectSemanticSession` (replacing legacy
+yield-loop Python bindings), exact log-evidence and the CNF-variable-to-fact map
+(`EvalResult.log_z_e`, `CompiledProgram.prob_var_map`), native n-ary relation
+provenance, batched same-head rule unions, and imported-module pragma warnings.
 
 The public Rust release boundary is the set of publishable crates listed in
 [Release Process](/architecture/release-process). `pyxlog` is shipped through
@@ -60,6 +66,34 @@ the architecture:
 
 These public contracts are part of 0.12.0:
 
+- **Differentiable semirings & batched multi-world circuits** — evaluate and
+  differentiate compiled `XGCF` circuits under `log_prob`, `max_plus` (`mpe` /
+  `viterbi`), `min_plus`, `smooth_max`, and `smooth_min` with zero-copy PyTorch
+  DLPack autograd (`SemiringCircuitLayer`, `SemiringAnnealingSchedule`) and
+  batched multi-world CUDA kernels.
+- **GPU-native Delete-and-Rederive (DRed)** — incremental deletion maintenance
+  for positive monotone SCCs (over-delete, subtract, rederive + insert) with
+  `XLOG_DISABLE_DRED_IVM=1` parity kill switch.
+- **Differentiable soft-ILP and fast `CHAIN` induction** — `induce_soft_native`
+  / `ilp_soft_score_f64` over continuous probabilistic relations (`noisy_or`,
+  `godel`, `smooth_max`), plus per-block 16,384-bit Bloom filters and a 4-tier
+  lock-free 1,024-slot shared hash join for exact and soft `CHAIN` scoring.
+- **Modular world models (`xlog-world-model`)** — `NativeCausalModel` and
+  `NativeGridWorldModel` (with 2D spatial RoPE, symbolic attention modulation,
+  recurrent episode-state truncated-BPTT `fit_sequence`, `parameter_norms`, and
+  `attention_kl` baseline overrides) behind the default `world-model` feature in
+  `pyxlog`.
+- **Direct semantic sessions (`DirectSemanticSession`)** — two-slab GPU runtime
+  with CUDA graph segment capture, standalone FP32 `mode == 0` policy backward,
+  shared frozen-member descriptors (`frozen_member_index`), and vectorized
+  convergent cooperative publication copies (replacing removed legacy yield-loop
+  Python bindings).
+- **Runtime & build performance** — lazy CUDA module loading, multi-arch cubins
+  (`sm_80,sm_89,sm_90[,sm_120]`), CUDA 12.x/13.x compatibility, stream-ordered
+  `CUmemoryPool`, reusable 64 KiB pinned host staging pool, cached resident/WCOJ
+  dispatch streams, warp-cooperative relational kernels with host-sync-free radix
+  sort, epistemic invariance DAG memoization, and bounded in-process LRU compile
+  caching (`XLOG_COMPILE_CACHE_CAPACITY`).
 - **Native relation evidence** (breaking change) — ordered semantic roles and
   provenance records bind to complete facts of any positive arity and follow every
   relation mutation atomically. This *replaced* the Python sidecar API rather than

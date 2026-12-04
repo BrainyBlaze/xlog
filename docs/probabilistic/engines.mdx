@@ -185,6 +185,61 @@ Gradients flow back through the same circuit, so a probabilistic program stays
 differentiable end to end and can sit inside a training loop. This works through
 negation too: a negated literal contributes with the correct sign flip.
 
+### Differentiable semirings and PyTorch autograd
+
+A *semiring* swaps the arithmetic operations used at the circuit's `AND` and `OR`
+gates while keeping the compiled Decision-DNNF (`XGCF`) structure fixed. Every
+variant represents conjunction (`AND`) as addition (`+`) with identity `0.0`, and
+parameterizes disjunction (`OR` / `Decision`):
+
+| `semiring` value | Disjunction (`⊕`) | Typical use | Gradient behavior |
+|---|---|---|---|
+| `"log_prob"` (aliases `"logprob"`, `"wmc"`) | `logsumexp(x)` | Exact marginal / conditional log-probability | Exact softmax adjoints |
+| `"max_plus"` (aliases `"tropical_max_plus"`, `"mpe"`, `"viterbi"`) | `max(x)` | Most-probable explanation (MPE / Viterbi decoding) | Symmetric `1/k` subgradient split across ties |
+| `"min_plus"` (alias `"tropical_min_plus"`) | `min(x)` | Shortest-path / minimum-cost proof | Symmetric `1/k` subgradient split across ties |
+| `"smooth_max"` (alias `"smoothmax"`) | `(1/β) log Σ exp(β x_i)` | Temperature-annealed relaxation from WMC (`β=1`) to MPE (`β→∞`) | Exact `softmax(β x)` adjoints |
+| `"smooth_min"` (alias `"smoothmin"`) | `-(1/β) log Σ exp(-β x_i)` | Smooth minimum-cost proof relaxation (`β > 0`) | Exact `softmin(β x)` adjoints |
+
+**When to use this:** choose `"smooth_max"` with inverse-temperature annealing when
+you want smooth gradients early in training (`beta = 1.0`, identical to exact WMC)
+and crisp single-proof selection later (`beta >> 1`), or `"max_plus"` / `"min_plus"`
+when you need exact tropical decoding without recompiling the program.
+
+```python
+import torch
+import pyxlog
+from pyxlog import SemiringAnnealingSchedule, SemiringCircuitLayer
+
+prog = pyxlog.Program.compile("""
+    0.3::rain.
+    0.7::sprinkler.
+    wet :- rain.
+    wet :- sprinkler.
+    query(wet).
+""", prob_engine="exact_ddnnf")
+
+# One-shot semiring evaluation with DLPack outputs and gradients
+res = prog.evaluate_semiring(semiring="smooth_max", beta=4.0, return_grads=True)
+cond = torch.from_dlpack(res.conditional_values)   # f64 CUDA tensor, shape [num_queries]
+grad_true0 = torch.from_dlpack(res.grad_true[0])   # f64 CUDA tensor, shape [num_vars]
+
+# PyTorch autograd wrapper with exponential beta annealing (beta=1.0 -> 32.0)
+schedule = SemiringAnnealingSchedule(beta_start=1.0, beta_end=32.0, total_steps=500)
+layer = SemiringCircuitLayer(prog, semiring="smooth_max", query_index=0, schedule=schedule)
+beta_step_100 = layer.step_annealing(100)
+```
+
+For multi-world and batched workloads, the underlying `xlog-ir`, `xlog-cuda`
+(`xgcf_semiring_eval_all_levels_batched` / `xgcf_semiring_backward_all_levels_batched`),
+and `xlog-prob` layers also evaluate and differentiate batches of independent weight
+worlds across one compiled `XGCF` topology in parallel (`eval_semiring_batched`,
+`eval_semiring_grads_inplace_fused_batched`).
+
+**Limits:** `evaluate_semiring` is supported only for `prob_engine="exact_ddnnf"`
+(calling it on an `"mc"` program raises `ValueError`) and requires the `host-io`
+build feature. For `"smooth_max"` and `"smooth_min"`, `beta` must be finite and
+strictly positive (`beta > 0.0`).
+
 ### Conditioning on accepted epistemic evidence
 
 Rust integrations can condition exact inference on a world view accepted by the

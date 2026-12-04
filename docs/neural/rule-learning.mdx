@@ -362,9 +362,15 @@ channel is exposed.
   when the evidence is too thin.
 </Card>
 
-<Card title="Bounded exact induction" icon="magnifying-glass" href="/neural/exact-induction">
-  The non-gradient counterpart — deterministic GPU enumeration of candidate 2-body
-  rules across four fixed topologies.
+<Card title="Bounded exact induction and soft-ILP" icon="magnifying-glass" href="/neural/exact-induction">
+  Deterministic GPU enumeration of 2-body rules across four fixed topologies
+  (accelerated with Bloom-filter and shared hash join `CHAIN` scoring) plus
+  differentiable soft-ILP (`induce_soft_native`) over continuous probabilistic facts.
+</Card>
+
+<Card title="Differentiable semirings" icon="dice" href="/probabilistic/engines#differentiable-semirings-and-pytorch-autograd">
+  Train through compiled `XGCF` circuits with `log_prob`, `max_plus`, `min_plus`,
+  `smooth_max`, or `smooth_min` semirings and `SemiringCircuitLayer`.
 </Card>
 
 <Card title="Python bindings" icon="python" href="/reference/python">

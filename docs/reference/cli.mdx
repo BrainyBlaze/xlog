@@ -21,7 +21,7 @@ on the GPU from accidentally copying results back to the host (CPU) machine.
 cargo install xlog-cli --features host-io
 ```
 
-This requires Rust, Cargo, the CUDA Toolkit 13.x, and `nvcc` at install time. The
+This requires Rust, Cargo, the CUDA Toolkit 12.x or 13.x, and `nvcc` at install time. The
 installed binary embeds portable PTX for every runtime kernel. (PTX is NVIDIA's
 portable GPU assembly; it is compiled to your specific device when a kernel is loaded.)
 Because the PTX is embedded, the binary needs no separate `kernels/` directory next to

@@ -4,19 +4,30 @@
 logic programming runtime:
 
 - **GPU-backed Datalog** evaluation with CUDA-backed DLPack producers and
-  zero-copy transient inputs and query-result handoffs (PyTorch, JAX, cuDF).
+  zero-copy transient inputs and query-result handoffs (PyTorch, JAX, cuDF),
+  plus GPU-native Delete-and-Rederive (DRed) incremental deletion maintenance.
   Persistent relation replacements and stored-relation exports use owned
   device-to-device copies.
-- **Probabilistic inference**: exact weighted model counting via knowledge
-  compilation to device-resident arithmetic circuits, plus seeded Monte Carlo
+- **Probabilistic & semiring inference**: exact weighted model counting via
+  knowledge compilation to device-resident arithmetic circuits, differentiable
+  semirings (`log_prob`, `max_plus`, `min_plus`, `smooth_max`, `smooth_min`)
+  with batched multi-world circuits and PyTorch DLPack autograd
+  (`SemiringCircuitLayer`, `SemiringAnnealingSchedule`), plus seeded Monte Carlo
   sampling with confidence intervals.
 - **Neural-symbolic training**: neural predicates, circuit caching across
   iterations, and PyTorch autograd integration.
-- **Differentiable ILP** rule learning with GPU-resident credit assignment.
+- **Rule induction (dILP, exact, and soft-ILP)**: differentiable ILP with
+  GPU-resident credit assignment, bounded exact induction (`induce_exact`) with
+  Bloom-filter + shared hash join `CHAIN` scoring, and differentiable soft-ILP
+  (`induce_soft_native`) over continuous probabilistic relations.
+- **Native world models** (default `world-model` feature): `NativeCausalModel`
+  and `NativeGridWorldModel` with 2D spatial RoPE, symbolic attention modulation,
+  recurrent episode-state truncated BPTT (`fit_sequence`), and SafeTensors
+  snapshots.
 - **Native relation evidence** with ordered roles, whole-fact provenance, and
   exact versioned manifest export/import paired with DLPack relation columns.
 
-Requires Linux x86_64 with an NVIDIA GPU and CUDA 13.x.
+Requires Linux x86_64 with an NVIDIA GPU and CUDA 12.x or 13.x.
 
 ## Quick start
 
@@ -74,39 +85,25 @@ same Python interpreter your downstream project uses:
 python scripts/install_pyxlog_for_python.py --python /usr/local/bin/python --user
 ```
 
-## Completed semantic observations
+## Direct semantic transitions (`semantic-policy` feature)
 
-With the `semantic-policy` build feature, the native prepared step's
-`execution_measurements` returns `SemanticCompletedExecutionObservation` after
-the original segment completes and its receipts and work are validated. Obtain
-it before step retirement and read `device_work`, `model_work`, `native_work`,
-and `model_calls` as read-only attributes, not dictionary keys.
+When built with `--features semantic-policy`, `pyxlog` exposes
+`DirectSemanticSession` — a two-slab GPU runtime backed by CUDA graph segment
+capture (`capture_segment`, `launch_segment`, `observe_segment`,
+`release_segment`), standalone FP32 `mode == 0` policy backward
+(`stage_standalone_policy_rows`, `record_standalone_policy_backward`,
+`observe_standalone_policy_rows`), cold task diagnostics
+(`observe_cold_task_content`, `export_segment_proposal_diagnostics`), rule
+encoding (`encode_rule_insertion`), multi-session frozen context sharing
+(`freeze_model_contexts`, `handoff_model_context`, `frozen_member_index`), and
+multi-generation checkpoint save/restore (`save_checkpoint`,
+`restore_checkpoint`).
 
-`SemanticModelEvaluation.finish` similarly returns
-`SemanticCompletedModelEvaluation`. Its read-only attributes are `status`,
-`loss_bits`, `model_work`, `model_calls`, `operation_count`, `work_bound`, and
-`retained_allocation_bytes`. A known numerical refusal still has a completed
-observation; an incomplete or unknown invocation raises and retains its original
-owner instead of returning measurement values.
-
-If a submitted evaluation's late cold completion remains resolvable,
-`SemanticModelEvaluationPending` requires retaining its original Runtime,
-objective and output owners. Call `evaluation.resolve_completion()` without
-arguments, never another forward or `finish`. The native owner retains the
-original consumer streams and report; resolution cannot resubmit its result
-kernel. Once issued, it returns the same immutable observation object. Fatal
-CUDA quarantine and known incomplete work remain retained without this signal.
-
-Neither completed type has a public constructor or retains the retired model,
-selected cohort, CUDA storage, or reader. Retain the original object when passing
-native execution custody; a cold dictionary projection is only a serialization,
-not a replacement for that object. These observations describe the original
-execution, not preparation expenditure or a whole-process physical memory peak.
-The step observation also retains its original native-reconciled transition,
-skip or refusal, selected bank, and parent/model binding as CPU-only evidence.
-Those facts remain tied to the original issuance after prepared storage retires;
-an editable cold record cannot replace them or keep retired model owners alive.
-The completed evaluation retains a CPU-only issuance token for its original
-cohort, not the cohort itself. The original `SemanticEvaluationCohort` must be
-retained separately and passed unchanged to subsequent paired evaluations;
-reselecting equal inputs or reconstructing their digest is not the same owner.
+The obsolete legacy yield-loop and custody controller classes
+(`SemanticTransitionController`, `SemanticModelEvaluation`,
+`SemanticModelEvaluationPending`, `SemanticCompletedModelEvaluation`,
+`SemanticEvaluationCohort`, `SemanticCompletedExecutionObservation`) were
+removed in v0.12.0; use `DirectSemanticSession` and the immutable
+`SemanticCompleted*` / `SemanticMaterial*` value types instead. See the
+[Python bindings reference](https://xlog.md/reference/python) for the complete
+API surface.

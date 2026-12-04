@@ -75,7 +75,13 @@ decline into an error. Enabling both is a configuration error.
 ## Bounded memory, capacity, and convergence
 
 Every provider enforces its device memory budget. You can raise the configured limit
-per program (`memory_mb` in the API, `--memory-mb` on the CLI).
+per program (`memory_mb` in the API, `--memory-mb` on the CLI). Underneath that
+budget, `AsyncCudaResource` uses a dedicated per-device stream-ordered
+`CUmemoryPool` (`cuMemAllocFromPoolAsync` / `cuMemFreeAsync`, trimmed above
+`XLOG_CUDA_MEMPOOL_RELEASE_THRESHOLD_MB`, default `256` MiB) for fast asynchronous
+reuse, while small synchronous host–device transfers draw from a reusable per-device
+pool of 64 KiB pinned host slabs (disableable via `XLOG_DISABLE_ASYNC_MEMPOOL=1` and
+`XLOG_DISABLE_PINNED_STAGING_POOL=1`).
 
 If a byte-addressed allocation cannot fit, XLOG does not silently spill or switch to
 the host. It fails closed with a `ResourceExhausted` error. Its fixed-order context reports the rejecting
