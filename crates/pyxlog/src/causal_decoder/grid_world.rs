@@ -2,12 +2,13 @@
 
 use super::grid::{action as parse_action, Action};
 use super::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyBytes, PyList, PyString};
 use std::collections::BTreeMap;
 use xlog_world_model::causal_decoder::grid_world::{
-    GridPriorCounts, GridWorldActionInputs, GridWorldAttentionKl, GridWorldCellLoss,
+    DisabledScope, GridPriorCounts, GridWorldActionInputs, GridWorldAttentionKl, GridWorldCellLoss,
     GridWorldExample, GridWorldFit, GridWorldFrame, GridWorldPrediction, GridWorldPrior,
-    GridWorldReadout, LanguageConstraint, NativeGridWorldModel, SpatialEdit, SpatialEditScore,
+    GridWorldReadout, LanguageConstraint, NativeGridWorldModel, RelationalActivationReport,
+    RelationalRuleProvenance, SceneFacts, SceneRelationData, SpatialEdit, SpatialEditScore,
     SpatialPreferenceFit,
 };
 
@@ -45,14 +46,182 @@ fn fit_metrics(value: GridWorldFit) -> FitMetrics {
     )
 }
 
+fn provenance_list<'py>(
+    py: Python<'py>,
+    items: Vec<RelationalRuleProvenance>,
+) -> PyResult<Bound<'py, PyList>> {
+    let list = PyList::empty(py);
+    for item in items {
+        let entry = PyDict::new(py);
+        entry.set_item("rule_id", item.rule_id)?;
+        entry.set_item("digest", item.digest)?;
+        entry.set_item("role_slot", item.role_slot)?;
+        entry.set_item("object_ids", item.object_ids)?;
+        entry.set_item("proof_count", item.proof_count)?;
+        let traces = PyList::empty(py);
+        for trace in item.proof_traces {
+            let trace_dict = PyDict::new(py);
+            trace_dict.set_item("object_id", trace.object_id)?;
+            trace_dict.set_item("patches", trace.patches)?;
+            trace_dict.set_item("supporting_facts", trace.supporting_facts)?;
+            traces.append(trace_dict)?;
+        }
+        entry.set_item("proof_traces", traces)?;
+        list.append(entry)?;
+    }
+    Ok(list)
+}
+
+fn activation_report_dict(
+    py: Python<'_>,
+    report: RelationalActivationReport,
+) -> PyResult<Bound<'_, PyDict>> {
+    let result = PyDict::new(py);
+    result.set_item("rule_id", report.rule_id)?;
+    result.set_item("active", report.active)?;
+    result.set_item("effective_active_rules", report.effective_active_rules)?;
+    result.set_item("dred_applied", report.dred_applied)?;
+    result.set_item("affected_sccs", report.affected_sccs)?;
+    result.set_item("incremental_sccs", report.incremental_sccs)?;
+    result.set_item("recomputed_sccs", report.recomputed_sccs)?;
+    Ok(result)
+}
+
+fn parse_scene_facts(obj: &Bound<'_, PyAny>) -> PyResult<SceneFacts> {
+    let dict = obj.cast::<PyDict>().map_err(|_| {
+        PyValueError::new_err(
+            "scene_facts must be a dict mapping predicate names to row tuples or DLPack tensors",
+        )
+    })?;
+    let mut relations = BTreeMap::new();
+    for (k, v) in dict.iter() {
+        let name: String = k.extract().map_err(|_| {
+            PyValueError::new_err("scene_facts keys must be predicate name strings")
+        })?;
+        if v.is_instance_of::<PyString>() || v.is_instance_of::<PyBytes>() {
+            return Err(PyValueError::new_err(format!(
+                "scene_facts relation {name:?} must be a sequence of tuples or DLPack column tensors"
+            )));
+        }
+        if v.hasattr("__dlpack__")? {
+            let tensor = crate::dlpack_from_py(&v)?;
+            relations.insert(name, SceneRelationData::from_dlpack(vec![tensor]));
+            continue;
+        }
+        let mut iter = v.try_iter().map_err(|_| {
+            PyValueError::new_err(format!(
+                "scene_facts relation {name:?} must be a sequence of tuples or DLPack column tensors"
+            ))
+        })?;
+        let Some(first_res) = iter.next() else {
+            relations.insert(name, SceneRelationData::Rows(Vec::new()));
+            continue;
+        };
+        let first = first_res?;
+        if first.hasattr("__dlpack__")? {
+            let mut tensors = vec![crate::dlpack_from_py(&first)?];
+            for item_res in iter {
+                let item = item_res?;
+                if !item.hasattr("__dlpack__")? {
+                    return Err(PyValueError::new_err(format!(
+                        "scene_facts relation {name:?} mixes DLPack tensors and non-DLPack entries"
+                    )));
+                }
+                tensors.push(crate::dlpack_from_py(&item)?);
+            }
+            relations.insert(name, SceneRelationData::from_dlpack(tensors));
+        } else {
+            let parse_row = |entry: &Bound<'_, PyAny>| -> PyResult<Vec<i128>> {
+                if entry.is_instance_of::<PyString>() || entry.is_instance_of::<PyBytes>() {
+                    return Err(PyValueError::new_err(format!(
+                        "scene_facts relation {name:?} rows must be integer tuples"
+                    )));
+                }
+                if let Ok(scalar) = entry.extract::<i128>() {
+                    return Ok(vec![scalar]);
+                }
+                let mut row = Vec::new();
+                let row_iter = entry.try_iter().map_err(|_| {
+                    PyValueError::new_err(format!(
+                        "scene_facts relation {name:?} rows must be integer tuples"
+                    ))
+                })?;
+                for cell_res in row_iter {
+                    let cell = cell_res?;
+                    if cell.is_instance_of::<PyString>() || cell.is_instance_of::<PyBytes>() {
+                        return Err(PyValueError::new_err(format!(
+                            "scene_facts relation {name:?} cells must be integers"
+                        )));
+                    }
+                    let val: i128 = cell.extract().map_err(|_| {
+                        PyValueError::new_err(format!(
+                            "scene_facts relation {name:?} cells must be integers"
+                        ))
+                    })?;
+                    row.push(val);
+                }
+                Ok(row)
+            };
+            let mut rows = vec![parse_row(&first)?];
+            for item_res in iter {
+                rows.push(parse_row(&item_res?)?);
+            }
+            relations.insert(name, SceneRelationData::Rows(rows));
+        }
+    }
+    Ok(SceneFacts::new(relations))
+}
+
+fn parse_batch_scene_facts(
+    scene_facts: Option<&Bound<'_, PyAny>>,
+    count: usize,
+) -> PyResult<(Option<SceneFacts>, Vec<Option<SceneFacts>>)> {
+    let Some(obj) = scene_facts else {
+        return Ok((None, (0..count).map(|_| None).collect()));
+    };
+    if obj.is_instance_of::<PyDict>() {
+        return Ok((
+            Some(parse_scene_facts(obj)?),
+            (0..count).map(|_| None).collect(),
+        ));
+    }
+    if obj.is_instance_of::<PyString>() || obj.is_instance_of::<PyBytes>() {
+        return Err(PyValueError::new_err(
+            "scene_facts must be a dict or a sequence of per-action dicts/None",
+        ));
+    }
+    let iter = obj.try_iter().map_err(|_| {
+        PyValueError::new_err("scene_facts must be a dict or a sequence of per-action dicts/None")
+    })?;
+    let mut per_action = Vec::with_capacity(count);
+    for item_res in iter {
+        let item = item_res?;
+        if item.is_none() {
+            per_action.push(None);
+        } else {
+            per_action.push(Some(parse_scene_facts(&item)?));
+        }
+    }
+    if per_action.len() != count {
+        return Err(PyValueError::new_err(
+            "supply either one shared scene_facts dict or one entry per action in menu order",
+        ));
+    }
+    Ok((None, per_action))
+}
+
 fn prediction_dict(py: Python<'_>, value: GridWorldPrediction) -> PyResult<Bound<'_, PyDict>> {
     let result = PyDict::new(py);
     result.set_item("p_changed", value.p_changed)?;
     result.set_item("color_log_probs", value.color_log_probs)?;
     result.set_item("expected_progress", value.expected_progress)?;
-    if value.disabled_calls > 0 {
-        result.set_item("disabled_calls", value.disabled_calls)?;
-    }
+    result.set_item("disabled_calls", value.disabled_calls)?;
+    result.set_item("fired_rule_ids", value.fired_rule_ids)?;
+    result.set_item("fired_patch_mask", value.fired_patch_mask)?;
+    result.set_item(
+        "rule_provenance",
+        provenance_list(py, value.rule_provenance)?,
+    )?;
     if let Some(episode_state) = value.episode_state {
         result.set_item("episode_state", PyBytes::new(py, &episode_state))?;
     }
@@ -68,7 +237,10 @@ fn attention_kl_dict(py: Python<'_>, value: GridWorldAttentionKl) -> PyResult<Bo
     Ok(result)
 }
 
-fn to_py_json<'py, T: serde::Serialize>(py: Python<'py>, value: &T) -> PyResult<Bound<'py, PyAny>> {
+fn to_py_json<'py, T: serde::Serialize + ?Sized>(
+    py: Python<'py>,
+    value: &T,
+) -> PyResult<Bound<'py, PyAny>> {
     let encoded =
         serde_json::to_string(value).map_err(|error| PyValueError::new_err(error.to_string()))?;
     py.import("json")?.call_method1("loads", (encoded,))
@@ -99,10 +271,21 @@ struct Example {
     prior_log_probs: Option<Vec<u8>>,
     #[pyo3(default)]
     action_role_features: Option<Vec<u8>>,
+    #[pyo3(default)]
+    scene_facts: Option<Py<PyAny>>,
 }
 
 impl Example {
-    fn into_example(self, enable_role_features: bool) -> PyResult<GridWorldExample> {
+    fn into_example(
+        self,
+        py: Python<'_>,
+        enable_role_features: bool,
+    ) -> PyResult<GridWorldExample> {
+        let scene_facts = self
+            .scene_facts
+            .as_ref()
+            .map(|obj| parse_scene_facts(obj.bind(py)))
+            .transpose()?;
         Ok(GridWorldExample {
             frames: history(self.frames)?,
             action: parse_action(self.action)?,
@@ -114,6 +297,7 @@ impl Example {
                 prior_log_probs: self.prior_log_probs,
                 action_role_features: self.action_role_features,
                 disable_role_features: !enable_role_features,
+                scene_facts,
             },
         })
     }
@@ -178,7 +362,7 @@ impl PyNativeGridWorldModel {
 
     /// Predict all cells for each action in menu order after one shared history encoding.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (frames, available_actions, actions, *, role_features=None, prior_log_probs=None, action_role_features=None, enable_role_features=true, episode_state=None, disabled_definition=None))]
+    #[pyo3(signature = (frames, available_actions, actions, *, role_features=None, prior_log_probs=None, action_role_features=None, scene_facts=None, enable_role_features=true, episode_state=None, disabled_definition=None, disabled_scope="all"))]
     fn predict_batch<'py>(
         &self,
         py: Python<'py>,
@@ -188,36 +372,45 @@ impl PyNativeGridWorldModel {
         role_features: Option<Vec<Vec<f32>>>,
         prior_log_probs: Option<ActionBuffers>,
         action_role_features: Option<ActionBuffers>,
+        scene_facts: Option<&Bound<'_, PyAny>>,
         enable_role_features: bool,
         episode_state: Option<Vec<u8>>,
         disabled_definition: Option<String>,
+        disabled_scope: &str,
     ) -> PyResult<Vec<Bound<'py, PyDict>>> {
+        let scope = DisabledScope::parse(disabled_scope).map_err(xlog_err)?;
         let frames = history(frames)?;
         let actions = actions
             .into_iter()
             .map(parse_action)
             .collect::<PyResult<Vec<_>>>()?;
+        let (shared_scene_facts, per_action_scene_facts) =
+            parse_batch_scene_facts(scene_facts, actions.len())?;
         let inputs = menu_buffers(prior_log_probs, actions.len())?
             .into_iter()
             .zip(menu_buffers(action_role_features, actions.len())?)
+            .zip(per_action_scene_facts)
             .map(
-                |(prior_log_probs, action_role_features)| GridWorldActionInputs {
+                |((prior_log_probs, action_role_features), scene_facts)| GridWorldActionInputs {
                     prior_log_probs,
                     action_role_features,
                     disable_role_features: !enable_role_features,
+                    scene_facts,
                 },
             )
             .collect::<Vec<_>>();
         let results = py
             .detach(|| {
-                self.inner.predict_conditioned_batch_with_state(
+                self.inner.predict_conditioned_batch_with_relational(
                     frames.each_ref().map(Box::as_ref),
                     &available_actions,
                     &actions,
                     role_features.as_deref(),
                     Some(&inputs),
+                    shared_scene_facts.as_ref(),
                     episode_state.as_deref(),
                     disabled_definition.as_deref(),
+                    scope,
                 )
             })
             .map_err(xlog_err)?;
@@ -229,7 +422,7 @@ impl PyNativeGridWorldModel {
 
     /// Predict one complete frame for a proposed legal action.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (frames, available_actions, action, *, role_features=None, prior_log_probs=None, action_role_features=None, enable_role_features=true, episode_state=None, disabled_definition=None))]
+    #[pyo3(signature = (frames, available_actions, action, *, role_features=None, prior_log_probs=None, action_role_features=None, scene_facts=None, enable_role_features=true, episode_state=None, disabled_definition=None, disabled_scope="all"))]
     fn predict<'py>(
         &self,
         py: Python<'py>,
@@ -239,10 +432,19 @@ impl PyNativeGridWorldModel {
         role_features: Option<Vec<Vec<f32>>>,
         prior_log_probs: Option<Vec<u8>>,
         action_role_features: Option<Vec<u8>>,
+        scene_facts: Option<&Bound<'_, PyAny>>,
         enable_role_features: bool,
         episode_state: Option<Vec<u8>>,
         disabled_definition: Option<String>,
+        disabled_scope: &str,
     ) -> PyResult<Bound<'py, PyDict>> {
+        if let Some(obj) = scene_facts {
+            if !obj.is_instance_of::<PyDict>() {
+                return Err(PyValueError::new_err(
+                    "predict scene_facts must be a dict mapping predicate names to rows or DLPack tensors",
+                ));
+            }
+        }
         Ok(self
             .predict_batch(
                 py,
@@ -252,9 +454,11 @@ impl PyNativeGridWorldModel {
                 role_features,
                 Some(vec![prior_log_probs]),
                 Some(vec![action_role_features]),
+                scene_facts,
                 enable_role_features,
                 episode_state,
                 disabled_definition,
+                disabled_scope,
             )?
             .pop()
             .expect("single action produces one prediction"))
@@ -276,7 +480,7 @@ impl PyNativeGridWorldModel {
     ) -> PyResult<FitMetrics> {
         let examples = examples
             .into_iter()
-            .map(|example| example.into_example(enable_role_features))
+            .map(|example| example.into_example(py, enable_role_features))
             .collect::<PyResult<Vec<_>>>()?;
         py.detach(|| {
             self.inner.fit_batch_with_scope(
@@ -314,7 +518,7 @@ impl PyNativeGridWorldModel {
             .map(|chunk| {
                 chunk
                     .into_iter()
-                    .map(|example| example.into_example(enable_role_features))
+                    .map(|example| example.into_example(py, enable_role_features))
                     .collect::<PyResult<Vec<_>>>()
             })
             .collect::<PyResult<Vec<_>>>()?;
@@ -336,7 +540,8 @@ impl PyNativeGridWorldModel {
     }
 
     /// Fit one played action through the same whole-frame minibatch objective.
-    #[pyo3(signature = (frames, available_actions, action, next_frame, progress, *, learning_rate, role_features=None, changed_weight=None, change_loss_scale=1.0, weight_decay=0.01, prior_log_probs=None, action_role_features=None, enable_role_features=true, trainable_only=false))]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (frames, available_actions, action, next_frame, progress, *, learning_rate, role_features=None, changed_weight=None, change_loss_scale=1.0, weight_decay=0.01, prior_log_probs=None, action_role_features=None, scene_facts=None, enable_role_features=true, trainable_only=false))]
     fn fit(
         &mut self,
         py: Python<'_>,
@@ -352,6 +557,7 @@ impl PyNativeGridWorldModel {
         weight_decay: f32,
         prior_log_probs: Option<Vec<u8>>,
         action_role_features: Option<Vec<u8>>,
+        scene_facts: Option<Py<PyAny>>,
         enable_role_features: bool,
         trainable_only: bool,
     ) -> PyResult<FitMetrics> {
@@ -364,6 +570,7 @@ impl PyNativeGridWorldModel {
             role_features,
             prior_log_probs,
             action_role_features,
+            scene_facts,
         };
         self.fit_batch(
             py,
@@ -399,6 +606,48 @@ impl PyNativeGridWorldModel {
     #[getter]
     fn acquisition_rules(&self) -> Vec<String> {
         self.inner.acquisition_rules()
+    }
+
+    /// Registered GPU Datalog/DRed relational definitions and their SHA-256 digests.
+    #[getter]
+    fn relational_definitions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        to_py_json(py, self.inner.relational_definitions())
+    }
+
+    /// Fork and register a validated Datalog definition bound to `role_slot`, updating `program_id`.
+    #[pyo3(signature = (rule_id, source, role_slot, parent_rule_ids=None))]
+    fn add_relational_definition(
+        &self,
+        py: Python<'_>,
+        rule_id: String,
+        source: String,
+        role_slot: usize,
+        parent_rule_ids: Option<Vec<String>>,
+    ) -> PyResult<Self> {
+        let parents = parent_rule_ids.unwrap_or_default();
+        py.detach(|| {
+            self.inner
+                .add_relational_definition(&rule_id, &source, role_slot, parents)
+        })
+        .map(|inner| Self { inner })
+        .map_err(xlog_err)
+    }
+
+    /// Toggle a relational definition's active flag via live GPU DRed without model recompilation.
+    #[pyo3(signature = (rule_id, active))]
+    fn set_relational_definition_active<'py>(
+        &mut self,
+        py: Python<'py>,
+        rule_id: String,
+        active: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let report = py
+            .detach(|| {
+                self.inner
+                    .set_relational_definition_active(&rule_id, active)
+            })
+            .map_err(xlog_err)?;
+        activation_report_dict(py, report)
     }
 
     /// Registry identity of the initial zero-valued acquisition rule.
@@ -564,43 +813,51 @@ impl PyNativeGridWorldModel {
     }
 
     /// Measure per-layer refinement attention KL divergence between enabled action role
-    /// features and either disabled roles (`baseline_action_role_features=None`) or an
-    /// explicit baseline buffer, aggregated over fired vs other patches.
+    /// features (or native GPU Datalog/DRed scene facts) and either disabled roles, an explicit
+    /// baseline buffer, or a retracted relational `disabled_definition`.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (frames, available_actions, action, *, fired_patch_mask, role_features=None, prior_log_probs=None, action_role_features=None, baseline_action_role_features=None, episode_state=None, disabled_definition=None))]
+    #[pyo3(signature = (frames, available_actions, action, *, fired_patch_mask=None, target_patch_mask=None, role_features=None, prior_log_probs=None, action_role_features=None, baseline_action_role_features=None, scene_facts=None, episode_state=None, disabled_definition=None, disabled_scope="all"))]
     fn attention_kl<'py>(
         &self,
         py: Python<'py>,
         frames: Frames,
         available_actions: Vec<usize>,
         action: Action,
-        fired_patch_mask: Vec<bool>,
+        fired_patch_mask: Option<Vec<bool>>,
+        target_patch_mask: Option<Vec<bool>>,
         role_features: Option<Vec<Vec<f32>>>,
         prior_log_probs: Option<Vec<u8>>,
         action_role_features: Option<Vec<u8>>,
         baseline_action_role_features: Option<Vec<u8>>,
+        scene_facts: Option<&Bound<'_, PyAny>>,
         episode_state: Option<Vec<u8>>,
         disabled_definition: Option<String>,
+        disabled_scope: &str,
     ) -> PyResult<Bound<'py, PyDict>> {
+        let scope = DisabledScope::parse(disabled_scope).map_err(xlog_err)?;
         let frames = history(frames)?;
         let action = parse_action(action)?;
+        let parsed_scene_facts = scene_facts.map(parse_scene_facts).transpose()?;
         let action_inputs = GridWorldActionInputs {
             prior_log_probs,
             action_role_features,
             disable_role_features: false,
+            scene_facts: parsed_scene_facts,
         };
         let result = py
             .detach(|| {
-                self.inner.attention_kl(
+                self.inner.attention_kl_with_scene(
                     frames.each_ref().map(Box::as_ref),
                     &available_actions,
                     action,
-                    &fired_patch_mask,
+                    fired_patch_mask.as_deref(),
+                    target_patch_mask.as_deref(),
                     role_features.as_deref(),
                     &action_inputs,
                     baseline_action_role_features.as_deref(),
                     episode_state.as_deref(),
                     disabled_definition.as_deref(),
+                    scope,
                 )
             })
             .map_err(xlog_err)?;

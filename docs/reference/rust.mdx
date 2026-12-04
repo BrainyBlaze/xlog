@@ -101,10 +101,12 @@ Recent workspace additions extend the public Rust surfaces across four crates:
   `evaluate_ensemble_and_grads` (exact `∂L/∂θ`, `∂L/∂logit`, `∂L/∂p_fact`), and
   `fit_soft_rule_ensemble` (Adam over smoothed BCE + L1).
 - **Modular world models** (`xlog-world-model`):
-  re-exports `NativeCausalModel`, `NativeLogits`, `CausalDecoderCheckpoint`, and
+  re-exports `NativeCausalModel`, `NativeLogits`, `CausalDecoderCheckpoint`,
   `NativeGridWorldModel` (including 2D spatial RoPE, symbolic attention modulation,
   recurrent episode-state truncated-BPTT `fit_sequence_with_scope`, `parameter_norms`,
-  and `attention_kl`).
+  and `attention_kl`), and native GPU Datalog/DRed relational definitions
+  (`RelationalDefinition`, `RelationalRuleProvenance`, `RelationalProofTrace`,
+  `RelationalActivationReport`, `SceneFacts`, `SceneRelationData`, `DisabledScope`).
 - **Direct semantic session** (`xlog-cuda`, feature `semantic-policy`):
   `DirectSemanticSession` and `SemanticFrozenModelContext::for_member` provide the
   two-slab GPU runtime, CUDA graph segment capture, shared frozen-member rule

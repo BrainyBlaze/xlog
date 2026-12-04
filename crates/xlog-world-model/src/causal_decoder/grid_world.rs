@@ -4,6 +4,7 @@ use super::grid::{GridAction, ACTIONS};
 use super::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::sync::Mutex;
 use xlog_cuda::tensor::{
     DenseGridTarget, GRID_CELLS, GRID_COLORS, GRID_READOUT, GRID_SIDE, GRID_TOKENS,
 };
@@ -11,12 +12,17 @@ use xlog_cuda::tensor::{
 mod edits;
 mod encoding;
 mod graph;
+pub mod relational;
 pub use edits::{
     LanguageConstraint, LanguageVersion, SpatialEdit, SpatialEditOperand, SpatialEditOperation,
     SpatialEditScore, SpatialEditorConfig, SpatialInsertion, SpatialPreferenceFit,
 };
 use encoding::{patch_coordinate, ActionFeatures, GridEncoding};
 use graph::{GridGraphOptions, DEPTHS, ENCODE, MAX_EPISODE_STATE_SLOTS, REFINE, WORLD};
+pub use relational::{
+    DisabledScope, RelationalActivationReport, RelationalDefinition, RelationalProofTrace,
+    RelationalRuleProvenance, SceneFacts, SceneRelationData, GRID_PATCHES,
+};
 use xlog_ir::tensor::TensorParameter;
 
 /// Maximum number of sequential transitions per chunk in `fit_sequence`.
@@ -109,6 +115,8 @@ pub struct GridWorldActionInputs {
     pub action_role_features: Option<Vec<u8>>,
     /// Omit the action-specific role contribution for this prediction or update.
     pub disable_role_features: bool,
+    /// Optional EDB scene facts evaluated by registered GPU Datalog/DRed relational definitions.
+    pub scene_facts: Option<SceneFacts>,
 }
 
 /// One actually played transition, with history ordered from oldest to newest.
@@ -137,10 +145,16 @@ pub struct GridWorldPrediction {
     pub color_log_probs: Vec<[f32; GRID_COLORS]>,
     /// Nonnegative prediction read from the global action token.
     pub expected_progress: f32,
-    /// Number of calls replaced by typed zeros when `disabled_definition` was requested.
+    /// Number of calls or relational derivations suppressed when `disabled_definition` was requested.
     pub disabled_calls: usize,
     /// Updated recurrent episode state as little-endian FP32 bytes when `episode_state_slots > 0`.
     pub episode_state: Option<Vec<u8>>,
+    /// Ordered IDs of relational definitions that derived at least one tuple on this decision.
+    pub fired_rule_ids: Vec<String>,
+    /// Length-1024 patch mask marking spatial patches activated by derived relational definitions.
+    pub fired_patch_mask: Vec<bool>,
+    /// Per-rule derivation provenance for fired relational definitions.
+    pub rule_provenance: Vec<RelationalRuleProvenance>,
 }
 
 /// Attention distribution shift between enabled and disabled action role features.
@@ -203,6 +217,8 @@ struct Configuration {
     extra_parameters: Vec<TensorParameter>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     active_trainable: Option<Vec<usize>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    relational_definitions: Vec<RelationalDefinition>,
 }
 
 impl Configuration {
@@ -267,6 +283,7 @@ impl Configuration {
 pub struct NativeGridWorldModel {
     model: NativeCausalModel,
     config: Configuration,
+    memory_budget_bytes: u64,
     prior: [[f32; GRID_COLORS + 1]; GRID_COLORS],
     positions: NativeTensor,
     empty_action_roles: Option<NativeTensor>,
@@ -274,6 +291,7 @@ pub struct NativeGridWorldModel {
     decoder: Arc<TensorProgram>,
     training: Arc<TensorProgram>,
     last_gradient_norms: BTreeMap<String, f32>,
+    relational_runtime: Mutex<Option<relational::RelationalRuntime>>,
 }
 
 fn position_rows(width: usize) -> Vec<f32> {
@@ -396,6 +414,7 @@ impl NativeGridWorldModel {
             language_version: LanguageVersion::default(),
             extra_parameters: Vec::new(),
             active_trainable: None,
+            relational_definitions: Vec::new(),
         };
         let functions = Arc::new(graph::definitions_with_options(
             loops,
@@ -441,12 +460,22 @@ impl NativeGridWorldModel {
                 ..Default::default()
             },
         };
-        Self::from_model(model, config)
+        Self::from_model_with_budget(model, config, memory_budget_bytes)
     }
 
-    fn from_model(model: NativeCausalModel, config: Configuration) -> Result<Self> {
+    fn from_model_with_budget(
+        model: NativeCausalModel,
+        config: Configuration,
+        memory_budget_bytes: u64,
+    ) -> Result<Self> {
         if model.entrypoint != WORLD || !matches!(config.loops, 1 | DEPTHS) {
             return Err(invalid("snapshot is not a supported spatial grid model"));
+        }
+        if !config.relational_definitions.is_empty() {
+            let _ = relational::compile_relational_program(
+                &config.relational_definitions,
+                config.action_role_width,
+            )?;
         }
         let feature_abi = TensorSignature::Spatial {
             input_widths: vec![config.encoding.width(), config.encoding.width()],
@@ -497,6 +526,7 @@ impl NativeGridWorldModel {
         Ok(Self {
             model,
             config,
+            memory_budget_bytes,
             prior,
             positions,
             empty_action_roles,
@@ -504,6 +534,7 @@ impl NativeGridWorldModel {
             decoder: Arc::new(decoder),
             training: Arc::new(training),
             last_gradient_norms: BTreeMap::new(),
+            relational_runtime: Mutex::new(None),
         })
     }
 
@@ -512,6 +543,7 @@ impl NativeGridWorldModel {
         Self {
             model: self.model.fork_candidate(),
             config: self.config.clone(),
+            memory_budget_bytes: self.memory_budget_bytes,
             prior: self.prior,
             positions: self.positions.clone(),
             empty_action_roles: self.empty_action_roles.clone(),
@@ -519,7 +551,150 @@ impl NativeGridWorldModel {
             decoder: Arc::clone(&self.decoder),
             training: Arc::clone(&self.training),
             last_gradient_norms: self.last_gradient_norms.clone(),
+            relational_runtime: Mutex::new(None),
         }
+    }
+
+    /// Registered GPU Datalog/DRed relational definitions persisted in this model version.
+    pub fn relational_definitions(&self) -> &[RelationalDefinition] {
+        &self.config.relational_definitions
+    }
+
+    /// Fork and register a validated Datalog definition bound to `role_slot`, updating `program_id()`.
+    pub fn add_relational_definition(
+        &self,
+        rule_id: &str,
+        source: &str,
+        role_slot: usize,
+        parent_rule_ids: Vec<String>,
+    ) -> Result<Self> {
+        if self.model.functions.numerical(rule_id).is_ok() {
+            return Err(invalid(format!(
+                "relational definition rule_id {rule_id:?} conflicts with an existing numerical definition"
+            )));
+        }
+        let definition = relational::validate_new_definition(
+            &self.config.relational_definitions,
+            rule_id,
+            source,
+            role_slot,
+            parent_rule_ids,
+            self.config.action_role_width,
+        )?;
+        let mut child = self.fork();
+        child.config.relational_definitions.push(definition);
+        child.model.checkpoint_identity =
+            Sha256::digest(serde_json::to_vec(&child.config).map_err(invalid)?).into();
+        Ok(child)
+    }
+
+    /// Toggle a relational definition's active flag in place, applying GPU DRed delta retraction
+    /// or insertion immediately on the live relational session without recompiling the model.
+    pub fn set_relational_definition_active(
+        &mut self,
+        rule_id: &str,
+        active: bool,
+    ) -> Result<RelationalActivationReport> {
+        let Some(def) = self
+            .config
+            .relational_definitions
+            .iter_mut()
+            .find(|d| d.rule_id == rule_id)
+        else {
+            return Err(invalid(format!(
+                "unknown relational definition {rule_id:?}"
+            )));
+        };
+        def.active = active;
+        self.model.checkpoint_identity =
+            Sha256::digest(serde_json::to_vec(&self.config).map_err(invalid)?).into();
+
+        let mut guard = self
+            .relational_runtime
+            .lock()
+            .map_err(|_| invalid("relational runtime lock poisoned"))?;
+        if let Some(rt) = guard.as_mut() {
+            rt.compiled.definitions = self.config.relational_definitions.clone();
+            let next_enabled = rt.compiled.effective_enabled_indices(None)?;
+            let effective_active_rules = rt.compiled.effective_active_rule_ids();
+            let delta_report = rt.set_enabled_ids(next_enabled)?;
+            let (dred_applied, affected_sccs, incremental_sccs, recomputed_sccs) =
+                match delta_report {
+                    Some(rep) => (
+                        true,
+                        rep.affected_sccs,
+                        rep.incremental_sccs,
+                        rep.recomputed_sccs,
+                    ),
+                    None => (false, 0, 0, 0),
+                };
+            Ok(RelationalActivationReport {
+                rule_id: rule_id.to_owned(),
+                active,
+                effective_active_rules,
+                dred_applied,
+                affected_sccs,
+                incremental_sccs,
+                recomputed_sccs,
+            })
+        } else {
+            let compiled = relational::compile_relational_program(
+                &self.config.relational_definitions,
+                self.config.action_role_width,
+            )?;
+            Ok(RelationalActivationReport {
+                rule_id: rule_id.to_owned(),
+                active,
+                effective_active_rules: compiled.effective_active_rule_ids(),
+                dred_applied: false,
+                affected_sccs: 0,
+                incremental_sccs: 0,
+                recomputed_sccs: 0,
+            })
+        }
+    }
+
+    fn evaluate_relational_scene(
+        &self,
+        scene_facts: &SceneFacts,
+        base_action_role_features: Option<&[u8]>,
+        disabled_rule_id: Option<&str>,
+        collect_provenance: bool,
+    ) -> Result<relational::RelationalEvaluationPair> {
+        let width = self.config.action_role_width.ok_or_else(|| {
+            invalid("relational definitions require a model created with action_role_width > 0")
+        })?;
+        let mut guard = self
+            .relational_runtime
+            .lock()
+            .map_err(|_| invalid("relational runtime lock poisoned"))?;
+        if guard.is_none() {
+            let compiled = relational::compile_relational_program(
+                &self.config.relational_definitions,
+                Some(width),
+            )?;
+            let runtime = relational::RelationalRuntime::new(
+                self.model.device,
+                self.memory_budget_bytes,
+                compiled,
+            )?;
+            *guard = Some(runtime);
+        }
+        let runtime = guard.as_mut().expect("initialized above");
+        runtime.evaluate_scene(
+            scene_facts,
+            width,
+            base_action_role_features,
+            disabled_rule_id,
+            collect_provenance,
+        )
+    }
+
+    fn is_relational_definition(&self, name: &str) -> bool {
+        self.config
+            .relational_definitions
+            .iter()
+            .any(|d| d.rule_id == name)
     }
 
     /// Keep the resident weights and definitions, with a new AdamW history and update count.
@@ -567,7 +742,7 @@ impl NativeGridWorldModel {
                 ));
             }
         }
-        Self::from_model(model, config)
+        Self::from_model_with_budget(model, config, memory_budget_bytes)
     }
 
     /// Gradient of the last successful minibatch for each named physical tensor.
@@ -796,28 +971,76 @@ impl NativeGridWorldModel {
         episode_state: Option<&[u8]>,
         disabled_definition: Option<&str>,
     ) -> Result<Vec<GridWorldPrediction>> {
+        self.predict_conditioned_batch_with_relational(
+            frames,
+            available,
+            actions,
+            roles,
+            action_inputs,
+            None,
+            episode_state,
+            disabled_definition,
+            DisabledScope::All,
+        )
+    }
+
+    /// Refine menu actions with optional GPU Datalog/DRed scene facts, carried episode state,
+    /// unified `disabled_definition` (spatial or relational), and [`DisabledScope`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn predict_conditioned_batch_with_relational(
+        &self,
+        frames: [&GridWorldFrame; 3],
+        available: &[usize],
+        actions: &[GridAction],
+        roles: Option<&[Vec<f32>]>,
+        action_inputs: Option<&[GridWorldActionInputs]>,
+        shared_scene_facts: Option<&SceneFacts>,
+        episode_state: Option<&[u8]>,
+        disabled_definition: Option<&str>,
+        disabled_scope: DisabledScope,
+    ) -> Result<Vec<GridWorldPrediction>> {
         if action_inputs.is_some_and(|rows| rows.len() != actions.len()) {
             return Err(invalid(
                 "action inputs must be aligned with the proposed menu",
+            ));
+        }
+        let ep_width = self.config.episode_state_width();
+        if disabled_scope != DisabledScope::All && disabled_definition.is_none() {
+            return Err(invalid(
+                "disabled_scope requires disabled_definition to be set",
+            ));
+        }
+        if disabled_scope == DisabledScope::Memory && ep_width == 0 {
+            return Err(invalid(
+                "disabled_scope='memory' requires a model created with episode_state_slots > 0",
             ));
         }
         let ep_tensor = self.episode_state_input(episode_state)?;
         if actions.is_empty() {
             return Ok(Vec::new());
         }
-        let (decoder_program, disabled_calls): (Arc<TensorProgram>, usize) =
+
+        let relational_disabled =
+            disabled_definition.filter(|name| self.is_relational_definition(name));
+        let (ablated_decoder, spatial_disabled_calls): (Arc<TensorProgram>, usize) =
             if let Some(disabled) = disabled_definition {
-                let (compiled, calls) = self.model.functions.compile_numerical_with_intervention(
-                    REFINE,
-                    GRID_TOKENS,
-                    0,
-                    None,
-                    Some(disabled),
-                )?;
-                (Arc::new(compiled), calls)
+                if relational_disabled.is_some() {
+                    (Arc::clone(&self.decoder), 0)
+                } else {
+                    let (compiled, calls) =
+                        self.model.functions.compile_numerical_with_intervention(
+                            REFINE,
+                            GRID_TOKENS,
+                            0,
+                            None,
+                            Some(disabled),
+                        )?;
+                    (Arc::new(compiled), calls)
+                }
             } else {
                 (Arc::clone(&self.decoder), 0)
             };
+
         let current = frames[2];
         let actions = actions
             .iter()
@@ -842,7 +1065,74 @@ impl NativeGridWorldModel {
             None,
             None,
         )?;
-        let ep_width = self.config.episode_state_width();
+
+        // If a single shared scene_facts applies across the menu and no per-action base role
+        // buffer differs, evaluate the GPU Datalog/DRed program once for the whole menu.
+        let can_share_relational = shared_scene_facts.is_some()
+            && !self.config.relational_definitions.is_empty()
+            && action_inputs.is_none_or(|rows| {
+                rows.iter().all(|r| {
+                    r.scene_facts.is_none()
+                        && r.action_role_features.is_none()
+                        && !r.disable_role_features
+                })
+            });
+        let shared_eval = if can_share_relational {
+            Some(self.evaluate_relational_scene(
+                shared_scene_facts.expect("checked is_some"),
+                None,
+                relational_disabled,
+                true,
+            )?)
+        } else {
+            None
+        };
+
+        let run_decoder = |prog: &TensorProgram,
+                           action_tensor: &NativeTensor,
+                           prior: &NativeTensor,
+                           component: &Option<NativeTensor>,
+                           role_tensor: &Option<NativeTensor>|
+         -> Result<NativeTensor> {
+            let mut obs = vec![encoded.clone(), action_tensor.clone(), prior.clone()];
+            if self.config.encoding.has_local_readout() {
+                obs.push(current_frame_tensor.clone());
+            }
+            obs.extend(component.clone());
+            obs.extend(role_tensor.clone());
+            if let Some(ep) = &ep_tensor {
+                obs.push(ep.clone());
+            }
+            let (output, _) = self.model.executor.execute_inputs(
+                prog,
+                dec_weights,
+                TensorInputs::Observations(&obs),
+                0,
+                None,
+                None,
+            )?;
+            Ok(output)
+        };
+
+        let split_decoder_output = |prog: &TensorProgram,
+                                    output: NativeTensor|
+         -> Result<(NativeTensor, Option<Vec<u8>>)> {
+            if ep_width > 0 {
+                let output_cols = prog.signature.output(GRID_TOKENS, GRID_COLORS)?.columns;
+                let logits_cols = output_cols
+                    .checked_sub(ep_width)
+                    .ok_or_else(|| invalid("decoder output narrower than episode_state"))?;
+                let logits = self.model.executor.slice_columns(&output, 0, logits_cols)?;
+                let tail = self
+                    .model
+                    .executor
+                    .slice_columns(&output, logits_cols, ep_width)?;
+                Ok((logits, Some(self.read_episode_state(&tail)?)))
+            } else {
+                Ok((output, None))
+            }
+        };
+
         actions
             .iter()
             .enumerate()
@@ -856,41 +1146,141 @@ impl NativeGridWorldModel {
                     }
                     default_prior.as_ref().expect("initialized above").clone()
                 };
-                let roles = self.action_role_input(inputs)?;
-                let (action, component) = action.upload(&self.model.executor)?;
-                let mut inputs = vec![encoded.clone(), action, prior];
-                if self.config.encoding.has_local_readout() {
-                    inputs.push(current_frame_tensor.clone());
-                }
-                inputs.extend(component);
-                inputs.extend(roles);
-                if let Some(ep) = &ep_tensor {
-                    inputs.push(ep.clone());
-                }
-                let (output, _) = self.model.executor.execute_inputs(
-                    &decoder_program,
-                    dec_weights,
-                    TensorInputs::Observations(&inputs),
-                    0,
-                    None,
-                    None,
-                )?;
-                let (logits, next_episode_state) = if ep_width > 0 {
-                    let output_cols = decoder_program
-                        .signature
-                        .output(GRID_TOKENS, GRID_COLORS)?
-                        .columns;
-                    let logits_cols = output_cols
-                        .checked_sub(ep_width)
-                        .ok_or_else(|| invalid("decoder output narrower than episode_state"))?;
-                    let logits = self.model.executor.slice_columns(&output, 0, logits_cols)?;
-                    let tail = self
-                        .model
-                        .executor
-                        .slice_columns(&output, logits_cols, ep_width)?;
-                    (logits, Some(self.read_episode_state(&tail)?))
+
+                let per_action_eval = if let Some(shared) = &shared_eval {
+                    Some(shared.clone())
+                } else if !self.config.relational_definitions.is_empty()
+                    && !inputs.disable_role_features
+                {
+                    if let Some(facts) = inputs.scene_facts.as_ref().or(shared_scene_facts) {
+                        Some(self.evaluate_relational_scene(
+                            facts,
+                            inputs.action_role_features.as_deref(),
+                            relational_disabled,
+                            true,
+                        )?)
+                    } else {
+                        None
+                    }
                 } else {
-                    (output, None)
+                    None
+                };
+
+                let (
+                    roles_enabled,
+                    roles_ablated,
+                    fired_rule_ids,
+                    fired_patch_mask,
+                    rule_provenance,
+                    rel_disabled_calls,
+                ) = if let Some(pair) = per_action_eval {
+                    let width = self.config.action_role_width.expect("validated > 0");
+                    let on_tensor = Some(encoding::upload_action_roles(
+                        &self.model.executor,
+                        width,
+                        Some(&pair.enabled.role_bytes),
+                    )?);
+                    let off_tensor = if let Some(ab) = &pair.ablated {
+                        Some(encoding::upload_action_roles(
+                            &self.model.executor,
+                            width,
+                            Some(&ab.role_bytes),
+                        )?)
+                    } else {
+                        on_tensor.clone()
+                    };
+                    let active_view = if relational_disabled.is_some()
+                        && matches!(disabled_scope, DisabledScope::All | DisabledScope::Readout)
+                    {
+                        pair.ablated.as_ref().unwrap_or(&pair.enabled)
+                    } else {
+                        &pair.enabled
+                    };
+                    (
+                        on_tensor,
+                        off_tensor,
+                        active_view.fired_rule_ids.clone(),
+                        active_view.fired_patch_mask.clone(),
+                        active_view.rule_provenance.clone(),
+                        pair.disabled_calls,
+                    )
+                } else {
+                    let roles = self.action_role_input(inputs)?;
+                    (
+                        roles.clone(),
+                        roles,
+                        Vec::new(),
+                        vec![false; GRID_PATCHES],
+                        Vec::new(),
+                        0,
+                    )
+                };
+
+                let (action_tensor, component) = action.upload(&self.model.executor)?;
+                let (logits, next_episode_state) = if disabled_definition.is_none() {
+                    let out = run_decoder(
+                        &self.decoder,
+                        &action_tensor,
+                        &prior,
+                        &component,
+                        &roles_enabled,
+                    )?;
+                    split_decoder_output(&self.decoder, out)?
+                } else {
+                    match disabled_scope {
+                        DisabledScope::All => {
+                            let out = run_decoder(
+                                &ablated_decoder,
+                                &action_tensor,
+                                &prior,
+                                &component,
+                                &roles_ablated,
+                            )?;
+                            split_decoder_output(&ablated_decoder, out)?
+                        }
+                        DisabledScope::Memory => {
+                            let out_on = run_decoder(
+                                &self.decoder,
+                                &action_tensor,
+                                &prior,
+                                &component,
+                                &roles_enabled,
+                            )?;
+                            let (logits_on, _) = split_decoder_output(&self.decoder, out_on)?;
+                            let out_off = run_decoder(
+                                &ablated_decoder,
+                                &action_tensor,
+                                &prior,
+                                &component,
+                                &roles_ablated,
+                            )?;
+                            let (_, ep_off) = split_decoder_output(&ablated_decoder, out_off)?;
+                            (logits_on, ep_off)
+                        }
+                        DisabledScope::Readout => {
+                            let out_off = run_decoder(
+                                &ablated_decoder,
+                                &action_tensor,
+                                &prior,
+                                &component,
+                                &roles_ablated,
+                            )?;
+                            let (logits_off, _) = split_decoder_output(&ablated_decoder, out_off)?;
+                            let ep_on = if ep_width > 0 {
+                                let out_on = run_decoder(
+                                    &self.decoder,
+                                    &action_tensor,
+                                    &prior,
+                                    &component,
+                                    &roles_enabled,
+                                )?;
+                                split_decoder_output(&self.decoder, out_on)?.1
+                            } else {
+                                None
+                            };
+                            (logits_off, ep_on)
+                        }
+                    }
                 };
                 let values = self.model.executor.grid_distribution(&logits, current)?;
                 let mut p_changed = Vec::with_capacity(GRID_CELLS);
@@ -900,12 +1290,20 @@ impl NativeGridWorldModel {
                     p_changed.push(row[0]);
                     color_log_probs.push(row[1..].try_into().expect("fixed colour readout"));
                 }
+                let disabled_calls = if relational_disabled.is_some() {
+                    rel_disabled_calls
+                } else {
+                    spatial_disabled_calls
+                };
                 Ok(GridWorldPrediction {
                     p_changed,
                     color_log_probs,
                     expected_progress: cells.remainder()[0],
                     disabled_calls,
                     episode_state: next_episode_state,
+                    fired_rule_ids,
+                    fired_patch_mask,
+                    rule_provenance,
                 })
             })
             .collect()
@@ -927,22 +1325,79 @@ impl NativeGridWorldModel {
         episode_state: Option<&[u8]>,
         disabled_definition: Option<&str>,
     ) -> Result<GridWorldAttentionKl> {
-        if fired_patch_mask.len() != GRID_TOKENS - 1 {
-            return Err(invalid(format!(
-                "fired_patch_mask requires {} booleans",
-                GRID_TOKENS - 1
-            )));
+        self.attention_kl_with_scene(
+            frames,
+            available,
+            action,
+            Some(fired_patch_mask),
+            None,
+            roles,
+            action_inputs,
+            baseline_action_role_features,
+            episode_state,
+            disabled_definition,
+            DisabledScope::All,
+        )
+    }
+
+    /// Measure per-layer refinement attention KL divergence, supporting native GPU Datalog/DRed
+    /// `scene_facts`, relational `disabled_definition` comparison without manual baseline buffers,
+    /// `disabled_scope`, and explicit `target_patch_mask`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_kl_with_scene(
+        &self,
+        frames: [&GridWorldFrame; 3],
+        available: &[usize],
+        action: GridAction,
+        fired_patch_mask: Option<&[bool]>,
+        target_patch_mask: Option<&[bool]>,
+        roles: Option<&[Vec<f32>]>,
+        action_inputs: &GridWorldActionInputs,
+        baseline_action_role_features: Option<&[u8]>,
+        episode_state: Option<&[u8]>,
+        disabled_definition: Option<&str>,
+        disabled_scope: DisabledScope,
+    ) -> Result<GridWorldAttentionKl> {
+        if let Some(m) = fired_patch_mask {
+            if m.len() != GRID_PATCHES {
+                return Err(invalid(format!(
+                    "fired_patch_mask requires {GRID_PATCHES} booleans"
+                )));
+            }
+        }
+        if let Some(m) = target_patch_mask {
+            if m.len() != GRID_PATCHES {
+                return Err(invalid(format!(
+                    "target_patch_mask requires {GRID_PATCHES} booleans"
+                )));
+            }
+        }
+        if disabled_scope != DisabledScope::All && disabled_definition.is_none() {
+            return Err(invalid(
+                "disabled_scope requires disabled_definition to be set",
+            ));
+        }
+        if disabled_scope == DisabledScope::Memory && self.config.episode_state_width() == 0 {
+            return Err(invalid(
+                "disabled_scope='memory' requires a model created with episode_state_slots > 0",
+            ));
         }
         let ep_tensor = self.episode_state_input(episode_state)?;
+        let relational_disabled =
+            disabled_definition.filter(|name| self.is_relational_definition(name));
         let decoder_program: Arc<TensorProgram> = if let Some(disabled) = disabled_definition {
-            let (compiled, _) = self.model.functions.compile_numerical_with_intervention(
-                REFINE,
-                GRID_TOKENS,
-                0,
-                None,
-                Some(disabled),
-            )?;
-            Arc::new(compiled)
+            if relational_disabled.is_some() {
+                Arc::clone(&self.decoder)
+            } else {
+                let (compiled, _) = self.model.functions.compile_numerical_with_intervention(
+                    REFINE,
+                    GRID_TOKENS,
+                    0,
+                    None,
+                    Some(disabled),
+                )?;
+                Arc::new(compiled)
+            }
         } else {
             Arc::clone(&self.decoder)
         };
@@ -968,22 +1423,84 @@ impl NativeGridWorldModel {
         )?;
         let prior = self.prior_input(current, action_inputs.prior_log_probs.as_deref())?;
         let (action_tensor, component) = action_features.upload(&self.model.executor)?;
-        let on_inputs = GridWorldActionInputs {
-            prior_log_probs: None,
-            action_role_features: action_inputs.action_role_features.clone(),
-            disable_role_features: false,
-        };
-        let roles_on = self.action_role_input(&on_inputs)?;
-        let roles_off = if let Some(baseline) = baseline_action_role_features {
-            let off_inputs = GridWorldActionInputs {
-                prior_log_probs: None,
-                action_role_features: Some(baseline.to_vec()),
-                disable_role_features: false,
+
+        let (roles_on, roles_off, effective_mask): (
+            Option<NativeTensor>,
+            Option<NativeTensor>,
+            Vec<bool>,
+        ) = if let (false, Some(facts)) = (
+            self.config.relational_definitions.is_empty(),
+            action_inputs.scene_facts.as_ref(),
+        ) {
+            let pair = self.evaluate_relational_scene(
+                facts,
+                action_inputs.action_role_features.as_deref(),
+                relational_disabled,
+                false,
+            )?;
+            let width = self.config.action_role_width.expect("validated > 0");
+            let on_tensor = Some(encoding::upload_action_roles(
+                &self.model.executor,
+                width,
+                Some(&pair.enabled.role_bytes),
+            )?);
+            let off_tensor = if let Some(baseline) = baseline_action_role_features {
+                let off_inputs = GridWorldActionInputs {
+                    prior_log_probs: None,
+                    action_role_features: Some(baseline.to_vec()),
+                    disable_role_features: false,
+                    scene_facts: None,
+                };
+                self.action_role_input(&off_inputs)?
+            } else if let Some(ab) = &pair.ablated {
+                Some(encoding::upload_action_roles(
+                    &self.model.executor,
+                    width,
+                    Some(&ab.role_bytes),
+                )?)
+            } else {
+                self.empty_action_roles.clone()
             };
-            self.action_role_input(&off_inputs)?
+            let mask = if let Some(t) = target_patch_mask {
+                t.to_vec()
+            } else if let Some(f) = fired_patch_mask {
+                f.to_vec()
+            } else if pair.ablated.is_some() && pair.ablated_patch_mask.iter().any(|&b| b) {
+                pair.ablated_patch_mask
+            } else {
+                pair.enabled.fired_patch_mask
+            };
+            (on_tensor, off_tensor, mask)
         } else {
-            self.empty_action_roles.clone()
+            let mask = target_patch_mask
+                .or(fired_patch_mask)
+                .ok_or_else(|| {
+                    invalid(
+                        "attention_kl requires fired_patch_mask, target_patch_mask, or relational scene_facts",
+                    )
+                })?
+                .to_vec();
+            let on_inputs = GridWorldActionInputs {
+                prior_log_probs: None,
+                action_role_features: action_inputs.action_role_features.clone(),
+                disable_role_features: false,
+                scene_facts: None,
+            };
+            let roles_on = self.action_role_input(&on_inputs)?;
+            let roles_off = if let Some(baseline) = baseline_action_role_features {
+                let off_inputs = GridWorldActionInputs {
+                    prior_log_probs: None,
+                    action_role_features: Some(baseline.to_vec()),
+                    disable_role_features: false,
+                    scene_facts: None,
+                };
+                self.action_role_input(&off_inputs)?
+            } else {
+                self.empty_action_roles.clone()
+            };
+            (roles_on, roles_off, mask)
         };
+
         let build_inputs = |role_tensor: Option<NativeTensor>| {
             let mut inputs = vec![encoded.clone(), action_tensor.clone(), prior.clone()];
             if self.config.encoding.has_local_readout() {
@@ -998,8 +1515,22 @@ impl NativeGridWorldModel {
         };
         let inputs_on = build_inputs(roles_on);
         let inputs_off = build_inputs(roles_off);
+        // When a spatial definition is disabled alongside explicit role inputs, preserve
+        // legacy semantics by comparing role-enabled vs role-disabled under the ablated decoder.
+        // When comparing a pure spatial ablation (no role/scene inputs) or a relational rule,
+        // compare the unablated decoder (`self.decoder`) against `decoder_program`.
+        let on_program = if disabled_definition.is_some()
+            && relational_disabled.is_none()
+            && (action_inputs.action_role_features.is_some()
+                || baseline_action_role_features.is_some()
+                || action_inputs.scene_facts.is_some())
+        {
+            &decoder_program
+        } else {
+            &self.decoder
+        };
         let (_, probs_on) = self.model.executor.execute_inputs_with_attention_probs(
-            &decoder_program,
+            on_program,
             dec_weights,
             TensorInputs::Observations(&inputs_on),
             0,
@@ -1034,7 +1565,7 @@ impl NativeGridWorldModel {
             let mut fired_count = 0usize;
             let mut other_sum = 0.0f64;
             let mut other_count = 0usize;
-            for (patch, &is_fired) in fired_patch_mask.iter().enumerate() {
+            for (patch, &is_fired) in effective_mask.iter().enumerate() {
                 let value = f64::from(row_kl[1 + patch]);
                 if is_fired {
                     fired_sum += value;
@@ -1214,7 +1745,29 @@ impl NativeGridWorldModel {
                     self.prior_input(current, example.action_inputs.prior_log_probs.as_deref())?,
                 );
                 inputs.extend(component);
-                inputs.extend(self.action_role_input(&example.action_inputs)?);
+                let role_tensor = if !self.config.relational_definitions.is_empty()
+                    && !example.action_inputs.disable_role_features
+                {
+                    if let Some(facts) = example.action_inputs.scene_facts.as_ref() {
+                        let pair = self.evaluate_relational_scene(
+                            facts,
+                            example.action_inputs.action_role_features.as_deref(),
+                            None,
+                            false,
+                        )?;
+                        let width = self.config.action_role_width.expect("validated > 0");
+                        Some(encoding::upload_action_roles(
+                            &self.model.executor,
+                            width,
+                            Some(&pair.enabled.role_bytes),
+                        )?)
+                    } else {
+                        self.action_role_input(&example.action_inputs)?
+                    }
+                } else {
+                    self.action_role_input(&example.action_inputs)?
+                };
+                inputs.extend(role_tensor);
                 observations.push(inputs);
             }
             chunk_observations.push(observations);
@@ -1395,6 +1948,7 @@ mod config_tests {
             language_version: LanguageVersion::default(),
             extra_parameters: Vec::new(),
             active_trainable: None,
+            relational_definitions: Vec::new(),
         };
         let encoded = serde_json::to_string(&legacy_config).unwrap();
         for omitted in [
@@ -1402,6 +1956,7 @@ mod config_tests {
             "insertion_depth",
             "spatial_rope_2d",
             "episode_state_slots",
+            "relational_definitions",
         ] {
             assert!(
                 !encoded.contains(omitted),
@@ -1413,17 +1968,37 @@ mod config_tests {
         assert_eq!(decoded.insertion_depth, None);
         assert!(!decoded.spatial_rope_2d);
         assert_eq!(decoded.episode_state_slots, 0);
+        assert!(decoded.relational_definitions.is_empty());
         assert_eq!(decoded.graph_options(), GridGraphOptions::default());
 
+        let def_digest = RelationalDefinition::compute_digest(
+            "push_rule",
+            "pred obj_color(u64, u64).\nfires(O) :- obj_color(O, 2).",
+            3,
+            &[],
+        )
+        .unwrap();
         let extended = Configuration {
             symbolic_attention_modulation: true,
             insertion_depth: Some(2),
             spatial_rope_2d: true,
             episode_state_slots: 1,
+            relational_definitions: vec![RelationalDefinition {
+                rule_id: "push_rule".to_string(),
+                source: "pred obj_color(u64, u64).\nfires(O) :- obj_color(O, 2).".to_string(),
+                role_slot: 3,
+                parent_rule_ids: Vec::new(),
+                active: true,
+                digest: def_digest,
+            }],
             ..legacy_config
         };
         let encoded_ext = serde_json::to_string(&extended).unwrap();
         let decoded_ext: Configuration = serde_json::from_str(&encoded_ext).unwrap();
+        assert_eq!(
+            decoded_ext.relational_definitions,
+            extended.relational_definitions
+        );
         assert_eq!(
             decoded_ext.graph_options(),
             GridGraphOptions {

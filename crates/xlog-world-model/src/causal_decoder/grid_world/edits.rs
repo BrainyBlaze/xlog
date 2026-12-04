@@ -536,13 +536,23 @@ impl NativeGridWorldModel {
         }
     }
 
-    /// Structural SHA-256 identity of the active function registry and language version.
+    /// Structural SHA-256 identity of the active function registry, language version,
+    /// and any registered relational definitions.
     pub fn program_id(&self) -> Result<String> {
-        spatial_digest(&(
-            &self.model.entrypoint,
-            self.model.functions.as_ref(),
-            &self.config.language_version,
-        ))
+        if self.config.relational_definitions.is_empty() {
+            spatial_digest(&(
+                &self.model.entrypoint,
+                self.model.functions.as_ref(),
+                &self.config.language_version,
+            ))
+        } else {
+            spatial_digest(&(
+                &self.model.entrypoint,
+                self.model.functions.as_ref(),
+                &self.config.language_version,
+                &self.config.relational_definitions,
+            ))
+        }
     }
 
     /// Active immutable language version (`L0`, `L1::...`, ...).
