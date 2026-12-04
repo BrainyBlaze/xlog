@@ -200,6 +200,45 @@ impl NaryRulePattern {
         }
         Ok(())
     }
+
+    /// Format this canonical n-ary pattern as a deterministic Datalog rule string
+    /// using head variables `H0..H{a-1}` and join variables `J0..J{m-1}`.
+    pub fn format_rule(&self, head_relation: &str, body_relations: &[&str]) -> Result<String> {
+        if self.head_arity == 0 {
+            return Err(XlogError::Type(
+                "nary pattern: head arity must be at least 1".into(),
+            ));
+        }
+        if self.body.len() != body_relations.len() {
+            return Err(XlogError::Type(format!(
+                "nary pattern: body has {} atoms but {} relation names were provided",
+                self.body.len(),
+                body_relations.len()
+            )));
+        }
+        let head_vars: Vec<String> = (0..self.head_arity).map(|i| format!("H{i}")).collect();
+        let body_atoms: Vec<String> = self
+            .body
+            .iter()
+            .zip(body_relations.iter())
+            .map(|(atom, rel)| {
+                let args: Vec<String> = atom
+                    .bindings
+                    .iter()
+                    .map(|v| match v {
+                        PatternVar::Head(i) => format!("H{i}"),
+                        PatternVar::Join(j) => format!("J{j}"),
+                    })
+                    .collect();
+                format!("{rel}({})", args.join(", "))
+            })
+            .collect();
+        Ok(format!(
+            "{head_relation}({}) :- {}.",
+            head_vars.join(", "),
+            body_atoms.join(", ")
+        ))
+    }
 }
 
 /// The four shipped binary topologies expressed as n-ary patterns.
@@ -663,5 +702,69 @@ mod tests {
         };
         let patterns = enumerate_patterns(2, &arities, &cfg).expect("bounded request");
         assert!(!patterns.is_empty());
+    }
+
+    #[test]
+    fn format_rule_renders_unary_binary_and_nary_multi_atom_bodies() {
+        let unary = NaryRulePattern {
+            head_arity: 1,
+            body: vec![
+                BodyAtomPattern {
+                    candidate_slot: 0,
+                    bindings: vec![PatternVar::Head(0), PatternVar::Join(0)],
+                },
+                BodyAtomPattern {
+                    candidate_slot: 1,
+                    bindings: vec![PatternVar::Join(0)],
+                },
+            ],
+        };
+        assert_eq!(
+            unary
+                .format_rule("fires", &["obj_color", "target_color"])
+                .unwrap(),
+            "fires(H0) :- obj_color(H0, J0), target_color(J0)."
+        );
+
+        let chain = canonical_binary_pattern(crate::types::Topology::Chain, 0, 1);
+        assert_eq!(
+            chain
+                .format_rule("grandparent", &["parent", "parent"])
+                .unwrap(),
+            "grandparent(H0, H1) :- parent(H0, J0), parent(J0, H1)."
+        );
+
+        let arity_eight = NaryRulePattern {
+            head_arity: 8,
+            body: vec![
+                BodyAtomPattern {
+                    candidate_slot: 0,
+                    bindings: vec![
+                        PatternVar::Head(0),
+                        PatternVar::Head(1),
+                        PatternVar::Head(2),
+                        PatternVar::Head(3),
+                        PatternVar::Join(0),
+                    ],
+                },
+                BodyAtomPattern {
+                    candidate_slot: 1,
+                    bindings: vec![
+                        PatternVar::Join(0),
+                        PatternVar::Head(4),
+                        PatternVar::Head(5),
+                        PatternVar::Head(6),
+                        PatternVar::Head(7),
+                    ],
+                },
+            ],
+        };
+        assert_eq!(
+            arity_eight.format_rule("wide_rel", &["left5", "right5"]).unwrap(),
+            "wide_rel(H0, H1, H2, H3, H4, H5, H6, H7) :- left5(H0, H1, H2, H3, J0), right5(J0, H4, H5, H6, H7)."
+        );
+
+        // Body length mismatch fails closed.
+        assert!(unary.format_rule("fires", &["only_one"]).is_err());
     }
 }

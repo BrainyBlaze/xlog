@@ -3751,6 +3751,20 @@ lock-free 1,024-slot shared hash join, and ascending `R`-match caching
 `ilp_exact.portable.ptx` and `.cubin` files are packaged build artifacts, not
 checked-in source files.
 
+#### Bounded Exact N-ary Induction (`induce_exact_nary_native` / `pyxlog.ilp.induce_exact_nary`)
+
+`CompiledIlpProgram.induce_exact_nary_native(head_relation, candidate_relations, positives, negatives=None, max_body_atoms=2, max_join_vars=1, max_patterns=10_000, max_traversal_nodes=1_000_000, k=10) -> dict`
+(and the convenience wrapper `pyxlog.ilp.induce_exact_nary(prog, ...)`) exposes the native
+GPU bounded exact n-ary rule induction engine (`xlog_induce::induce_exact_nary`) for head
+arities `1..=8`, multi-atom bodies, and canonical existential join variables.
+`candidate_relations` accepts either relation names loaded in the program store or inline
+`(name, columns)` pairs, and `positives` / `negatives` accept CUDA DLPack `u64` column
+tensor(s) or host integer row tuples. Returns a deterministic dictionary with
+`candidates` (each reporting `head_relation`, `head_rel_idx`, `body_rel_idxs`,
+`body_relations`, `pattern`, `rule_text`, `positives_covered`, `negatives_covered`,
+`local_rank`, `next_positives_covered`, `next_negatives_covered`, and `tie_class_size`)
+plus `total_scored`, `candidate_count`, `positive_count`, and `negative_count`.
+
 #### Differentiable Soft-ILP (`induce_soft_native`)
 
 `CompiledIlpProgram.induce_soft_native(head_relation, candidate_relations, positive_arg0, positive_arg1, negative_arg0=None, negative_arg1=None, semantics="noisy_or", beta=1.0, k_per_topology=2) -> dict`
