@@ -3,12 +3,11 @@
 //
 // The #[pyclass] struct definitions remain in lib.rs, matching program.rs.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 #[cfg(feature = "host-io")]
 use std::sync::Arc;
 
 use pyo3::prelude::*;
-#[cfg(feature = "host-io")]
 use pyo3::types::PyDict;
 
 #[cfg(feature = "host-io")]
@@ -22,8 +21,9 @@ use xlog_prob::epistemic_production::{
     EpistemicProbProductionAdapter, EpistemicProbProductionTrace,
 };
 #[cfg(feature = "host-io")]
-use xlog_prob::exact::{ExactResult, GpuConfig};
+use xlog_prob::exact::{ExactResult, ExactResultWithGrads, GpuConfig};
 
+use super::logic::parse_logic_dlpack_inputs;
 #[cfg(feature = "host-io")]
 use super::program::atom_to_string;
 #[cfg(feature = "host-io")]
@@ -36,21 +36,23 @@ use super::{
 impl CompiledLogicProgram {
     /// Compile this program's accepted epistemic evidence and `prob_source` once.
     ///
-    /// The returned handle can be evaluated repeatedly while independent
-    /// probabilistic fact priors are changed atomically. It does not accept
-    /// caller-supplied input relations, matching `evaluate_conditioned`.
+    /// The returned handle can be evaluated repeatedly (with or without literal log-weight
+    /// gradients) while independent probabilistic fact priors are changed atomically.
+    /// Optional `dlpack_inputs` supply caller-side CUDA input relations to the epistemic
+    /// program before conditioning, using the same dict format as `evaluate(dlpack_inputs=...)`.
     #[cfg(feature = "host-io")]
-    #[pyo3(signature = (prob_source, memory_mb=None))]
+    #[pyo3(signature = (prob_source, dlpack_inputs=None, memory_mb=None))]
     pub fn prepare_conditioned(
         &self,
         py: Python<'_>,
         prob_source: &str,
+        dlpack_inputs: Option<&Bound<'_, PyDict>>,
         memory_mb: Option<u64>,
     ) -> PyResult<CompiledConditionedProgram> {
         enforce_call_memory_limit(&self.provider, memory_mb)?;
+        let inputs = parse_logic_dlpack_inputs(&self.program, &self.provider, dlpack_inputs)?;
         let logic_program = self.program.clone();
         let evidence_provider = self.provider.clone();
-        let inputs = HashMap::new();
         let prob_source = prob_source.to_owned();
         let (program, result_provider) = py
             .detach(move || {
@@ -77,14 +79,15 @@ impl CompiledLogicProgram {
     }
 
     #[cfg(not(feature = "host-io"))]
-    #[pyo3(signature = (prob_source, memory_mb=None))]
+    #[pyo3(signature = (prob_source, dlpack_inputs=None, memory_mb=None))]
     pub fn prepare_conditioned(
         &self,
         _py: Python<'_>,
         prob_source: &str,
+        dlpack_inputs: Option<&Bound<'_, PyDict>>,
         memory_mb: Option<u64>,
     ) -> PyResult<CompiledConditionedProgram> {
-        let _ = (prob_source, memory_mb);
+        let _ = (prob_source, dlpack_inputs, memory_mb);
         Err(types::host_io_disabled_pyerr())
     }
 
@@ -129,17 +132,18 @@ impl CompiledLogicProgram {
     /// or negated-evidence program conditions correctly with the `know` counter at `0`,
     /// so check the total, not the `know` class alone.
     #[cfg(feature = "host-io")]
-    #[pyo3(signature = (prob_source, memory_mb=None))]
+    #[pyo3(signature = (prob_source, dlpack_inputs=None, memory_mb=None))]
     pub fn evaluate_conditioned(
         &self,
         py: Python<'_>,
         prob_source: &str,
+        dlpack_inputs: Option<&Bound<'_, PyDict>>,
         memory_mb: Option<u64>,
     ) -> PyResult<EpistemicEvalResult> {
         enforce_call_memory_limit(&self.provider, memory_mb)?;
+        let inputs = parse_logic_dlpack_inputs(&self.program, &self.provider, dlpack_inputs)?;
         let program = self.program.clone();
         let provider = self.provider.clone();
-        let inputs = HashMap::new();
         let prob_source = prob_source.to_owned();
 
         let prepared = py
@@ -177,14 +181,15 @@ impl CompiledLogicProgram {
     }
 
     #[cfg(not(feature = "host-io"))]
-    #[pyo3(signature = (prob_source, memory_mb=None))]
+    #[pyo3(signature = (prob_source, dlpack_inputs=None, memory_mb=None))]
     pub fn evaluate_conditioned(
         &self,
         _py: Python<'_>,
         prob_source: &str,
+        dlpack_inputs: Option<&Bound<'_, PyDict>>,
         memory_mb: Option<u64>,
     ) -> PyResult<EpistemicEvalResult> {
-        let _ = (prob_source, memory_mb);
+        let _ = (prob_source, dlpack_inputs, memory_mb);
         Err(types::host_io_disabled_pyerr())
     }
 
@@ -192,21 +197,17 @@ impl CompiledLogicProgram {
     ///
     /// Diagnostic counterpart of `evaluate_conditioned`: it answers whether the
     /// `know`-broadcast happened at all, without involving the probabilistic tier.
-    ///
-    /// LIMITATION: like `evaluate_conditioned`, this only ever sees facts declared in
-    /// the epistemic program's own source; it does not accept caller-supplied input
-    /// relations. A program that depends on such a relation reports
-    /// `accepted_world_views == 0`, `accepted_candidates == 0` and
-    /// `final_output_rows == 0` here — without raising. The operator censuses
-    /// (`know_operator_count`, `possible_operator_count`) are read off the plan, not the
-    /// execution, so they stay non-zero: it is the accepted/consumed family that goes to
-    /// zero, not "every counter". Calling `evaluate_conditioned()` on that same program
-    /// RAISES rather than returning an unconditioned result, so this method is the
-    /// non-raising way to probe for the case first.
-    pub fn epistemic_evidence(&self, py: Python<'_>) -> PyResult<EpistemicEvidence> {
+    /// Optional `dlpack_inputs` supply caller-side CUDA input relations before executing
+    /// the epistemic plan, using the same dict format as `evaluate(dlpack_inputs=...)`.
+    #[pyo3(signature = (dlpack_inputs=None))]
+    pub fn epistemic_evidence(
+        &self,
+        py: Python<'_>,
+        dlpack_inputs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<EpistemicEvidence> {
+        let inputs = parse_logic_dlpack_inputs(&self.program, &self.provider, dlpack_inputs)?;
         let program = self.program.clone();
         let provider = self.provider.clone();
-        let inputs = HashMap::new();
         let result = py
             .detach(move || program.execute_epistemic_evidence(provider, inputs))
             .map_err(types::xlog_err)?;
@@ -230,21 +231,38 @@ impl CompiledLogicProgram {
 #[pymethods]
 impl CompiledConditionedProgram {
     /// Evaluate the prepared conditioned circuit without compiling source or program.
+    ///
+    /// When `return_grads=True`, also computes exact literal log-weight gradients on GPU
+    /// and exposes `num_vars`, `grad_true`, and `grad_false` DLPack capsules on the result.
     #[cfg(feature = "host-io")]
-    pub fn evaluate(&self, py: Python<'_>) -> PyResult<EpistemicEvalResult> {
+    #[pyo3(signature = (return_grads=false))]
+    pub fn evaluate(&self, py: Python<'_>, return_grads: bool) -> PyResult<EpistemicEvalResult> {
         let program = self.program.clone();
         let result_provider = self.result_provider.clone();
         let prepared = py
             .detach(move || {
-                let (result, trace) = program.evaluate()?;
-                prepare_epistemic_eval_result(&result_provider, result, trace)
+                if return_grads {
+                    let num_vars = program.num_vars()?;
+                    let (result, trace) = program.evaluate_with_grads()?;
+                    prepare_epistemic_eval_result_with_grads(
+                        &result_provider,
+                        result,
+                        num_vars,
+                        trace,
+                    )
+                } else {
+                    let (result, trace) = program.evaluate()?;
+                    prepare_epistemic_eval_result(&result_provider, result, trace)
+                }
             })
             .map_err(types::xlog_err)?;
         pack_epistemic_eval_result(py, prepared)
     }
 
     #[cfg(not(feature = "host-io"))]
-    pub fn evaluate(&self, _py: Python<'_>) -> PyResult<EpistemicEvalResult> {
+    #[pyo3(signature = (return_grads=false))]
+    pub fn evaluate(&self, _py: Python<'_>, return_grads: bool) -> PyResult<EpistemicEvalResult> {
+        let _ = return_grads;
         Err(types::host_io_disabled_pyerr())
     }
 
@@ -328,6 +346,9 @@ struct PreparedEpistemicEvalResult {
     log_prob_tensor: DlpackManagedTensor,
     log_z_e: f64,
     trace: EpistemicProbProductionTrace,
+    num_vars: Option<usize>,
+    grad_true_tensors: Option<Vec<DlpackManagedTensor>>,
+    grad_false_tensors: Option<Vec<DlpackManagedTensor>>,
 }
 
 #[cfg(feature = "host-io")]
@@ -358,6 +379,50 @@ fn prepare_epistemic_eval_result(
         log_prob_tensor,
         log_z_e: result.log_z_e,
         trace,
+        num_vars: None,
+        grad_true_tensors: None,
+        grad_false_tensors: None,
+    })
+}
+
+#[cfg(feature = "host-io")]
+fn prepare_epistemic_eval_result_with_grads(
+    provider: &Arc<CudaKernelProvider>,
+    result: ExactResultWithGrads,
+    num_vars: usize,
+    trace: EpistemicProbProductionTrace,
+) -> xlog_core::Result<PreparedEpistemicEvalResult> {
+    let mut atoms: Vec<String> = Vec::with_capacity(result.query_grads.len());
+    let mut probs: Vec<f64> = Vec::with_capacity(result.query_grads.len());
+    let mut log_probs: Vec<f64> = Vec::with_capacity(result.query_grads.len());
+    let mut grad_true_tensors = Vec::with_capacity(result.query_grads.len());
+    let mut grad_false_tensors = Vec::with_capacity(result.query_grads.len());
+
+    let schema = Schema::new(vec![("col0".to_string(), ScalarType::F64)]);
+    for q in result.query_grads {
+        atoms.push(atom_to_string(&q.atom));
+        probs.push(q.prob);
+        log_probs.push(q.log_prob);
+        let gt_buf = provider.create_buffer_from_slice::<f64>(&q.grad_true, schema.clone())?;
+        let gf_buf = provider.create_buffer_from_slice::<f64>(&q.grad_false, schema.clone())?;
+        grad_true_tensors.push(provider.to_dlpack_table(gt_buf).column(0)?);
+        grad_false_tensors.push(provider.to_dlpack_table(gf_buf).column(0)?);
+    }
+
+    let prob_buf = provider.create_buffer_from_slice::<f64>(&probs, schema.clone())?;
+    let log_prob_buf = provider.create_buffer_from_slice::<f64>(&log_probs, schema)?;
+    let prob_tensor = provider.to_dlpack_table(prob_buf).column(0)?;
+    let log_prob_tensor = provider.to_dlpack_table(log_prob_buf).column(0)?;
+
+    Ok(PreparedEpistemicEvalResult {
+        atoms,
+        prob_tensor,
+        log_prob_tensor,
+        log_z_e: result.log_z_e,
+        trace,
+        num_vars: Some(num_vars),
+        grad_true_tensors: Some(grad_true_tensors),
+        grad_false_tensors: Some(grad_false_tensors),
     })
 }
 
@@ -372,6 +437,9 @@ fn pack_epistemic_eval_result(
         log_prob_tensor,
         log_z_e,
         trace,
+        num_vars,
+        grad_true_tensors,
+        grad_false_tensors,
     } = prepared;
 
     let dict = PyDict::new(py);
@@ -423,6 +491,10 @@ fn pack_epistemic_eval_result(
         "gpu_exact_query_evaluations",
         trace.gpu_exact_query_evaluations,
     )?;
+    dict.set_item(
+        "gpu_exact_gradient_evaluations",
+        trace.gpu_exact_gradient_evaluations,
+    )?;
     dict.set_item("gpu_exact_source_compiles", trace.gpu_exact_source_compiles)?;
     dict.set_item(
         "gpu_exact_program_compiles",
@@ -465,11 +537,31 @@ fn pack_epistemic_eval_result(
         trace.accepted_gpu_production_path_events,
     )?;
 
+    let grad_true = grad_true_tensors
+        .map(|tensors| {
+            tensors
+                .into_iter()
+                .map(|t| dlpack_capsule_from_tensor(py, t))
+                .collect::<PyResult<Vec<_>>>()
+        })
+        .transpose()?;
+    let grad_false = grad_false_tensors
+        .map(|tensors| {
+            tensors
+                .into_iter()
+                .map(|t| dlpack_capsule_from_tensor(py, t))
+                .collect::<PyResult<Vec<_>>>()
+        })
+        .transpose()?;
+
     Ok(EpistemicEvalResult {
         atoms,
         prob: dlpack_capsule_from_tensor(py, prob_tensor)?,
         log_prob: dlpack_capsule_from_tensor(py, log_prob_tensor)?,
         log_z_e,
         trace: dict.into(),
+        num_vars,
+        grad_true,
+        grad_false,
     })
 }

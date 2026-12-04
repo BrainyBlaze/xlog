@@ -2967,16 +2967,15 @@ refused, because embeddings carry no registration metadata. Available since
 
 #### Epistemic evidence -> exact probability
 
-`CompiledLogicProgram.evaluate_conditioned(prob_source)` runs a compiled epistemic
-program (`know` / `possible`) on the GPU and conditions an exact probabilistic query
-on its accepted world view. Only facts declared in the epistemic program's own
-source feed that world view.
+`CompiledLogicProgram.evaluate_conditioned(prob_source, dlpack_inputs=None, memory_mb=None)`
+runs a compiled epistemic program (`know` / `possible`) on the GPU and conditions an
+exact probabilistic query on its accepted world view. Optional `dlpack_inputs` supplies
+caller-side CUDA input relations in the same `{relation_name: [col_tensor, ...]}` format
+as `evaluate(dlpack_inputs=...)`, changing the accepted world view without recompiling
+the epistemic logic program. When `dlpack_inputs=None`, only facts declared in the
+epistemic program's own source feed that world view.
 
-**Limitation:** unlike `evaluate`, this method does not accept `dlpack_inputs`.
-Caller-supplied input relations are NOT consulted. If the epistemic program depends
-on a relation that would normally be supplied at call time via
-`evaluate(dlpack_inputs=...)`, that relation is empty here, no world view is
-accepted, and `evaluate_conditioned` **raises `RuntimeError`**:
+If no world view is accepted, `evaluate_conditioned` **raises `RuntimeError`** fail-closed:
 
 ```
 RuntimeError: Unsupported epistemic construct: accepted GPU world-view evidence
@@ -3104,17 +3103,18 @@ or negated-evidence program conditions correctly with the `know` class at `0`, s
 check the total rather than the `know` class alone.
 
 `EpistemicEvalResult` carries `atoms`, `prob` and `log_prob` (DLPack capsules, like
-`EvalResult`), `log_z_e`, and `trace`. `CompiledLogicProgram.epistemic_evidence()`
-runs the same epistemic program and returns an `EpistemicEvidence` with the
-accepted-world-view counters alone (`epistemic_mode`, `know_operator_count`,
-`possible_operator_count`, `accepted_candidates`, `rejected_candidates`,
-`accepted_world_views`, `final_output_rows`), without touching the probabilistic
-tier. Like `evaluate_conditioned`, it only ever sees facts declared in the
-program's own source -- but a program that depends on a caller-supplied relation
-reports `accepted_world_views == 0` (with `accepted_candidates` and
-`final_output_rows` at `0`) here rather than raising. `know_operator_count` and
-`possible_operator_count` are plan-level censuses and stay non-zero even then, so the
-state to check is the accepted/consumed family, not "every counter".
+`EvalResult`), `log_z_e`, `trace`, and optional `num_vars`, `grad_true`, and `grad_false`
+DLPack capsules when `CompiledConditionedProgram.evaluate(return_grads=True)` is called.
+`CompiledLogicProgram.epistemic_evidence(dlpack_inputs=None)` runs the same epistemic
+program (with optional caller-supplied CUDA input relations) and returns an
+`EpistemicEvidence` with the accepted-world-view counters alone (`epistemic_mode`,
+`know_operator_count`, `possible_operator_count`, `accepted_candidates`,
+`rejected_candidates`, `accepted_world_views`, `final_output_rows`), without touching the
+probabilistic tier. When no world view is accepted, `epistemic_evidence` reports
+`accepted_world_views == 0` (with `accepted_candidates` and `final_output_rows` at `0`)
+rather than raising. `know_operator_count` and `possible_operator_count` are plan-level
+censuses and stay non-zero even then, so the state to check is the accepted/consumed
+family, not "every counter".
 
 **Which plans are accepted.** Only single-component epistemic plans are supported;
 split, stratified and WFS plans raise instead of being silently reduced. Both

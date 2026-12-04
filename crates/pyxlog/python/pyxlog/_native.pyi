@@ -1513,81 +1513,45 @@ class CompiledLogicProgram:
         ...
 
     def evaluate_conditioned(
-        self, prob_source: str, memory_mb: Optional[int] = None
+        self,
+        prob_source: str,
+        dlpack_inputs: Optional[dict[str, Sequence[Any]]] = None,
+        memory_mb: Optional[int] = None,
     ) -> EpistemicEvalResult:
         """Run this epistemic program and condition an exact query on what it knows.
 
-        Only facts declared in this program's own source feed the world view.
-        Unlike :meth:`evaluate`, this method does NOT accept ``dlpack_inputs``:
-        caller-supplied input relations are not consulted. A program that relies
-        on such a relation ends up with no accepted world view here, and this
-        method **raises** ``RuntimeError`` ("Unsupported epistemic construct:
-        accepted GPU world-view evidence ... probabilistic evidence requires
-        non-empty accepted GPU final output"). It does **not** fall back to the
-        unconditioned prior. The guard is fail-closed by design: a conditioned
-        query that silently became unconditioned would be indistinguishable from
-        a successful one, which is the exact failure the trace counters exist to
-        expose. Call :meth:`epistemic_evidence` first to detect the state without
-        catching an exception -- it reports ``accepted_world_views == 0`` and
-        does not raise.
-
-        Both epistemic modes reach this surface: FAEEL programs and
-        non-recursive ``#pragma epistemic_mode = g91`` programs both lower to a
-        single-component epistemic plan and condition normally. Recursive G91
-        shapes (positive ``possible`` cycles needing tuple-level compatibility)
-        compile to a dedicated G91-compatibility plan and are rejected at
-        planning, as are split, stratified and WFS plans.
-
-        The trace of the returned result reports
-        ``gpu_conditioned_evidence_facts`` (the total the engine validates), its
-        per-class breakdown (``gpu_conditioned_know_evidence_facts``,
-        ``gpu_conditioned_possible_evidence_facts``,
-        ``gpu_conditioned_not_known_evidence_facts``,
-        ``gpu_conditioned_not_possible_evidence_facts``),
-        ``accepted_faeel_world_view_evidence_consumed`` /
-        ``accepted_g91_world_view_evidence_consumed``, and positive GPU exact,
-        PIR/CNF, and knowledge-compilation event counters. Conditioning reached
-        the GPU exact path when the validated total and required GPU events are
-        non-zero; a ``possible``-only or
-        negated-evidence program conditions correctly with the ``know`` class at
-        ``0``.
-
-        ``log_z_e`` is log P(evidence): the exact log-probability of the
-        conditioned evidence, obtained by weighted model counting over the
-        compiled circuit. Query probabilities are ``exp(log_z_eq - log_z_e)``.
-        For independent root facts this coincides with the log of the product of
-        their priors -- measured on GPU, conditioning ``0.6::fact().
-        query(fact()).`` on ``know fact()`` gives ``log_z_e == ln(0.6)``, and two
-        known atoms each with prior 0.5 give ``log_z_e == ln(0.25)`` -- but those
-        are illustrations of the independent-root case, not the definition.
-        Evidence on a derived atom, on atoms sharing an ancestor, or negated
-        evidence all depart from the product form.
+        Optional ``dlpack_inputs`` supplies caller-side CUDA input relations to the
+        epistemic program before computing the accepted world view, using the same
+        ``{relation_name: [col_tensor, ...]}`` format as :meth:`evaluate`. When
+        omitted, only facts declared in this program's own source feed the world view.
+        If no world view is accepted, this method raises ``RuntimeError`` fail-closed
+        rather than falling back to the unconditioned prior. Call
+        :meth:`epistemic_evidence` first to inspect acceptance without raising.
         """
         ...
 
     def prepare_conditioned(
-        self, prob_source: str, memory_mb: Optional[int] = None
+        self,
+        prob_source: str,
+        dlpack_inputs: Optional[dict[str, Sequence[Any]]] = None,
+        memory_mb: Optional[int] = None,
     ) -> CompiledConditionedProgram:
         """Compile accepted evidence and an exact probabilistic circuit once.
 
-        The returned handle can be evaluated repeatedly and supports atomic
-        updates to independent probabilistic fact priors. It has the same
-        source-only epistemic input limitation as :meth:`evaluate_conditioned`.
+        Optional ``dlpack_inputs`` supplies caller-side CUDA input relations to the
+        epistemic program before conditioning. The returned handle can be evaluated
+        repeatedly (with optional ``return_grads=True``) and supports atomic updates
+        to independent probabilistic fact priors.
         """
         ...
 
-    def epistemic_evidence(self) -> EpistemicEvidence:
+    def epistemic_evidence(
+        self, dlpack_inputs: Optional[dict[str, Sequence[Any]]] = None
+    ) -> EpistemicEvidence:
         """Run this epistemic program and report what its world view accepted.
 
-        Like :meth:`evaluate_conditioned`, this only ever sees facts declared
-        in the program's own source; it does not accept caller-supplied input
-        relations. A program that depends on such a relation reports
-        ``accepted_world_views == 0`` (along with ``accepted_candidates == 0``
-        and ``final_output_rows == 0``) here, without raising -- while
-        :meth:`evaluate_conditioned` on that same program raises. The operator
-        censuses ``know_operator_count`` and ``possible_operator_count`` come
-        from the plan rather than the execution, so they stay non-zero: it is the
-        accepted/consumed family that goes to zero, not every counter.
+        Optional ``dlpack_inputs`` supplies caller-side CUDA input relations using
+        the same format as :meth:`evaluate`.
         """
         ...
 
@@ -1600,8 +1564,12 @@ class CompiledConditionedProgram:
     become permanently invalid and all later operations raise ``RuntimeError``.
     """
 
-    def evaluate(self) -> EpistemicEvalResult:
-        """Evaluate the current priors without recompiling source or structure."""
+    def evaluate(self, return_grads: bool = False) -> EpistemicEvalResult:
+        """Evaluate the current priors without recompiling source or structure.
+
+        When ``return_grads=True``, also computes exact literal log-weight gradients
+        on GPU and populates ``num_vars``, ``grad_true``, and ``grad_false``.
+        """
         ...
 
     def set_fact_probabilities(self, mapping: dict[int, float]) -> None:
@@ -1888,17 +1856,14 @@ class EpistemicEvalResult:
     ``gpu_conditioned_not_known_evidence_facts``,
     ``gpu_conditioned_not_possible_evidence_facts``),
     ``accepted_faeel_world_view_evidence_consumed`` /
-    ``accepted_g91_world_view_evidence_consumed``. Direct results report positive
-    required GPU exact, PIR/CNF, and knowledge-compilation event counters;
-    prepared results report a positive prepared-circuit reuse counter. Every
-    result also exposes
-    ``gpu_conditioned_circuit_preparation_compiles`` (actual GPU circuit compiler
-    invocations), ``gpu_conditioned_circuit_materializations``,
-    ``gpu_conditioned_circuit_disk_cache_restores``,
-    ``gpu_conditioned_circuit_gpu_cache_hits``, and the process-local
-    ``gpu_conditioned_circuit_generation`` / cache-slot identity. Direct
-    non-reuse results carry zeroes for these reuse fields; generation ``0`` is
-    the sentinel that no prepared circuit identity is attached."""
+    ``accepted_g91_world_view_evidence_consumed``, and
+    ``gpu_exact_gradient_evaluations``."""
+    num_vars: Optional[int]
+    """Number of CNF variables when evaluated with ``return_grads=True``, else ``None``."""
+    grad_true: Optional[list[Any]]
+    """Per-query DLPack f64 gradients w.r.t. true literal log-weights (``return_grads=True``)."""
+    grad_false: Optional[list[Any]]
+    """Per-query DLPack f64 gradients w.r.t. false literal log-weights (``return_grads=True``)."""
 
 class EpistemicEvidence:
     """Counters of one accepted epistemic GPU execution.
