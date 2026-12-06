@@ -2,15 +2,17 @@
 
 use super::grid::{action as parse_action, Action};
 use super::*;
-use pyo3::types::{PyBytes, PyList, PyString};
+use pyo3::types::{PyByteArray, PyBytes, PyList, PyString};
 use std::collections::BTreeMap;
 use xlog_world_model::causal_decoder::grid_world::{
-    DisabledScope, GridPriorCounts, GridWorldActionInputs, GridWorldAttentionKl, GridWorldCellLoss,
-    GridWorldExample, GridWorldFit, GridWorldFrame, GridWorldPrediction, GridWorldPrior,
-    GridWorldReadout, GridWorldRollout, GridWorldSequenceFit, LanguageConstraint,
-    NativeGridWorldModel, RelationalAcquisitionEvaluation, RelationalActivationReport,
-    RelationalRuleProvenance, SceneFacts, SceneRelationData, SpatialEdit, SpatialEditScore,
-    SpatialPreferenceFit,
+    decode_encoded_offset, DerivedRelationalEffect, DerivedRelationalHazard,
+    DerivedRelationalSubgoal, DisabledScope, GridPriorCounts, GridWorldActionInputs,
+    GridWorldAttentionKl, GridWorldCellLoss, GridWorldExample, GridWorldFit, GridWorldFrame,
+    GridWorldPrediction, GridWorldPrior, GridWorldReadout, GridWorldRollout, GridWorldSequenceFit,
+    LanguageConstraint, NativeGridWorldModel, RelationalAcquisitionEvaluation,
+    RelationalActivationReport, RelationalDefinitionKind, RelationalRuleProvenance,
+    RelationalWeightReport, SceneFacts, SceneRelationData, SpatialEdit, SpatialEditScore,
+    SpatialPreferenceFit, SymbolicGridPrediction, DEFAULT_CONFIDENCE_BP,
 };
 
 type FitMetrics = (f32, Option<f64>, Option<f64>, f32, u64);
@@ -76,6 +78,8 @@ fn provenance_list<'py>(
         entry.set_item("rule_id", item.rule_id)?;
         entry.set_item("digest", item.digest)?;
         entry.set_item("role_slot", item.role_slot)?;
+        entry.set_item("kind", item.kind.as_str())?;
+        entry.set_item("confidence_bp", item.confidence_bp)?;
         entry.set_item("object_ids", item.object_ids)?;
         entry.set_item("proof_count", item.proof_count)?;
         let traces = PyList::empty(py);
@@ -90,6 +94,186 @@ fn provenance_list<'py>(
         list.append(entry)?;
     }
     Ok(list)
+}
+
+fn derived_effects_list<'py>(
+    py: Python<'py>,
+    items: Vec<DerivedRelationalEffect>,
+) -> PyResult<Bound<'py, PyList>> {
+    let list = PyList::empty(py);
+    for effect in items {
+        let entry = PyDict::new(py);
+        match effect {
+            DerivedRelationalEffect::Translate {
+                rule_id,
+                object_id,
+                dx_enc,
+                dy_enc,
+                priority_bp,
+                confidence_bp,
+            } => {
+                let dx = decode_encoded_offset(dx_enc).map_err(xlog_err)?;
+                let dy = decode_encoded_offset(dy_enc).map_err(xlog_err)?;
+                entry.set_item("effect_type", "translate")?;
+                entry.set_item("rule_id", rule_id)?;
+                entry.set_item("object_id", object_id)?;
+                entry.set_item("dx", dx)?;
+                entry.set_item("dy", dy)?;
+                entry.set_item("dx_enc", dx_enc)?;
+                entry.set_item("dy_enc", dy_enc)?;
+                entry.set_item("priority_bp", priority_bp)?;
+                entry.set_item("confidence_bp", confidence_bp)?;
+            }
+            DerivedRelationalEffect::RecolorFrom {
+                rule_id,
+                object_id,
+                source_object_id,
+                priority_bp,
+                confidence_bp,
+            } => {
+                entry.set_item("effect_type", "recolor_from")?;
+                entry.set_item("rule_id", rule_id)?;
+                entry.set_item("object_id", object_id)?;
+                entry.set_item("source_object_id", source_object_id)?;
+                entry.set_item("priority_bp", priority_bp)?;
+                entry.set_item("confidence_bp", confidence_bp)?;
+            }
+            DerivedRelationalEffect::RecolorColor {
+                rule_id,
+                object_id,
+                target_color,
+                priority_bp,
+                confidence_bp,
+            } => {
+                entry.set_item("effect_type", "recolor_color")?;
+                entry.set_item("rule_id", rule_id)?;
+                entry.set_item("object_id", object_id)?;
+                entry.set_item("target_color", target_color)?;
+                entry.set_item("priority_bp", priority_bp)?;
+                entry.set_item("confidence_bp", confidence_bp)?;
+            }
+            DerivedRelationalEffect::Despawn {
+                rule_id,
+                object_id,
+                bg_color,
+                priority_bp,
+                confidence_bp,
+            } => {
+                entry.set_item("effect_type", "despawn")?;
+                entry.set_item("rule_id", rule_id)?;
+                entry.set_item("object_id", object_id)?;
+                entry.set_item("bg_color", bg_color)?;
+                entry.set_item("priority_bp", priority_bp)?;
+                entry.set_item("confidence_bp", confidence_bp)?;
+            }
+            DerivedRelationalEffect::SpawnCopy {
+                rule_id,
+                source_object_id,
+                dx_enc,
+                dy_enc,
+                priority_bp,
+                confidence_bp,
+            } => {
+                let dx = decode_encoded_offset(dx_enc).map_err(xlog_err)?;
+                let dy = decode_encoded_offset(dy_enc).map_err(xlog_err)?;
+                entry.set_item("effect_type", "spawn_copy")?;
+                entry.set_item("rule_id", rule_id)?;
+                entry.set_item("source_object_id", source_object_id)?;
+                entry.set_item("dx", dx)?;
+                entry.set_item("dy", dy)?;
+                entry.set_item("dx_enc", dx_enc)?;
+                entry.set_item("dy_enc", dy_enc)?;
+                entry.set_item("priority_bp", priority_bp)?;
+                entry.set_item("confidence_bp", confidence_bp)?;
+            }
+        }
+        list.append(entry)?;
+    }
+    Ok(list)
+}
+
+fn derived_hazards_list<'py>(
+    py: Python<'py>,
+    items: Vec<DerivedRelationalHazard>,
+) -> PyResult<Bound<'py, PyList>> {
+    let list = PyList::empty(py);
+    for item in items {
+        let entry = PyDict::new(py);
+        entry.set_item("rule_id", item.rule_id)?;
+        entry.set_item("action_id", item.action_id)?;
+        entry.set_item("risk_bp", item.risk_bp)?;
+        entry.set_item("confidence_bp", item.confidence_bp)?;
+        list.append(entry)?;
+    }
+    Ok(list)
+}
+
+fn derived_subgoals_list<'py>(
+    py: Python<'py>,
+    items: Vec<DerivedRelationalSubgoal>,
+) -> PyResult<Bound<'py, PyList>> {
+    let list = PyList::empty(py);
+    for item in items {
+        let entry = PyDict::new(py);
+        entry.set_item("rule_id", item.rule_id)?;
+        entry.set_item("goal_id", item.goal_id)?;
+        entry.set_item("score_bp", item.score_bp)?;
+        entry.set_item("confidence_bp", item.confidence_bp)?;
+        list.append(entry)?;
+    }
+    Ok(list)
+}
+
+fn weight_report_dict(
+    py: Python<'_>,
+    report: RelationalWeightReport,
+) -> PyResult<Bound<'_, PyDict>> {
+    let result = PyDict::new(py);
+    result.set_item("rule_id", report.rule_id)?;
+    result.set_item("confidence_bp", report.confidence_bp)?;
+    result.set_item("effective_probability", report.effective_probability)?;
+    Ok(result)
+}
+
+fn parse_batch_optional_bytes(
+    obj: Option<&Bound<'_, PyAny>>,
+    count: usize,
+) -> PyResult<(Option<Vec<u8>>, Vec<Option<Vec<u8>>>)> {
+    let Some(obj) = obj else {
+        return Ok((None, vec![None; count]));
+    };
+    if obj.is_instance_of::<PyBytes>() || obj.is_instance_of::<PyByteArray>() {
+        let bytes: Vec<u8> = obj.extract()?;
+        return Ok((Some(bytes), vec![None; count]));
+    }
+    if obj.is_instance_of::<PyString>() {
+        return Err(PyValueError::new_err(
+            "cell_object_ids must be bytes or a sequence of per-action bytes/None",
+        ));
+    }
+    let iter = obj.try_iter().map_err(|_| {
+        PyValueError::new_err(
+            "cell_object_ids must be bytes or a sequence of per-action bytes/None",
+        )
+    })?;
+    let mut per_action = Vec::with_capacity(count);
+    for item_res in iter {
+        let item = item_res?;
+        if item.is_none() {
+            per_action.push(None);
+        } else {
+            let bytes: Vec<u8> = item.extract().map_err(|_| {
+                PyValueError::new_err("each per-action cell_object_ids entry must be bytes or None")
+            })?;
+            per_action.push(Some(bytes));
+        }
+    }
+    if per_action.len() != count {
+        return Err(PyValueError::new_err(
+            "supply either one shared cell_object_ids buffer or one entry per action in menu order",
+        ));
+    }
+    Ok((None, per_action))
 }
 
 fn acquisition_eval_dict(
@@ -269,9 +453,64 @@ fn prediction_dict(py: Python<'_>, value: GridWorldPrediction) -> PyResult<Bound
         "rule_provenance",
         provenance_list(py, value.rule_provenance)?,
     )?;
+    result.set_item(
+        "derived_effects",
+        derived_effects_list(py, value.derived_effects)?,
+    )?;
+    result.set_item(
+        "derived_hazards",
+        derived_hazards_list(py, value.derived_hazards)?,
+    )?;
+    result.set_item(
+        "derived_subgoals",
+        derived_subgoals_list(py, value.derived_subgoals)?,
+    )?;
+    result.set_item(
+        "symbolic_prior_applied_cells",
+        value.symbolic_prior_applied_cells,
+    )?;
     if let Some(episode_state) = value.episode_state {
         result.set_item("episode_state", PyBytes::new(py, &episode_state))?;
     }
+    Ok(result)
+}
+
+fn symbolic_prediction_dict(
+    py: Python<'_>,
+    value: SymbolicGridPrediction,
+) -> PyResult<Bound<'_, PyDict>> {
+    let result = PyDict::new(py);
+    result.set_item(
+        "symbolic_next_frame",
+        PyBytes::new(py, &value.symbolic_next_frame),
+    )?;
+    if let Some(log_probs) = value.symbolic_prior_log_probs {
+        result.set_item("symbolic_prior_log_probs", PyBytes::new(py, &log_probs))?;
+    }
+    result.set_item(
+        "derived_effects",
+        derived_effects_list(py, value.derived_effects)?,
+    )?;
+    result.set_item(
+        "derived_hazards",
+        derived_hazards_list(py, value.derived_hazards)?,
+    )?;
+    result.set_item(
+        "derived_subgoals",
+        derived_subgoals_list(py, value.derived_subgoals)?,
+    )?;
+    result.set_item("fired_rule_ids", value.fired_rule_ids)?;
+    result.set_item("fired_patch_mask", value.fired_patch_mask)?;
+    result.set_item(
+        "rule_provenance",
+        provenance_list(py, value.rule_provenance)?,
+    )?;
+    result.set_item(
+        "symbolic_prior_applied_cells",
+        value.symbolic_prior_applied_cells,
+    )?;
+    result.set_item("symbolic_changed_cells", value.symbolic_changed_cells)?;
+    result.set_item("disabled_calls", value.disabled_calls)?;
     Ok(result)
 }
 
@@ -324,6 +563,10 @@ struct Example {
     action_role_features: Option<Vec<u8>>,
     #[pyo3(default)]
     scene_facts: Option<Py<PyAny>>,
+    #[pyo3(default)]
+    cell_object_ids: Option<Vec<u8>>,
+    #[pyo3(default)]
+    bg_color: Option<u8>,
 }
 
 impl Example {
@@ -351,6 +594,8 @@ impl Example {
                 action_role_features: self.action_role_features,
                 disable_role_features: !enable_role_features,
                 scene_facts,
+                cell_object_ids: self.cell_object_ids,
+                bg_color: self.bg_color,
             },
         })
     }
@@ -419,7 +664,7 @@ impl PyNativeGridWorldModel {
 
     /// Predict all cells for each action in menu order after one shared history encoding.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (frames, available_actions, actions, *, role_features=None, prior_log_probs=None, action_role_features=None, scene_facts=None, enable_role_features=true, episode_state=None, disabled_definition=None, disabled_scope="all"))]
+    #[pyo3(signature = (frames, available_actions, actions, *, role_features=None, prior_log_probs=None, action_role_features=None, scene_facts=None, cell_object_ids=None, bg_color=None, enable_role_features=true, episode_state=None, disabled_definition=None, disabled_scope="all"))]
     fn predict_batch<'py>(
         &self,
         py: Python<'py>,
@@ -430,6 +675,8 @@ impl PyNativeGridWorldModel {
         prior_log_probs: Option<ActionBuffers>,
         action_role_features: Option<ActionBuffers>,
         scene_facts: Option<&Bound<'_, PyAny>>,
+        cell_object_ids: Option<&Bound<'_, PyAny>>,
+        bg_color: Option<u8>,
         enable_role_features: bool,
         episode_state: Option<Vec<u8>>,
         disabled_definition: Option<String>,
@@ -443,16 +690,23 @@ impl PyNativeGridWorldModel {
             .collect::<PyResult<Vec<_>>>()?;
         let (shared_scene_facts, per_action_scene_facts) =
             parse_batch_scene_facts(scene_facts, actions.len())?;
+        let (shared_cell_ids, per_action_cell_ids) =
+            parse_batch_optional_bytes(cell_object_ids, actions.len())?;
         let inputs = menu_buffers(prior_log_probs, actions.len())?
             .into_iter()
             .zip(menu_buffers(action_role_features, actions.len())?)
             .zip(per_action_scene_facts)
+            .zip(per_action_cell_ids)
             .map(
-                |((prior_log_probs, action_role_features), scene_facts)| GridWorldActionInputs {
-                    prior_log_probs,
-                    action_role_features,
-                    disable_role_features: !enable_role_features,
-                    scene_facts,
+                |(((prior_log_probs, action_role_features), scene_facts), cell_ids)| {
+                    GridWorldActionInputs {
+                        prior_log_probs,
+                        action_role_features,
+                        disable_role_features: !enable_role_features,
+                        scene_facts,
+                        cell_object_ids: cell_ids.or_else(|| shared_cell_ids.clone()),
+                        bg_color,
+                    }
                 },
             )
             .collect::<Vec<_>>();
@@ -479,7 +733,7 @@ impl PyNativeGridWorldModel {
 
     /// Predict one complete frame for a proposed legal action.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (frames, available_actions, action, *, role_features=None, prior_log_probs=None, action_role_features=None, scene_facts=None, enable_role_features=true, episode_state=None, disabled_definition=None, disabled_scope="all"))]
+    #[pyo3(signature = (frames, available_actions, action, *, role_features=None, prior_log_probs=None, action_role_features=None, scene_facts=None, cell_object_ids=None, bg_color=None, enable_role_features=true, episode_state=None, disabled_definition=None, disabled_scope="all"))]
     fn predict<'py>(
         &self,
         py: Python<'py>,
@@ -490,6 +744,8 @@ impl PyNativeGridWorldModel {
         prior_log_probs: Option<Vec<u8>>,
         action_role_features: Option<Vec<u8>>,
         scene_facts: Option<&Bound<'_, PyAny>>,
+        cell_object_ids: Option<Vec<u8>>,
+        bg_color: Option<u8>,
         enable_role_features: bool,
         episode_state: Option<Vec<u8>>,
         disabled_definition: Option<String>,
@@ -502,23 +758,88 @@ impl PyNativeGridWorldModel {
                 ));
             }
         }
-        Ok(self
-            .predict_batch(
-                py,
-                frames,
-                available_actions,
-                vec![action],
-                role_features,
-                Some(vec![prior_log_probs]),
-                Some(vec![action_role_features]),
-                scene_facts,
-                enable_role_features,
-                episode_state,
-                disabled_definition,
-                disabled_scope,
-            )?
-            .pop()
-            .expect("single action produces one prediction"))
+        let scope = DisabledScope::parse(disabled_scope).map_err(xlog_err)?;
+        let frames = history(frames)?;
+        let action = parse_action(action)?;
+        let shared_scene_facts = scene_facts.map(parse_scene_facts).transpose()?;
+        let inputs = vec![GridWorldActionInputs {
+            prior_log_probs,
+            action_role_features,
+            disable_role_features: !enable_role_features,
+            scene_facts: None,
+            cell_object_ids,
+            bg_color,
+        }];
+        let mut results = py
+            .detach(|| {
+                self.inner.predict_conditioned_batch_with_relational(
+                    frames.each_ref().map(Box::as_ref),
+                    &available_actions,
+                    &[action],
+                    role_features.as_deref(),
+                    Some(&inputs),
+                    shared_scene_facts.as_ref(),
+                    episode_state.as_deref(),
+                    disabled_definition.as_deref(),
+                    scope,
+                )
+            })
+            .map_err(xlog_err)?;
+        prediction_dict(
+            py,
+            results
+                .pop()
+                .expect("single action produces one prediction"),
+        )
+    }
+
+    /// Execute only GPU Datalog/DRed + deterministic symbolic prior synthesis across a menu
+    /// of candidate actions from one state, skipping the neural transformer pass.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (frames, available_actions, actions, *, scene_facts=None, cell_object_ids=None, bg_color=None, disabled_definition=None, return_log_probs=false))]
+    fn predict_symbolic_batch<'py>(
+        &self,
+        py: Python<'py>,
+        frames: Frames,
+        available_actions: Vec<usize>,
+        actions: Vec<Action>,
+        scene_facts: Option<&Bound<'_, PyAny>>,
+        cell_object_ids: Option<&Bound<'_, PyAny>>,
+        bg_color: Option<u8>,
+        disabled_definition: Option<String>,
+        return_log_probs: bool,
+    ) -> PyResult<Vec<Bound<'py, PyDict>>> {
+        let frames = history(frames)?;
+        let actions = actions
+            .into_iter()
+            .map(parse_action)
+            .collect::<PyResult<Vec<_>>>()?;
+        let (shared_scene_facts, per_action_scene_facts) =
+            parse_batch_scene_facts(scene_facts, actions.len())?;
+        let (shared_cell_ids, per_action_cell_ids) =
+            parse_batch_optional_bytes(cell_object_ids, actions.len())?;
+        let has_per_action_scene = per_action_scene_facts.iter().any(Option::is_some);
+        let has_per_action_cells = per_action_cell_ids.iter().any(Option::is_some);
+        let results = py
+            .detach(|| {
+                self.inner.predict_symbolic_batch(
+                    frames.each_ref().map(Box::as_ref),
+                    &available_actions,
+                    &actions,
+                    shared_scene_facts.as_ref(),
+                    has_per_action_scene.then_some(per_action_scene_facts.as_slice()),
+                    shared_cell_ids.as_deref(),
+                    has_per_action_cells.then_some(per_action_cell_ids.as_slice()),
+                    bg_color,
+                    disabled_definition.as_deref(),
+                    return_log_probs,
+                )
+            })
+            .map_err(xlog_err)?;
+        results
+            .into_iter()
+            .map(|value| symbolic_prediction_dict(py, value))
+            .collect()
     }
 
     /// Fit played transitions with one AdamW update. NLL is absent for unobserved cell groups.
@@ -637,7 +958,7 @@ impl PyNativeGridWorldModel {
 
     /// Fit one played action through the same whole-frame minibatch objective.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (frames, available_actions, action, next_frame, progress, *, learning_rate, value_target=None, q_target=None, role_features=None, changed_weight=None, change_loss_scale=1.0, value_loss_scale=1.0, weight_decay=0.01, prior_log_probs=None, action_role_features=None, scene_facts=None, enable_role_features=true, trainable_only=false))]
+    #[pyo3(signature = (frames, available_actions, action, next_frame, progress, *, learning_rate, value_target=None, q_target=None, role_features=None, changed_weight=None, change_loss_scale=1.0, value_loss_scale=1.0, weight_decay=0.01, prior_log_probs=None, action_role_features=None, scene_facts=None, cell_object_ids=None, bg_color=None, enable_role_features=true, trainable_only=false))]
     fn fit(
         &mut self,
         py: Python<'_>,
@@ -657,6 +978,8 @@ impl PyNativeGridWorldModel {
         prior_log_probs: Option<Vec<u8>>,
         action_role_features: Option<Vec<u8>>,
         scene_facts: Option<Py<PyAny>>,
+        cell_object_ids: Option<Vec<u8>>,
+        bg_color: Option<u8>,
         enable_role_features: bool,
         trainable_only: bool,
     ) -> PyResult<FitMetrics> {
@@ -672,6 +995,8 @@ impl PyNativeGridWorldModel {
             prior_log_probs,
             action_role_features,
             scene_facts,
+            cell_object_ids,
+            bg_color,
         };
         self.fit_batch(
             py,
@@ -728,44 +1053,81 @@ impl PyNativeGridWorldModel {
         to_py_json(py, self.inner.relational_acquisition_rules())
     }
 
-    /// Test whether a candidate relational definition is admissible under active T3 constraints.
+    /// Test whether a candidate relational definition is admissible under active constraints.
     /// Returns `(True, None)` if admissible or `(False, reason)` if rejected.
-    #[pyo3(signature = (rule_id, source, role_slot, parent_rule_ids=None))]
+    #[pyo3(signature = (rule_id, source, role_slot=None, parent_rule_ids=None, *, kind="role", confidence_bp=DEFAULT_CONFIDENCE_BP))]
     fn check_relational_edit_admissible(
         &self,
         py: Python<'_>,
         rule_id: String,
         source: String,
-        role_slot: usize,
+        role_slot: Option<usize>,
         parent_rule_ids: Option<Vec<String>>,
+        kind: &str,
+        confidence_bp: u32,
     ) -> PyResult<(bool, Option<String>)> {
+        let parsed_kind = RelationalDefinitionKind::parse(kind).map_err(xlog_err)?;
         let parents = parent_rule_ids.unwrap_or_default();
         match py.detach(|| {
-            self.inner
-                .check_relational_edit_admissible(&rule_id, &source, role_slot, parents)
+            self.inner.check_relational_edit_admissible_typed(
+                &rule_id,
+                &source,
+                role_slot,
+                parents,
+                parsed_kind,
+                confidence_bp,
+            )
         }) {
             Ok(()) => Ok((true, None)),
             Err(error) => Ok((false, Some(error.to_string()))),
         }
     }
 
-    /// Fork and register a validated Datalog definition bound to `role_slot`, updating `program_id`.
-    #[pyo3(signature = (rule_id, source, role_slot, parent_rule_ids=None))]
+    /// Fork and register a validated typed Datalog definition (`role`, `predicate`, `effect`,
+    /// `hazard`, or `subgoal`), updating `program_id`.
+    #[pyo3(signature = (rule_id, source, role_slot=None, parent_rule_ids=None, *, kind="role", confidence_bp=DEFAULT_CONFIDENCE_BP))]
     fn add_relational_definition(
         &self,
         py: Python<'_>,
         rule_id: String,
         source: String,
-        role_slot: usize,
+        role_slot: Option<usize>,
         parent_rule_ids: Option<Vec<String>>,
+        kind: &str,
+        confidence_bp: u32,
     ) -> PyResult<Self> {
+        let parsed_kind = RelationalDefinitionKind::parse(kind).map_err(xlog_err)?;
         let parents = parent_rule_ids.unwrap_or_default();
         py.detach(|| {
-            self.inner
-                .add_relational_definition(&rule_id, &source, role_slot, parents)
+            self.inner.add_relational_definition_typed(
+                &rule_id,
+                &source,
+                role_slot,
+                parents,
+                parsed_kind,
+                confidence_bp,
+            )
         })
         .map(|inner| Self { inner })
         .map_err(xlog_err)
+    }
+
+    /// Update a relational definition's Bayesian reliability weight (`confidence_bp` in
+    /// `0..=10000`) in place without recompiling the model.
+    #[pyo3(signature = (rule_id, confidence_bp))]
+    fn set_relational_definition_weight<'py>(
+        &mut self,
+        py: Python<'py>,
+        rule_id: String,
+        confidence_bp: u32,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let report = py
+            .detach(|| {
+                self.inner
+                    .set_relational_definition_weight(&rule_id, confidence_bp)
+            })
+            .map_err(xlog_err)?;
+        weight_report_dict(py, report)
     }
 
     /// Fork and register a versioned Datalog acquisition rule (`A0 -> A' -> A''`), updating `program_id`.
@@ -997,7 +1359,7 @@ impl PyNativeGridWorldModel {
     /// features (or native GPU Datalog/DRed scene facts) and either disabled roles, an explicit
     /// baseline buffer, or a retracted relational `disabled_definition`.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (frames, available_actions, action, *, fired_patch_mask=None, target_patch_mask=None, role_features=None, prior_log_probs=None, action_role_features=None, baseline_action_role_features=None, scene_facts=None, episode_state=None, disabled_definition=None, disabled_scope="all"))]
+    #[pyo3(signature = (frames, available_actions, action, *, fired_patch_mask=None, target_patch_mask=None, role_features=None, prior_log_probs=None, action_role_features=None, baseline_action_role_features=None, scene_facts=None, cell_object_ids=None, bg_color=None, episode_state=None, disabled_definition=None, disabled_scope="all"))]
     fn attention_kl<'py>(
         &self,
         py: Python<'py>,
@@ -1011,6 +1373,8 @@ impl PyNativeGridWorldModel {
         action_role_features: Option<Vec<u8>>,
         baseline_action_role_features: Option<Vec<u8>>,
         scene_facts: Option<&Bound<'_, PyAny>>,
+        cell_object_ids: Option<Vec<u8>>,
+        bg_color: Option<u8>,
         episode_state: Option<Vec<u8>>,
         disabled_definition: Option<String>,
         disabled_scope: &str,
@@ -1024,6 +1388,8 @@ impl PyNativeGridWorldModel {
             action_role_features,
             disable_role_features: false,
             scene_facts: parsed_scene_facts,
+            cell_object_ids,
+            bg_color,
         };
         let result = py
             .detach(|| {
