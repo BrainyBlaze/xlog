@@ -14,13 +14,9 @@ use serde::{Deserialize, Serialize};
 use xlog_core::{MemoryBudget, Result, ScalarType, Schema};
 use xlog_cuda::tensor::GRID_TOKENS;
 use xlog_cuda::{CudaBuffer, CudaKernelProvider, CudaProviderBuilder, DlpackManagedTensor};
-use xlog_gpu::logic::{
-    LogicDeltaReport, LogicMaterializedStore, LogicProgram, LogicSessionRuntime,
-};
-use xlog_logic::ast::{
-    Atom, BodyLiteral, PredColumn, PredDecl, Program, Query, Rule, Term, TypeRef,
-};
-use xlog_runtime::{RelationDelta, RelationStore};
+use xlog_gpu::logic::{LogicDeltaReport, LogicProgram, LogicSessionRuntime};
+use xlog_logic::ast::{Atom, BodyLiteral, PredColumn, PredDecl, Program, Rule, Term, TypeRef};
+use xlog_runtime::RelationDelta;
 
 use super::super::grid::GridAction;
 use super::edits::spatial_digest;
@@ -574,12 +570,15 @@ pub(super) struct CompiledRelationalProgram {
 pub(super) struct RelationalRuntime {
     pub compiled: CompiledRelationalProgram,
     provider: Arc<CudaKernelProvider>,
-    store: RelationStore,
-    cached_store: Option<LogicMaterializedStore>,
     session_runtime: Option<LogicSessionRuntime>,
+    /// Exact host-side row cache for static `SceneRelationData::Rows` EDB relations
+    /// currently resident in `session_runtime`. DLPack inputs are excluded so they always refresh.
+    cached_static_edb_rows: BTreeMap<String, Vec<Vec<i128>>>,
     enabled_ids: BTreeSet<u64>,
     last_selected_action: Option<u64>,
     last_selected_click: Option<(u64, u64)>,
+    last_caller_owned_action: bool,
+    last_caller_owned_click: bool,
 }
 
 fn def_pred_name(idx: usize) -> String {
@@ -1415,21 +1414,6 @@ pub(super) fn compile_relational_program(
                         }),
                     ],
                 });
-                merged.queries.push(Query {
-                    atom: Atom {
-                        predicate: def_pred.clone(),
-                        terms: vec![Term::Variable("Obj".to_string())],
-                    },
-                });
-                merged.queries.push(Query {
-                    atom: Atom {
-                        predicate: patch_pred.clone(),
-                        terms: vec![
-                            Term::Variable("Obj".to_string()),
-                            Term::Variable("Patch".to_string()),
-                        ],
-                    },
-                });
                 outputs.push(CompiledDefinitionOutput::Role {
                     def_pred,
                     patch_pred,
@@ -1461,16 +1445,10 @@ pub(super) fn compile_relational_program(
                         },
                         body: vec![BodyLiteral::Positive(Atom {
                             predicate: def_pred.clone(),
-                            terms: vars.clone(),
+                            terms: vars,
                         })],
                     });
                 }
-                merged.queries.push(Query {
-                    atom: Atom {
-                        predicate: def_pred.clone(),
-                        terms: vars,
-                    },
-                });
                 outputs.push(CompiledDefinitionOutput::Predicate { def_pred });
             }
             ValidatedTarget::Effect { effects } => {
@@ -1478,21 +1456,12 @@ pub(super) fn compile_relational_program(
                 for eff_kind in effects {
                     let pred_name = eff_pred_name(idx, eff_kind);
                     let types = eff_kind.schema_types().to_vec();
-                    let vars: Vec<Term> = (0..types.len())
-                        .map(|c| Term::Variable(format!("__xlog_e{c}")))
-                        .collect();
                     derived_preds.insert(pred_name.clone());
                     register_pred(
                         &mut merged,
                         &mut declared_preds,
                         def_schema_pred(&pred_name, types),
                     )?;
-                    merged.queries.push(Query {
-                        atom: Atom {
-                            predicate: pred_name.clone(),
-                            terms: vars,
-                        },
-                    });
                     effect_preds.push((eff_kind, pred_name));
                 }
                 outputs.push(CompiledDefinitionOutput::Effect { effect_preds });
@@ -1505,15 +1474,6 @@ pub(super) fn compile_relational_program(
                     &mut declared_preds,
                     def_schema_pred(&pred, vec![ScalarType::U64, ScalarType::U64]),
                 )?;
-                merged.queries.push(Query {
-                    atom: Atom {
-                        predicate: pred.clone(),
-                        terms: vec![
-                            Term::Variable("Act".to_string()),
-                            Term::Variable("RiskBp".to_string()),
-                        ],
-                    },
-                });
                 outputs.push(CompiledDefinitionOutput::Hazard { pred });
             }
             ValidatedTarget::Subgoal => {
@@ -1524,15 +1484,6 @@ pub(super) fn compile_relational_program(
                     &mut declared_preds,
                     def_schema_pred(&pred, vec![ScalarType::U64, ScalarType::U64]),
                 )?;
-                merged.queries.push(Query {
-                    atom: Atom {
-                        predicate: pred.clone(),
-                        terms: vec![
-                            Term::Variable("GoalId".to_string()),
-                            Term::Variable("ScoreBp".to_string()),
-                        ],
-                    },
-                });
                 outputs.push(CompiledDefinitionOutput::Subgoal { pred });
             }
         }
@@ -2201,6 +2152,149 @@ fn download_u64_quad(
     Ok(rows)
 }
 
+fn download_first_column_u64(
+    provider: &CudaKernelProvider,
+    buf: &CudaBuffer,
+    row_count: usize,
+) -> Result<Vec<u64>> {
+    if row_count == 0 {
+        return Ok(Vec::new());
+    }
+    let Some(ty) = buf.schema().column_type(0) else {
+        return Ok(Vec::new());
+    };
+    let mut vals: Vec<u64> = match ty {
+        ScalarType::U64 => provider.download_column::<u64>(buf, 0)?,
+        ScalarType::U32 | ScalarType::Symbol => provider
+            .download_column::<u32>(buf, 0)?
+            .into_iter()
+            .map(u64::from)
+            .collect(),
+        ScalarType::I64 => provider
+            .download_column::<i64>(buf, 0)?
+            .into_iter()
+            .filter_map(|v| u64::try_from(v).ok())
+            .collect(),
+        ScalarType::I32 => provider
+            .download_column::<i32>(buf, 0)?
+            .into_iter()
+            .filter_map(|v| u64::try_from(v).ok())
+            .collect(),
+        ScalarType::Bool => provider
+            .download_column::<u8>(buf, 0)?
+            .into_iter()
+            .map(|b| u64::from(b != 0))
+            .collect(),
+        _ => Vec::new(),
+    };
+    vals.sort_unstable();
+    vals.dedup();
+    Ok(vals)
+}
+
+/// Build the `[1024]` patch firing mask directly from active `Role` `(Obj, Patch)` tuples
+/// without allocating or serializing `[1024, action_role_width]` FP32 role bytes.
+pub(super) fn build_fired_patch_mask_only(
+    definitions: &[RelationalDefinition],
+    active_indices: &BTreeSet<u64>,
+    derived_patches_by_def: &[Vec<(u64, u64)>],
+) -> Result<Vec<bool>> {
+    let mut fired_patch_mask = vec![false; GRID_PATCHES];
+    for (idx, (def, pairs)) in definitions.iter().zip(derived_patches_by_def).enumerate() {
+        if def.kind != RelationalDefinitionKind::Role || !active_indices.contains(&(idx as u64)) {
+            continue;
+        }
+        for &(_obj, patch) in pairs {
+            let patch_idx = usize::try_from(patch).map_err(|_| {
+                invalid(format!(
+                    "obj_patch patch index {patch} out of range 0..{GRID_PATCHES}"
+                ))
+            })?;
+            if patch_idx >= GRID_PATCHES {
+                return Err(invalid(format!(
+                    "obj_patch patch index {patch_idx} out of range 0..{GRID_PATCHES}"
+                )));
+            }
+            fired_patch_mask[patch_idx] = true;
+        }
+    }
+    Ok(fired_patch_mask)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct StaticEdbCachePlan {
+    /// True when every non-action-managed EDB relation matches the resident GPU cache and
+    /// caller ownership of `selected_action` / `selected_click` did not flip.
+    pub all_static_matched: bool,
+    /// Non-action-managed EDB relations whose resident GPU buffers can be preserved as-is.
+    pub preserved_static: Vec<String>,
+    /// Non-action-managed EDB relations that must be uploaded before forward evaluation.
+    pub changed_static: Vec<String>,
+}
+
+/// Classify which static EDB relations match the exact host-side cache of currently loaded
+/// `SceneRelationData::Rows` tables.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plan_static_edb_cache(
+    edb_relations: &BTreeSet<String>,
+    scene_facts: &SceneFacts,
+    cached_static_edb_rows: &BTreeMap<String, Vec<Vec<i128>>>,
+    has_session: bool,
+    uses_selected_action: bool,
+    uses_selected_click: bool,
+    caller_owns_action: bool,
+    caller_owns_click: bool,
+    last_caller_owned_action: bool,
+    last_caller_owned_click: bool,
+) -> StaticEdbCachePlan {
+    let action_ownership_flipped =
+        uses_selected_action && (last_caller_owned_action != caller_owns_action);
+    let click_ownership_flipped =
+        uses_selected_click && (last_caller_owned_click != caller_owns_click);
+
+    let mut preserved_static = Vec::new();
+    let mut changed_static = Vec::new();
+
+    for edb_name in edb_relations {
+        let is_managed_action = edb_name == SELECTED_ACTION_PRED && !caller_owns_action;
+        let is_managed_click = edb_name == SELECTED_CLICK_PRED && !caller_owns_click;
+        if is_managed_action || is_managed_click {
+            continue;
+        }
+        let ownership_stable = (edb_name != SELECTED_ACTION_PRED || !action_ownership_flipped)
+            && (edb_name != SELECTED_CLICK_PRED || !click_ownership_flipped);
+        let matched = if has_session && ownership_stable {
+            match scene_facts.relations.get(edb_name) {
+                Some(SceneRelationData::Rows(rows)) => cached_static_edb_rows
+                    .get(edb_name)
+                    .is_some_and(|prev| prev == rows),
+                None => cached_static_edb_rows
+                    .get(edb_name)
+                    .is_some_and(Vec::is_empty),
+                Some(SceneRelationData::Dlpack(_)) => false,
+            }
+        } else {
+            false
+        };
+        if matched {
+            preserved_static.push(edb_name.clone());
+        } else {
+            changed_static.push(edb_name.clone());
+        }
+    }
+
+    let all_static_matched = has_session
+        && !action_ownership_flipped
+        && !click_ownership_flipped
+        && changed_static.is_empty();
+
+    StaticEdbCachePlan {
+        all_static_matched,
+        preserved_static,
+        changed_static,
+    }
+}
+
 impl RelationalRuntime {
     /// Lazily construct the GPU Datalog/DRed runtime on the canonical CUDA device.
     pub(super) fn new(
@@ -2212,17 +2306,91 @@ impl RelationalRuntime {
             CudaProviderBuilder::new(device, MemoryBudget::with_limit(memory_budget_bytes))
                 .build()?,
         );
-        let store = RelationStore::new(Arc::clone(&provider));
         Ok(Self {
             compiled,
             provider,
-            store,
-            cached_store: None,
             session_runtime: None,
+            cached_static_edb_rows: BTreeMap::new(),
             enabled_ids: BTreeSet::new(),
             last_selected_action: None,
             last_selected_click: None,
+            last_caller_owned_action: false,
+            last_caller_owned_click: false,
         })
+    }
+
+    fn reset_session_state(&mut self) {
+        self.session_runtime = None;
+        self.cached_static_edb_rows.clear();
+        self.enabled_ids.clear();
+        self.last_selected_action = None;
+        self.last_selected_click = None;
+        self.last_caller_owned_action = false;
+        self.last_caller_owned_click = false;
+    }
+
+    fn upload_edb_relation(
+        &self,
+        edb_name: &str,
+        scene_facts: &SceneFacts,
+        action: Option<GridAction>,
+    ) -> Result<(CudaBuffer, Option<Vec<Vec<i128>>>)> {
+        let schema = self
+            .compiled
+            .program
+            .schemas()
+            .get(edb_name)
+            .ok_or_else(|| invalid(format!("missing schema for EDB relation {edb_name:?}")))?;
+        match scene_facts.relations.get(edb_name) {
+            Some(SceneRelationData::Rows(rows)) => {
+                let buf = pack_rows_for_schema(&self.provider, edb_name, rows, schema)?;
+                Ok((buf, Some(rows.clone())))
+            }
+            Some(SceneRelationData::Dlpack(cell)) => {
+                let tensors = cell
+                    .lock()
+                    .map_err(|_| invalid("scene_facts DLPack lock poisoned"))?
+                    .take()
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "scene_facts DLPack relation {edb_name:?} was already consumed"
+                        ))
+                    })?;
+                if tensors.len() != schema.arity() {
+                    return Err(invalid(format!(
+                        "scene_facts DLPack relation {edb_name:?} has {} columns, expected {}",
+                        tensors.len(),
+                        schema.arity()
+                    )));
+                }
+                let buf = self
+                    .provider
+                    .from_dlpack_tensors_with_schema(schema.clone(), tensors)?;
+                Ok((buf, None))
+            }
+            None if edb_name == SELECTED_ACTION_PRED => {
+                let buf = if let Some(act) = action {
+                    let row = vec![vec![act.id as i128]];
+                    pack_rows_for_schema(&self.provider, edb_name, &row, schema)?
+                } else {
+                    self.provider.create_empty_buffer(schema.clone())?
+                };
+                Ok((buf, None))
+            }
+            None if edb_name == SELECTED_CLICK_PRED => {
+                let buf = if let Some((x, y)) = action.and_then(|act| act.click) {
+                    let row = vec![vec![x as i128, y as i128]];
+                    pack_rows_for_schema(&self.provider, edb_name, &row, schema)?
+                } else {
+                    self.provider.create_empty_buffer(schema.clone())?
+                };
+                Ok((buf, None))
+            }
+            None => Ok((
+                self.provider.create_empty_buffer(schema.clone())?,
+                Some(Vec::new()),
+            )),
+        }
     }
 
     /// Apply a live GPU DRed delta on `__xlog_rule_enabled` when activity flags change.
@@ -2230,7 +2398,7 @@ impl RelationalRuntime {
         &mut self,
         next_enabled: BTreeSet<u64>,
     ) -> Result<Option<LogicDeltaReport>> {
-        if self.session_runtime.is_none() || self.cached_store.is_none() {
+        if self.session_runtime.is_none() {
             self.enabled_ids = next_enabled;
             return Ok(None);
         }
@@ -2257,18 +2425,25 @@ impl RelationalRuntime {
             RULE_ENABLED_PRED.to_string(),
             RelationDelta::new(insert_buf, delete_buf),
         );
-        let report = self
-            .compiled
-            .program
-            .apply_relation_deltas_with_session_runtime(
-                Arc::clone(&self.provider),
-                &mut self.store,
-                &mut self.cached_store,
-                &mut self.session_runtime,
-                deltas,
-            )?;
-        self.enabled_ids = next_enabled;
-        Ok(Some(report))
+        let res = {
+            let runtime = self
+                .session_runtime
+                .as_mut()
+                .expect("checked session_runtime.is_some()");
+            self.compiled
+                .program
+                .apply_relation_deltas_in_place_session_runtime(&self.provider, runtime, deltas)
+        };
+        match res {
+            Ok(report) => {
+                self.enabled_ids = next_enabled;
+                Ok(Some(report))
+            }
+            Err(err) => {
+                self.reset_session_state();
+                Err(err)
+            }
+        }
     }
 
     fn sync_scene_edb(
@@ -2288,78 +2463,33 @@ impl RelationalRuntime {
 
         let caller_owns_action = scene_facts.relations.contains_key(SELECTED_ACTION_PRED);
         let caller_owns_click = scene_facts.relations.contains_key(SELECTED_CLICK_PRED);
-        let mut next_edb: HashMap<String, CudaBuffer> = HashMap::new();
-        for edb_name in &self.compiled.edb_relations {
-            let schema = self
-                .compiled
-                .program
-                .schemas()
-                .get(edb_name)
-                .ok_or_else(|| invalid(format!("missing schema for EDB relation {edb_name:?}")))?;
-            let buf = match scene_facts.relations.get(edb_name) {
-                Some(SceneRelationData::Rows(rows)) => {
-                    pack_rows_for_schema(&self.provider, edb_name, rows, schema)?
-                }
-                Some(SceneRelationData::Dlpack(cell)) => {
-                    let tensors = cell
-                        .lock()
-                        .map_err(|_| invalid("scene_facts DLPack lock poisoned"))?
-                        .take()
-                        .ok_or_else(|| {
-                            invalid(format!(
-                                "scene_facts DLPack relation {edb_name:?} was already consumed"
-                            ))
-                        })?;
-                    if tensors.len() != schema.arity() {
-                        return Err(invalid(format!(
-                            "scene_facts DLPack relation {edb_name:?} has {} columns, expected {}",
-                            tensors.len(),
-                            schema.arity()
-                        )));
-                    }
-                    self.provider
-                        .from_dlpack_tensors_with_schema(schema.clone(), tensors)?
-                }
-                None if edb_name == SELECTED_ACTION_PRED => {
-                    if let Some(act) = action {
-                        let row = vec![vec![act.id as i128]];
-                        pack_rows_for_schema(&self.provider, edb_name, &row, schema)?
-                    } else {
-                        self.provider.create_empty_buffer(schema.clone())?
-                    }
-                }
-                None if edb_name == SELECTED_CLICK_PRED => {
-                    if let Some((x, y)) = action.and_then(|act| act.click) {
-                        let row = vec![vec![x as i128, y as i128]];
-                        pack_rows_for_schema(&self.provider, edb_name, &row, schema)?
-                    } else {
-                        self.provider.create_empty_buffer(schema.clone())?
-                    }
-                }
-                None => self.provider.create_empty_buffer(schema.clone())?,
-            };
-            next_edb.insert(edb_name.clone(), buf);
-        }
-
-        if self.session_runtime.is_none() || self.cached_store.is_none() {
-            let enabled_buf = upload_u64_set(&self.provider, enabled_target)?;
-            self.store.put(RULE_ENABLED_PRED, enabled_buf);
-            for (name, buf) in next_edb {
-                self.store.put(&name, buf);
-            }
-            let mut runtime = self.compiled.program.create_session_runtime(
-                Arc::clone(&self.provider),
-                &self.store,
-                false,
-            )?;
-            let (_, mat_store) = self
-                .compiled
-                .program
-                .evaluate_with_session_runtime(Arc::clone(&self.provider), &mut runtime)?;
-            self.cached_store = Some(mat_store);
-            self.session_runtime = Some(runtime);
-            self.enabled_ids = enabled_target.clone();
+        let desired_action = if !caller_owns_action && self.compiled.uses_selected_action {
+            action.map(|a| a.id as u64)
         } else {
+            None
+        };
+        let desired_click = if !caller_owns_click && self.compiled.uses_selected_click {
+            action.and_then(|a| a.click.map(|(x, y)| (x as u64, y as u64)))
+        } else {
+            None
+        };
+
+        let cache_plan = plan_static_edb_cache(
+            &self.compiled.edb_relations,
+            scene_facts,
+            &self.cached_static_edb_rows,
+            self.session_runtime.is_some(),
+            self.compiled.uses_selected_action,
+            self.compiled.uses_selected_click,
+            caller_owns_action,
+            caller_owns_click,
+            self.last_caller_owned_action,
+            self.last_caller_owned_click,
+        );
+
+        // Fast path 1: identical static scene already resident on GPU — skip all static uploads
+        // and apply at most 1-row in-place DRed deltas on rule-enable / selected_action / click.
+        if cache_plan.all_static_matched {
             let mut deltas = HashMap::new();
             if self.enabled_ids != *enabled_target {
                 let to_ins: BTreeSet<u64> = enabled_target
@@ -2382,50 +2512,189 @@ impl RelationalRuntime {
                     RelationDelta::new(ins_buf, del_buf),
                 );
             }
-            for (name, new_buf) in next_edb {
-                let new_rows = self.provider.device_row_count(&new_buf)?;
-                let old_buf_opt = self.store.get(&name);
-                let old_rows = match old_buf_opt {
-                    Some(b) => self.provider.device_row_count(b)?,
-                    None => 0,
-                };
-                if new_rows == 0 && old_rows == 0 {
-                    continue;
-                }
-                let del = if old_rows > 0 {
-                    Some(
-                        self.provider
-                            .clone_buffer(old_buf_opt.expect("old_rows > 0 implies Some"))?,
-                    )
-                } else {
-                    None
-                };
-                let ins = if new_rows > 0 { Some(new_buf) } else { None };
-                deltas.insert(name, RelationDelta::new(ins, del));
+            if self.compiled.uses_selected_action
+                && !caller_owns_action
+                && self.last_selected_action != desired_action
+            {
+                let ins = desired_action
+                    .map(|v| upload_u64_set(&self.provider, &BTreeSet::from([v])))
+                    .transpose()?;
+                let del = self
+                    .last_selected_action
+                    .map(|v| upload_u64_set(&self.provider, &BTreeSet::from([v])))
+                    .transpose()?;
+                deltas.insert(
+                    SELECTED_ACTION_PRED.to_string(),
+                    RelationDelta::new(ins, del),
+                );
+            }
+            if self.compiled.uses_selected_click
+                && !caller_owns_click
+                && self.last_selected_click != desired_click
+            {
+                let schema = self
+                    .compiled
+                    .program
+                    .schemas()
+                    .get(SELECTED_CLICK_PRED)
+                    .ok_or_else(|| invalid("missing schema for selected_click"))?;
+                let ins = desired_click
+                    .map(|pair| upload_u64_pair_single(&self.provider, schema, Some(pair)))
+                    .transpose()?;
+                let del = self
+                    .last_selected_click
+                    .map(|pair| upload_u64_pair_single(&self.provider, schema, Some(pair)))
+                    .transpose()?;
+                deltas.insert(
+                    SELECTED_CLICK_PRED.to_string(),
+                    RelationDelta::new(ins, del),
+                );
             }
             if !deltas.is_empty() {
+                let res = {
+                    let runtime = self
+                        .session_runtime
+                        .as_mut()
+                        .expect("all_static_matched implies session_runtime.is_some()");
+                    self.compiled
+                        .program
+                        .apply_relation_deltas_in_place_session_runtime(
+                            &self.provider,
+                            runtime,
+                            deltas,
+                        )
+                };
+                if let Err(err) = res {
+                    self.reset_session_state();
+                    return Err(err);
+                }
+                self.enabled_ids = enabled_target.clone();
+                self.last_selected_action = desired_action;
+                self.last_selected_click = desired_click;
+            }
+            return Ok((caller_owns_action, caller_owns_click));
+        }
+
+        // Fast path 2: existing session with changed static scene EDBs — upload only changed
+        // relations, preserve unchanged GPU EDBs, and run one forward pass instead of full-table
+        // delete+insert DRed over every EDB relation.
+        if self.session_runtime.is_some() {
+            let mut updated_edb: HashMap<String, CudaBuffer> = HashMap::new();
+            let mut preserve_names: Vec<String> = cache_plan.preserved_static;
+            let mut next_cache_updates: Vec<(String, Option<Vec<Vec<i128>>>)> =
+                Vec::with_capacity(cache_plan.changed_static.len());
+
+            for edb_name in &cache_plan.changed_static {
+                let (buf, maybe_rows) = self.upload_edb_relation(edb_name, scene_facts, action)?;
+                updated_edb.insert(edb_name.clone(), buf);
+                next_cache_updates.push((edb_name.clone(), maybe_rows));
+            }
+            if self.enabled_ids == *enabled_target {
+                preserve_names.push(RULE_ENABLED_PRED.to_string());
+            } else {
+                updated_edb.insert(
+                    RULE_ENABLED_PRED.to_string(),
+                    upload_u64_set(&self.provider, enabled_target)?,
+                );
+            }
+            if self.compiled.uses_selected_action && !caller_owns_action {
+                let can_preserve =
+                    !self.last_caller_owned_action && self.last_selected_action == desired_action;
+                if can_preserve {
+                    preserve_names.push(SELECTED_ACTION_PRED.to_string());
+                } else {
+                    let (buf, _) =
+                        self.upload_edb_relation(SELECTED_ACTION_PRED, scene_facts, action)?;
+                    updated_edb.insert(SELECTED_ACTION_PRED.to_string(), buf);
+                }
+            }
+            if self.compiled.uses_selected_click && !caller_owns_click {
+                let can_preserve =
+                    !self.last_caller_owned_click && self.last_selected_click == desired_click;
+                if can_preserve {
+                    preserve_names.push(SELECTED_CLICK_PRED.to_string());
+                } else {
+                    let (buf, _) =
+                        self.upload_edb_relation(SELECTED_CLICK_PRED, scene_facts, action)?;
+                    updated_edb.insert(SELECTED_CLICK_PRED.to_string(), buf);
+                }
+            }
+
+            let preserve_refs: Vec<&str> = preserve_names.iter().map(String::as_str).collect();
+            let res = {
+                let runtime = self
+                    .session_runtime
+                    .as_mut()
+                    .expect("checked session_runtime.is_some()");
                 self.compiled
                     .program
-                    .apply_relation_deltas_with_session_runtime(
-                        Arc::clone(&self.provider),
-                        &mut self.store,
-                        &mut self.cached_store,
-                        &mut self.session_runtime,
-                        deltas,
-                    )?;
-                self.enabled_ids = enabled_target.clone();
+                    .reload_edb_and_evaluate_session_runtime(
+                        &self.provider,
+                        runtime,
+                        updated_edb,
+                        &preserve_refs,
+                    )
+            };
+            if let Err(err) = res {
+                self.reset_session_state();
+                return Err(err);
+            }
+            if !caller_owns_action {
+                self.cached_static_edb_rows.remove(SELECTED_ACTION_PRED);
+            }
+            if !caller_owns_click {
+                self.cached_static_edb_rows.remove(SELECTED_CLICK_PRED);
+            }
+            for (name, maybe_rows) in next_cache_updates {
+                if let Some(rows) = maybe_rows {
+                    self.cached_static_edb_rows.insert(name, rows);
+                } else {
+                    self.cached_static_edb_rows.remove(&name);
+                }
+            }
+            self.enabled_ids = enabled_target.clone();
+            self.last_selected_action = desired_action;
+            self.last_selected_click = desired_click;
+            self.last_caller_owned_action = caller_owns_action;
+            self.last_caller_owned_click = caller_owns_click;
+            return Ok((caller_owns_action, caller_owns_click));
+        }
+
+        // Initial evaluation: upload EDBs once, move directly into executor without clones,
+        // and evaluate in place.
+        let mut initial_edb: HashMap<String, CudaBuffer> =
+            HashMap::with_capacity(self.compiled.edb_relations.len() + 1);
+        let mut next_cached_rows: BTreeMap<String, Vec<Vec<i128>>> = BTreeMap::new();
+        initial_edb.insert(
+            RULE_ENABLED_PRED.to_string(),
+            upload_u64_set(&self.provider, enabled_target)?,
+        );
+        for edb_name in &self.compiled.edb_relations {
+            let (buf, maybe_rows) = self.upload_edb_relation(edb_name, scene_facts, action)?;
+            initial_edb.insert(edb_name.clone(), buf);
+            let is_managed_action = edb_name == SELECTED_ACTION_PRED && !caller_owns_action;
+            let is_managed_click = edb_name == SELECTED_CLICK_PRED && !caller_owns_click;
+            if !is_managed_action && !is_managed_click {
+                if let Some(rows) = maybe_rows {
+                    next_cached_rows.insert(edb_name.clone(), rows);
+                }
             }
         }
-        self.last_selected_action = if !caller_owns_action && self.compiled.uses_selected_action {
-            action.map(|a| a.id as u64)
-        } else {
-            None
-        };
-        self.last_selected_click = if !caller_owns_click && self.compiled.uses_selected_click {
-            action.and_then(|a| a.click.map(|(x, y)| (x as u64, y as u64)))
-        } else {
-            None
-        };
+        let mut runtime = self.compiled.program.create_session_runtime_from_edb(
+            Arc::clone(&self.provider),
+            initial_edb,
+            false,
+        )?;
+        self.compiled
+            .program
+            .evaluate_in_place_session_runtime(&self.provider, &mut runtime)?;
+        self.session_runtime = Some(runtime);
+        self.cached_static_edb_rows = next_cached_rows;
+        self.enabled_ids = enabled_target.clone();
+        self.last_selected_action = desired_action;
+        self.last_selected_click = desired_click;
+        self.last_caller_owned_action = caller_owns_action;
+        self.last_caller_owned_click = caller_owns_click;
         Ok((caller_owns_action, caller_owns_click))
     }
 
@@ -2437,6 +2706,7 @@ impl RelationalRuntime {
     ) -> Result<()> {
         let mut deltas = HashMap::new();
         let next_act = action.id as u64;
+        let mut next_selected_action = self.last_selected_action;
         if self.compiled.uses_selected_action
             && !caller_owns_action
             && self.last_selected_action != Some(next_act)
@@ -2450,9 +2720,10 @@ impl RelationalRuntime {
                 SELECTED_ACTION_PRED.to_string(),
                 RelationDelta::new(ins, del),
             );
-            self.last_selected_action = Some(next_act);
+            next_selected_action = Some(next_act);
         }
         let next_click = action.click.map(|(x, y)| (x as u64, y as u64));
+        let mut next_selected_click = self.last_selected_click;
         if self.compiled.uses_selected_click
             && !caller_owns_click
             && self.last_selected_click != next_click
@@ -2474,22 +2745,29 @@ impl RelationalRuntime {
                 SELECTED_CLICK_PRED.to_string(),
                 RelationDelta::new(ins, del),
             );
-            self.last_selected_click = next_click;
+            next_selected_click = next_click;
         }
         if !deltas.is_empty() {
-            self.compiled
-                .program
-                .apply_relation_deltas_with_session_runtime(
-                    Arc::clone(&self.provider),
-                    &mut self.store,
-                    &mut self.cached_store,
-                    &mut self.session_runtime,
-                    deltas,
-                )?;
+            let res = {
+                let runtime = self
+                    .session_runtime
+                    .as_mut()
+                    .ok_or_else(|| invalid("relational runtime has no active session"))?;
+                self.compiled
+                    .program
+                    .apply_relation_deltas_in_place_session_runtime(&self.provider, runtime, deltas)
+            };
+            if let Err(err) = res {
+                self.reset_session_state();
+                return Err(err);
+            }
+            self.last_selected_action = next_selected_action;
+            self.last_selected_click = next_selected_click;
         }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn read_enabled_and_ablated(
         &mut self,
         action_role_width: Option<usize>,
@@ -2497,11 +2775,15 @@ impl RelationalRuntime {
         enabled_target: &BTreeSet<u64>,
         disabled_rule_id: Option<&str>,
         collect_provenance: bool,
+        need_role_bytes: bool,
     ) -> Result<RelationalEvaluationPair> {
+        let need_derived_tuples = disabled_rule_id.is_some();
         let enabled = self.read_current_outputs(
             action_role_width,
             base_action_role_features,
             collect_provenance,
+            need_role_bytes,
+            need_derived_tuples,
         )?;
 
         let Some(disabled_id) = disabled_rule_id else {
@@ -2520,6 +2802,8 @@ impl RelationalRuntime {
             action_role_width,
             base_action_role_features,
             collect_provenance,
+            need_role_bytes,
+            true,
         );
         // Always restore the session's active rule set before returning, even on read error.
         let restore_res = self.set_enabled_ids(enabled_target.clone());
@@ -2530,8 +2814,8 @@ impl RelationalRuntime {
             .derived_tuples
             .difference(&ablated.derived_tuples)
             .count();
-        let ablated_patch_mask = match action_role_width {
-            Some(width) if width > 0 => {
+        let ablated_patch_mask = match (need_role_bytes, action_role_width) {
+            (true, Some(width)) if width > 0 => {
                 role_patch_diff_mask(width, &enabled.role_bytes, &ablated.role_bytes)
             }
             _ => vec![false; GRID_PATCHES],
@@ -2555,6 +2839,7 @@ impl RelationalRuntime {
         base_action_role_features: Option<&[u8]>,
         disabled_rule_id: Option<&str>,
         collect_provenance: bool,
+        need_role_bytes: bool,
     ) -> Result<RelationalEvaluationPair> {
         let enabled_target = self.compiled.effective_enabled_indices(None)?;
         let _ = self.sync_scene_edb(scene_facts, action, &enabled_target)?;
@@ -2564,6 +2849,7 @@ impl RelationalRuntime {
             &enabled_target,
             disabled_rule_id,
             collect_provenance,
+            need_role_bytes,
         )
     }
 
@@ -2578,6 +2864,7 @@ impl RelationalRuntime {
         base_action_role_features: Option<&[u8]>,
         disabled_rule_id: Option<&str>,
         collect_provenance: bool,
+        need_role_bytes: bool,
     ) -> Result<Vec<RelationalEvaluationPair>> {
         if actions.is_empty() {
             return Ok(Vec::new());
@@ -2594,6 +2881,7 @@ impl RelationalRuntime {
             &enabled_target,
             disabled_rule_id,
             collect_provenance,
+            need_role_bytes,
         )?;
         if !action_dependent {
             return Ok(vec![first; actions.len()]);
@@ -2609,6 +2897,7 @@ impl RelationalRuntime {
                 &enabled_target,
                 disabled_rule_id,
                 collect_provenance,
+                need_role_bytes,
             )?);
         }
         Ok(results)
@@ -2619,12 +2908,14 @@ impl RelationalRuntime {
         action_role_width: Option<usize>,
         base_action_role_features: Option<&[u8]>,
         collect_provenance: bool,
+        need_role_bytes: bool,
+        need_derived_tuples: bool,
     ) -> Result<RelationalSceneOutput> {
         let store = self
-            .cached_store
+            .session_runtime
             .as_ref()
             .ok_or_else(|| invalid("relational runtime has no materialized store"))?
-            .as_relation_store();
+            .materialized_store();
 
         let num_defs = self.compiled.definitions.len();
         let mut derived_patches_by_def: Vec<Vec<(u64, u64)>> = vec![Vec::new(); num_defs];
@@ -2663,8 +2954,10 @@ impl RelationalRuntime {
                         Vec::new()
                     };
 
-                    for &o in &obj_ids {
-                        derived_tuples.insert((idx, "role".to_string(), vec![i128::from(o)]));
+                    if need_derived_tuples {
+                        for &o in &obj_ids {
+                            derived_tuples.insert((idx, "role".to_string(), vec![i128::from(o)]));
+                        }
                     }
                     if !obj_ids.is_empty() || !patch_pairs.is_empty() {
                         fired_rule_ids.push(def.rule_id.clone());
@@ -2720,33 +3013,53 @@ impl RelationalRuntime {
                     derived_patches_by_def[idx] = patch_pairs;
                 }
                 CompiledDefinitionOutput::Predicate { def_pred } => {
-                    let rows = if let Some(buf) = store.get(def_pred) {
-                        download_relation_rows(&self.provider, buf)?.unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    };
-                    if !rows.is_empty() {
-                        fired_rule_ids.push(def.rule_id.clone());
-                        let mut obj_ids: Vec<u64> = rows
-                            .iter()
-                            .filter_map(|row| row.first().and_then(|&v| u64::try_from(v).ok()))
-                            .collect();
-                        obj_ids.sort_unstable();
-                        obj_ids.dedup();
-                        let proof_count = rows.len();
-                        for row in rows {
-                            derived_tuples.insert((idx, "predicate".to_string(), row));
+                    if let Some(buf) = store.get(def_pred) {
+                        if need_derived_tuples {
+                            let rows =
+                                download_relation_rows(&self.provider, buf)?.unwrap_or_default();
+                            if !rows.is_empty() {
+                                fired_rule_ids.push(def.rule_id.clone());
+                                let mut obj_ids: Vec<u64> = rows
+                                    .iter()
+                                    .filter_map(|row| {
+                                        row.first().and_then(|&v| u64::try_from(v).ok())
+                                    })
+                                    .collect();
+                                obj_ids.sort_unstable();
+                                obj_ids.dedup();
+                                let proof_count = rows.len();
+                                for row in rows {
+                                    derived_tuples.insert((idx, "predicate".to_string(), row));
+                                }
+                                rule_provenance.push(RelationalRuleProvenance {
+                                    rule_id: def.rule_id.clone(),
+                                    digest: def.digest.clone(),
+                                    role_slot: def.role_slot,
+                                    kind: def.kind,
+                                    confidence_bp: def.confidence_bp,
+                                    object_ids: obj_ids,
+                                    proof_count,
+                                    proof_traces: Vec::new(),
+                                });
+                            }
+                        } else {
+                            let row_count = self.provider.device_row_count(buf)?;
+                            if row_count > 0 {
+                                fired_rule_ids.push(def.rule_id.clone());
+                                let obj_ids =
+                                    download_first_column_u64(&self.provider, buf, row_count)?;
+                                rule_provenance.push(RelationalRuleProvenance {
+                                    rule_id: def.rule_id.clone(),
+                                    digest: def.digest.clone(),
+                                    role_slot: def.role_slot,
+                                    kind: def.kind,
+                                    confidence_bp: def.confidence_bp,
+                                    object_ids: obj_ids,
+                                    proof_count: row_count,
+                                    proof_traces: Vec::new(),
+                                });
+                            }
                         }
-                        rule_provenance.push(RelationalRuleProvenance {
-                            rule_id: def.rule_id.clone(),
-                            digest: def.digest.clone(),
-                            role_slot: def.role_slot,
-                            kind: def.kind,
-                            confidence_bp: def.confidence_bp,
-                            object_ids: obj_ids,
-                            proof_count,
-                            proof_traces: Vec::new(),
-                        });
                     }
                 }
                 CompiledDefinitionOutput::Effect { effect_preds } => {
@@ -2765,16 +3078,18 @@ impl RelationalRuntime {
                                     let _ = decode_encoded_offset(dy_enc)?;
                                     proof_count += 1;
                                     obj_ids.push(obj);
-                                    derived_tuples.insert((
-                                        idx,
-                                        eff_kind.predicate_name().to_string(),
-                                        vec![
-                                            i128::from(obj),
-                                            i128::from(dx_enc),
-                                            i128::from(dy_enc),
-                                            i128::from(prio),
-                                        ],
-                                    ));
+                                    if need_derived_tuples {
+                                        derived_tuples.insert((
+                                            idx,
+                                            eff_kind.predicate_name().to_string(),
+                                            vec![
+                                                i128::from(obj),
+                                                i128::from(dx_enc),
+                                                i128::from(dy_enc),
+                                                i128::from(prio),
+                                            ],
+                                        ));
+                                    }
                                     derived_effects.push((
                                         idx,
                                         DerivedRelationalEffect::Translate {
@@ -2794,15 +3109,17 @@ impl RelationalRuntime {
                                 {
                                     proof_count += 1;
                                     obj_ids.push(obj);
-                                    derived_tuples.insert((
-                                        idx,
-                                        eff_kind.predicate_name().to_string(),
-                                        vec![
-                                            i128::from(obj),
-                                            i128::from(src_obj),
-                                            i128::from(prio),
-                                        ],
-                                    ));
+                                    if need_derived_tuples {
+                                        derived_tuples.insert((
+                                            idx,
+                                            eff_kind.predicate_name().to_string(),
+                                            vec![
+                                                i128::from(obj),
+                                                i128::from(src_obj),
+                                                i128::from(prio),
+                                            ],
+                                        ));
+                                    }
                                     derived_effects.push((
                                         idx,
                                         DerivedRelationalEffect::RecolorFrom {
@@ -2821,15 +3138,17 @@ impl RelationalRuntime {
                                 {
                                     proof_count += 1;
                                     obj_ids.push(obj);
-                                    derived_tuples.insert((
-                                        idx,
-                                        eff_kind.predicate_name().to_string(),
-                                        vec![
-                                            i128::from(obj),
-                                            i128::from(target_color),
-                                            i128::from(prio),
-                                        ],
-                                    ));
+                                    if need_derived_tuples {
+                                        derived_tuples.insert((
+                                            idx,
+                                            eff_kind.predicate_name().to_string(),
+                                            vec![
+                                                i128::from(obj),
+                                                i128::from(target_color),
+                                                i128::from(prio),
+                                            ],
+                                        ));
+                                    }
                                     derived_effects.push((
                                         idx,
                                         DerivedRelationalEffect::RecolorColor {
@@ -2848,15 +3167,17 @@ impl RelationalRuntime {
                                 {
                                     proof_count += 1;
                                     obj_ids.push(obj);
-                                    derived_tuples.insert((
-                                        idx,
-                                        eff_kind.predicate_name().to_string(),
-                                        vec![
-                                            i128::from(obj),
-                                            i128::from(bg_color),
-                                            i128::from(prio),
-                                        ],
-                                    ));
+                                    if need_derived_tuples {
+                                        derived_tuples.insert((
+                                            idx,
+                                            eff_kind.predicate_name().to_string(),
+                                            vec![
+                                                i128::from(obj),
+                                                i128::from(bg_color),
+                                                i128::from(prio),
+                                            ],
+                                        ));
+                                    }
                                     derived_effects.push((
                                         idx,
                                         DerivedRelationalEffect::Despawn {
@@ -2877,16 +3198,18 @@ impl RelationalRuntime {
                                     let _ = decode_encoded_offset(dy_enc)?;
                                     proof_count += 1;
                                     obj_ids.push(src_obj);
-                                    derived_tuples.insert((
-                                        idx,
-                                        eff_kind.predicate_name().to_string(),
-                                        vec![
-                                            i128::from(src_obj),
-                                            i128::from(dx_enc),
-                                            i128::from(dy_enc),
-                                            i128::from(prio),
-                                        ],
-                                    ));
+                                    if need_derived_tuples {
+                                        derived_tuples.insert((
+                                            idx,
+                                            eff_kind.predicate_name().to_string(),
+                                            vec![
+                                                i128::from(src_obj),
+                                                i128::from(dx_enc),
+                                                i128::from(dy_enc),
+                                                i128::from(prio),
+                                            ],
+                                        ));
+                                    }
                                     derived_effects.push((
                                         idx,
                                         DerivedRelationalEffect::SpawnCopy {
@@ -2928,11 +3251,13 @@ impl RelationalRuntime {
                         fired_rule_ids.push(def.rule_id.clone());
                         let proof_count = rows.len();
                         for (action_id, risk_bp) in rows {
-                            derived_tuples.insert((
-                                idx,
-                                HAZARD_FLAG_PRED.to_string(),
-                                vec![i128::from(action_id), i128::from(risk_bp)],
-                            ));
+                            if need_derived_tuples {
+                                derived_tuples.insert((
+                                    idx,
+                                    HAZARD_FLAG_PRED.to_string(),
+                                    vec![i128::from(action_id), i128::from(risk_bp)],
+                                ));
+                            }
                             derived_hazards.push(DerivedRelationalHazard {
                                 rule_id: def.rule_id.clone(),
                                 action_id,
@@ -2962,11 +3287,13 @@ impl RelationalRuntime {
                         fired_rule_ids.push(def.rule_id.clone());
                         let proof_count = rows.len();
                         for (goal_id, score_bp) in rows {
-                            derived_tuples.insert((
-                                idx,
-                                SUBGOAL_SATISFIED_PRED.to_string(),
-                                vec![i128::from(goal_id), i128::from(score_bp)],
-                            ));
+                            if need_derived_tuples {
+                                derived_tuples.insert((
+                                    idx,
+                                    SUBGOAL_SATISFIED_PRED.to_string(),
+                                    vec![i128::from(goal_id), i128::from(score_bp)],
+                                ));
+                            }
                             derived_subgoals.push(DerivedRelationalSubgoal {
                                 rule_id: def.rule_id.clone(),
                                 goal_id,
@@ -2989,15 +3316,22 @@ impl RelationalRuntime {
             }
         }
 
-        let (role_bytes, fired_patch_mask) = match action_role_width {
-            Some(width) if width > 0 => build_localized_role_bytes(
+        let (role_bytes, fired_patch_mask) = match (need_role_bytes, action_role_width) {
+            (true, Some(width)) if width > 0 => build_localized_role_bytes(
                 width,
                 &self.compiled.definitions,
                 &self.enabled_ids,
                 base_action_role_features,
                 &derived_patches_by_def,
             )?,
-            _ => (Vec::new(), vec![false; GRID_PATCHES]),
+            _ => (
+                Vec::new(),
+                build_fired_patch_mask_only(
+                    &self.compiled.definitions,
+                    &self.enabled_ids,
+                    &derived_patches_by_def,
+                )?,
+            ),
         };
 
         Ok(RelationalSceneOutput {
@@ -3685,5 +4019,304 @@ mod tests {
             None,
         )
         .is_err());
+    }
+
+    #[test]
+    fn compiled_relational_program_emits_no_redundant_query_rules() {
+        let p_def = validate_new_definition(
+            &[],
+            "mover",
+            "pred obj_color(u64, u64).\npred co_moved(u64).\nmover(X) :- obj_color(X, 2), not co_moved(X).",
+            None,
+            vec![],
+            RelationalDefinitionKind::Predicate,
+            9000,
+            Some(2),
+        )
+        .unwrap();
+        let e_def = validate_new_definition(
+            std::slice::from_ref(&p_def),
+            "mover_eff",
+            "pred mover(u64).\neffect_translate(X, 65, 64, 9000) :- mover(X), selected_action(1).",
+            None,
+            vec!["mover".to_string()],
+            RelationalDefinitionKind::Effect,
+            9000,
+            Some(2),
+        )
+        .unwrap();
+        let r_def = validate_new_definition(
+            &[p_def.clone(), e_def.clone()],
+            "mover_role",
+            "pred mover(u64).\nfires(X) :- mover(X).",
+            Some(0),
+            vec!["mover".to_string()],
+            RelationalDefinitionKind::Role,
+            8000,
+            Some(2),
+        )
+        .unwrap();
+        let h_def = validate_new_definition(
+            &[p_def.clone(), e_def.clone(), r_def.clone()],
+            "border_haz",
+            "pred at_border(u64).\nhazard_flag(A, 9500) :- at_border(_), selected_action(A).",
+            None,
+            vec![],
+            RelationalDefinitionKind::Hazard,
+            8000,
+            Some(2),
+        )
+        .unwrap();
+        let s_def = validate_new_definition(
+            &[p_def.clone(), e_def.clone(), r_def.clone(), h_def.clone()],
+            "goal_sub",
+            "pred mover(u64).\nsubgoal_satisfied(1, 10000) :- mover(_).",
+            None,
+            vec!["mover".to_string()],
+            RelationalDefinitionKind::Subgoal,
+            8000,
+            Some(2),
+        )
+        .unwrap();
+
+        let defs = vec![p_def, e_def, r_def, h_def, s_def];
+        let compiled = compile_relational_program(&defs, Some(2)).unwrap();
+        assert!(
+            !compiled
+                .program
+                .schemas()
+                .keys()
+                .any(|name| name.starts_with("__xlog_query_")),
+            "relational runtime reads derived predicates directly and must not emit __xlog_query_* SCCs"
+        );
+        for output in &compiled.outputs {
+            match output {
+                CompiledDefinitionOutput::Role {
+                    def_pred,
+                    patch_pred,
+                } => {
+                    assert!(compiled.program.schemas().contains_key(def_pred));
+                    assert!(compiled.program.schemas().contains_key(patch_pred));
+                }
+                CompiledDefinitionOutput::Predicate { def_pred } => {
+                    assert!(compiled.program.schemas().contains_key(def_pred));
+                }
+                CompiledDefinitionOutput::Effect { effect_preds } => {
+                    for (_, pred) in effect_preds {
+                        assert!(compiled.program.schemas().contains_key(pred));
+                    }
+                }
+                CompiledDefinitionOutput::Hazard { pred }
+                | CompiledDefinitionOutput::Subgoal { pred } => {
+                    assert!(compiled.program.schemas().contains_key(pred));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plan_static_edb_cache_handles_hits_partial_updates_dlpack_and_action_ownership_flips() {
+        let edb_relations: BTreeSet<String> = [
+            "obj_color".to_string(),
+            "obj_patch".to_string(),
+            "co_moved".to_string(),
+            SELECTED_ACTION_PRED.to_string(),
+        ]
+        .into_iter()
+        .collect();
+
+        let mut cached: BTreeMap<String, Vec<Vec<i128>>> = BTreeMap::new();
+        cached.insert("obj_color".to_string(), vec![vec![1, 2]]);
+        cached.insert("obj_patch".to_string(), vec![vec![1, 10]]);
+        cached.insert("co_moved".to_string(), Vec::new());
+
+        let mut same_scene = SceneFacts::default();
+        same_scene.relations.insert(
+            "obj_color".to_string(),
+            SceneRelationData::Rows(vec![vec![1, 2]]),
+        );
+        same_scene.relations.insert(
+            "obj_patch".to_string(),
+            SceneRelationData::Rows(vec![vec![1, 10]]),
+        );
+
+        // Cold session always forces upload of all non-action-managed EDBs.
+        let cold = plan_static_edb_cache(
+            &edb_relations,
+            &same_scene,
+            &cached,
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(!cold.all_static_matched);
+        assert!(cold.preserved_static.is_empty());
+        assert_eq!(
+            cold.changed_static,
+            vec!["co_moved", "obj_color", "obj_patch"]
+        );
+
+        // Warm session with exact match (including omitted empty co_moved) hits cache cleanly.
+        let hit = plan_static_edb_cache(
+            &edb_relations,
+            &same_scene,
+            &cached,
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(hit.all_static_matched);
+        assert!(hit.changed_static.is_empty());
+        assert_eq!(
+            hit.preserved_static,
+            vec!["co_moved", "obj_color", "obj_patch"]
+        );
+
+        // Partial change preserves unchanged relations and flags only mutated ones.
+        let mut partial_scene = SceneFacts::default();
+        partial_scene.relations.insert(
+            "obj_color".to_string(),
+            SceneRelationData::Rows(vec![vec![1, 2]]),
+        );
+        partial_scene.relations.insert(
+            "obj_patch".to_string(),
+            SceneRelationData::Rows(vec![vec![1, 11]]),
+        );
+        let partial = plan_static_edb_cache(
+            &edb_relations,
+            &partial_scene,
+            &cached,
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(!partial.all_static_matched);
+        assert_eq!(partial.preserved_static, vec!["co_moved", "obj_color"]);
+        assert_eq!(partial.changed_static, vec!["obj_patch"]);
+
+        // DLPack input always bypasses the host cache even when a previous Rows cache exists.
+        let mut dlpack_scene = SceneFacts::default();
+        dlpack_scene.relations.insert(
+            "obj_color".to_string(),
+            SceneRelationData::Dlpack(Mutex::new(Some(Vec::new()))),
+        );
+        dlpack_scene.relations.insert(
+            "obj_patch".to_string(),
+            SceneRelationData::Rows(vec![vec![1, 10]]),
+        );
+        let dlpack_plan = plan_static_edb_cache(
+            &edb_relations,
+            &dlpack_scene,
+            &cached,
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(!dlpack_plan.all_static_matched);
+        assert_eq!(dlpack_plan.preserved_static, vec!["co_moved", "obj_patch"]);
+        assert_eq!(dlpack_plan.changed_static, vec!["obj_color"]);
+
+        // Caller taking ownership of selected_action invalidates cache match for selected_action
+        // while preserving unchanged static relations.
+        let mut caller_act_scene = SceneFacts::default();
+        caller_act_scene.relations.insert(
+            "obj_color".to_string(),
+            SceneRelationData::Rows(vec![vec![1, 2]]),
+        );
+        caller_act_scene.relations.insert(
+            "obj_patch".to_string(),
+            SceneRelationData::Rows(vec![vec![1, 10]]),
+        );
+        caller_act_scene.relations.insert(
+            SELECTED_ACTION_PRED.to_string(),
+            SceneRelationData::Rows(vec![vec![3]]),
+        );
+        let flip_to_caller = plan_static_edb_cache(
+            &edb_relations,
+            &caller_act_scene,
+            &cached,
+            true,
+            true,
+            false,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert!(!flip_to_caller.all_static_matched);
+        assert_eq!(
+            flip_to_caller.preserved_static,
+            vec!["co_moved", "obj_color", "obj_patch"]
+        );
+        assert_eq!(flip_to_caller.changed_static, vec![SELECTED_ACTION_PRED]);
+
+        // Flipping ownership back from caller to GridAction also forces reload (not a false hit).
+        let flip_to_managed = plan_static_edb_cache(
+            &edb_relations,
+            &same_scene,
+            &cached,
+            true,
+            true,
+            false,
+            false,
+            false,
+            true,
+            false,
+        );
+        assert!(!flip_to_managed.all_static_matched);
+        assert_eq!(
+            flip_to_managed.preserved_static,
+            vec!["co_moved", "obj_color", "obj_patch"]
+        );
+        assert!(flip_to_managed.changed_static.is_empty());
+    }
+
+    #[test]
+    fn build_fired_patch_mask_only_matches_localized_role_bytes_mask() {
+        let defs = vec![
+            sample_def("r_active", "pred a(u64).\nfires(X) :- a(X).", 0, &[]),
+            sample_def("r_inactive", "pred a(u64).\nfires(X) :- a(X).", 1, &[]),
+            validate_new_definition(
+                &[],
+                "eff_only",
+                "pred a(u64).\neffect_despawn(X, 0, 5000) :- a(X).",
+                None,
+                vec![],
+                RelationalDefinitionKind::Effect,
+                8000,
+                Some(2),
+            )
+            .unwrap(),
+        ];
+        let active: BTreeSet<u64> = [0, 2].into_iter().collect();
+        let patches = vec![vec![(1, 7), (2, 1023)], vec![(3, 55)], vec![(4, 99)]];
+        let (_bytes, full_mask) =
+            build_localized_role_bytes(2, &defs, &active, None, &patches).unwrap();
+        let mask_only = build_fired_patch_mask_only(&defs, &active, &patches).unwrap();
+        assert_eq!(mask_only, full_mask);
+        assert!(mask_only[7]);
+        assert!(mask_only[1023]);
+        assert!(!mask_only[55]);
+        assert!(!mask_only[99]);
+
+        // Out-of-range patch index fails closed identically.
+        let oob = vec![vec![(1, GRID_PATCHES as u64)], Vec::new(), Vec::new()];
+        assert!(build_fired_patch_mask_only(&defs, &active, &oob).is_err());
     }
 }
