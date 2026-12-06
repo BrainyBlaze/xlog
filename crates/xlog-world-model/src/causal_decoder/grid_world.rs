@@ -14,6 +14,7 @@ mod encoding;
 mod graph;
 pub mod meta_datalog;
 pub mod relational;
+pub mod symbolic_prior;
 pub use edits::{
     LanguageConstraint, LanguageVersion, SpatialEdit, SpatialEditOperand, SpatialEditOperation,
     SpatialEditScore, SpatialEditorConfig, SpatialInsertion, SpatialPreferenceFit,
@@ -25,9 +26,13 @@ pub use meta_datalog::{
     BUILTIN_INITIAL_ACQUISITION_RULE,
 };
 pub use relational::{
-    DisabledScope, RelationalActivationReport, RelationalDefinition, RelationalProofTrace,
-    RelationalRuleProvenance, SceneFacts, SceneRelationData, GRID_PATCHES,
+    decode_encoded_offset, encode_signed_offset, DerivedRelationalEffect, DerivedRelationalHazard,
+    DerivedRelationalSubgoal, DisabledScope, RelationalActivationReport, RelationalDefinition,
+    RelationalDefinitionKind, RelationalProofTrace, RelationalRuleProvenance,
+    RelationalWeightReport, SceneFacts, SceneRelationData, DEFAULT_CONFIDENCE_BP, GRID_PATCHES,
+    MAX_CONFIDENCE_BP, MAX_ENCODED_OFFSET, OFFSET_ENCODING_BIAS,
 };
+pub use symbolic_prior::{confidence_bp_to_probability, CELL_OBJECT_IDS_BYTES, NO_OBJECT_ID};
 use xlog_ir::tensor::TensorParameter;
 
 /// Maximum number of sequential transitions per chunk in `fit_sequence`.
@@ -132,6 +137,10 @@ pub struct GridWorldActionInputs {
     pub disable_role_features: bool,
     /// Optional EDB scene facts evaluated by registered GPU Datalog/DRed relational definitions.
     pub scene_facts: Option<SceneFacts>,
+    /// Optional raster-ordered `4096 x u16` little-endian cell object IDs (`65535` = no object).
+    pub cell_object_ids: Option<Vec<u8>>,
+    /// Optional explicit background fill color (`0..16`) for vacated symbolic cells.
+    pub bg_color: Option<u8>,
 }
 
 /// One actually played transition, with history ordered from oldest to newest.
@@ -178,6 +187,40 @@ pub struct GridWorldPrediction {
     pub fired_patch_mask: Vec<bool>,
     /// Per-rule derivation provenance for fired relational definitions.
     pub rule_provenance: Vec<RelationalRuleProvenance>,
+    /// Derived symbolic object-transition effects from active `Effect` definitions.
+    pub derived_effects: Vec<DerivedRelationalEffect>,
+    /// Derived action hazard flags from active `Hazard` definitions.
+    pub derived_hazards: Vec<DerivedRelationalHazard>,
+    /// Derived subgoal satisfaction signals from active `Subgoal` definitions.
+    pub derived_subgoals: Vec<DerivedRelationalSubgoal>,
+    /// Number of visible cells where active `Effect` rules supplied a calibrated symbolic prior.
+    pub symbolic_prior_applied_cells: usize,
+}
+
+/// Pure-symbolic transition rollout output executing GPU DRed + `P_sym` without the transformer.
+pub struct SymbolicGridPrediction {
+    /// Deterministic symbolic next board frame (`4096` raster-ordered palette bytes).
+    pub symbolic_next_frame: GridWorldFrame,
+    /// Optional `[4096, 16]` little-endian FP32 normalized log probabilities (`return_log_probs`).
+    pub symbolic_prior_log_probs: Option<Vec<u8>>,
+    /// Derived symbolic object-transition effects from active `Effect` definitions.
+    pub derived_effects: Vec<DerivedRelationalEffect>,
+    /// Derived action hazard flags from active `Hazard` definitions.
+    pub derived_hazards: Vec<DerivedRelationalHazard>,
+    /// Derived subgoal satisfaction signals from active `Subgoal` definitions.
+    pub derived_subgoals: Vec<DerivedRelationalSubgoal>,
+    /// Ordered IDs of relational definitions that derived at least one tuple.
+    pub fired_rule_ids: Vec<String>,
+    /// Length-1024 patch mask marking patches activated by `Role` or `Effect` rules.
+    pub fired_patch_mask: Vec<bool>,
+    /// Per-rule derivation provenance for fired relational definitions.
+    pub rule_provenance: Vec<RelationalRuleProvenance>,
+    /// Number of visible cells touched by active `Effect` rules (including stationary locks).
+    pub symbolic_prior_applied_cells: usize,
+    /// Number of visible cells whose symbolic next color differs from the current frame.
+    pub symbolic_changed_cells: usize,
+    /// Number of derived tuples suppressed when `disabled_definition` was requested.
+    pub disabled_calls: usize,
 }
 
 /// Attention distribution shift between enabled and disabled action role features.
@@ -635,8 +678,8 @@ impl NativeGridWorldModel {
         &self.config.relational_definitions
     }
 
-    /// Check whether a candidate relational definition is syntactically valid, compiles with
-    /// existing definitions, and is admissible under all active T3 meta-Datalog language constraints.
+    /// Check whether a candidate `Role` relational definition is syntactically valid, compiles
+    /// with existing definitions, and satisfies all active meta-Datalog language constraints.
     pub fn check_relational_edit_admissible(
         &self,
         rule_id: &str,
@@ -644,23 +687,53 @@ impl NativeGridWorldModel {
         role_slot: usize,
         parent_rule_ids: Vec<String>,
     ) -> Result<()> {
+        self.check_relational_edit_admissible_typed(
+            rule_id,
+            source,
+            Some(role_slot),
+            parent_rule_ids,
+            RelationalDefinitionKind::Role,
+            DEFAULT_CONFIDENCE_BP,
+        )
+    }
+
+    /// Check whether a candidate typed relational definition (`Role`, `Predicate`, `Effect`,
+    /// `Hazard`, or `Subgoal`) is syntactically valid, compiles with existing definitions, and
+    /// satisfies all active meta-Datalog language constraints.
+    pub fn check_relational_edit_admissible_typed(
+        &self,
+        rule_id: &str,
+        source: &str,
+        role_slot: Option<usize>,
+        parent_rule_ids: Vec<String>,
+        kind: RelationalDefinitionKind,
+        confidence_bp: u32,
+    ) -> Result<()> {
         if self.model.functions.numerical(rule_id).is_ok() {
             return Err(invalid(format!(
                 "relational definition rule_id {rule_id:?} conflicts with an existing numerical definition"
             )));
         }
-        let _ = relational::validate_new_definition(
+        let validated = relational::validate_new_definition(
             &self.config.relational_definitions,
             rule_id,
             source,
             role_slot,
             parent_rule_ids.clone(),
+            kind,
+            confidence_bp,
             self.config.action_role_width,
         )?;
+        let ast_role_slot = if kind == RelationalDefinitionKind::Role {
+            Some(validated.role_slot)
+        } else {
+            role_slot
+        };
         let ast_facts = meta_datalog::extract_datalog_edit_ast_facts(
             source,
             meta_datalog::EDIT_KIND_RELATIONAL_DEFINITION,
-            Some(role_slot),
+            Some(kind.code()),
+            ast_role_slot,
             &parent_rule_ids,
         )?;
         meta_datalog::evaluate_datalog_constraints_on_gpu(
@@ -671,8 +744,8 @@ impl NativeGridWorldModel {
         )
     }
 
-    /// Fork and register a validated Datalog definition bound to `role_slot`, enforcing active
-    /// T3 meta-Datalog constraints and updating `program_id()`.
+    /// Fork and register a validated `Role` Datalog definition bound to `role_slot`, enforcing
+    /// active meta-Datalog constraints and updating `program_id()`.
     pub fn add_relational_definition(
         &self,
         rule_id: &str,
@@ -680,13 +753,43 @@ impl NativeGridWorldModel {
         role_slot: usize,
         parent_rule_ids: Vec<String>,
     ) -> Result<Self> {
-        self.check_relational_edit_admissible(rule_id, source, role_slot, parent_rule_ids.clone())?;
+        self.add_relational_definition_typed(
+            rule_id,
+            source,
+            Some(role_slot),
+            parent_rule_ids,
+            RelationalDefinitionKind::Role,
+            DEFAULT_CONFIDENCE_BP,
+        )
+    }
+
+    /// Fork and register a validated typed relational definition (`Role`, `Predicate`, `Effect`,
+    /// `Hazard`, or `Subgoal`) with initial `confidence_bp`, updating `program_id()`.
+    pub fn add_relational_definition_typed(
+        &self,
+        rule_id: &str,
+        source: &str,
+        role_slot: Option<usize>,
+        parent_rule_ids: Vec<String>,
+        kind: RelationalDefinitionKind,
+        confidence_bp: u32,
+    ) -> Result<Self> {
+        self.check_relational_edit_admissible_typed(
+            rule_id,
+            source,
+            role_slot,
+            parent_rule_ids.clone(),
+            kind,
+            confidence_bp,
+        )?;
         let definition = relational::validate_new_definition(
             &self.config.relational_definitions,
             rule_id,
             source,
             role_slot,
             parent_rule_ids,
+            kind,
+            confidence_bp,
             self.config.action_role_width,
         )?;
         let mut child = self.fork();
@@ -702,7 +805,7 @@ impl NativeGridWorldModel {
     }
 
     /// Fork and register a validated versioned Datalog acquisition rule (`A0 -> A' -> A''`),
-    /// enforcing active T3 meta-Datalog constraints and updating `program_id()`.
+    /// enforcing active meta-Datalog constraints and updating `program_id()`.
     pub fn add_relational_acquisition_rule(
         &self,
         rule_id: &str,
@@ -720,6 +823,7 @@ impl NativeGridWorldModel {
         let ast_facts = meta_datalog::extract_datalog_edit_ast_facts(
             source,
             meta_datalog::EDIT_KIND_RELATIONAL_ACQUISITION_RULE,
+            None,
             None,
             &parent_rule_ids,
         )?;
@@ -837,24 +941,53 @@ impl NativeGridWorldModel {
         }
     }
 
-    fn evaluate_relational_scene(
-        &self,
-        scene_facts: &SceneFacts,
-        base_action_role_features: Option<&[u8]>,
-        disabled_rule_id: Option<&str>,
-        collect_provenance: bool,
-    ) -> Result<relational::RelationalEvaluationPair> {
-        let width = self.config.action_role_width.ok_or_else(|| {
-            invalid("relational definitions require a model created with action_role_width > 0")
-        })?;
+    /// Update a relational definition's Bayesian reliability weight (`confidence_bp` in
+    /// `0..=10000`) in place without recompiling the model or resetting the live GPU DRed session.
+    pub fn set_relational_definition_weight(
+        &mut self,
+        rule_id: &str,
+        confidence_bp: u32,
+    ) -> Result<RelationalWeightReport> {
+        relational::validate_confidence_bp(confidence_bp)?;
+        let Some((idx, def)) = self
+            .config
+            .relational_definitions
+            .iter_mut()
+            .enumerate()
+            .find(|(_, d)| d.rule_id == rule_id)
+        else {
+            return Err(invalid(format!(
+                "unknown relational definition {rule_id:?}"
+            )));
+        };
+        def.confidence_bp = confidence_bp;
+        self.model.checkpoint_identity =
+            Sha256::digest(serde_json::to_vec(&self.config).map_err(invalid)?).into();
+
         let mut guard = self
             .relational_runtime
             .lock()
             .map_err(|_| invalid("relational runtime lock poisoned"))?;
+        if let Some(rt) = guard.as_mut() {
+            if let Some(live_def) = rt.compiled.definitions.get_mut(idx) {
+                live_def.confidence_bp = confidence_bp;
+            }
+        }
+        Ok(RelationalWeightReport {
+            rule_id: rule_id.to_owned(),
+            confidence_bp,
+            effective_probability: confidence_bp_to_probability(confidence_bp) as f32,
+        })
+    }
+
+    fn ensure_relational_runtime<'a>(
+        &self,
+        guard: &'a mut Option<relational::RelationalRuntime>,
+    ) -> Result<&'a mut relational::RelationalRuntime> {
         if guard.is_none() {
             let compiled = relational::compile_relational_program(
                 &self.config.relational_definitions,
-                Some(width),
+                self.config.action_role_width,
             )?;
             let runtime = relational::RelationalRuntime::new(
                 self.model.device,
@@ -863,11 +996,49 @@ impl NativeGridWorldModel {
             )?;
             *guard = Some(runtime);
         }
-        let runtime = guard.as_mut().expect("initialized above");
+        Ok(guard.as_mut().expect("initialized above"))
+    }
+
+    fn evaluate_relational_scene(
+        &self,
+        scene_facts: &SceneFacts,
+        action: Option<GridAction>,
+        base_action_role_features: Option<&[u8]>,
+        disabled_rule_id: Option<&str>,
+        collect_provenance: bool,
+    ) -> Result<relational::RelationalEvaluationPair> {
+        let mut guard = self
+            .relational_runtime
+            .lock()
+            .map_err(|_| invalid("relational runtime lock poisoned"))?;
+        let runtime = self.ensure_relational_runtime(&mut guard)?;
         runtime.evaluate_scene(
             scene_facts,
-            width,
+            action,
+            self.config.action_role_width,
             base_action_role_features,
+            disabled_rule_id,
+            collect_provenance,
+        )
+    }
+
+    fn evaluate_relational_menu_shared(
+        &self,
+        scene_facts: &SceneFacts,
+        actions: &[GridAction],
+        disabled_rule_id: Option<&str>,
+        collect_provenance: bool,
+    ) -> Result<Vec<relational::RelationalEvaluationPair>> {
+        let mut guard = self
+            .relational_runtime
+            .lock()
+            .map_err(|_| invalid("relational runtime lock poisoned"))?;
+        let runtime = self.ensure_relational_runtime(&mut guard)?;
+        runtime.evaluate_menu_shared_scene(
+            scene_facts,
+            actions,
+            self.config.action_role_width,
+            None,
             disabled_rule_id,
             collect_provenance,
         )
@@ -1081,6 +1252,15 @@ impl NativeGridWorldModel {
         upload(&self.model.executor, &rows, GRID_READOUT)
     }
 
+    fn prior_input_from_synthesis(
+        &self,
+        frame: &GridWorldFrame,
+        synthesis: &symbolic_prior::SymbolicTransitionSynthesis,
+    ) -> Result<NativeTensor> {
+        let rows = symbolic_prior::build_prior_readout_rows(&self.prior, frame, synthesis)?;
+        upload(&self.model.executor, &rows, GRID_READOUT)
+    }
+
     fn action_role_input(&self, inputs: &GridWorldActionInputs) -> Result<Option<NativeTensor>> {
         let Some(data) = inputs.action_role_features.as_deref() else {
             return Ok(self.empty_action_roles.clone());
@@ -1242,10 +1422,19 @@ impl NativeGridWorldModel {
             };
 
         let current = frames[2];
-        let actions = actions
+        let raw_actions = actions;
+        let actions = raw_actions
             .iter()
             .map(|&action| ActionFeatures::new(self.config.encoding, current, available, action))
             .collect::<Result<Vec<_>>>()?;
+        if let Some(rows) = action_inputs {
+            for row in rows {
+                if let Some(ids) = row.cell_object_ids.as_deref() {
+                    let _ = symbolic_prior::parse_cell_object_ids(ids)?;
+                }
+                symbolic_prior::validate_bg_color(row.bg_color)?;
+            }
+        }
         let mut history = self.history_inputs(frames, roles)?;
         let current_frame_tensor = history[2].clone();
         if let Some(ep) = &ep_tensor {
@@ -1266,8 +1455,8 @@ impl NativeGridWorldModel {
             None,
         )?;
 
-        // If a single shared scene_facts applies across the menu and no per-action base role
-        // buffer differs, evaluate the GPU Datalog/DRed program once for the whole menu.
+        // When one shared scene_facts applies across the menu and no per-action base role
+        // override differs, evaluate via shared static EDB + 1-row selected_action DRed deltas.
         let can_share_relational = shared_scene_facts.is_some()
             && !self.config.relational_definitions.is_empty()
             && action_inputs.is_none_or(|rows| {
@@ -1277,10 +1466,10 @@ impl NativeGridWorldModel {
                         && !r.disable_role_features
                 })
             });
-        let shared_eval = if can_share_relational {
-            Some(self.evaluate_relational_scene(
+        let shared_evals = if can_share_relational {
+            Some(self.evaluate_relational_menu_shared(
                 shared_scene_facts.expect("checked is_some"),
-                None,
+                raw_actions,
                 relational_disabled,
                 true,
             )?)
@@ -1360,23 +1549,15 @@ impl NativeGridWorldModel {
             .enumerate()
             .map(|(index, action)| {
                 let inputs = action_inputs.map_or(&defaults, |rows| &rows[index]);
-                let prior = if let Some(logs) = inputs.prior_log_probs.as_deref() {
-                    self.prior_input(current, Some(logs))?
-                } else {
-                    if default_prior.is_none() {
-                        default_prior = Some(self.prior_input(current, None)?);
-                    }
-                    default_prior.as_ref().expect("initialized above").clone()
-                };
-
-                let per_action_eval = if let Some(shared) = &shared_eval {
-                    Some(shared.clone())
+                let per_action_eval = if let Some(shared) = &shared_evals {
+                    Some(shared[index].clone())
                 } else if !self.config.relational_definitions.is_empty()
                     && !inputs.disable_role_features
                 {
                     if let Some(facts) = inputs.scene_facts.as_ref().or(shared_scene_facts) {
                         Some(self.evaluate_relational_scene(
                             facts,
+                            Some(raw_actions[index]),
                             inputs.action_role_features.as_deref(),
                             relational_disabled,
                             true,
@@ -1388,52 +1569,154 @@ impl NativeGridWorldModel {
                     None
                 };
 
+                let mut get_default_prior = || -> Result<NativeTensor> {
+                    if default_prior.is_none() {
+                        default_prior = Some(self.prior_input(current, None)?);
+                    }
+                    Ok(default_prior.as_ref().expect("initialized above").clone())
+                };
+
                 let (
                     roles_enabled,
                     roles_ablated,
+                    prior_enabled,
+                    prior_ablated,
                     fired_rule_ids,
                     fired_patch_mask,
                     rule_provenance,
+                    derived_effects,
+                    derived_hazards,
+                    derived_subgoals,
+                    symbolic_prior_applied_cells,
                     rel_disabled_calls,
                 ) = if let Some(pair) = per_action_eval {
-                    let width = self.config.action_role_width.expect("validated > 0");
-                    let on_tensor = Some(encoding::upload_action_roles(
-                        &self.model.executor,
-                        width,
-                        Some(&pair.enabled.role_bytes),
-                    )?);
-                    let off_tensor = if let Some(ab) = &pair.ablated {
-                        Some(encoding::upload_action_roles(
+                    let (on_tensor, off_tensor) = if let Some(width) = self.config.action_role_width
+                    {
+                        let on_t = Some(encoding::upload_action_roles(
                             &self.model.executor,
                             width,
-                            Some(&ab.role_bytes),
+                            Some(&pair.enabled.role_bytes),
+                        )?);
+                        let off_t = if let Some(ab) = &pair.ablated {
+                            Some(encoding::upload_action_roles(
+                                &self.model.executor,
+                                width,
+                                Some(&ab.role_bytes),
+                            )?)
+                        } else {
+                            on_t.clone()
+                        };
+                        (on_t, off_t)
+                    } else {
+                        (None, None)
+                    };
+
+                    let syn_enabled = inputs
+                        .cell_object_ids
+                        .as_deref()
+                        .map(|ids| {
+                            symbolic_prior::synthesize_symbolic_transition(
+                                current,
+                                ids,
+                                inputs.bg_color,
+                                &pair.enabled.derived_effects,
+                            )
+                        })
+                        .transpose()?;
+                    let syn_ablated = if let (Some(ids), Some(ab)) =
+                        (inputs.cell_object_ids.as_deref(), pair.ablated.as_ref())
+                    {
+                        Some(symbolic_prior::synthesize_symbolic_transition(
+                            current,
+                            ids,
+                            inputs.bg_color,
+                            &ab.derived_effects,
                         )?)
                     } else {
-                        on_tensor.clone()
+                        None
                     };
-                    let active_view = if relational_disabled.is_some()
-                        && matches!(disabled_scope, DisabledScope::All | DisabledScope::Readout)
-                    {
+
+                    let (prior_on, prior_off, manual_override) =
+                        if let Some(logs) = inputs.prior_log_probs.as_deref() {
+                            let manual = self.prior_input(current, Some(logs))?;
+                            (manual.clone(), manual, true)
+                        } else {
+                            let p_on = match syn_enabled.as_ref() {
+                                Some(se) if se.applied_cells > 0 => {
+                                    self.prior_input_from_synthesis(current, se)?
+                                }
+                                _ => get_default_prior()?,
+                            };
+                            let p_off = match syn_ablated.as_ref() {
+                                Some(sa) if sa.applied_cells > 0 => {
+                                    self.prior_input_from_synthesis(current, sa)?
+                                }
+                                Some(_) => get_default_prior()?,
+                                None => p_on.clone(),
+                            };
+                            (p_on, p_off, false)
+                        };
+
+                    let use_ablated_view = relational_disabled.is_some()
+                        && matches!(disabled_scope, DisabledScope::All | DisabledScope::Readout);
+                    let active_view = if use_ablated_view {
                         pair.ablated.as_ref().unwrap_or(&pair.enabled)
                     } else {
                         &pair.enabled
                     };
+                    let active_syn = if use_ablated_view {
+                        syn_ablated.as_ref().or(syn_enabled.as_ref())
+                    } else {
+                        syn_enabled.as_ref()
+                    };
+                    let mut mask = active_view.fired_patch_mask.clone();
+                    if let Some(syn) = active_syn {
+                        for (dst, &src) in mask.iter_mut().zip(syn.applied_patch_mask.iter()) {
+                            *dst |= src;
+                        }
+                    }
+                    let applied_cells = if manual_override {
+                        0
+                    } else {
+                        active_syn.map_or(0, |s| s.applied_cells)
+                    };
                     (
                         on_tensor,
                         off_tensor,
+                        prior_on,
+                        prior_off,
                         active_view.fired_rule_ids.clone(),
-                        active_view.fired_patch_mask.clone(),
+                        mask,
                         active_view.rule_provenance.clone(),
+                        active_view
+                            .derived_effects
+                            .iter()
+                            .map(|(_, e)| e.clone())
+                            .collect(),
+                        active_view.derived_hazards.clone(),
+                        active_view.derived_subgoals.clone(),
+                        applied_cells,
                         pair.disabled_calls,
                     )
                 } else {
+                    let prior = if let Some(logs) = inputs.prior_log_probs.as_deref() {
+                        self.prior_input(current, Some(logs))?
+                    } else {
+                        get_default_prior()?
+                    };
                     let roles = self.action_role_input(inputs)?;
                     (
                         roles.clone(),
                         roles,
+                        prior.clone(),
+                        prior,
                         Vec::new(),
                         vec![false; GRID_PATCHES],
                         Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        0,
                         0,
                     )
                 };
@@ -1443,7 +1726,7 @@ impl NativeGridWorldModel {
                     let out = run_decoder(
                         &self.decoder,
                         &action_tensor,
-                        &prior,
+                        &prior_enabled,
                         &component,
                         &roles_enabled,
                     )?;
@@ -1454,7 +1737,7 @@ impl NativeGridWorldModel {
                             let out = run_decoder(
                                 &ablated_decoder,
                                 &action_tensor,
-                                &prior,
+                                &prior_ablated,
                                 &component,
                                 &roles_ablated,
                             )?;
@@ -1464,7 +1747,7 @@ impl NativeGridWorldModel {
                             let out_on = run_decoder(
                                 &self.decoder,
                                 &action_tensor,
-                                &prior,
+                                &prior_enabled,
                                 &component,
                                 &roles_enabled,
                             )?;
@@ -1473,7 +1756,7 @@ impl NativeGridWorldModel {
                             let out_off = run_decoder(
                                 &ablated_decoder,
                                 &action_tensor,
-                                &prior,
+                                &prior_ablated,
                                 &component,
                                 &roles_ablated,
                             )?;
@@ -1484,7 +1767,7 @@ impl NativeGridWorldModel {
                             let out_off = run_decoder(
                                 &ablated_decoder,
                                 &action_tensor,
-                                &prior,
+                                &prior_ablated,
                                 &component,
                                 &roles_ablated,
                             )?;
@@ -1494,7 +1777,7 @@ impl NativeGridWorldModel {
                                 let out_on = run_decoder(
                                     &self.decoder,
                                     &action_tensor,
-                                    &prior,
+                                    &prior_enabled,
                                     &component,
                                     &roles_enabled,
                                 )?;
@@ -1534,9 +1817,187 @@ impl NativeGridWorldModel {
                     fired_rule_ids,
                     fired_patch_mask,
                     rule_provenance,
+                    derived_effects,
+                    derived_hazards,
+                    derived_subgoals,
+                    symbolic_prior_applied_cells,
                 })
             })
             .collect()
+    }
+
+    /// Execute only the compiled GPU Datalog/DRed program and deterministic symbolic prior
+    /// synthesizer across a menu of actions from one state, skipping the neural transformer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn predict_symbolic_batch(
+        &self,
+        frames: [&GridWorldFrame; 3],
+        available: &[usize],
+        actions: &[GridAction],
+        shared_scene_facts: Option<&SceneFacts>,
+        per_action_scene_facts: Option<&[Option<SceneFacts>]>,
+        shared_cell_object_ids: Option<&[u8]>,
+        per_action_cell_object_ids: Option<&[Option<Vec<u8>>]>,
+        bg_color: Option<u8>,
+        disabled_definition: Option<&str>,
+        return_log_probs: bool,
+    ) -> Result<Vec<SymbolicGridPrediction>> {
+        if per_action_scene_facts.is_some_and(|rows| rows.len() != actions.len()) {
+            return Err(invalid(
+                "scene_facts list must be aligned with the proposed action menu",
+            ));
+        }
+        if per_action_cell_object_ids.is_some_and(|rows| rows.len() != actions.len()) {
+            return Err(invalid(
+                "cell_object_ids list must be aligned with the proposed action menu",
+            ));
+        }
+        symbolic_prior::validate_bg_color(bg_color)?;
+        if let Some(ids) = shared_cell_object_ids {
+            let _ = symbolic_prior::parse_cell_object_ids(ids)?;
+        }
+        if let Some(rows) = per_action_cell_object_ids {
+            for row in rows.iter().flatten() {
+                let _ = symbolic_prior::parse_cell_object_ids(row)?;
+            }
+        }
+        let current = frames[2];
+        if current.iter().any(|&c| usize::from(c) > GRID_COLORS) {
+            return Err(invalid(
+                "public frame requires a colour from 0 to 15 or pad 16",
+            ));
+        }
+        if let Some(disabled) = disabled_definition {
+            if !self.is_relational_definition(disabled) {
+                return Err(invalid(format!(
+                    "unknown relational definition {disabled:?}"
+                )));
+            }
+        }
+        for &action in actions {
+            let _ = ActionFeatures::new(self.config.encoding, current, available, action)?;
+        }
+        if actions.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let has_defs = !self.config.relational_definitions.is_empty();
+        let can_share_scene = has_defs
+            && shared_scene_facts.is_some()
+            && per_action_scene_facts.is_none_or(|rows| rows.iter().all(Option::is_none));
+        let shared_evals = if can_share_scene {
+            Some(self.evaluate_relational_menu_shared(
+                shared_scene_facts.expect("checked is_some"),
+                actions,
+                disabled_definition,
+                true,
+            )?)
+        } else {
+            None
+        };
+
+        let mut out = Vec::with_capacity(actions.len());
+        for (index, &action) in actions.iter().enumerate() {
+            let pair = if let Some(shared) = &shared_evals {
+                Some(shared[index].clone())
+            } else if has_defs {
+                let facts = per_action_scene_facts
+                    .and_then(|rows| rows[index].as_ref())
+                    .or(shared_scene_facts);
+                if let Some(facts) = facts {
+                    Some(self.evaluate_relational_scene(
+                        facts,
+                        Some(action),
+                        None,
+                        disabled_definition,
+                        true,
+                    )?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let cell_ids = per_action_cell_object_ids
+                .and_then(|rows| rows[index].as_deref())
+                .or(shared_cell_object_ids);
+
+            let (
+                fired_rule_ids,
+                mut fired_patch_mask,
+                rule_provenance,
+                effect_pairs,
+                derived_hazards,
+                derived_subgoals,
+                disabled_calls,
+            ) = if let Some(pair) = pair {
+                let view = if disabled_definition.is_some() {
+                    pair.ablated.as_ref().unwrap_or(&pair.enabled)
+                } else {
+                    &pair.enabled
+                };
+                (
+                    view.fired_rule_ids.clone(),
+                    view.fired_patch_mask.clone(),
+                    view.rule_provenance.clone(),
+                    view.derived_effects.clone(),
+                    view.derived_hazards.clone(),
+                    view.derived_subgoals.clone(),
+                    pair.disabled_calls,
+                )
+            } else {
+                (
+                    Vec::new(),
+                    vec![false; GRID_PATCHES],
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    0,
+                )
+            };
+
+            let syn = if let Some(ids) = cell_ids {
+                symbolic_prior::synthesize_symbolic_transition(
+                    current,
+                    ids,
+                    bg_color,
+                    &effect_pairs,
+                )?
+            } else {
+                symbolic_prior::SymbolicTransitionSynthesis {
+                    next_frame: *current,
+                    cell_overrides: vec![None; GRID_CELLS],
+                    applied_cells: 0,
+                    changed_cells: 0,
+                    applied_patch_mask: vec![false; GRID_PATCHES],
+                }
+            };
+            for (dst, &src) in fired_patch_mask
+                .iter_mut()
+                .zip(syn.applied_patch_mask.iter())
+            {
+                *dst |= src;
+            }
+            let symbolic_prior_log_probs = return_log_probs
+                .then(|| symbolic_prior::build_prior_log_probs_bytes(&self.prior, current, &syn));
+            let derived_effects = effect_pairs.into_iter().map(|(_, e)| e).collect();
+            out.push(SymbolicGridPrediction {
+                symbolic_next_frame: syn.next_frame,
+                symbolic_prior_log_probs,
+                derived_effects,
+                derived_hazards,
+                derived_subgoals,
+                fired_rule_ids,
+                fired_patch_mask,
+                rule_provenance,
+                symbolic_prior_applied_cells: syn.applied_cells,
+                symbolic_changed_cells: syn.changed_cells,
+                disabled_calls,
+            });
+        }
+        Ok(out)
     }
 
     /// Measure per-layer refinement attention KL divergence between enabled action role
@@ -1651,12 +2112,17 @@ impl NativeGridWorldModel {
             None,
             None,
         )?;
-        let prior = self.prior_input(current, action_inputs.prior_log_probs.as_deref())?;
+        if let Some(ids) = action_inputs.cell_object_ids.as_deref() {
+            let _ = symbolic_prior::parse_cell_object_ids(ids)?;
+        }
+        symbolic_prior::validate_bg_color(action_inputs.bg_color)?;
         let (action_tensor, component) = action_features.upload(&self.model.executor)?;
 
-        let (roles_on, roles_off, effective_mask): (
+        let (roles_on, roles_off, prior_on, prior_off, effective_mask): (
             Option<NativeTensor>,
             Option<NativeTensor>,
+            NativeTensor,
+            NativeTensor,
             Vec<bool>,
         ) = if let (false, Some(facts)) = (
             self.config.relational_definitions.is_empty(),
@@ -1664,44 +2130,109 @@ impl NativeGridWorldModel {
         ) {
             let pair = self.evaluate_relational_scene(
                 facts,
+                Some(action),
                 action_inputs.action_role_features.as_deref(),
                 relational_disabled,
                 false,
             )?;
-            let width = self.config.action_role_width.expect("validated > 0");
-            let on_tensor = Some(encoding::upload_action_roles(
-                &self.model.executor,
-                width,
-                Some(&pair.enabled.role_bytes),
-            )?);
-            let off_tensor = if let Some(baseline) = baseline_action_role_features {
-                let off_inputs = GridWorldActionInputs {
-                    prior_log_probs: None,
-                    action_role_features: Some(baseline.to_vec()),
-                    disable_role_features: false,
-                    scene_facts: None,
-                };
-                self.action_role_input(&off_inputs)?
-            } else if let Some(ab) = &pair.ablated {
-                Some(encoding::upload_action_roles(
+            let (on_tensor, off_tensor) = if let Some(width) = self.config.action_role_width {
+                let on_t = Some(encoding::upload_action_roles(
                     &self.model.executor,
                     width,
-                    Some(&ab.role_bytes),
+                    Some(&pair.enabled.role_bytes),
+                )?);
+                let off_t = if let Some(baseline) = baseline_action_role_features {
+                    let off_inputs = GridWorldActionInputs {
+                        prior_log_probs: None,
+                        action_role_features: Some(baseline.to_vec()),
+                        disable_role_features: false,
+                        scene_facts: None,
+                        cell_object_ids: None,
+                        bg_color: None,
+                    };
+                    self.action_role_input(&off_inputs)?
+                } else if let Some(ab) = &pair.ablated {
+                    Some(encoding::upload_action_roles(
+                        &self.model.executor,
+                        width,
+                        Some(&ab.role_bytes),
+                    )?)
+                } else {
+                    self.empty_action_roles.clone()
+                };
+                (on_t, off_t)
+            } else {
+                (None, None)
+            };
+            let mut ablated_mask = pair.ablated_patch_mask;
+            let mut enabled_mask = pair.enabled.fired_patch_mask;
+            let syn_on = action_inputs
+                .cell_object_ids
+                .as_deref()
+                .map(|ids| {
+                    symbolic_prior::synthesize_symbolic_transition(
+                        current,
+                        ids,
+                        action_inputs.bg_color,
+                        &pair.enabled.derived_effects,
+                    )
+                })
+                .transpose()?;
+            let syn_off = if let (Some(ids), Some(ab)) = (
+                action_inputs.cell_object_ids.as_deref(),
+                pair.ablated.as_ref(),
+            ) {
+                Some(symbolic_prior::synthesize_symbolic_transition(
+                    current,
+                    ids,
+                    action_inputs.bg_color,
+                    &ab.derived_effects,
                 )?)
             } else {
-                self.empty_action_roles.clone()
+                None
+            };
+            if let Some(ref s_on) = syn_on {
+                for (dst, &src) in enabled_mask.iter_mut().zip(s_on.applied_patch_mask.iter()) {
+                    *dst |= src;
+                }
+                if let Some(ref s_off) = syn_off {
+                    let diff = symbolic_prior::synthesis_patch_diff_mask(s_on, s_off);
+                    for (dst, &src) in ablated_mask.iter_mut().zip(diff.iter()) {
+                        *dst |= src;
+                    }
+                }
+            }
+            let (p_on, p_off) = if let Some(logs) = action_inputs.prior_log_probs.as_deref() {
+                let manual = self.prior_input(current, Some(logs))?;
+                (manual.clone(), manual)
+            } else {
+                let p_on = match syn_on.as_ref() {
+                    Some(s) if s.applied_cells > 0 => {
+                        self.prior_input_from_synthesis(current, s)?
+                    }
+                    _ => self.prior_input(current, None)?,
+                };
+                let p_off = match syn_off.as_ref() {
+                    Some(s) if s.applied_cells > 0 => {
+                        self.prior_input_from_synthesis(current, s)?
+                    }
+                    Some(_) => self.prior_input(current, None)?,
+                    None => p_on.clone(),
+                };
+                (p_on, p_off)
             };
             let mask = if let Some(t) = target_patch_mask {
                 t.to_vec()
             } else if let Some(f) = fired_patch_mask {
                 f.to_vec()
-            } else if pair.ablated.is_some() && pair.ablated_patch_mask.iter().any(|&b| b) {
-                pair.ablated_patch_mask
+            } else if pair.ablated.is_some() && ablated_mask.iter().any(|&b| b) {
+                ablated_mask
             } else {
-                pair.enabled.fired_patch_mask
+                enabled_mask
             };
-            (on_tensor, off_tensor, mask)
+            (on_tensor, off_tensor, p_on, p_off, mask)
         } else {
+            let prior = self.prior_input(current, action_inputs.prior_log_probs.as_deref())?;
             let mask = target_patch_mask
                 .or(fired_patch_mask)
                 .ok_or_else(|| {
@@ -1715,6 +2246,8 @@ impl NativeGridWorldModel {
                 action_role_features: action_inputs.action_role_features.clone(),
                 disable_role_features: false,
                 scene_facts: None,
+                cell_object_ids: None,
+                bg_color: None,
             };
             let roles_on = self.action_role_input(&on_inputs)?;
             let roles_off = if let Some(baseline) = baseline_action_role_features {
@@ -1723,16 +2256,18 @@ impl NativeGridWorldModel {
                     action_role_features: Some(baseline.to_vec()),
                     disable_role_features: false,
                     scene_facts: None,
+                    cell_object_ids: None,
+                    bg_color: None,
                 };
                 self.action_role_input(&off_inputs)?
             } else {
                 self.empty_action_roles.clone()
             };
-            (roles_on, roles_off, mask)
+            (roles_on, roles_off, prior.clone(), prior, mask)
         };
 
-        let build_inputs = |role_tensor: Option<NativeTensor>| {
-            let mut inputs = vec![encoded.clone(), action_tensor.clone(), prior.clone()];
+        let build_inputs = |prior_tensor: NativeTensor, role_tensor: Option<NativeTensor>| {
+            let mut inputs = vec![encoded.clone(), action_tensor.clone(), prior_tensor];
             if self.config.encoding.has_local_readout() {
                 inputs.push(current_frame_tensor.clone());
             }
@@ -1743,8 +2278,8 @@ impl NativeGridWorldModel {
             }
             inputs
         };
-        let inputs_on = build_inputs(roles_on);
-        let inputs_off = build_inputs(roles_off);
+        let inputs_on = build_inputs(prior_on, roles_on);
+        let inputs_off = build_inputs(prior_off, roles_off);
         // When a spatial definition is disabled alongside explicit role inputs, preserve
         // legacy semantics by comparing role-enabled vs role-disabled under the ablated decoder.
         // When comparing a pure spatial ablation (no role/scene inputs) or a relational rule,
@@ -1922,6 +2457,10 @@ impl NativeGridWorldModel {
         example: &GridWorldExample,
     ) -> Result<Vec<NativeTensor>> {
         let current = frames[2];
+        if let Some(ids) = example.action_inputs.cell_object_ids.as_deref() {
+            let _ = symbolic_prior::parse_cell_object_ids(ids)?;
+        }
+        symbolic_prior::validate_bg_color(example.action_inputs.bg_color)?;
         let mut inputs = self.history_inputs(frames, example.role_features.as_deref())?;
         let (action, component) = ActionFeatures::new(
             self.config.encoding,
@@ -1931,26 +2470,57 @@ impl NativeGridWorldModel {
         )?
         .upload(&self.model.executor)?;
         inputs.push(action);
-        inputs.push(self.prior_input(current, example.action_inputs.prior_log_probs.as_deref())?);
-        inputs.extend(component);
-        let role_tensor = if !self.config.relational_definitions.is_empty()
+
+        let relational_pair = if !self.config.relational_definitions.is_empty()
             && !example.action_inputs.disable_role_features
         {
             if let Some(facts) = example.action_inputs.scene_facts.as_ref() {
-                let pair = self.evaluate_relational_scene(
+                Some(self.evaluate_relational_scene(
                     facts,
+                    Some(example.action),
                     example.action_inputs.action_role_features.as_deref(),
                     None,
                     false,
-                )?;
-                let width = self.config.action_role_width.expect("validated > 0");
+                )?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let prior_tensor = if let Some(logs) = example.action_inputs.prior_log_probs.as_deref() {
+            self.prior_input(current, Some(logs))?
+        } else if let (Some(pair), Some(ids)) = (
+            relational_pair.as_ref(),
+            example.action_inputs.cell_object_ids.as_deref(),
+        ) {
+            let syn = symbolic_prior::synthesize_symbolic_transition(
+                current,
+                ids,
+                example.action_inputs.bg_color,
+                &pair.enabled.derived_effects,
+            )?;
+            if syn.applied_cells > 0 {
+                self.prior_input_from_synthesis(current, &syn)?
+            } else {
+                self.prior_input(current, None)?
+            }
+        } else {
+            self.prior_input(current, None)?
+        };
+        inputs.push(prior_tensor);
+        inputs.extend(component);
+
+        let role_tensor = if let Some(pair) = relational_pair {
+            if let Some(width) = self.config.action_role_width {
                 Some(encoding::upload_action_roles(
                     &self.model.executor,
                     width,
                     Some(&pair.enabled.role_bytes),
                 )?)
             } else {
-                self.action_role_input(&example.action_inputs)?
+                None
             }
         } else {
             self.action_role_input(&example.action_inputs)?
@@ -2611,6 +3181,8 @@ mod config_tests {
                 role_slot: 3,
                 parent_rule_ids: Vec::new(),
                 active: true,
+                kind: RelationalDefinitionKind::Role,
+                confidence_bp: DEFAULT_CONFIDENCE_BP,
                 digest: def_digest,
             }],
             relational_acquisition_rules: vec![RelationalAcquisitionRule {
@@ -2711,5 +3283,79 @@ mod config_tests {
         assert_eq!(first, second);
         let hits = first.iter().filter(|&&b| b).count();
         assert!(hits > 0 && hits < first.len());
+    }
+
+    #[test]
+    fn configuration_json_preserves_legacy_snapshot_compatibility_and_symmetric_prior_round_trip() {
+        let digest = RelationalDefinition::compute_digest(
+            "legacy_r0",
+            "pred a(u64).\nfires(X) :- a(X).",
+            2,
+            &[],
+        )
+        .unwrap();
+        let legacy_cfg = serde_json::json!({
+            "seed": 42,
+            "loops": 1,
+            "prior_counts": null,
+            "action_role_width": 4,
+            "relational_definitions": [{
+                "rule_id": "legacy_r0",
+                "source": "pred a(u64).\nfires(X) :- a(X).",
+                "role_slot": 2,
+                "active": true,
+                "digest": digest,
+            }]
+        });
+        let parsed: Configuration =
+            serde_json::from_value(legacy_cfg).expect("legacy Configuration JSON must parse");
+        assert_eq!(parsed.relational_definitions.len(), 1);
+        assert_eq!(
+            parsed.relational_definitions[0].kind,
+            RelationalDefinitionKind::Role
+        );
+        assert_eq!(
+            parsed.relational_definitions[0].confidence_bp,
+            DEFAULT_CONFIDENCE_BP
+        );
+        // Changing mutable confidence_bp changes serialized Configuration bytes without invalidating digest.
+        let before_bytes = serde_json::to_vec(&parsed).unwrap();
+        let mut updated = parsed.clone();
+        updated.relational_definitions[0].confidence_bp = 9250;
+        let after_bytes = serde_json::to_vec(&updated).unwrap();
+        assert_ne!(before_bytes, after_bytes);
+        let restored: Configuration = serde_json::from_slice(&after_bytes).unwrap();
+        assert_eq!(restored.relational_definitions[0].confidence_bp, 9250);
+        assert!(
+            relational::compile_relational_program(&restored.relational_definitions, Some(4))
+                .is_ok()
+        );
+
+        // Verify symmetric_prior round-trips cleanly through factorized_prior_to_log_probs.
+        let mut counts: GridPriorCounts = [[1; GRID_COLORS]; GRID_COLORS];
+        for (i, row) in counts.iter_mut().enumerate() {
+            row[i] = 200;
+        }
+        let mut sym_cfg = parsed;
+        sym_cfg.prior_counts = Some(counts);
+        sym_cfg.symmetric_prior = true;
+        let base_prior = sym_cfg.prior();
+        for before in 0..GRID_COLORS {
+            let logs = symbolic_prior::factorized_prior_to_log_probs(&base_prior[before], before);
+            let bytes: Vec<u8> = logs.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let rebuilt = encoding::factorized_prior(&bytes, before).unwrap();
+            assert!((rebuilt[0] - base_prior[before][0]).abs() < 1e-4);
+            assert!((rebuilt[1 + before] + rebuilt[0]).abs() < 1e-4);
+            for c in 0..GRID_COLORS {
+                if c != before {
+                    assert!(
+                        (rebuilt[1 + c] - base_prior[before][1 + c]).abs() < 1e-4,
+                        "alt color {c} mismatch for before={before}: {} vs {}",
+                        rebuilt[1 + c],
+                        base_prior[before][1 + c]
+                    );
+                }
+            }
+        }
     }
 }

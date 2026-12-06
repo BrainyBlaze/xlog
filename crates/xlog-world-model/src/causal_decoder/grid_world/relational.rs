@@ -22,18 +22,139 @@ use xlog_logic::ast::{
 };
 use xlog_runtime::{RelationDelta, RelationStore};
 
+use super::super::grid::GridAction;
 use super::edits::spatial_digest;
 use super::{encoding, invalid};
 
 /// Number of spatial 2-by-2 patches on the 64-by-64 grid (tokens `1..=1024`).
 pub const GRID_PATCHES: usize = GRID_TOKENS - 1;
 
+/// Bias added to signed `(dx, dy)` grid offsets when encoded as `u64` (`0..=128`, `64` = `0`).
+pub const OFFSET_ENCODING_BIAS: i64 = 64;
+/// Maximum valid bias-encoded `u64` grid offset (`128` = `+64`).
+pub const MAX_ENCODED_OFFSET: u64 = 128;
+
+/// Decode a bias-64 `u64` offset (`0..=128`) into a signed grid delta (`-64..=64`), failing closed
+/// on any out-of-range value `> 128`.
+pub fn decode_encoded_offset(encoded: u64) -> Result<i64> {
+    if encoded > MAX_ENCODED_OFFSET {
+        return Err(invalid(format!(
+            "encoded symbolic grid offset {encoded} exceeds maximum {MAX_ENCODED_OFFSET} (bias +{OFFSET_ENCODING_BIAS})"
+        )));
+    }
+    Ok(encoded as i64 - OFFSET_ENCODING_BIAS)
+}
+
+/// Encode a signed grid delta (`-64..=64`) into bias-64 `u64` (`0..=128`).
+pub fn encode_signed_offset(delta: i64) -> Result<u64> {
+    let shifted = delta
+        .checked_add(OFFSET_ENCODING_BIAS)
+        .ok_or_else(|| invalid(format!("signed grid offset {delta} overflow")))?;
+    if !(0..=MAX_ENCODED_OFFSET as i64).contains(&shifted) {
+        return Err(invalid(format!(
+            "signed grid offset {delta} out of range -64..=64"
+        )));
+    }
+    Ok(shifted as u64)
+}
+/// Default Bayesian reliability weight in basis points (`0.80`).
+pub const DEFAULT_CONFIDENCE_BP: u32 = 8_000;
+/// Maximum Bayesian reliability weight in basis points (`1.00`).
+pub const MAX_CONFIDENCE_BP: u32 = 10_000;
+
 const RULE_ENABLED_PRED: &str = "__xlog_rule_enabled";
 const OBJ_PATCH_PRED: &str = "obj_patch";
+pub(super) const SELECTED_ACTION_PRED: &str = "selected_action";
+pub(super) const SELECTED_CLICK_PRED: &str = "selected_click";
 const RESERVED_PREFIX: &str = "__xlog_";
+
+pub(super) const EFFECT_TRANSLATE_PRED: &str = "effect_translate";
+pub(super) const EFFECT_RECOLOR_FROM_PRED: &str = "effect_recolor_from";
+pub(super) const EFFECT_RECOLOR_COLOR_PRED: &str = "effect_recolor_color";
+pub(super) const EFFECT_DESPAWN_PRED: &str = "effect_despawn";
+pub(super) const EFFECT_SPAWN_COPY_PRED: &str = "effect_spawn_copy";
+pub(super) const HAZARD_FLAG_PRED: &str = "hazard_flag";
+pub(super) const SUBGOAL_SATISFIED_PRED: &str = "subgoal_satisfied";
 
 fn default_true() -> bool {
     true
+}
+
+fn default_confidence_bp() -> u32 {
+    DEFAULT_CONFIDENCE_BP
+}
+
+fn is_default_confidence_bp(value: &u32) -> bool {
+    *value == DEFAULT_CONFIDENCE_BP
+}
+
+pub(super) fn validate_confidence_bp(confidence_bp: u32) -> Result<()> {
+    if confidence_bp > MAX_CONFIDENCE_BP {
+        return Err(invalid(format!(
+            "confidence_bp {confidence_bp} out of range 0..={MAX_CONFIDENCE_BP}"
+        )));
+    }
+    Ok(())
+}
+
+/// Semantic category of a versioned [`RelationalDefinition`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelationalDefinitionKind {
+    /// Unary object-role rule projected into `action_role_features` via `obj_patch`.
+    #[default]
+    Role,
+    /// Multi-arity (`1..=4`) derived predicate exported as `rule_id(...)` for composition.
+    Predicate,
+    /// Executable object-transition rule deriving typed `effect_*` predicates.
+    Effect,
+    /// Action-hazard rule deriving `hazard_flag(Act, RiskBp)`.
+    Hazard,
+    /// Subgoal-satisfaction rule deriving `subgoal_satisfied(GoalId, ScoreBp)`.
+    Subgoal,
+}
+
+impl RelationalDefinitionKind {
+    /// Parse a user-supplied definition kind string.
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim() {
+            "role" => Ok(Self::Role),
+            "predicate" => Ok(Self::Predicate),
+            "effect" => Ok(Self::Effect),
+            "hazard" => Ok(Self::Hazard),
+            "subgoal" => Ok(Self::Subgoal),
+            other => Err(invalid(format!(
+                "relational definition kind must be 'role', 'predicate', 'effect', 'hazard', or 'subgoal', got {other:?}"
+            ))),
+        }
+    }
+
+    /// Canonical lowercase string name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Role => "role",
+            Self::Predicate => "predicate",
+            Self::Effect => "effect",
+            Self::Hazard => "hazard",
+            Self::Subgoal => "subgoal",
+        }
+    }
+
+    /// Canonical integer code for meta-Datalog AST fact `def_kind(EditId, Code)`.
+    pub const fn code(self) -> u64 {
+        match self {
+            Self::Role => 0,
+            Self::Predicate => 1,
+            Self::Effect => 2,
+            Self::Hazard => 3,
+            Self::Subgoal => 4,
+        }
+    }
+
+    /// True when this definition is the default `Role` kind.
+    pub fn is_role(&self) -> bool {
+        *self == Self::Role
+    }
 }
 
 /// One versioned Datalog definition persisted inside `NativeGridWorldModel` snapshots.
@@ -44,7 +165,8 @@ pub struct RelationalDefinition {
     pub rule_id: String,
     /// Stratified Datalog source fragment validated by `xlog-logic`.
     pub source: String,
-    /// Target channel inside `0..action_role_width` where derived object patches write `1.0`.
+    /// Target channel inside `0..action_role_width` for `Role` definitions (`0` for non-`Role`).
+    #[serde(default)]
     pub role_slot: usize,
     /// Ordered predecessor rule IDs whose retraction cascades to this definition.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -52,20 +174,130 @@ pub struct RelationalDefinition {
     /// Whether this definition is currently active in the live GPU DRed session.
     #[serde(default = "default_true")]
     pub active: bool,
-    /// Deterministic SHA-256 hex digest of `(rule_id, source, role_slot, parent_rule_ids)`.
+    /// Semantic kind of this definition (defaults to `Role` for legacy snapshot compatibility).
+    #[serde(default, skip_serializing_if = "RelationalDefinitionKind::is_role")]
+    pub kind: RelationalDefinitionKind,
+    /// Mutable Bayesian reliability weight in `0..=10000` (persisted outside immutable `digest`).
+    #[serde(
+        default = "default_confidence_bp",
+        skip_serializing_if = "is_default_confidence_bp"
+    )]
+    pub confidence_bp: u32,
+    /// Deterministic SHA-256 hex digest of the structural definition payload.
     pub digest: String,
 }
 
 impl RelationalDefinition {
-    /// Compute the deterministic SHA-256 digest for one relational definition payload.
+    /// Compute the deterministic SHA-256 digest for a `Role` relational definition payload.
     pub fn compute_digest(
         rule_id: &str,
         source: &str,
         role_slot: usize,
         parent_rule_ids: &[String],
     ) -> Result<String> {
-        spatial_digest(&(rule_id, source, role_slot, parent_rule_ids))
+        Self::compute_digest_with_kind(
+            rule_id,
+            source,
+            role_slot,
+            parent_rule_ids,
+            RelationalDefinitionKind::Role,
+        )
     }
+
+    /// Compute the deterministic SHA-256 digest for a typed relational definition payload.
+    ///
+    /// For `RelationalDefinitionKind::Role`, this produces the exact legacy digest over
+    /// `(rule_id, source, role_slot, parent_rule_ids)` for snapshot backward compatibility.
+    pub fn compute_digest_with_kind(
+        rule_id: &str,
+        source: &str,
+        role_slot: usize,
+        parent_rule_ids: &[String],
+        kind: RelationalDefinitionKind,
+    ) -> Result<String> {
+        if kind == RelationalDefinitionKind::Role {
+            spatial_digest(&(rule_id, source, role_slot, parent_rule_ids))
+        } else {
+            spatial_digest(&(rule_id, source, role_slot, parent_rule_ids, kind.as_str()))
+        }
+    }
+}
+
+/// One derived symbolic object-transition effect produced by an active `Effect` definition.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "effect_type", rename_all = "snake_case")]
+pub enum DerivedRelationalEffect {
+    /// Translate all cells of `object_id` by bias-64 encoded `(dx_enc, dy_enc)` (`0..=128`, `64` = `0`).
+    Translate {
+        rule_id: String,
+        object_id: u64,
+        dx_enc: u64,
+        dy_enc: u64,
+        priority_bp: u64,
+        confidence_bp: u32,
+    },
+    /// Recolor all cells of `object_id` to the mode visible color of `source_object_id`.
+    RecolorFrom {
+        rule_id: String,
+        object_id: u64,
+        source_object_id: u64,
+        priority_bp: u64,
+        confidence_bp: u32,
+    },
+    /// Recolor all cells of `object_id` to explicit palette index `target_color` (`0..16`).
+    RecolorColor {
+        rule_id: String,
+        object_id: u64,
+        target_color: u64,
+        priority_bp: u64,
+        confidence_bp: u32,
+    },
+    /// Vacate all cells of `object_id` using `bg_color` (or resolved board background if `>= 16`).
+    Despawn {
+        rule_id: String,
+        object_id: u64,
+        bg_color: u64,
+        priority_bp: u64,
+        confidence_bp: u32,
+    },
+    /// Copy all visible cells of `source_object_id` by bias-64 `(dx_enc, dy_enc)` without vacating source.
+    SpawnCopy {
+        rule_id: String,
+        source_object_id: u64,
+        dx_enc: u64,
+        dy_enc: u64,
+        priority_bp: u64,
+        confidence_bp: u32,
+    },
+}
+
+/// One derived action hazard signal produced by an active `Hazard` definition.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DerivedRelationalHazard {
+    pub rule_id: String,
+    pub action_id: u64,
+    pub risk_bp: u64,
+    pub confidence_bp: u32,
+}
+
+/// One derived subgoal satisfaction signal produced by an active `Subgoal` definition.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DerivedRelationalSubgoal {
+    pub rule_id: String,
+    pub goal_id: u64,
+    pub score_bp: u64,
+    pub confidence_bp: u32,
+}
+
+/// Telemetry returned by [`NativeGridWorldModel::set_relational_definition_weight`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RelationalWeightReport {
+    /// Target rule identifier whose weight was updated.
+    pub rule_id: String,
+    /// Updated reliability weight in basis points (`0..=10000`).
+    pub confidence_bp: u32,
+    /// Effective clamped symbolic mixture weight `clamp(confidence_bp / 10000, 0.0, 0.98)`.
+    pub effective_probability: f32,
 }
 
 /// Scope of `disabled_definition` causal ablation during prediction and attention KL.
@@ -156,11 +388,17 @@ pub struct RelationalRuleProvenance {
     pub rule_id: String,
     /// Deterministic SHA-256 version digest from [`RelationalDefinition::digest`].
     pub digest: String,
-    /// Target channel in `0..action_role_width`.
+    /// Target channel in `0..action_role_width` (`0` for non-`Role` definitions).
     pub role_slot: usize,
+    /// Semantic kind of this definition.
+    #[serde(default)]
+    pub kind: RelationalDefinitionKind,
+    /// Reliability weight in basis points active when this rule fired.
+    #[serde(default = "default_confidence_bp")]
+    pub confidence_bp: u32,
     /// Sorted unique object IDs derived by this rule on the current scene.
     pub object_ids: Vec<u64>,
-    /// Number of derived object/patch support tuples produced by this rule.
+    /// Number of derived object/patch/effect/hazard/subgoal tuples produced by this rule.
     pub proof_count: usize,
     /// Compact grounded supporting-fact derivation traces per derived object.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -189,16 +427,22 @@ pub struct RelationalActivationReport {
 /// Output of evaluating the compiled relational program on one scene under a chosen enabled set.
 #[derive(Clone, Debug)]
 pub(super) struct RelationalSceneOutput {
-    /// `[1024, action_role_width]` little-endian FP32 patch role bytes (excluding CLS row 0).
+    /// `[1024, action_role_width]` little-endian FP32 patch role bytes (empty when width == 0).
     pub role_bytes: Vec<u8>,
-    /// Ordered rule IDs that derived at least one object or patch tuple.
+    /// Ordered rule IDs that derived at least one tuple.
     pub fired_rule_ids: Vec<String>,
-    /// Length-1024 patch mask (`true` iff at least one active rule wrote to that patch).
+    /// Length-1024 patch mask (`true` iff at least one active `Role` rule wrote to that patch).
     pub fired_patch_mask: Vec<bool>,
     /// Per-fired-rule provenance records.
     pub rule_provenance: Vec<RelationalRuleProvenance>,
-    /// Unique `(rule_idx, obj_id)` derived tuples used to compute exact `disabled_calls`.
-    pub derived_pairs: BTreeSet<(usize, u64)>,
+    /// Derived symbolic transition effects tagged with originating definition index.
+    pub derived_effects: Vec<(usize, DerivedRelationalEffect)>,
+    /// Derived action hazard flags.
+    pub derived_hazards: Vec<DerivedRelationalHazard>,
+    /// Derived subgoal satisfaction signals.
+    pub derived_subgoals: Vec<DerivedRelationalSubgoal>,
+    /// Unique `(rule_idx, output_tag, tuple)` derived across all kinds for exact `disabled_calls`.
+    pub derived_tuples: BTreeSet<(usize, String, Vec<i128>)>,
 }
 
 /// Combined normal + optional ablated outputs for one scene evaluation.
@@ -209,6 +453,84 @@ pub(super) struct RelationalEvaluationPair {
     pub disabled_calls: usize,
     /// Patches whose localized role vector changed when `disabled_definition` was ablated.
     pub ablated_patch_mask: Vec<bool>,
+}
+
+/// Standard typed `Effect` output predicate category.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub(super) enum EffectPredicateKind {
+    Translate,
+    RecolorFrom,
+    RecolorColor,
+    Despawn,
+    SpawnCopy,
+}
+
+impl EffectPredicateKind {
+    pub(super) fn from_predicate_name(name: &str) -> Option<Self> {
+        match name {
+            EFFECT_TRANSLATE_PRED => Some(Self::Translate),
+            EFFECT_RECOLOR_FROM_PRED => Some(Self::RecolorFrom),
+            EFFECT_RECOLOR_COLOR_PRED => Some(Self::RecolorColor),
+            EFFECT_DESPAWN_PRED => Some(Self::Despawn),
+            EFFECT_SPAWN_COPY_PRED => Some(Self::SpawnCopy),
+            _ => None,
+        }
+    }
+
+    pub(super) const fn predicate_name(self) -> &'static str {
+        match self {
+            Self::Translate => EFFECT_TRANSLATE_PRED,
+            Self::RecolorFrom => EFFECT_RECOLOR_FROM_PRED,
+            Self::RecolorColor => EFFECT_RECOLOR_COLOR_PRED,
+            Self::Despawn => EFFECT_DESPAWN_PRED,
+            Self::SpawnCopy => EFFECT_SPAWN_COPY_PRED,
+        }
+    }
+
+    pub(super) const fn suffix(self) -> &'static str {
+        match self {
+            Self::Translate => "translate",
+            Self::RecolorFrom => "recolor_from",
+            Self::RecolorColor => "recolor_color",
+            Self::Despawn => "despawn",
+            Self::SpawnCopy => "spawn_copy",
+        }
+    }
+
+    pub(super) const fn schema_types(self) -> &'static [ScalarType] {
+        match self {
+            Self::Translate | Self::SpawnCopy => &[
+                ScalarType::U64,
+                ScalarType::U64,
+                ScalarType::U64,
+                ScalarType::U64,
+            ],
+            Self::RecolorFrom | Self::RecolorColor | Self::Despawn => {
+                &[ScalarType::U64, ScalarType::U64, ScalarType::U64]
+            }
+        }
+    }
+}
+
+/// Compiled output binding for one registered definition.
+#[derive(Clone, Debug)]
+pub(super) enum CompiledDefinitionOutput {
+    Role {
+        def_pred: String,
+        patch_pred: String,
+    },
+    Predicate {
+        def_pred: String,
+    },
+    Effect {
+        effect_preds: Vec<(EffectPredicateKind, String)>,
+    },
+    Hazard {
+        pred: String,
+    },
+    Subgoal {
+        pred: String,
+    },
 }
 
 /// Compiled body atom metadata retained for grounded runtime proof-trace extraction.
@@ -231,6 +553,8 @@ pub(super) struct CompiledTargetClause {
 pub(super) struct CompiledRelationalProgram {
     pub program: LogicProgram,
     pub definitions: Vec<RelationalDefinition>,
+    /// Per-definition compiled output bindings.
+    pub outputs: Vec<CompiledDefinitionOutput>,
     /// Transitive ancestors in `0..definitions.len()` for each definition.
     #[cfg_attr(not(test), allow(dead_code))]
     pub transitive_ancestors: Vec<BTreeSet<usize>>,
@@ -238,6 +562,10 @@ pub(super) struct CompiledRelationalProgram {
     pub transitive_descendants: Vec<BTreeSet<usize>>,
     /// EDB relation names exposed by `program.schemas()` (excluding internal derived preds).
     pub edb_relations: BTreeSet<String>,
+    /// True when any compiled definition references built-in `selected_action(u64)`.
+    pub uses_selected_action: bool,
+    /// True when any compiled definition references built-in `selected_click(u64, u64)`.
+    pub uses_selected_click: bool,
     /// Per-definition target-head clauses for grounded runtime proof-trace extraction.
     pub target_clauses: Vec<Vec<CompiledTargetClause>>,
 }
@@ -250,6 +578,8 @@ pub(super) struct RelationalRuntime {
     cached_store: Option<LogicMaterializedStore>,
     session_runtime: Option<LogicSessionRuntime>,
     enabled_ids: BTreeSet<u64>,
+    last_selected_action: Option<u64>,
+    last_selected_click: Option<(u64, u64)>,
 }
 
 fn def_pred_name(idx: usize) -> String {
@@ -260,8 +590,30 @@ fn patch_pred_name(idx: usize) -> String {
     format!("__xlog_rel_patch_{idx}")
 }
 
+fn eff_pred_name(idx: usize, kind: EffectPredicateKind) -> String {
+    format!("__xlog_rel_eff_{idx}_{}", kind.suffix())
+}
+
+fn haz_pred_name(idx: usize) -> String {
+    format!("__xlog_rel_haz_{idx}")
+}
+
+fn sub_pred_name(idx: usize) -> String {
+    format!("__xlog_rel_sub_{idx}")
+}
+
 fn aux_pred_name(idx: usize, local: &str) -> String {
     format!("__xlog_rel_aux_{idx}_{local}")
+}
+
+fn is_builtin_output_pred(name: &str) -> bool {
+    EffectPredicateKind::from_predicate_name(name).is_some()
+        || name == HAZARD_FLAG_PRED
+        || name == SUBGOAL_SATISFIED_PRED
+}
+
+fn is_reserved_edb_pred(name: &str) -> bool {
+    name == OBJ_PATCH_PRED || name == SELECTED_ACTION_PRED || name == SELECTED_CLICK_PRED
 }
 
 fn is_valid_xlog_ident(name: &str) -> bool {
@@ -290,7 +642,63 @@ pub(super) fn def_schema_pred(name: impl Into<String>, types: Vec<ScalarType>) -
     }
 }
 
-fn validate_single_parsed_source(rule_id: &str, source: &str) -> Result<(Program, String)> {
+enum ValidatedTarget {
+    Role {
+        head: String,
+    },
+    Predicate {
+        head: String,
+        types: Vec<ScalarType>,
+    },
+    Effect {
+        effects: BTreeSet<EffectPredicateKind>,
+    },
+    Hazard,
+    Subgoal,
+}
+
+fn is_supported_relational_scalar(ty: &TypeRef) -> Option<ScalarType> {
+    match ty {
+        TypeRef::Scalar(
+            s @ (ScalarType::U64
+            | ScalarType::I64
+            | ScalarType::U32
+            | ScalarType::I32
+            | ScalarType::Bool),
+        ) => Some(*s),
+        _ => None,
+    }
+}
+
+fn validate_declared_schema(
+    rule_id: &str,
+    pred_name: &str,
+    parsed: &Program,
+    expected: &[ScalarType],
+) -> Result<()> {
+    for pred in &parsed.predicates {
+        if pred.name == pred_name {
+            let cols = pred.schema_columns();
+            let matches = cols.len() == expected.len()
+                && cols
+                    .iter()
+                    .zip(expected)
+                    .all(|(col, ty)| col.typ == TypeRef::Scalar(*ty));
+            if !matches {
+                return Err(invalid(format!(
+                    "relational definition {rule_id:?} predicate {pred_name:?} must have schema {expected:?}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_single_parsed_source(
+    rule_id: &str,
+    source: &str,
+    kind: RelationalDefinitionKind,
+) -> Result<(Program, ValidatedTarget)> {
     if source.trim().is_empty() {
         return Err(invalid(format!(
             "relational definition {rule_id:?} source must not be empty"
@@ -326,9 +734,10 @@ fn validate_single_parsed_source(rule_id: &str, source: &str) -> Result<(Program
                 "relational definition {rule_id:?} uses reserved predicate prefix {RESERVED_PREFIX:?}"
             )));
         }
-        if rule.head.predicate == OBJ_PATCH_PRED {
+        if is_reserved_edb_pred(&rule.head.predicate) {
             return Err(invalid(format!(
-                "relational definition {rule_id:?} cannot redefine input relation {OBJ_PATCH_PRED:?}"
+                "relational definition {rule_id:?} cannot redefine input relation {:?}",
+                rule.head.predicate
             )));
         }
         for lit in &rule.body {
@@ -348,33 +757,223 @@ fn validate_single_parsed_source(rule_id: &str, source: &str) -> Result<(Program
         }
     }
 
-    let mut unary_heads = BTreeSet::new();
-    for rule in &parsed.rules {
-        if rule.head.arity() == 1 {
-            unary_heads.insert(rule.head.predicate.clone());
+    match kind {
+        RelationalDefinitionKind::Role => {
+            let mut unary_heads = BTreeSet::new();
+            for rule in &parsed.rules {
+                if is_builtin_output_pred(&rule.head.predicate) {
+                    return Err(invalid(format!(
+                        "role relational definition {rule_id:?} cannot derive typed output predicate {:?}",
+                        rule.head.predicate
+                    )));
+                }
+                if rule.head.arity() == 1 {
+                    unary_heads.insert(rule.head.predicate.clone());
+                }
+            }
+            let target_head = if unary_heads.contains("fires") {
+                "fires".to_string()
+            } else if is_valid_xlog_ident(rule_id) && unary_heads.contains(rule_id) {
+                rule_id.to_string()
+            } else if unary_heads.len() == 1 {
+                unary_heads.into_iter().next().expect("checked len == 1")
+            } else {
+                return Err(invalid(format!(
+                    "relational definition {rule_id:?} must derive a unary output predicate named 'fires(Obj)' or '{rule_id}(Obj)'"
+                )));
+            };
+            for rule in &parsed.rules {
+                if rule.head.predicate == target_head && rule.head.arity() != 1 {
+                    return Err(invalid(format!(
+                        "relational definition {rule_id:?} target predicate {target_head:?} must have arity 1"
+                    )));
+                }
+            }
+            validate_declared_schema(rule_id, &target_head, &parsed, &[ScalarType::U64])?;
+            Ok((parsed, ValidatedTarget::Role { head: target_head }))
+        }
+        RelationalDefinitionKind::Predicate => {
+            let mut heads: BTreeMap<String, usize> = BTreeMap::new();
+            for rule in &parsed.rules {
+                if is_builtin_output_pred(&rule.head.predicate) {
+                    return Err(invalid(format!(
+                        "predicate relational definition {rule_id:?} cannot derive typed output predicate {:?}",
+                        rule.head.predicate
+                    )));
+                }
+                let arity = rule.head.arity();
+                if let Some(&prev) = heads.get(&rule.head.predicate) {
+                    if prev != arity {
+                        return Err(invalid(format!(
+                            "predicate relational definition {rule_id:?} has inconsistent arity for {:?}",
+                            rule.head.predicate
+                        )));
+                    }
+                } else {
+                    heads.insert(rule.head.predicate.clone(), arity);
+                }
+            }
+            let target_head = if is_valid_xlog_ident(rule_id) && heads.contains_key(rule_id) {
+                rule_id.to_string()
+            } else if heads.contains_key("fires") {
+                "fires".to_string()
+            } else if heads.len() == 1 {
+                heads.keys().next().expect("checked len == 1").clone()
+            } else {
+                return Err(invalid(format!(
+                    "predicate relational definition {rule_id:?} must derive a target predicate named '{rule_id}(...)' or 'fires(...)'"
+                )));
+            };
+            let arity = heads[&target_head];
+            if !(1..=4).contains(&arity) {
+                return Err(invalid(format!(
+                    "predicate relational definition {rule_id:?} target predicate {target_head:?} must have arity 1..=4, got {arity}"
+                )));
+            }
+            let types = if let Some(decl) = parsed.predicates.iter().find(|p| p.name == target_head)
+            {
+                let cols = decl.schema_columns();
+                if cols.len() != arity {
+                    return Err(invalid(format!(
+                        "predicate relational definition {rule_id:?} declaration for {target_head:?} has arity {}, expected {arity}",
+                        cols.len()
+                    )));
+                }
+                cols.iter()
+                    .map(|c| {
+                        is_supported_relational_scalar(&c.typ).ok_or_else(|| {
+                            invalid(format!(
+                                "predicate relational definition {rule_id:?} column type {:?} is unsupported",
+                                c.typ
+                            ))
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            } else {
+                vec![ScalarType::U64; arity]
+            };
+            Ok((
+                parsed,
+                ValidatedTarget::Predicate {
+                    head: target_head,
+                    types,
+                },
+            ))
+        }
+        RelationalDefinitionKind::Effect => {
+            let mut effects = BTreeSet::new();
+            for rule in &parsed.rules {
+                let pred = rule.head.predicate.as_str();
+                if pred == HAZARD_FLAG_PRED || pred == SUBGOAL_SATISFIED_PRED {
+                    return Err(invalid(format!(
+                        "effect relational definition {rule_id:?} cannot derive {pred:?}"
+                    )));
+                }
+                if let Some(eff_kind) = EffectPredicateKind::from_predicate_name(pred) {
+                    let expected = eff_kind.schema_types();
+                    if rule.head.arity() != expected.len() {
+                        return Err(invalid(format!(
+                            "effect relational definition {rule_id:?} predicate {pred:?} must have arity {}, got {}",
+                            expected.len(),
+                            rule.head.arity()
+                        )));
+                    }
+                    effects.insert(eff_kind);
+                }
+            }
+            if effects.is_empty() {
+                return Err(invalid(format!(
+                    "effect relational definition {rule_id:?} must derive at least one typed effect_* predicate"
+                )));
+            }
+            for &eff_kind in &effects {
+                validate_declared_schema(
+                    rule_id,
+                    eff_kind.predicate_name(),
+                    &parsed,
+                    eff_kind.schema_types(),
+                )?;
+            }
+            Ok((parsed, ValidatedTarget::Effect { effects }))
+        }
+        RelationalDefinitionKind::Hazard => {
+            let mut has_hazard = false;
+            for rule in &parsed.rules {
+                let pred = rule.head.predicate.as_str();
+                if EffectPredicateKind::from_predicate_name(pred).is_some()
+                    || pred == SUBGOAL_SATISFIED_PRED
+                {
+                    return Err(invalid(format!(
+                        "hazard relational definition {rule_id:?} cannot derive {pred:?}"
+                    )));
+                }
+                if pred == HAZARD_FLAG_PRED {
+                    if rule.head.arity() != 2 {
+                        return Err(invalid(format!(
+                            "hazard relational definition {rule_id:?} predicate {HAZARD_FLAG_PRED:?} must have arity 2, got {}",
+                            rule.head.arity()
+                        )));
+                    }
+                    has_hazard = true;
+                }
+            }
+            if !has_hazard {
+                return Err(invalid(format!(
+                    "hazard relational definition {rule_id:?} must derive {HAZARD_FLAG_PRED}(Act, RiskBp)"
+                )));
+            }
+            validate_declared_schema(
+                rule_id,
+                HAZARD_FLAG_PRED,
+                &parsed,
+                &[ScalarType::U64, ScalarType::U64],
+            )?;
+            Ok((parsed, ValidatedTarget::Hazard))
+        }
+        RelationalDefinitionKind::Subgoal => {
+            let mut has_subgoal = false;
+            for rule in &parsed.rules {
+                let pred = rule.head.predicate.as_str();
+                if EffectPredicateKind::from_predicate_name(pred).is_some()
+                    || pred == HAZARD_FLAG_PRED
+                {
+                    return Err(invalid(format!(
+                        "subgoal relational definition {rule_id:?} cannot derive {pred:?}"
+                    )));
+                }
+                if pred == SUBGOAL_SATISFIED_PRED {
+                    if rule.head.arity() != 2 {
+                        return Err(invalid(format!(
+                            "subgoal relational definition {rule_id:?} predicate {SUBGOAL_SATISFIED_PRED:?} must have arity 2, got {}",
+                            rule.head.arity()
+                        )));
+                    }
+                    has_subgoal = true;
+                }
+            }
+            if !has_subgoal {
+                return Err(invalid(format!(
+                    "subgoal relational definition {rule_id:?} must derive {SUBGOAL_SATISFIED_PRED}(GoalId, ScoreBp)"
+                )));
+            }
+            validate_declared_schema(
+                rule_id,
+                SUBGOAL_SATISFIED_PRED,
+                &parsed,
+                &[ScalarType::U64, ScalarType::U64],
+            )?;
+            Ok((parsed, ValidatedTarget::Subgoal))
         }
     }
-    let target_head = if unary_heads.contains("fires") {
-        "fires".to_string()
-    } else if is_valid_xlog_ident(rule_id) && unary_heads.contains(rule_id) {
-        rule_id.to_string()
-    } else if unary_heads.len() == 1 {
-        unary_heads.into_iter().next().expect("checked len == 1")
-    } else {
-        return Err(invalid(format!(
-            "relational definition {rule_id:?} must derive a unary output predicate named 'fires(Obj)' or '{rule_id}(Obj)'"
-        )));
-    };
+}
 
-    // Ensure every head rule for target_head has arity 1.
-    for rule in &parsed.rules {
-        if rule.head.predicate == target_head && rule.head.arity() != 1 {
-            return Err(invalid(format!(
-                "relational definition {rule_id:?} target predicate {target_head:?} must have arity 1"
-            )));
-        }
-    }
-    Ok((parsed, target_head))
+fn program_references_pred(parsed: &Program, pred_name: &str) -> bool {
+    parsed.predicates.iter().any(|p| p.name == pred_name)
+        || parsed.rules.iter().any(|rule| {
+            rule.body
+                .iter()
+                .any(|lit| lit.atom().is_some_and(|a| a.predicate == pred_name))
+        })
 }
 
 fn rewrite_atom(atom: &Atom, rename: &dyn Fn(&str) -> String) -> Atom {
@@ -393,25 +992,51 @@ fn rewrite_body_literal(lit: &BodyLiteral, rename: &dyn Fn(&str) -> String) -> B
 }
 
 /// Validate a candidate relational definition against the existing registry and model width.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn validate_new_definition(
     existing: &[RelationalDefinition],
     rule_id: &str,
     source: &str,
-    role_slot: usize,
+    role_slot: Option<usize>,
     parent_rule_ids: Vec<String>,
+    kind: RelationalDefinitionKind,
+    confidence_bp: u32,
     action_role_width: Option<usize>,
 ) -> Result<RelationalDefinition> {
-    let width = action_role_width.ok_or_else(|| {
-        invalid("relational definitions require a model created with action_role_width > 0")
-    })?;
-    if role_slot >= width {
-        return Err(invalid(format!(
-            "relational definition {rule_id:?} role_slot {role_slot} out of bounds for action_role_width {width}"
-        )));
-    }
+    validate_confidence_bp(confidence_bp)?;
+    let resolved_role_slot = if kind == RelationalDefinitionKind::Role {
+        let width = action_role_width.ok_or_else(|| {
+            invalid(
+                "role relational definitions require a model created with action_role_width > 0",
+            )
+        })?;
+        let slot = role_slot.ok_or_else(|| {
+            invalid(format!(
+                "role relational definition {rule_id:?} requires an explicit role_slot in 0..{width}"
+            ))
+        })?;
+        if slot >= width {
+            return Err(invalid(format!(
+                "relational definition {rule_id:?} role_slot {slot} out of bounds for action_role_width {width}"
+            )));
+        }
+        slot
+    } else {
+        if let Some(slot) = role_slot {
+            if let Some(width) = action_role_width {
+                if slot >= width {
+                    return Err(invalid(format!(
+                        "relational definition {rule_id:?} role_slot {slot} out of bounds for action_role_width {width}"
+                    )));
+                }
+            }
+        }
+        role_slot.unwrap_or(0)
+    };
     if rule_id.is_empty()
         || rule_id.starts_with(RESERVED_PREFIX)
-        || rule_id == OBJ_PATCH_PRED
+        || is_reserved_edb_pred(rule_id)
+        || is_builtin_output_pred(rule_id)
         || rule_id == "fires"
     {
         return Err(invalid(format!(
@@ -441,15 +1066,22 @@ pub(super) fn validate_new_definition(
             )));
         }
     }
-    let _ = validate_single_parsed_source(rule_id, source)?;
-    let digest =
-        RelationalDefinition::compute_digest(rule_id, source, role_slot, &parent_rule_ids)?;
+    let _ = validate_single_parsed_source(rule_id, source, kind)?;
+    let digest = RelationalDefinition::compute_digest_with_kind(
+        rule_id,
+        source,
+        resolved_role_slot,
+        &parent_rule_ids,
+        kind,
+    )?;
     let candidate = RelationalDefinition {
         rule_id: rule_id.to_owned(),
         source: source.to_owned(),
-        role_slot,
+        role_slot: resolved_role_slot,
         parent_rule_ids,
         active: true,
+        kind,
+        confidence_bp,
         digest,
     };
     let mut trial = existing.to_vec();
@@ -539,21 +1171,27 @@ pub(super) fn compile_relational_program(
             "cannot compile empty relational definition registry",
         ));
     }
-    let width = action_role_width.ok_or_else(|| {
-        invalid("relational definitions require a model created with action_role_width > 0")
-    })?;
     for def in defs {
-        if def.role_slot >= width {
-            return Err(invalid(format!(
-                "relational definition {:?} role_slot {} out of bounds for action_role_width {width}",
-                def.rule_id, def.role_slot
-            )));
+        validate_confidence_bp(def.confidence_bp)?;
+        if def.kind == RelationalDefinitionKind::Role {
+            let width = action_role_width.ok_or_else(|| {
+                invalid(
+                    "role relational definitions require a model created with action_role_width > 0",
+                )
+            })?;
+            if def.role_slot >= width {
+                return Err(invalid(format!(
+                    "relational definition {:?} role_slot {} out of bounds for action_role_width {width}",
+                    def.rule_id, def.role_slot
+                )));
+            }
         }
-        let expected_digest = RelationalDefinition::compute_digest(
+        let expected_digest = RelationalDefinition::compute_digest_with_kind(
             &def.rule_id,
             &def.source,
             def.role_slot,
             &def.parent_rule_ids,
+            def.kind,
         )?;
         if def.digest != expected_digest {
             return Err(invalid(format!(
@@ -565,9 +1203,35 @@ pub(super) fn compile_relational_program(
 
     let (transitive_ancestors, transitive_descendants) = compute_dependency_closures(defs)?;
 
+    let mut parsed_defs: Vec<(Program, ValidatedTarget)> = Vec::with_capacity(defs.len());
+    for def in defs {
+        parsed_defs.push(validate_single_parsed_source(
+            &def.rule_id,
+            &def.source,
+            def.kind,
+        )?);
+    }
+
+    let uses_obj_patch = defs
+        .iter()
+        .any(|d| d.kind == RelationalDefinitionKind::Role)
+        || parsed_defs
+            .iter()
+            .any(|(p, _)| program_references_pred(p, OBJ_PATCH_PRED));
+    let uses_selected_action = parsed_defs
+        .iter()
+        .any(|(p, _)| program_references_pred(p, SELECTED_ACTION_PRED));
+    let uses_selected_click = parsed_defs
+        .iter()
+        .any(|(p, _)| program_references_pred(p, SELECTED_CLICK_PRED));
+
     let mut exported_aliases: BTreeSet<String> = BTreeSet::new();
     for def in defs {
-        if is_valid_xlog_ident(&def.rule_id) {
+        if matches!(
+            def.kind,
+            RelationalDefinitionKind::Role | RelationalDefinitionKind::Predicate
+        ) && is_valid_xlog_ident(&def.rule_id)
+        {
             exported_aliases.insert(def.rule_id.clone());
         }
     }
@@ -576,6 +1240,7 @@ pub(super) fn compile_relational_program(
     let mut declared_preds: BTreeMap<String, Vec<TypeRef>> = BTreeMap::new();
     let mut derived_preds: BTreeSet<String> = BTreeSet::new();
     let mut target_clauses: Vec<Vec<CompiledTargetClause>> = Vec::with_capacity(defs.len());
+    let mut outputs: Vec<CompiledDefinitionOutput> = Vec::with_capacity(defs.len());
 
     let register_pred = |merged: &mut Program,
                          declared: &mut BTreeMap<String, Vec<TypeRef>>,
@@ -601,28 +1266,60 @@ pub(super) fn compile_relational_program(
         &mut declared_preds,
         def_schema_pred(RULE_ENABLED_PRED, vec![ScalarType::U64]),
     )?;
-    register_pred(
-        &mut merged,
-        &mut declared_preds,
-        def_schema_pred(OBJ_PATCH_PRED, vec![ScalarType::U64, ScalarType::U64]),
-    )?;
+    if uses_obj_patch {
+        register_pred(
+            &mut merged,
+            &mut declared_preds,
+            def_schema_pred(OBJ_PATCH_PRED, vec![ScalarType::U64, ScalarType::U64]),
+        )?;
+    }
+    if uses_selected_action {
+        register_pred(
+            &mut merged,
+            &mut declared_preds,
+            def_schema_pred(SELECTED_ACTION_PRED, vec![ScalarType::U64]),
+        )?;
+    }
+    if uses_selected_click {
+        register_pred(
+            &mut merged,
+            &mut declared_preds,
+            def_schema_pred(SELECTED_CLICK_PRED, vec![ScalarType::U64, ScalarType::U64]),
+        )?;
+    }
 
-    for (idx, def) in defs.iter().enumerate() {
-        let (parsed, target_head) = validate_single_parsed_source(&def.rule_id, &def.source)?;
-
+    for (idx, (def, (parsed, target))) in defs.iter().zip(parsed_defs).enumerate() {
         let local_heads: BTreeSet<String> = parsed
             .rules
             .iter()
             .map(|r| r.head.predicate.clone())
             .collect();
-        let def_pred = def_pred_name(idx);
-        let patch_pred = patch_pred_name(idx);
-        derived_preds.insert(def_pred.clone());
-        derived_preds.insert(patch_pred.clone());
+
+        // Build per-definition renaming map from source predicates to internal names.
+        let mut special_renames: HashMap<String, String> = HashMap::new();
+        match &target {
+            ValidatedTarget::Role { head } | ValidatedTarget::Predicate { head, .. } => {
+                special_renames.insert(head.clone(), def_pred_name(idx));
+            }
+            ValidatedTarget::Effect { effects } => {
+                for &eff_kind in effects {
+                    special_renames.insert(
+                        eff_kind.predicate_name().to_string(),
+                        eff_pred_name(idx, eff_kind),
+                    );
+                }
+            }
+            ValidatedTarget::Hazard => {
+                special_renames.insert(HAZARD_FLAG_PRED.to_string(), haz_pred_name(idx));
+            }
+            ValidatedTarget::Subgoal => {
+                special_renames.insert(SUBGOAL_SATISFIED_PRED.to_string(), sub_pred_name(idx));
+            }
+        }
 
         let rename = |pred: &str| -> String {
-            if pred == target_head {
-                def_pred.clone()
+            if let Some(mapped) = special_renames.get(pred) {
+                mapped.clone()
             } else if local_heads.contains(pred) && !exported_aliases.contains(pred) {
                 aux_pred_name(idx, pred)
             } else {
@@ -642,19 +1339,12 @@ pub(super) fn compile_relational_program(
             }
         }
 
-        // Register renamed predicate declarations.
+        // Register renamed non-special predicate declarations.
         for pred in parsed.predicates {
-            let new_name = rename(&pred.name);
-            let cols = pred.schema_columns();
-            if new_name == def_pred {
-                if cols.len() != 1 || cols[0].typ != TypeRef::Scalar(ScalarType::U64) {
-                    return Err(invalid(format!(
-                        "relational definition {:?} output predicate {:?} must have schema (u64)",
-                        def.rule_id, pred.name
-                    )));
-                }
+            if special_renames.contains_key(&pred.name) {
                 continue;
             }
+            let new_name = rename(&pred.name);
             if local_heads.contains(&pred.name) && !exported_aliases.contains(&pred.name) {
                 derived_preds.insert(new_name.clone());
             }
@@ -667,16 +1357,185 @@ pub(super) fn compile_relational_program(
             register_pred(&mut merged, &mut declared_preds, renamed)?;
         }
 
-        register_pred(
-            &mut merged,
-            &mut declared_preds,
-            def_schema_pred(&def_pred, vec![ScalarType::U64]),
-        )?;
-        register_pred(
-            &mut merged,
-            &mut declared_preds,
-            def_schema_pred(&patch_pred, vec![ScalarType::U64, ScalarType::U64]),
-        )?;
+        // Register internal output predicates, exports, and queries per kind.
+        let role_target_head = match &target {
+            ValidatedTarget::Role { head } => Some(head.clone()),
+            _ => None,
+        };
+        match target {
+            ValidatedTarget::Role { .. } => {
+                let def_pred = def_pred_name(idx);
+                let patch_pred = patch_pred_name(idx);
+                derived_preds.insert(def_pred.clone());
+                derived_preds.insert(patch_pred.clone());
+                register_pred(
+                    &mut merged,
+                    &mut declared_preds,
+                    def_schema_pred(&def_pred, vec![ScalarType::U64]),
+                )?;
+                register_pred(
+                    &mut merged,
+                    &mut declared_preds,
+                    def_schema_pred(&patch_pred, vec![ScalarType::U64, ScalarType::U64]),
+                )?;
+                if is_valid_xlog_ident(&def.rule_id) {
+                    derived_preds.insert(def.rule_id.clone());
+                    register_pred(
+                        &mut merged,
+                        &mut declared_preds,
+                        def_schema_pred(&def.rule_id, vec![ScalarType::U64]),
+                    )?;
+                    let obj_var = Term::Variable("__xlog_obj".to_string());
+                    merged.rules.push(Rule {
+                        head: Atom {
+                            predicate: def.rule_id.clone(),
+                            terms: vec![obj_var.clone()],
+                        },
+                        body: vec![BodyLiteral::Positive(Atom {
+                            predicate: def_pred.clone(),
+                            terms: vec![obj_var],
+                        })],
+                    });
+                }
+                let obj_var = Term::Variable("__xlog_obj".to_string());
+                let patch_var = Term::Variable("__xlog_patch".to_string());
+                merged.rules.push(Rule {
+                    head: Atom {
+                        predicate: patch_pred.clone(),
+                        terms: vec![obj_var.clone(), patch_var.clone()],
+                    },
+                    body: vec![
+                        BodyLiteral::Positive(Atom {
+                            predicate: def_pred.clone(),
+                            terms: vec![obj_var.clone()],
+                        }),
+                        BodyLiteral::Positive(Atom {
+                            predicate: OBJ_PATCH_PRED.to_string(),
+                            terms: vec![obj_var.clone(), patch_var.clone()],
+                        }),
+                    ],
+                });
+                merged.queries.push(Query {
+                    atom: Atom {
+                        predicate: def_pred.clone(),
+                        terms: vec![Term::Variable("Obj".to_string())],
+                    },
+                });
+                merged.queries.push(Query {
+                    atom: Atom {
+                        predicate: patch_pred.clone(),
+                        terms: vec![
+                            Term::Variable("Obj".to_string()),
+                            Term::Variable("Patch".to_string()),
+                        ],
+                    },
+                });
+                outputs.push(CompiledDefinitionOutput::Role {
+                    def_pred,
+                    patch_pred,
+                });
+            }
+            ValidatedTarget::Predicate { types, .. } => {
+                let arity = types.len();
+                let def_pred = def_pred_name(idx);
+                derived_preds.insert(def_pred.clone());
+                register_pred(
+                    &mut merged,
+                    &mut declared_preds,
+                    def_schema_pred(&def_pred, types.clone()),
+                )?;
+                let vars: Vec<Term> = (0..arity)
+                    .map(|c| Term::Variable(format!("__xlog_v{c}")))
+                    .collect();
+                if is_valid_xlog_ident(&def.rule_id) {
+                    derived_preds.insert(def.rule_id.clone());
+                    register_pred(
+                        &mut merged,
+                        &mut declared_preds,
+                        def_schema_pred(&def.rule_id, types),
+                    )?;
+                    merged.rules.push(Rule {
+                        head: Atom {
+                            predicate: def.rule_id.clone(),
+                            terms: vars.clone(),
+                        },
+                        body: vec![BodyLiteral::Positive(Atom {
+                            predicate: def_pred.clone(),
+                            terms: vars.clone(),
+                        })],
+                    });
+                }
+                merged.queries.push(Query {
+                    atom: Atom {
+                        predicate: def_pred.clone(),
+                        terms: vars,
+                    },
+                });
+                outputs.push(CompiledDefinitionOutput::Predicate { def_pred });
+            }
+            ValidatedTarget::Effect { effects } => {
+                let mut effect_preds = Vec::with_capacity(effects.len());
+                for eff_kind in effects {
+                    let pred_name = eff_pred_name(idx, eff_kind);
+                    let types = eff_kind.schema_types().to_vec();
+                    let vars: Vec<Term> = (0..types.len())
+                        .map(|c| Term::Variable(format!("__xlog_e{c}")))
+                        .collect();
+                    derived_preds.insert(pred_name.clone());
+                    register_pred(
+                        &mut merged,
+                        &mut declared_preds,
+                        def_schema_pred(&pred_name, types),
+                    )?;
+                    merged.queries.push(Query {
+                        atom: Atom {
+                            predicate: pred_name.clone(),
+                            terms: vars,
+                        },
+                    });
+                    effect_preds.push((eff_kind, pred_name));
+                }
+                outputs.push(CompiledDefinitionOutput::Effect { effect_preds });
+            }
+            ValidatedTarget::Hazard => {
+                let pred = haz_pred_name(idx);
+                derived_preds.insert(pred.clone());
+                register_pred(
+                    &mut merged,
+                    &mut declared_preds,
+                    def_schema_pred(&pred, vec![ScalarType::U64, ScalarType::U64]),
+                )?;
+                merged.queries.push(Query {
+                    atom: Atom {
+                        predicate: pred.clone(),
+                        terms: vec![
+                            Term::Variable("Act".to_string()),
+                            Term::Variable("RiskBp".to_string()),
+                        ],
+                    },
+                });
+                outputs.push(CompiledDefinitionOutput::Hazard { pred });
+            }
+            ValidatedTarget::Subgoal => {
+                let pred = sub_pred_name(idx);
+                derived_preds.insert(pred.clone());
+                register_pred(
+                    &mut merged,
+                    &mut declared_preds,
+                    def_schema_pred(&pred, vec![ScalarType::U64, ScalarType::U64]),
+                )?;
+                merged.queries.push(Query {
+                    atom: Atom {
+                        predicate: pred.clone(),
+                        terms: vec![
+                            Term::Variable("GoalId".to_string()),
+                            Term::Variable("ScoreBp".to_string()),
+                        ],
+                    },
+                });
+                outputs.push(CompiledDefinitionOutput::Subgoal { pred });
+            }
+        }
 
         // Build activity gates for this rule and every transitive parent.
         let mut gate_literals = Vec::with_capacity(1 + transitive_ancestors[idx].len());
@@ -693,43 +1552,45 @@ pub(super) fn compile_relational_program(
 
         let mut def_target_clauses = Vec::new();
         for rule in parsed.rules {
-            if rule.head.predicate == target_head {
-                let mut positive_atoms = Vec::new();
-                let mut negative_atoms = Vec::new();
-                for lit in &rule.body {
-                    match lit {
-                        BodyLiteral::Positive(a) => {
-                            let display_predicate = if a.predicate == target_head {
-                                def.rule_id.clone()
-                            } else {
-                                a.predicate.clone()
-                            };
-                            positive_atoms.push(CompiledTraceAtom {
-                                display_predicate,
-                                runtime_predicate: rename(&a.predicate),
-                                terms: a.terms.clone(),
-                            });
+            if let Some(target_head) = role_target_head.as_deref() {
+                if rule.head.predicate == target_head {
+                    let mut positive_atoms = Vec::new();
+                    let mut negative_atoms = Vec::new();
+                    for lit in &rule.body {
+                        match lit {
+                            BodyLiteral::Positive(a) => {
+                                let display_predicate = if a.predicate == target_head {
+                                    def.rule_id.clone()
+                                } else {
+                                    a.predicate.clone()
+                                };
+                                positive_atoms.push(CompiledTraceAtom {
+                                    display_predicate,
+                                    runtime_predicate: rename(&a.predicate),
+                                    terms: a.terms.clone(),
+                                });
+                            }
+                            BodyLiteral::Negated(a) => {
+                                let display_predicate = if a.predicate == target_head {
+                                    def.rule_id.clone()
+                                } else {
+                                    a.predicate.clone()
+                                };
+                                negative_atoms.push(CompiledTraceAtom {
+                                    display_predicate,
+                                    runtime_predicate: rename(&a.predicate),
+                                    terms: a.terms.clone(),
+                                });
+                            }
+                            _ => {}
                         }
-                        BodyLiteral::Negated(a) => {
-                            let display_predicate = if a.predicate == target_head {
-                                def.rule_id.clone()
-                            } else {
-                                a.predicate.clone()
-                            };
-                            negative_atoms.push(CompiledTraceAtom {
-                                display_predicate,
-                                runtime_predicate: rename(&a.predicate),
-                                terms: a.terms.clone(),
-                            });
-                        }
-                        _ => {}
                     }
+                    def_target_clauses.push(CompiledTargetClause {
+                        head_term: rule.head.terms[0].clone(),
+                        positive_atoms,
+                        negative_atoms,
+                    });
                 }
-                def_target_clauses.push(CompiledTargetClause {
-                    head_term: rule.head.terms[0].clone(),
-                    positive_atoms,
-                    negative_atoms,
-                });
             }
             let head = rewrite_atom(&rule.head, &rename);
             let mut body = gate_literals.clone();
@@ -741,65 +1602,6 @@ pub(super) fn compile_relational_program(
             merged.rules.push(Rule { head, body });
         }
         target_clauses.push(def_target_clauses);
-
-        // Export rule_id alias so child definitions can compose against parent rule names.
-        if is_valid_xlog_ident(&def.rule_id) {
-            derived_preds.insert(def.rule_id.clone());
-            register_pred(
-                &mut merged,
-                &mut declared_preds,
-                def_schema_pred(&def.rule_id, vec![ScalarType::U64]),
-            )?;
-            let obj_var = Term::Variable("__xlog_obj".to_string());
-            merged.rules.push(Rule {
-                head: Atom {
-                    predicate: def.rule_id.clone(),
-                    terms: vec![obj_var.clone()],
-                },
-                body: vec![BodyLiteral::Positive(Atom {
-                    predicate: def_pred.clone(),
-                    terms: vec![obj_var],
-                })],
-            });
-        }
-
-        // Strict object-local patch join rule:
-        // __xlog_rel_patch_i(Obj, Patch) :- __xlog_rel_def_i(Obj), obj_patch(Obj, Patch).
-        let obj_var = Term::Variable("__xlog_obj".to_string());
-        let patch_var = Term::Variable("__xlog_patch".to_string());
-        merged.rules.push(Rule {
-            head: Atom {
-                predicate: patch_pred.clone(),
-                terms: vec![obj_var.clone(), patch_var.clone()],
-            },
-            body: vec![
-                BodyLiteral::Positive(Atom {
-                    predicate: def_pred.clone(),
-                    terms: vec![obj_var.clone()],
-                }),
-                BodyLiteral::Positive(Atom {
-                    predicate: OBJ_PATCH_PRED.to_string(),
-                    terms: vec![obj_var.clone(), patch_var.clone()],
-                }),
-            ],
-        });
-
-        // Queries: 2*idx -> derived objects; 2*idx+1 -> derived (object, patch) pairs.
-        merged.queries.push(Query {
-            atom: Atom {
-                predicate: def_pred,
-                terms: vec![Term::Variable("Obj".to_string())],
-            },
-        });
-        merged.queries.push(Query {
-            atom: Atom {
-                predicate: patch_pred,
-                terms: vec![
-                    Term::Variable("Obj".to_string()),
-                    Term::Variable("Patch".to_string()),
-                ],
-            },
-        });
     }
 
     let program = LogicProgram::compile_program(merged)?;
@@ -817,9 +1619,12 @@ pub(super) fn compile_relational_program(
     Ok(CompiledRelationalProgram {
         program,
         definitions: defs.to_vec(),
+        outputs,
         transitive_ancestors,
         transitive_descendants,
         edb_relations,
+        uses_selected_action,
+        uses_selected_click,
         target_clauses,
     })
 }
@@ -902,11 +1707,14 @@ pub(super) fn build_localized_role_bytes(
         vec![0.0f32; expected_floats]
     };
 
-    // Clear all channels owned by effectively active relational definitions so unfired active
-    // definitions cannot inherit stale external signal, while disabled definitions leave the
-    // baseline tensor identical to the parent model without those definitions.
+    // Clear all channels owned by effectively active `Role` definitions so unfired active
+    // definitions cannot inherit stale external signal, while non-`Role` definitions never touch
+    // action role channels and disabled definitions preserve exact parent bytes.
     let mut owned_slots = BTreeSet::new();
     for (idx, def) in definitions.iter().enumerate() {
+        if def.kind != RelationalDefinitionKind::Role {
+            continue;
+        }
         if def.role_slot >= action_role_width {
             return Err(invalid(format!(
                 "relational definition {:?} role_slot {} out of bounds for action_role_width {action_role_width}",
@@ -926,7 +1734,7 @@ pub(super) fn build_localized_role_bytes(
 
     let mut fired_patch_mask = vec![false; GRID_PATCHES];
     for (idx, (def, pairs)) in definitions.iter().zip(derived_patches_by_def).enumerate() {
-        if !active_indices.contains(&(idx as u64)) {
+        if def.kind != RelationalDefinitionKind::Role || !active_indices.contains(&(idx as u64)) {
             continue;
         }
         for &(_obj, patch) in pairs {
@@ -1333,6 +2141,66 @@ fn upload_u64_set(provider: &CudaKernelProvider, values: &BTreeSet<u64>) -> Resu
     provider.create_buffer_from_slice::<u64>(&slice, schema)
 }
 
+fn upload_u64_pair_single(
+    provider: &CudaKernelProvider,
+    schema: &Schema,
+    pair: Option<(u64, u64)>,
+) -> Result<CudaBuffer> {
+    let Some((a, b)) = pair else {
+        return provider.create_empty_buffer(schema.clone());
+    };
+    let c0 = a.to_le_bytes();
+    let c1 = b.to_le_bytes();
+    provider.create_buffer_from_slices(&[&c0[..], &c1[..]], schema.clone())
+}
+
+fn download_u64_pair(provider: &CudaKernelProvider, buf: &CudaBuffer) -> Result<Vec<(u64, u64)>> {
+    let c0 = provider.download_column::<u64>(buf, 0)?;
+    let c1 = provider.download_column::<u64>(buf, 1)?;
+    let mut rows: Vec<(u64, u64)> = c0.into_iter().zip(c1).collect();
+    rows.sort_unstable();
+    rows.dedup();
+    Ok(rows)
+}
+
+fn download_u64_triple(
+    provider: &CudaKernelProvider,
+    buf: &CudaBuffer,
+) -> Result<Vec<(u64, u64, u64)>> {
+    let c0 = provider.download_column::<u64>(buf, 0)?;
+    let c1 = provider.download_column::<u64>(buf, 1)?;
+    let c2 = provider.download_column::<u64>(buf, 2)?;
+    let mut rows: Vec<(u64, u64, u64)> = c0
+        .into_iter()
+        .zip(c1)
+        .zip(c2)
+        .map(|((a, b), c)| (a, b, c))
+        .collect();
+    rows.sort_unstable();
+    rows.dedup();
+    Ok(rows)
+}
+
+fn download_u64_quad(
+    provider: &CudaKernelProvider,
+    buf: &CudaBuffer,
+) -> Result<Vec<(u64, u64, u64, u64)>> {
+    let c0 = provider.download_column::<u64>(buf, 0)?;
+    let c1 = provider.download_column::<u64>(buf, 1)?;
+    let c2 = provider.download_column::<u64>(buf, 2)?;
+    let c3 = provider.download_column::<u64>(buf, 3)?;
+    let mut rows: Vec<(u64, u64, u64, u64)> = c0
+        .into_iter()
+        .zip(c1)
+        .zip(c2)
+        .zip(c3)
+        .map(|(((a, b), c), d)| (a, b, c, d))
+        .collect();
+    rows.sort_unstable();
+    rows.dedup();
+    Ok(rows)
+}
+
 impl RelationalRuntime {
     /// Lazily construct the GPU Datalog/DRed runtime on the canonical CUDA device.
     pub(super) fn new(
@@ -1352,6 +2220,8 @@ impl RelationalRuntime {
             cached_store: None,
             session_runtime: None,
             enabled_ids: BTreeSet::new(),
+            last_selected_action: None,
+            last_selected_click: None,
         })
     }
 
@@ -1401,16 +2271,12 @@ impl RelationalRuntime {
         Ok(Some(report))
     }
 
-    /// Synchronize scene EDB facts + active rule set into the GPU DRed session, read the
-    /// derived outputs, and optionally run a DRed-ablated pass for `disabled_rule_id`.
-    pub(super) fn evaluate_scene(
+    fn sync_scene_edb(
         &mut self,
         scene_facts: &SceneFacts,
-        action_role_width: usize,
-        base_action_role_features: Option<&[u8]>,
-        disabled_rule_id: Option<&str>,
-        collect_provenance: bool,
-    ) -> Result<RelationalEvaluationPair> {
+        action: Option<GridAction>,
+        enabled_target: &BTreeSet<u64>,
+    ) -> Result<(bool, bool)> {
         // Reject caller attempts to inject internal reserved predicates.
         for name in scene_facts.relations.keys() {
             if name.starts_with(RESERVED_PREFIX) {
@@ -1420,7 +2286,8 @@ impl RelationalRuntime {
             }
         }
 
-        let enabled_target = self.compiled.effective_enabled_indices(None)?;
+        let caller_owns_action = scene_facts.relations.contains_key(SELECTED_ACTION_PRED);
+        let caller_owns_click = scene_facts.relations.contains_key(SELECTED_CLICK_PRED);
         let mut next_edb: HashMap<String, CudaBuffer> = HashMap::new();
         for edb_name in &self.compiled.edb_relations {
             let schema = self
@@ -1453,13 +2320,29 @@ impl RelationalRuntime {
                     self.provider
                         .from_dlpack_tensors_with_schema(schema.clone(), tensors)?
                 }
+                None if edb_name == SELECTED_ACTION_PRED => {
+                    if let Some(act) = action {
+                        let row = vec![vec![act.id as i128]];
+                        pack_rows_for_schema(&self.provider, edb_name, &row, schema)?
+                    } else {
+                        self.provider.create_empty_buffer(schema.clone())?
+                    }
+                }
+                None if edb_name == SELECTED_CLICK_PRED => {
+                    if let Some((x, y)) = action.and_then(|act| act.click) {
+                        let row = vec![vec![x as i128, y as i128]];
+                        pack_rows_for_schema(&self.provider, edb_name, &row, schema)?
+                    } else {
+                        self.provider.create_empty_buffer(schema.clone())?
+                    }
+                }
                 None => self.provider.create_empty_buffer(schema.clone())?,
             };
             next_edb.insert(edb_name.clone(), buf);
         }
 
         if self.session_runtime.is_none() || self.cached_store.is_none() {
-            let enabled_buf = upload_u64_set(&self.provider, &enabled_target)?;
+            let enabled_buf = upload_u64_set(&self.provider, enabled_target)?;
             self.store.put(RULE_ENABLED_PRED, enabled_buf);
             for (name, buf) in next_edb {
                 self.store.put(&name, buf);
@@ -1478,15 +2361,14 @@ impl RelationalRuntime {
             self.enabled_ids = enabled_target.clone();
         } else {
             let mut deltas = HashMap::new();
-            // Update __xlog_rule_enabled if needed.
-            if self.enabled_ids != enabled_target {
+            if self.enabled_ids != *enabled_target {
                 let to_ins: BTreeSet<u64> = enabled_target
                     .difference(&self.enabled_ids)
                     .copied()
                     .collect();
                 let to_del: BTreeSet<u64> = self
                     .enabled_ids
-                    .difference(&enabled_target)
+                    .difference(enabled_target)
                     .copied()
                     .collect();
                 let ins_buf = (!to_ins.is_empty())
@@ -1500,7 +2382,6 @@ impl RelationalRuntime {
                     RelationDelta::new(ins_buf, del_buf),
                 );
             }
-            // Replace scene EDB relations via GPU DRed net delta (delete old + insert new).
             for (name, new_buf) in next_edb {
                 let new_rows = self.provider.device_row_count(&new_buf)?;
                 let old_buf_opt = self.store.get(&name);
@@ -1535,7 +2416,88 @@ impl RelationalRuntime {
                 self.enabled_ids = enabled_target.clone();
             }
         }
+        self.last_selected_action = if !caller_owns_action && self.compiled.uses_selected_action {
+            action.map(|a| a.id as u64)
+        } else {
+            None
+        };
+        self.last_selected_click = if !caller_owns_click && self.compiled.uses_selected_click {
+            action.and_then(|a| a.click.map(|(x, y)| (x as u64, y as u64)))
+        } else {
+            None
+        };
+        Ok((caller_owns_action, caller_owns_click))
+    }
 
+    fn update_selected_action_delta(
+        &mut self,
+        action: GridAction,
+        caller_owns_action: bool,
+        caller_owns_click: bool,
+    ) -> Result<()> {
+        let mut deltas = HashMap::new();
+        let next_act = action.id as u64;
+        if self.compiled.uses_selected_action
+            && !caller_owns_action
+            && self.last_selected_action != Some(next_act)
+        {
+            let ins = Some(upload_u64_set(&self.provider, &BTreeSet::from([next_act]))?);
+            let del = self
+                .last_selected_action
+                .map(|prev| upload_u64_set(&self.provider, &BTreeSet::from([prev])))
+                .transpose()?;
+            deltas.insert(
+                SELECTED_ACTION_PRED.to_string(),
+                RelationDelta::new(ins, del),
+            );
+            self.last_selected_action = Some(next_act);
+        }
+        let next_click = action.click.map(|(x, y)| (x as u64, y as u64));
+        if self.compiled.uses_selected_click
+            && !caller_owns_click
+            && self.last_selected_click != next_click
+        {
+            let schema = self
+                .compiled
+                .program
+                .schemas()
+                .get(SELECTED_CLICK_PRED)
+                .ok_or_else(|| invalid("missing schema for selected_click"))?;
+            let ins = next_click
+                .map(|pair| upload_u64_pair_single(&self.provider, schema, Some(pair)))
+                .transpose()?;
+            let del = self
+                .last_selected_click
+                .map(|pair| upload_u64_pair_single(&self.provider, schema, Some(pair)))
+                .transpose()?;
+            deltas.insert(
+                SELECTED_CLICK_PRED.to_string(),
+                RelationDelta::new(ins, del),
+            );
+            self.last_selected_click = next_click;
+        }
+        if !deltas.is_empty() {
+            self.compiled
+                .program
+                .apply_relation_deltas_with_session_runtime(
+                    Arc::clone(&self.provider),
+                    &mut self.store,
+                    &mut self.cached_store,
+                    &mut self.session_runtime,
+                    deltas,
+                )?;
+        }
+        Ok(())
+    }
+
+    fn read_enabled_and_ablated(
+        &mut self,
+        action_role_width: Option<usize>,
+        base_action_role_features: Option<&[u8]>,
+        enabled_target: &BTreeSet<u64>,
+        disabled_rule_id: Option<&str>,
+        collect_provenance: bool,
+    ) -> Result<RelationalEvaluationPair> {
         let enabled = self.read_current_outputs(
             action_role_width,
             base_action_role_features,
@@ -1560,16 +2522,20 @@ impl RelationalRuntime {
             collect_provenance,
         );
         // Always restore the session's active rule set before returning, even on read error.
-        let restore_res = self.set_enabled_ids(enabled_target);
+        let restore_res = self.set_enabled_ids(enabled_target.clone());
         let ablated = ablated_res?;
         restore_res?;
 
         let disabled_calls = enabled
-            .derived_pairs
-            .difference(&ablated.derived_pairs)
+            .derived_tuples
+            .difference(&ablated.derived_tuples)
             .count();
-        let ablated_patch_mask =
-            role_patch_diff_mask(action_role_width, &enabled.role_bytes, &ablated.role_bytes);
+        let ablated_patch_mask = match action_role_width {
+            Some(width) if width > 0 => {
+                role_patch_diff_mask(width, &enabled.role_bytes, &ablated.role_bytes)
+            }
+            _ => vec![false; GRID_PATCHES],
+        };
         Ok(RelationalEvaluationPair {
             enabled,
             ablated: Some(ablated),
@@ -1578,9 +2544,79 @@ impl RelationalRuntime {
         })
     }
 
+    /// Synchronize scene EDB facts + active rule set into the GPU DRed session, read the
+    /// derived outputs, and optionally run a DRed-ablated pass for `disabled_rule_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn evaluate_scene(
+        &mut self,
+        scene_facts: &SceneFacts,
+        action: Option<GridAction>,
+        action_role_width: Option<usize>,
+        base_action_role_features: Option<&[u8]>,
+        disabled_rule_id: Option<&str>,
+        collect_provenance: bool,
+    ) -> Result<RelationalEvaluationPair> {
+        let enabled_target = self.compiled.effective_enabled_indices(None)?;
+        let _ = self.sync_scene_edb(scene_facts, action, &enabled_target)?;
+        self.read_enabled_and_ablated(
+            action_role_width,
+            base_action_role_features,
+            &enabled_target,
+            disabled_rule_id,
+            collect_provenance,
+        )
+    }
+
+    /// Evaluate a menu of actions sharing one static `scene_facts`: uploads static board EDB
+    /// once and updates `selected_action` / `selected_click` via 1-row GPU DRed deltas.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn evaluate_menu_shared_scene(
+        &mut self,
+        scene_facts: &SceneFacts,
+        actions: &[GridAction],
+        action_role_width: Option<usize>,
+        base_action_role_features: Option<&[u8]>,
+        disabled_rule_id: Option<&str>,
+        collect_provenance: bool,
+    ) -> Result<Vec<RelationalEvaluationPair>> {
+        if actions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let enabled_target = self.compiled.effective_enabled_indices(None)?;
+        let (caller_owns_action, caller_owns_click) =
+            self.sync_scene_edb(scene_facts, Some(actions[0]), &enabled_target)?;
+        let action_dependent = (self.compiled.uses_selected_action && !caller_owns_action)
+            || (self.compiled.uses_selected_click && !caller_owns_click);
+
+        let first = self.read_enabled_and_ablated(
+            action_role_width,
+            base_action_role_features,
+            &enabled_target,
+            disabled_rule_id,
+            collect_provenance,
+        )?;
+        if !action_dependent {
+            return Ok(vec![first; actions.len()]);
+        }
+
+        let mut results = Vec::with_capacity(actions.len());
+        results.push(first);
+        for &action in &actions[1..] {
+            self.update_selected_action_delta(action, caller_owns_action, caller_owns_click)?;
+            results.push(self.read_enabled_and_ablated(
+                action_role_width,
+                base_action_role_features,
+                &enabled_target,
+                disabled_rule_id,
+                collect_provenance,
+            )?);
+        }
+        Ok(results)
+    }
+
     fn read_current_outputs(
         &self,
-        action_role_width: usize,
+        action_role_width: Option<usize>,
         base_action_role_features: Option<&[u8]>,
         collect_provenance: bool,
     ) -> Result<RelationalSceneOutput> {
@@ -1591,104 +2627,388 @@ impl RelationalRuntime {
             .as_relation_store();
 
         let num_defs = self.compiled.definitions.len();
-        let mut derived_patches_by_def: Vec<Vec<(u64, u64)>> = Vec::with_capacity(num_defs);
+        let mut derived_patches_by_def: Vec<Vec<(u64, u64)>> = vec![Vec::new(); num_defs];
         let mut fired_rule_ids = Vec::new();
         let mut rule_provenance = Vec::new();
-        let mut derived_pairs = BTreeSet::new();
+        let mut derived_effects = Vec::new();
+        let mut derived_hazards = Vec::new();
+        let mut derived_subgoals = Vec::new();
+        let mut derived_tuples = BTreeSet::new();
         let mut downloaded_trace_rows: BTreeMap<String, Vec<Vec<i128>>> = BTreeMap::new();
         let mut skipped_trace_rels: BTreeSet<String> = BTreeSet::new();
 
-        for (idx, def) in self.compiled.definitions.iter().enumerate() {
-            let def_name = def_pred_name(idx);
-            let patch_name = patch_pred_name(idx);
+        for (idx, (def, output)) in self
+            .compiled
+            .definitions
+            .iter()
+            .zip(&self.compiled.outputs)
+            .enumerate()
+        {
+            match output {
+                CompiledDefinitionOutput::Role {
+                    def_pred,
+                    patch_pred,
+                } => {
+                    let mut obj_ids: Vec<u64> = if let Some(buf) = store.get(def_pred) {
+                        self.provider.download_column::<u64>(buf, 0)?
+                    } else {
+                        Vec::new()
+                    };
+                    obj_ids.sort_unstable();
+                    obj_ids.dedup();
 
-            let mut obj_ids: Vec<u64> = if let Some(buf) = store.get(&def_name) {
-                self.provider.download_column::<u64>(buf, 0)?
-            } else {
-                Vec::new()
-            };
-            obj_ids.sort_unstable();
-            obj_ids.dedup();
+                    let patch_pairs: Vec<(u64, u64)> = if let Some(buf) = store.get(patch_pred) {
+                        download_u64_pair(&self.provider, buf)?
+                    } else {
+                        Vec::new()
+                    };
 
-            let mut patch_pairs: Vec<(u64, u64)> = if let Some(buf) = store.get(&patch_name) {
-                let objs = self.provider.download_column::<u64>(buf, 0)?;
-                let patches = self.provider.download_column::<u64>(buf, 1)?;
-                objs.into_iter().zip(patches).collect()
-            } else {
-                Vec::new()
-            };
-            patch_pairs.sort_unstable();
-            patch_pairs.dedup();
-
-            for &o in &obj_ids {
-                derived_pairs.insert((idx, o));
-            }
-            if !obj_ids.is_empty() || !patch_pairs.is_empty() {
-                fired_rule_ids.push(def.rule_id.clone());
-                let proof_count = patch_pairs.len().max(obj_ids.len());
-                let proof_traces = if collect_provenance {
-                    let clauses = &self.compiled.target_clauses[idx];
-                    for clause in clauses {
-                        for atom in clause
-                            .positive_atoms
-                            .iter()
-                            .chain(clause.negative_atoms.iter())
-                        {
-                            let rel = &atom.runtime_predicate;
-                            if downloaded_trace_rows.contains_key(rel)
-                                || skipped_trace_rels.contains(rel)
-                            {
-                                continue;
-                            }
-                            if let Some(buf) = store.get(rel) {
-                                match download_relation_rows(&self.provider, buf)? {
-                                    Some(rows) => {
-                                        downloaded_trace_rows.insert(rel.clone(), rows);
+                    for &o in &obj_ids {
+                        derived_tuples.insert((idx, "role".to_string(), vec![i128::from(o)]));
+                    }
+                    if !obj_ids.is_empty() || !patch_pairs.is_empty() {
+                        fired_rule_ids.push(def.rule_id.clone());
+                        let proof_count = patch_pairs.len().max(obj_ids.len());
+                        let proof_traces = if collect_provenance {
+                            let clauses = &self.compiled.target_clauses[idx];
+                            for clause in clauses {
+                                for atom in clause
+                                    .positive_atoms
+                                    .iter()
+                                    .chain(clause.negative_atoms.iter())
+                                {
+                                    let rel = &atom.runtime_predicate;
+                                    if downloaded_trace_rows.contains_key(rel)
+                                        || skipped_trace_rels.contains(rel)
+                                    {
+                                        continue;
                                     }
-                                    None => {
-                                        skipped_trace_rels.insert(rel.clone());
+                                    if let Some(buf) = store.get(rel) {
+                                        match download_relation_rows(&self.provider, buf)? {
+                                            Some(rows) => {
+                                                downloaded_trace_rows.insert(rel.clone(), rows);
+                                            }
+                                            None => {
+                                                skipped_trace_rels.insert(rel.clone());
+                                            }
+                                        }
+                                    } else {
+                                        downloaded_trace_rows.insert(rel.clone(), Vec::new());
                                     }
                                 }
-                            } else {
-                                downloaded_trace_rows.insert(rel.clone(), Vec::new());
+                            }
+                            extract_rule_proof_traces(
+                                clauses,
+                                &obj_ids,
+                                &patch_pairs,
+                                &downloaded_trace_rows,
+                            )
+                        } else {
+                            Vec::new()
+                        };
+                        rule_provenance.push(RelationalRuleProvenance {
+                            rule_id: def.rule_id.clone(),
+                            digest: def.digest.clone(),
+                            role_slot: def.role_slot,
+                            kind: def.kind,
+                            confidence_bp: def.confidence_bp,
+                            object_ids: obj_ids,
+                            proof_count,
+                            proof_traces,
+                        });
+                    }
+                    derived_patches_by_def[idx] = patch_pairs;
+                }
+                CompiledDefinitionOutput::Predicate { def_pred } => {
+                    let rows = if let Some(buf) = store.get(def_pred) {
+                        download_relation_rows(&self.provider, buf)?.unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    if !rows.is_empty() {
+                        fired_rule_ids.push(def.rule_id.clone());
+                        let mut obj_ids: Vec<u64> = rows
+                            .iter()
+                            .filter_map(|row| row.first().and_then(|&v| u64::try_from(v).ok()))
+                            .collect();
+                        obj_ids.sort_unstable();
+                        obj_ids.dedup();
+                        let proof_count = rows.len();
+                        for row in rows {
+                            derived_tuples.insert((idx, "predicate".to_string(), row));
+                        }
+                        rule_provenance.push(RelationalRuleProvenance {
+                            rule_id: def.rule_id.clone(),
+                            digest: def.digest.clone(),
+                            role_slot: def.role_slot,
+                            kind: def.kind,
+                            confidence_bp: def.confidence_bp,
+                            object_ids: obj_ids,
+                            proof_count,
+                            proof_traces: Vec::new(),
+                        });
+                    }
+                }
+                CompiledDefinitionOutput::Effect { effect_preds } => {
+                    let mut proof_count = 0usize;
+                    let mut obj_ids = Vec::new();
+                    for &(eff_kind, ref pred_name) in effect_preds {
+                        let Some(buf) = store.get(pred_name) else {
+                            continue;
+                        };
+                        match eff_kind {
+                            EffectPredicateKind::Translate => {
+                                for (obj, dx_enc, dy_enc, prio) in
+                                    download_u64_quad(&self.provider, buf)?
+                                {
+                                    let _ = decode_encoded_offset(dx_enc)?;
+                                    let _ = decode_encoded_offset(dy_enc)?;
+                                    proof_count += 1;
+                                    obj_ids.push(obj);
+                                    derived_tuples.insert((
+                                        idx,
+                                        eff_kind.predicate_name().to_string(),
+                                        vec![
+                                            i128::from(obj),
+                                            i128::from(dx_enc),
+                                            i128::from(dy_enc),
+                                            i128::from(prio),
+                                        ],
+                                    ));
+                                    derived_effects.push((
+                                        idx,
+                                        DerivedRelationalEffect::Translate {
+                                            rule_id: def.rule_id.clone(),
+                                            object_id: obj,
+                                            dx_enc,
+                                            dy_enc,
+                                            priority_bp: prio,
+                                            confidence_bp: def.confidence_bp,
+                                        },
+                                    ));
+                                }
+                            }
+                            EffectPredicateKind::RecolorFrom => {
+                                for (obj, src_obj, prio) in
+                                    download_u64_triple(&self.provider, buf)?
+                                {
+                                    proof_count += 1;
+                                    obj_ids.push(obj);
+                                    derived_tuples.insert((
+                                        idx,
+                                        eff_kind.predicate_name().to_string(),
+                                        vec![
+                                            i128::from(obj),
+                                            i128::from(src_obj),
+                                            i128::from(prio),
+                                        ],
+                                    ));
+                                    derived_effects.push((
+                                        idx,
+                                        DerivedRelationalEffect::RecolorFrom {
+                                            rule_id: def.rule_id.clone(),
+                                            object_id: obj,
+                                            source_object_id: src_obj,
+                                            priority_bp: prio,
+                                            confidence_bp: def.confidence_bp,
+                                        },
+                                    ));
+                                }
+                            }
+                            EffectPredicateKind::RecolorColor => {
+                                for (obj, target_color, prio) in
+                                    download_u64_triple(&self.provider, buf)?
+                                {
+                                    proof_count += 1;
+                                    obj_ids.push(obj);
+                                    derived_tuples.insert((
+                                        idx,
+                                        eff_kind.predicate_name().to_string(),
+                                        vec![
+                                            i128::from(obj),
+                                            i128::from(target_color),
+                                            i128::from(prio),
+                                        ],
+                                    ));
+                                    derived_effects.push((
+                                        idx,
+                                        DerivedRelationalEffect::RecolorColor {
+                                            rule_id: def.rule_id.clone(),
+                                            object_id: obj,
+                                            target_color,
+                                            priority_bp: prio,
+                                            confidence_bp: def.confidence_bp,
+                                        },
+                                    ));
+                                }
+                            }
+                            EffectPredicateKind::Despawn => {
+                                for (obj, bg_color, prio) in
+                                    download_u64_triple(&self.provider, buf)?
+                                {
+                                    proof_count += 1;
+                                    obj_ids.push(obj);
+                                    derived_tuples.insert((
+                                        idx,
+                                        eff_kind.predicate_name().to_string(),
+                                        vec![
+                                            i128::from(obj),
+                                            i128::from(bg_color),
+                                            i128::from(prio),
+                                        ],
+                                    ));
+                                    derived_effects.push((
+                                        idx,
+                                        DerivedRelationalEffect::Despawn {
+                                            rule_id: def.rule_id.clone(),
+                                            object_id: obj,
+                                            bg_color,
+                                            priority_bp: prio,
+                                            confidence_bp: def.confidence_bp,
+                                        },
+                                    ));
+                                }
+                            }
+                            EffectPredicateKind::SpawnCopy => {
+                                for (src_obj, dx_enc, dy_enc, prio) in
+                                    download_u64_quad(&self.provider, buf)?
+                                {
+                                    let _ = decode_encoded_offset(dx_enc)?;
+                                    let _ = decode_encoded_offset(dy_enc)?;
+                                    proof_count += 1;
+                                    obj_ids.push(src_obj);
+                                    derived_tuples.insert((
+                                        idx,
+                                        eff_kind.predicate_name().to_string(),
+                                        vec![
+                                            i128::from(src_obj),
+                                            i128::from(dx_enc),
+                                            i128::from(dy_enc),
+                                            i128::from(prio),
+                                        ],
+                                    ));
+                                    derived_effects.push((
+                                        idx,
+                                        DerivedRelationalEffect::SpawnCopy {
+                                            rule_id: def.rule_id.clone(),
+                                            source_object_id: src_obj,
+                                            dx_enc,
+                                            dy_enc,
+                                            priority_bp: prio,
+                                            confidence_bp: def.confidence_bp,
+                                        },
+                                    ));
+                                }
                             }
                         }
                     }
-                    extract_rule_proof_traces(
-                        clauses,
-                        &obj_ids,
-                        &patch_pairs,
-                        &downloaded_trace_rows,
-                    )
-                } else {
-                    Vec::new()
-                };
-                rule_provenance.push(RelationalRuleProvenance {
-                    rule_id: def.rule_id.clone(),
-                    digest: def.digest.clone(),
-                    role_slot: def.role_slot,
-                    object_ids: obj_ids,
-                    proof_count,
-                    proof_traces,
-                });
+                    if proof_count > 0 {
+                        fired_rule_ids.push(def.rule_id.clone());
+                        obj_ids.sort_unstable();
+                        obj_ids.dedup();
+                        rule_provenance.push(RelationalRuleProvenance {
+                            rule_id: def.rule_id.clone(),
+                            digest: def.digest.clone(),
+                            role_slot: def.role_slot,
+                            kind: def.kind,
+                            confidence_bp: def.confidence_bp,
+                            object_ids: obj_ids,
+                            proof_count,
+                            proof_traces: Vec::new(),
+                        });
+                    }
+                }
+                CompiledDefinitionOutput::Hazard { pred } => {
+                    let rows = if let Some(buf) = store.get(pred) {
+                        download_u64_pair(&self.provider, buf)?
+                    } else {
+                        Vec::new()
+                    };
+                    if !rows.is_empty() {
+                        fired_rule_ids.push(def.rule_id.clone());
+                        let proof_count = rows.len();
+                        for (action_id, risk_bp) in rows {
+                            derived_tuples.insert((
+                                idx,
+                                HAZARD_FLAG_PRED.to_string(),
+                                vec![i128::from(action_id), i128::from(risk_bp)],
+                            ));
+                            derived_hazards.push(DerivedRelationalHazard {
+                                rule_id: def.rule_id.clone(),
+                                action_id,
+                                risk_bp,
+                                confidence_bp: def.confidence_bp,
+                            });
+                        }
+                        rule_provenance.push(RelationalRuleProvenance {
+                            rule_id: def.rule_id.clone(),
+                            digest: def.digest.clone(),
+                            role_slot: def.role_slot,
+                            kind: def.kind,
+                            confidence_bp: def.confidence_bp,
+                            object_ids: Vec::new(),
+                            proof_count,
+                            proof_traces: Vec::new(),
+                        });
+                    }
+                }
+                CompiledDefinitionOutput::Subgoal { pred } => {
+                    let rows = if let Some(buf) = store.get(pred) {
+                        download_u64_pair(&self.provider, buf)?
+                    } else {
+                        Vec::new()
+                    };
+                    if !rows.is_empty() {
+                        fired_rule_ids.push(def.rule_id.clone());
+                        let proof_count = rows.len();
+                        for (goal_id, score_bp) in rows {
+                            derived_tuples.insert((
+                                idx,
+                                SUBGOAL_SATISFIED_PRED.to_string(),
+                                vec![i128::from(goal_id), i128::from(score_bp)],
+                            ));
+                            derived_subgoals.push(DerivedRelationalSubgoal {
+                                rule_id: def.rule_id.clone(),
+                                goal_id,
+                                score_bp,
+                                confidence_bp: def.confidence_bp,
+                            });
+                        }
+                        rule_provenance.push(RelationalRuleProvenance {
+                            rule_id: def.rule_id.clone(),
+                            digest: def.digest.clone(),
+                            role_slot: def.role_slot,
+                            kind: def.kind,
+                            confidence_bp: def.confidence_bp,
+                            object_ids: Vec::new(),
+                            proof_count,
+                            proof_traces: Vec::new(),
+                        });
+                    }
+                }
             }
-            derived_patches_by_def.push(patch_pairs);
         }
 
-        let (role_bytes, fired_patch_mask) = build_localized_role_bytes(
-            action_role_width,
-            &self.compiled.definitions,
-            &self.enabled_ids,
-            base_action_role_features,
-            &derived_patches_by_def,
-        )?;
+        let (role_bytes, fired_patch_mask) = match action_role_width {
+            Some(width) if width > 0 => build_localized_role_bytes(
+                width,
+                &self.compiled.definitions,
+                &self.enabled_ids,
+                base_action_role_features,
+                &derived_patches_by_def,
+            )?,
+            _ => (Vec::new(), vec![false; GRID_PATCHES]),
+        };
 
         Ok(RelationalSceneOutput {
             role_bytes,
             fired_rule_ids,
             fired_patch_mask,
             rule_provenance,
-            derived_pairs,
+            derived_effects,
+            derived_hazards,
+            derived_subgoals,
+            derived_tuples,
         })
     }
 }
@@ -1713,6 +3033,36 @@ mod tests {
             role_slot,
             parent_rule_ids,
             active: true,
+            kind: RelationalDefinitionKind::Role,
+            confidence_bp: DEFAULT_CONFIDENCE_BP,
+            digest,
+        }
+    }
+
+    fn sample_typed_def(
+        rule_id: &str,
+        source: &str,
+        kind: RelationalDefinitionKind,
+        parents: &[&str],
+        confidence_bp: u32,
+    ) -> RelationalDefinition {
+        let parent_rule_ids: Vec<String> = parents.iter().map(|s| (*s).to_string()).collect();
+        let digest = RelationalDefinition::compute_digest_with_kind(
+            rule_id,
+            source,
+            0,
+            &parent_rule_ids,
+            kind,
+        )
+        .unwrap();
+        RelationalDefinition {
+            rule_id: rule_id.to_string(),
+            source: source.to_string(),
+            role_slot: 0,
+            parent_rule_ids,
+            active: true,
+            kind,
+            confidence_bp,
             digest,
         }
     }
@@ -1787,24 +3137,54 @@ mod tests {
     #[test]
     fn rejects_invalid_definitions_cycles_and_out_of_bounds_slots() {
         let r0 = sample_def("r0", "pred a(u64).\nfires(X) :- a(X).", 0, &[]);
+        let role = RelationalDefinitionKind::Role;
+        let bp = DEFAULT_CONFIDENCE_BP;
         // Role slot out of bounds.
         assert!(validate_new_definition(
             &[],
             "r0",
             "pred a(u64).\nfires(X) :- a(X).",
-            4,
+            Some(4),
             vec![],
+            role,
+            bp,
             Some(4)
         )
         .is_err());
-        // Missing action_role_width.
+        // Missing action_role_width for Role.
         assert!(validate_new_definition(
             &[],
             "r0",
             "pred a(u64).\nfires(X) :- a(X).",
-            0,
+            Some(0),
             vec![],
+            role,
+            bp,
             None
+        )
+        .is_err());
+        // Missing role_slot for Role.
+        assert!(validate_new_definition(
+            &[],
+            "r0",
+            "pred a(u64).\nfires(X) :- a(X).",
+            None,
+            vec![],
+            role,
+            bp,
+            Some(4)
+        )
+        .is_err());
+        // Out-of-range confidence_bp.
+        assert!(validate_new_definition(
+            &[],
+            "r0",
+            "pred a(u64).\nfires(X) :- a(X).",
+            Some(0),
+            vec![],
+            role,
+            10_001,
+            Some(4)
         )
         .is_err());
         // Duplicate rule_id.
@@ -1812,8 +3192,10 @@ mod tests {
             &[r0.clone()],
             "r0",
             "pred a(u64).\nfires(X) :- a(X).",
-            1,
+            Some(1),
             vec![],
+            role,
+            bp,
             Some(4)
         )
         .is_err());
@@ -1822,8 +3204,10 @@ mod tests {
             &[r0.clone()],
             "r1",
             "pred a(u64).\nfires(X) :- a(X).",
-            1,
+            Some(1),
             vec!["missing".into()],
+            role,
+            bp,
             Some(4)
         )
         .is_err());
@@ -1836,54 +3220,60 @@ mod tests {
         tampered.digest = "0".repeat(64);
         assert!(compile_relational_program(&[tampered], Some(4)).is_err());
         // Invalid syntax fails closed.
-        assert!(
-            validate_new_definition(&[], "bad", "not valid datalog :::", 0, vec![], Some(4))
-                .is_err()
-        );
-        // Non-unary output fails closed.
+        assert!(validate_new_definition(
+            &[],
+            "bad",
+            "not valid datalog :::",
+            Some(0),
+            vec![],
+            role,
+            bp,
+            Some(4)
+        )
+        .is_err());
+        // Non-unary output fails closed for Role.
         assert!(validate_new_definition(
             &[],
             "bad2",
             "pred a(u64, u64).\npair(X, Y) :- a(X, Y).",
-            0,
+            Some(0),
             vec![],
+            role,
+            bp,
             Some(4)
         )
         .is_err());
         // Reserved rule_id names and reserved predicate prefixes fail closed.
-        assert!(validate_new_definition(
-            &[],
+        for reserved in [
             "fires",
-            "pred a(u64).\nfires(X) :- a(X).",
-            0,
-            vec![],
-            Some(4)
-        )
-        .is_err());
-        assert!(validate_new_definition(
-            &[],
             "obj_patch",
-            "pred a(u64).\nfires(X) :- a(X).",
-            0,
-            vec![],
-            Some(4)
-        )
-        .is_err());
-        assert!(validate_new_definition(
-            &[],
+            "selected_action",
+            "selected_click",
+            "effect_translate",
+            "hazard_flag",
+            "subgoal_satisfied",
             "__xlog_bad",
-            "pred a(u64).\nfires(X) :- a(X).",
-            0,
-            vec![],
-            Some(4)
-        )
-        .is_err());
+        ] {
+            assert!(validate_new_definition(
+                &[],
+                reserved,
+                "pred a(u64).\nfires(X) :- a(X).",
+                Some(0),
+                vec![],
+                role,
+                bp,
+                Some(4)
+            )
+            .is_err());
+        }
         assert!(validate_new_definition(
             &[],
             "bad_ref",
             "pred __xlog_rule_enabled(u64).\nfires(X) :- __xlog_rule_enabled(X).",
-            0,
+            Some(0),
             vec![],
+            role,
+            bp,
             Some(4)
         )
         .is_err());
@@ -1891,8 +3281,10 @@ mod tests {
             &[],
             "redef_patch",
             "pred a(u64).\nobj_patch(X, 0) :- a(X).\nfires(X) :- a(X).",
-            0,
+            Some(0),
             vec![],
+            role,
+            bp,
             Some(4)
         )
         .is_err());
@@ -2099,5 +3491,199 @@ mod tests {
         assert_eq!(diff.len(), GRID_PATCHES);
         assert_eq!(diff.iter().filter(|&&b| b).count(), 2);
         assert!(diff[5] && diff[99]);
+    }
+
+    #[test]
+    fn legacy_relational_definition_json_deserializes_with_defaults_and_matching_digest() {
+        let rule_id = "legacy_role";
+        let source = "pred a(u64).\nfires(X) :- a(X).";
+        let role_slot = 2usize;
+        let parents: Vec<String> = Vec::new();
+        let legacy_digest =
+            spatial_digest(&(rule_id, source, role_slot, &parents)).expect("legacy digest");
+        let legacy_json = serde_json::json!({
+            "rule_id": rule_id,
+            "source": source,
+            "role_slot": role_slot,
+            "active": true,
+            "digest": legacy_digest,
+        });
+        let restored: RelationalDefinition =
+            serde_json::from_value(legacy_json).expect("legacy JSON must deserialize cleanly");
+        assert_eq!(restored.kind, RelationalDefinitionKind::Role);
+        assert_eq!(restored.confidence_bp, DEFAULT_CONFIDENCE_BP);
+        let compiled = compile_relational_program(&[restored], Some(4)).unwrap();
+        assert_eq!(compiled.definitions[0].kind, RelationalDefinitionKind::Role);
+    }
+
+    #[test]
+    fn compiles_typed_predicate_effect_hazard_subgoal_chain_without_action_role_width() {
+        let p_actor = sample_typed_def(
+            "actor_dir",
+            concat!(
+                "pred obj_tag(u64, u64).\n",
+                "pred selected_action(u64).\n",
+                "pred actor_dir(u64, u64, u64).\n",
+                "actor_dir(O, 65, 64) :- obj_tag(O, 1), selected_action(4).\n",
+            ),
+            RelationalDefinitionKind::Predicate,
+            &[],
+            9000,
+        );
+        let p_eff = sample_typed_def(
+            "move_and_paint",
+            concat!(
+                "pred adjacent(u64, u64).\n",
+                "pred effect_translate(u64, u64, u64, u64).\n",
+                "pred effect_recolor_from(u64, u64, u64).\n",
+                "effect_translate(O, DxEnc, DyEnc, 8000) :- actor_dir(O, DxEnc, DyEnc).\n",
+                "effect_recolor_from(O, B, 7500) :- actor_dir(O, _, _), adjacent(O, B).\n",
+            ),
+            RelationalDefinitionKind::Effect,
+            &["actor_dir"],
+            9500,
+        );
+        let p_haz = sample_typed_def(
+            "lava_hazard",
+            concat!(
+                "pred danger(u64).\n",
+                "pred selected_action(u64).\n",
+                "pred hazard_flag(u64, u64).\n",
+                "hazard_flag(A, 9000) :- selected_action(A), danger(A).\n",
+            ),
+            RelationalDefinitionKind::Hazard,
+            &[],
+            8500,
+        );
+        let p_sub = sample_typed_def(
+            "reach_goal",
+            concat!(
+                "pred on_goal(u64).\n",
+                "pred subgoal_satisfied(u64, u64).\n",
+                "subgoal_satisfied(1, 10000) :- actor_dir(O, _, _), on_goal(O).\n",
+            ),
+            RelationalDefinitionKind::Subgoal,
+            &["actor_dir"],
+            8000,
+        );
+
+        // Compiles cleanly even with action_role_width = None (no Role definitions present).
+        let compiled = compile_relational_program(&[p_actor, p_eff, p_haz, p_sub], None).unwrap();
+        assert!(compiled.uses_selected_action);
+        assert!(!compiled.uses_selected_click);
+        assert!(compiled.edb_relations.contains("selected_action"));
+        assert!(compiled.edb_relations.contains("obj_tag"));
+        assert!(!compiled.edb_relations.contains("actor_dir"));
+        assert!(!compiled.edb_relations.contains("obj_patch"));
+        // Retracting parent Predicate cascades to both Effect and Subgoal descendants.
+        assert_eq!(
+            compiled
+                .effective_enabled_indices(Some("actor_dir"))
+                .unwrap(),
+            BTreeSet::from([2])
+        );
+    }
+
+    #[test]
+    fn non_role_definitions_never_clear_action_role_channels() {
+        let eff = sample_typed_def(
+            "eff_move",
+            "pred obj_tag(u64, u64).\npred effect_translate(u64, u64, u64, u64).\neffect_translate(O, 65, 64, 5000) :- obj_tag(O, 1).",
+            RelationalDefinitionKind::Effect,
+            &[],
+            9000,
+        );
+        let mut base = vec![0.0f32; GRID_PATCHES * 3];
+        for p in 0..GRID_PATCHES {
+            base[p * 3] = 0.75;
+        }
+        let base_bytes: Vec<u8> = base.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let (out_bytes, mask) = build_localized_role_bytes(
+            3,
+            &[eff],
+            &BTreeSet::from([0u64]),
+            Some(&base_bytes),
+            &[vec![]],
+        )
+        .unwrap();
+        assert_eq!(
+            out_bytes, base_bytes,
+            "Effect rule must not overwrite role_slot 0"
+        );
+        assert!(mask.iter().all(|&b| !b));
+    }
+
+    #[test]
+    fn typed_definition_validation_rejects_mismatched_kinds_and_arities() {
+        // Predicate arity > 4 fails closed.
+        assert!(validate_new_definition(
+            &[],
+            "wide_pred",
+            "pred a(u64).\nwide_pred(X, X, X, X, X) :- a(X).",
+            None,
+            vec![],
+            RelationalDefinitionKind::Predicate,
+            8000,
+            None,
+        )
+        .is_err());
+        // Effect deriving hazard_flag fails closed.
+        assert!(validate_new_definition(
+            &[],
+            "wrong_eff",
+            "pred a(u64).\nhazard_flag(X, 5000) :- a(X).",
+            None,
+            vec![],
+            RelationalDefinitionKind::Effect,
+            8000,
+            None,
+        )
+        .is_err());
+        // Effect with wrong effect_translate schema (i64 instead of bias-64 u64) fails closed.
+        assert!(validate_new_definition(
+            &[],
+            "bad_eff_schema",
+            "pred a(u64).\npred effect_translate(u64, i64, i64, u64).\neffect_translate(X, 1, 0, 5000) :- a(X).",
+            None,
+            vec![],
+            RelationalDefinitionKind::Effect,
+            8000,
+            None,
+        )
+        .is_err());
+        // Offset encoding/decoding bounds.
+        assert_eq!(decode_encoded_offset(0).unwrap(), -64);
+        assert_eq!(decode_encoded_offset(64).unwrap(), 0);
+        assert_eq!(decode_encoded_offset(128).unwrap(), 64);
+        assert!(decode_encoded_offset(129).is_err());
+        assert_eq!(encode_signed_offset(-64).unwrap(), 0);
+        assert_eq!(encode_signed_offset(0).unwrap(), 64);
+        assert_eq!(encode_signed_offset(64).unwrap(), 128);
+        assert!(encode_signed_offset(65).is_err());
+        assert!(encode_signed_offset(-65).is_err());
+        // Hazard missing hazard_flag fails closed.
+        assert!(validate_new_definition(
+            &[],
+            "bad_haz",
+            "pred a(u64).\nfires(X) :- a(X).",
+            None,
+            vec![],
+            RelationalDefinitionKind::Hazard,
+            8000,
+            None,
+        )
+        .is_err());
+        // Subgoal deriving effect fails closed.
+        assert!(validate_new_definition(
+            &[],
+            "bad_sub",
+            "pred a(u64).\neffect_despawn(X, 0, 5000) :- a(X).",
+            None,
+            vec![],
+            RelationalDefinitionKind::Subgoal,
+            8000,
+            None,
+        )
+        .is_err());
     }
 }

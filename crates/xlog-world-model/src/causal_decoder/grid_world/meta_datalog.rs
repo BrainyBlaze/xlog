@@ -31,8 +31,8 @@ use super::edits::{
 use super::invalid;
 use super::relational::{
     def_schema_pred, download_relation_rows, extract_rule_proof_traces, pack_rows_for_schema,
-    CompiledTargetClause, CompiledTraceAtom, RelationalRuleProvenance, SceneFacts,
-    SceneRelationData,
+    CompiledTargetClause, CompiledTraceAtom, RelationalDefinitionKind, RelationalRuleProvenance,
+    SceneFacts, SceneRelationData, DEFAULT_CONFIDENCE_BP,
 };
 
 /// Built-in zero-delta relational acquisition rule (`A0`: `delta = 0.0`).
@@ -85,11 +85,14 @@ pub fn builtin_a0_digest() -> Result<String> {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct CandidateAstFacts {
     pub edit_kind: u64,
+    pub def_kind: Option<u64>,
+    pub head_arity: Option<u64>,
     pub body_atom_count: u64,
     pub rule_count: u64,
     pub role_slot: Option<u64>,
     pub parent_count: u64,
     pub uses_pred_hashes: Vec<u64>,
+    pub derives_pred_hashes: Vec<u64>,
     pub uses_join_var: bool,
     pub uses_negation: bool,
 }
@@ -102,6 +105,20 @@ impl CandidateAstFacts {
         map.insert(
             "edit_kind".to_string(),
             vec![vec![1, i128::from(self.edit_kind)]],
+        );
+        map.insert(
+            "def_kind".to_string(),
+            match self.def_kind {
+                Some(kind) => vec![vec![1, i128::from(kind)]],
+                None => Vec::new(),
+            },
+        );
+        map.insert(
+            "head_arity".to_string(),
+            match self.head_arity {
+                Some(arity) => vec![vec![1, i128::from(arity)]],
+                None => Vec::new(),
+            },
         );
         map.insert(
             "body_atom_count".to_string(),
@@ -125,6 +142,13 @@ impl CandidateAstFacts {
         map.insert(
             "uses_pred_hash".to_string(),
             self.uses_pred_hashes
+                .iter()
+                .map(|&h| vec![1, i128::from(h)])
+                .collect(),
+        );
+        map.insert(
+            "derives_pred_hash".to_string(),
+            self.derives_pred_hashes
                 .iter()
                 .map(|&h| vec![1, i128::from(h)])
                 .collect(),
@@ -176,6 +200,7 @@ fn collect_term_vars(term: &Term, out: &mut BTreeSet<String>) {
 pub(super) fn extract_datalog_edit_ast_facts(
     source: &str,
     edit_kind: u64,
+    def_kind: Option<u64>,
     role_slot: Option<usize>,
     parent_rule_ids: &[String],
 ) -> Result<CandidateAstFacts> {
@@ -183,6 +208,8 @@ pub(super) fn extract_datalog_edit_ast_facts(
         .map_err(|e| invalid(format!("candidate Datalog parse error: {e}")))?;
     let mut body_atom_count = 0u64;
     let mut pred_hashes = BTreeSet::new();
+    let mut derives_pred_hashes = BTreeSet::new();
+    let mut max_head_arity: Option<u64> = None;
     let mut uses_join_var = false;
     let mut uses_negation = false;
 
@@ -191,6 +218,9 @@ pub(super) fn extract_datalog_edit_ast_facts(
     }
 
     for rule in &parsed.rules {
+        derives_pred_hashes.insert(ast_predicate_hash(&rule.head.predicate));
+        let arity = rule.head.arity() as u64;
+        max_head_arity = Some(max_head_arity.map_or(arity, |prev| prev.max(arity)));
         let mut head_vars = BTreeSet::new();
         for term in &rule.head.terms {
             collect_term_vars(term, &mut head_vars);
@@ -232,11 +262,14 @@ pub(super) fn extract_datalog_edit_ast_facts(
 
     Ok(CandidateAstFacts {
         edit_kind,
+        def_kind,
+        head_arity: max_head_arity,
         body_atom_count,
         rule_count: parsed.rules.len() as u64,
         role_slot: role_slot.map(|s| s as u64),
         parent_count: parent_rule_ids.len() as u64,
         uses_pred_hashes: pred_hashes.into_iter().collect(),
+        derives_pred_hashes: derives_pred_hashes.into_iter().collect(),
         uses_join_var,
         uses_negation,
     })
@@ -273,11 +306,14 @@ pub(super) fn extract_spatial_edit_ast_facts(
         } else {
             EDIT_KIND_SPATIAL_FEATURE
         },
+        def_kind: None,
+        head_arity: None,
         body_atom_count: edit.arguments.len() as u64,
         rule_count: 1,
         role_slot: None,
         parent_count,
         uses_pred_hashes: pred_hashes.into_iter().collect(),
+        derives_pred_hashes: Vec::new(),
         uses_join_var,
         uses_negation: false,
     }
@@ -286,11 +322,14 @@ pub(super) fn extract_spatial_edit_ast_facts(
 const CANONICAL_AST_PREDS: &[(&str, &[ScalarType])] = &[
     ("edit_id", &[ScalarType::U64]),
     ("edit_kind", &[ScalarType::U64, ScalarType::U64]),
+    ("def_kind", &[ScalarType::U64, ScalarType::U64]),
+    ("head_arity", &[ScalarType::U64, ScalarType::U64]),
     ("body_atom_count", &[ScalarType::U64, ScalarType::U64]),
     ("rule_count", &[ScalarType::U64, ScalarType::U64]),
     ("role_slot", &[ScalarType::U64, ScalarType::U64]),
     ("parent_count", &[ScalarType::U64, ScalarType::U64]),
     ("uses_pred_hash", &[ScalarType::U64, ScalarType::U64]),
+    ("derives_pred_hash", &[ScalarType::U64, ScalarType::U64]),
     ("uses_join_var", &[ScalarType::U64]),
     ("uses_negation", &[ScalarType::U64]),
 ];
@@ -1401,6 +1440,8 @@ pub(super) fn evaluate_acquisition_rule_on_gpu(
             rule_id: format!("{}::{pred_name}", rule.rule_id),
             digest: rule.digest.clone(),
             role_slot: 0,
+            kind: RelationalDefinitionKind::Role,
+            confidence_bp: DEFAULT_CONFIDENCE_BP,
             proof_count: obj_ids.len(),
             object_ids: obj_ids,
             proof_traces: traces,
@@ -1442,11 +1483,14 @@ mod tests {
         let facts = extract_datalog_edit_ast_facts(
             src,
             EDIT_KIND_RELATIONAL_DEFINITION,
+            Some(RelationalDefinitionKind::Role.code()),
             Some(3),
             &["parent_r0".to_string()],
         )
         .unwrap();
         assert_eq!(facts.edit_kind, EDIT_KIND_RELATIONAL_DEFINITION);
+        assert_eq!(facts.def_kind, Some(0));
+        assert_eq!(facts.head_arity, Some(1));
         assert_eq!(facts.rule_count, 1);
         assert_eq!(facts.body_atom_count, 3);
         assert_eq!(facts.role_slot, Some(3));
@@ -1465,11 +1509,15 @@ mod tests {
         assert!(facts
             .uses_pred_hashes
             .contains(&ast_predicate_hash("parent_r0")));
+        assert!(facts
+            .derives_pred_hashes
+            .contains(&ast_predicate_hash("fires")));
 
         // Unary single-atom rule without join variable or negation.
         let simple = extract_datalog_edit_ast_facts(
             "pred tag(u64).\nfires(X) :- tag(X).",
             EDIT_KIND_RELATIONAL_DEFINITION,
+            Some(RelationalDefinitionKind::Role.code()),
             Some(0),
             &[],
         )
@@ -1477,6 +1525,33 @@ mod tests {
         assert!(!simple.uses_join_var);
         assert!(!simple.uses_negation);
         assert_eq!(simple.body_atom_count, 1);
+
+        // Effect definition exposes def_kind=2, head_arity=4, and derives_pred_hash.
+        let effect_facts = extract_datalog_edit_ast_facts(
+            concat!(
+                "pred obj_tag(u64, u64).\n",
+                "pred effect_translate(u64, u64, u64, u64).\n",
+                "pred effect_recolor_color(u64, u64, u64).\n",
+                "effect_translate(O, 65, 64, 8000) :- obj_tag(O, 1).\n",
+                "effect_recolor_color(O, 3, 7000) :- obj_tag(O, 1).\n",
+            ),
+            EDIT_KIND_RELATIONAL_DEFINITION,
+            Some(RelationalDefinitionKind::Effect.code()),
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(effect_facts.def_kind, Some(2));
+        assert_eq!(effect_facts.head_arity, Some(4));
+        assert!(effect_facts
+            .derives_pred_hashes
+            .contains(&ast_predicate_hash("effect_translate")));
+        assert!(effect_facts
+            .derives_pred_hashes
+            .contains(&ast_predicate_hash("effect_recolor_color")));
+        let rows = effect_facts.to_relation_rows();
+        assert_eq!(rows["def_kind"], vec![vec![1, 2]]);
+        assert_eq!(rows["head_arity"], vec![vec![1, 4]]);
     }
 
     #[test]
@@ -1493,6 +1568,15 @@ mod tests {
             &format!("reject_edit(E) :- uses_pred_hash(E, {pred_hash})."),
         );
         assert!(ok_hash.is_ok());
+
+        let recolor_hash = ast_predicate_hash("effect_recolor_color");
+        let ok_effect_guard = compile_datalog_constraint(
+            "forbid_raw_recolor_color",
+            &format!(
+                "reject_edit(E) :- edit_kind(E, 2), def_kind(E, 2), derives_pred_hash(E, {recolor_hash})."
+            ),
+        );
+        assert!(ok_effect_guard.is_ok());
 
         // Missing reject_edit/1 fails closed.
         assert!(compile_datalog_constraint("bad1", "other(E) :- edit_id(E).").is_err());
