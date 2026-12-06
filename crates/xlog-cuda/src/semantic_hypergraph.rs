@@ -1905,6 +1905,18 @@ fn admit_semantic_records(
     Ok(prepared.finish(observe_base()?))
 }
 
+pub(crate) fn admit_semantic_records_for_test(
+    records: SemanticAdmissionRecords,
+    limits: SemanticAdmissionLimits,
+) -> Result<SemanticAdmission, SemanticHypergraphError> {
+    admit_semantic_records(records, limits, SemanticRootHandle::new(1, 0, 1), || {
+        Ok(SemanticRootSnapshot::new(
+            SemanticRootDigest([0; 32]),
+            SemanticExtents::default(),
+        ))
+    })
+}
+
 fn prepare_semantic_records(
     records: SemanticAdmissionRecords,
     limits: SemanticAdmissionLimits,

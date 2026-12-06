@@ -22,6 +22,7 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- *(pyxlog,cuda)* exclude hidden `observer_program` source from `cold_task::task_admission`, remove dead `EditableTaskSource::observer_source`, require exactly three visible input source records in `editable_source_segment`, and add a fail-closed isolation guard in `task_content_selection` rejecting `Logical` task admissions that expose `observation.program_source` in any admitted symbol argument (protecting both `role == 16` statement feedback payloads and device operand codebooks)
 - *(direct-session)* copy expanded `PrefixKeys`/`PrefixValues` (`role 4 | 5`) publications with `tensor_copy_plan` and zero-fill unused capacity padding in `upload_and_initialize_publication` to prevent multi-head KV misalignment and uninitialized VRAM `NaN`s on buffer reuse, and derive `selected_active` diagnostics directly from exact U192 receipt floor comparison (`legal_count <= 1 || p > shifted(active_count, 118)`)
 - *(cuda)* enforce strictly convergent same-PC `__syncthreads()` in cooperative publication copies to eliminate `sm_89` Warp 0 SIMT deadlocks ([#634](https://github.com/BrainyBlaze/xlog/pull/634))
 - *(runtime)* cache resident conditional-graph and WCOJ dispatch streams on `CudaKernelProvider` to avoid repeated per-dispatch stream creation overhead ([#631](https://github.com/BrainyBlaze/xlog/pull/631))
