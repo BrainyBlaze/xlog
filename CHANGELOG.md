@@ -18,6 +18,7 @@ All notable changes to this project are documented in this file.
 
 ### Performance
 
+- *(gpu,grid-world,pyxlog)* accelerate `NativeGridWorldModel` relational evaluation and `predict_symbolic_batch` by adding in-place `LogicSessionRuntime` evaluation/reload/delta APIs (eliminating per-action full-store `clone_prepared_relation_snapshot` copies), replacing full-table delete+insert DRed on scene swaps with exact host-row static EDB caching plus single-pass forward reloads of changed relations only, omitting redundant `__xlog_query_*` copy SCCs in `compile_relational_program`, skipping unused `role_bytes`/`derived_tuples` work on non-ablated symbolic predictions, and defaulting `predict_symbolic_batch(..., collect_provenance=False)` (opt-in `collect_provenance=True`)
 - *(cuda)* accelerate exact and soft ILP `CHAIN` scoring in `ilp_exact.cu` with per-block 16,384-bit Bloom filters, a 4-tier lock-free 1,024-slot shared hash join using `__syncthreads_or`, and 0-ULP ascending `R`-match caching ([#635](https://github.com/BrainyBlaze/xlog/pull/635))
 - *(semantic-transition)* vectorize publication state copies cooperatively across 256 threads ([#633](https://github.com/BrainyBlaze/xlog/pull/633))
 

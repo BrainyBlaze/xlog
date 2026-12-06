@@ -704,6 +704,11 @@ impl LogicMaterializedStore {
 }
 
 impl LogicSessionRuntime {
+    /// Borrow the live materialized relation store directly without cloning GPU buffers.
+    pub fn materialized_store(&self) -> &RelationStore {
+        self.executor.store()
+    }
+
     /// Return persistent hash-index cache telemetry for the retained executor.
     pub fn join_index_cache_stats(&self) -> JoinIndexCacheStats {
         self.executor.join_index_cache_stats()
@@ -3303,6 +3308,190 @@ impl LogicProgram {
             executor,
             profiling,
         })
+    }
+
+    /// Create retained runtime state by moving owned EDB buffers directly into the executor
+    /// without cloning them, initializing all remaining declared relations as empty buffers.
+    pub fn create_session_runtime_from_edb(
+        &self,
+        provider: Arc<CudaKernelProvider>,
+        edb_relations: HashMap<String, CudaBuffer>,
+        profiling: bool,
+    ) -> Result<LogicSessionRuntime> {
+        self.reject_compiler_generated_query_relation_names(
+            edb_relations.keys().map(String::as_str),
+            "persistent caller",
+        )?;
+        self.ordinary_plan("persistent relation session")?;
+        for (name, buffer) in &edb_relations {
+            let schema = self.schemas.get(name).ok_or_else(|| {
+                XlogError::Execution(format!(
+                    "Persistent relation {} not declared in program schemas",
+                    name
+                ))
+            })?;
+            ensure_schema_type_compatible(schema, buffer.schema()).map_err(|e| {
+                XlogError::Execution(format!(
+                    "Persistent relation {} schema mismatch: {}",
+                    name, e
+                ))
+            })?;
+        }
+        let mut executor = Executor::new(provider.clone());
+        executor.set_profiling(profiling);
+        for (name, rel_id) in &self.rel_ids {
+            executor.register_relation(*rel_id, name);
+        }
+        let mut empty_names = Vec::new();
+        let mut empty_schemas = Vec::new();
+        for (name, schema) in &self.schemas {
+            if edb_relations.contains_key(name) {
+                continue;
+            }
+            empty_names.push(name);
+            empty_schemas.push(schema.clone());
+        }
+        for (name, buffer) in empty_names
+            .into_iter()
+            .zip(provider.create_empty_buffers(&empty_schemas)?)
+        {
+            executor.store_mut().put(name, buffer);
+        }
+        for (name, buffer) in edb_relations {
+            executor.store_mut().put(&name, buffer);
+        }
+        Ok(LogicSessionRuntime {
+            reusable_state_identity: self.reusable_state_identity.clone(),
+            executor,
+            profiling,
+        })
+    }
+
+    /// Evaluate a retained session runtime in place without cloning the materialized store.
+    pub fn evaluate_in_place_session_runtime(
+        &self,
+        provider: &Arc<CudaKernelProvider>,
+        runtime: &mut LogicSessionRuntime,
+    ) -> Result<()> {
+        self.validate_reusable_state_identity(&runtime.reusable_state_identity, "session runtime")?;
+        let plan = self.ordinary_plan("session runtime evaluation")?;
+        runtime.executor.set_profiling(runtime.profiling);
+        runtime.executor.execute_plan(plan)?;
+        self.enforce_constraints(provider, &runtime.executor)?;
+        Ok(())
+    }
+
+    /// Replace changed EDB relations in place while preserving unchanged GPU EDB buffers,
+    /// clear derived relations, and run one forward evaluation pass without store snapshot clones.
+    pub fn reload_edb_and_evaluate_session_runtime(
+        &self,
+        provider: &Arc<CudaKernelProvider>,
+        runtime: &mut LogicSessionRuntime,
+        updated_edb: HashMap<String, CudaBuffer>,
+        preserve_edb: &[&str],
+    ) -> Result<()> {
+        self.validate_reusable_state_identity(&runtime.reusable_state_identity, "session runtime")?;
+        self.reject_compiler_generated_query_relation_names(
+            preserve_edb.iter().copied(),
+            "persistent caller",
+        )?;
+        self.reject_compiler_generated_query_relation_names(
+            updated_edb.keys().map(String::as_str),
+            "persistent caller",
+        )?;
+        let plan = self.ordinary_plan("session runtime reload evaluation")?;
+        for &name in preserve_edb {
+            if !self.schemas.contains_key(name) {
+                return Err(XlogError::Execution(format!(
+                    "Preserved relation {} not declared in program schemas",
+                    name
+                )));
+            }
+            if !runtime.executor.store().contains(name) {
+                return Err(XlogError::Execution(format!(
+                    "Preserved relation {} missing from session runtime store",
+                    name
+                )));
+            }
+        }
+        for (name, buffer) in &updated_edb {
+            let schema = self.schemas.get(name).ok_or_else(|| {
+                XlogError::Execution(format!(
+                    "Persistent relation {} not declared in program schemas",
+                    name
+                ))
+            })?;
+            ensure_schema_type_compatible(schema, buffer.schema()).map_err(|e| {
+                XlogError::Execution(format!(
+                    "Persistent relation {} schema mismatch: {}",
+                    name, e
+                ))
+            })?;
+        }
+        let preserve_set: std::collections::HashSet<&str> = preserve_edb.iter().copied().collect();
+        let mut empty_names = Vec::new();
+        let mut empty_schemas = Vec::new();
+        for (name, schema) in &self.schemas {
+            if preserve_set.contains(name.as_str()) || updated_edb.contains_key(name) {
+                continue;
+            }
+            empty_names.push(name);
+            empty_schemas.push(schema.clone());
+        }
+        runtime.executor.reset_for_mc_relations(preserve_edb, &[])?;
+        for (name, buffer) in empty_names
+            .into_iter()
+            .zip(provider.create_empty_buffers(&empty_schemas)?)
+        {
+            runtime.executor.store_mut().put(name, buffer);
+        }
+        for (name, buffer) in updated_edb {
+            runtime.executor.store_mut().put(&name, buffer);
+        }
+        runtime.executor.set_profiling(runtime.profiling);
+        runtime.executor.execute_plan(plan)?;
+        self.enforce_constraints(provider, &runtime.executor)?;
+        Ok(())
+    }
+
+    /// Apply incremental relation deltas directly to a retained session runtime in place,
+    /// avoiding full-store snapshot clones when the caller exclusively owns the runtime.
+    pub fn apply_relation_deltas_in_place_session_runtime(
+        &self,
+        provider: &Arc<CudaKernelProvider>,
+        runtime: &mut LogicSessionRuntime,
+        deltas: HashMap<String, RelationDelta>,
+    ) -> Result<LogicDeltaReport> {
+        self.validate_reusable_state_identity(&runtime.reusable_state_identity, "session runtime")?;
+        self.reject_compiler_generated_query_relation_names(
+            deltas.keys().map(String::as_str),
+            "caller delta",
+        )?;
+        let plan = self.ordinary_plan("session relation-delta recompute")?;
+        if deltas.is_empty() {
+            return Ok(logic_delta_report(DeltaRecomputeStats::default(), 0, 0));
+        }
+        let insert_rows = deltas
+            .values()
+            .filter_map(|delta| delta.insert.as_ref())
+            .map(CudaBuffer::num_rows)
+            .sum();
+        let delete_rows = deltas
+            .values()
+            .filter_map(|delta| delta.delete.as_ref())
+            .map(CudaBuffer::num_rows)
+            .sum();
+        let mut changed_relation_names = deltas.keys().cloned().collect::<Vec<_>>();
+        changed_relation_names.sort();
+
+        let delta_stats = runtime.executor.apply_deltas_and_recompute(plan, &deltas)?;
+        self.enforce_constraints(provider, &runtime.executor)?;
+
+        let mut report = logic_delta_report(delta_stats, insert_rows, delete_rows);
+        report.changed_relation_names = changed_relation_names;
+        report.planner_telemetry = DeltaPlannerTelemetry::from_delta_report(&report, true, None);
+        report.debug_trace = delta_debug_trace(&report);
+        Ok(report)
     }
 
     fn create_session_runtime_from_materialized_store(

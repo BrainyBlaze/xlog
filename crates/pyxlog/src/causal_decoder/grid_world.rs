@@ -796,7 +796,7 @@ impl PyNativeGridWorldModel {
     /// Execute only GPU Datalog/DRed + deterministic symbolic prior synthesis across a menu
     /// of candidate actions from one state, skipping the neural transformer pass.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (frames, available_actions, actions, *, scene_facts=None, cell_object_ids=None, bg_color=None, disabled_definition=None, return_log_probs=false))]
+    #[pyo3(signature = (frames, available_actions, actions, *, scene_facts=None, cell_object_ids=None, bg_color=None, disabled_definition=None, return_log_probs=false, collect_provenance=false))]
     fn predict_symbolic_batch<'py>(
         &self,
         py: Python<'py>,
@@ -808,6 +808,7 @@ impl PyNativeGridWorldModel {
         bg_color: Option<u8>,
         disabled_definition: Option<String>,
         return_log_probs: bool,
+        collect_provenance: bool,
     ) -> PyResult<Vec<Bound<'py, PyDict>>> {
         let frames = history(frames)?;
         let actions = actions
@@ -833,6 +834,7 @@ impl PyNativeGridWorldModel {
                     bg_color,
                     disabled_definition.as_deref(),
                     return_log_probs,
+                    collect_provenance,
                 )
             })
             .map_err(xlog_err)?;

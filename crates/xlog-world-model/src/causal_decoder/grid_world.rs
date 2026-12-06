@@ -999,6 +999,7 @@ impl NativeGridWorldModel {
         Ok(guard.as_mut().expect("initialized above"))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn evaluate_relational_scene(
         &self,
         scene_facts: &SceneFacts,
@@ -1006,6 +1007,7 @@ impl NativeGridWorldModel {
         base_action_role_features: Option<&[u8]>,
         disabled_rule_id: Option<&str>,
         collect_provenance: bool,
+        need_role_bytes: bool,
     ) -> Result<relational::RelationalEvaluationPair> {
         let mut guard = self
             .relational_runtime
@@ -1019,6 +1021,7 @@ impl NativeGridWorldModel {
             base_action_role_features,
             disabled_rule_id,
             collect_provenance,
+            need_role_bytes,
         )
     }
 
@@ -1028,6 +1031,7 @@ impl NativeGridWorldModel {
         actions: &[GridAction],
         disabled_rule_id: Option<&str>,
         collect_provenance: bool,
+        need_role_bytes: bool,
     ) -> Result<Vec<relational::RelationalEvaluationPair>> {
         let mut guard = self
             .relational_runtime
@@ -1041,6 +1045,7 @@ impl NativeGridWorldModel {
             None,
             disabled_rule_id,
             collect_provenance,
+            need_role_bytes,
         )
     }
 
@@ -1472,6 +1477,7 @@ impl NativeGridWorldModel {
                 raw_actions,
                 relational_disabled,
                 true,
+                true,
             )?)
         } else {
             None
@@ -1560,6 +1566,7 @@ impl NativeGridWorldModel {
                             Some(raw_actions[index]),
                             inputs.action_role_features.as_deref(),
                             relational_disabled,
+                            true,
                             true,
                         )?)
                     } else {
@@ -1841,6 +1848,7 @@ impl NativeGridWorldModel {
         bg_color: Option<u8>,
         disabled_definition: Option<&str>,
         return_log_probs: bool,
+        collect_provenance: bool,
     ) -> Result<Vec<SymbolicGridPrediction>> {
         if per_action_scene_facts.is_some_and(|rows| rows.len() != actions.len()) {
             return Err(invalid(
@@ -1890,7 +1898,8 @@ impl NativeGridWorldModel {
                 shared_scene_facts.expect("checked is_some"),
                 actions,
                 disabled_definition,
-                true,
+                collect_provenance,
+                false,
             )?)
         } else {
             None
@@ -1910,7 +1919,8 @@ impl NativeGridWorldModel {
                         Some(action),
                         None,
                         disabled_definition,
-                        true,
+                        collect_provenance,
+                        false,
                     )?)
                 } else {
                     None
@@ -2134,6 +2144,7 @@ impl NativeGridWorldModel {
                 action_inputs.action_role_features.as_deref(),
                 relational_disabled,
                 false,
+                true,
             )?;
             let (on_tensor, off_tensor) = if let Some(width) = self.config.action_role_width {
                 let on_t = Some(encoding::upload_action_roles(
@@ -2481,6 +2492,7 @@ impl NativeGridWorldModel {
                     example.action_inputs.action_role_features.as_deref(),
                     None,
                     false,
+                    true,
                 )?)
             } else {
                 None
