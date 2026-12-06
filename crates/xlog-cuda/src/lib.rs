@@ -203,3 +203,22 @@ pub use wcoj_metadata::{
 };
 
 pub use semantic_transition::SemanticColdModelWorkResult;
+
+#[doc(hidden)]
+pub fn observe_cold_task_statement_bytes_for_test(
+    records: SemanticAdmissionRecords,
+    limits: SemanticAdmissionLimits,
+    statement_records: &[u32],
+    allowed_support_records: &[u32],
+    observation: SemanticTaskObservation,
+    task_ground: &SemanticTaskGround,
+) -> Result<(SemanticTaskContentIdentity, Vec<Vec<u8>>), SemanticTransitionError> {
+    semantic_transition::TaskEvaluationBinding::observe_cold_task_statement_bytes_for_test(
+        records,
+        limits,
+        statement_records,
+        allowed_support_records,
+        observation,
+        task_ground,
+    )
+}

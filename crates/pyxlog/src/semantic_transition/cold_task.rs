@@ -16,7 +16,6 @@ use super::{invalid, xlog_err};
 pub(super) struct EditableTaskSource {
     pub program: Arc<xlog_cuda::SemanticProgramAdmission>,
     pub image_declaration: Arc<super::program_image::ProgramImageDeclaration>,
-    pub observer_source: Option<String>,
     pub initial_source: String,
     pub initial_theory: String,
     pub input_facts: String,
@@ -348,13 +347,13 @@ fn editable_source_segment(
     let query_count = records.len().saturating_sub(selector_begin);
     if statement_count == 0
         || statement_count > u32::MAX as usize - 3
-        || !(3..=4).contains(&source_count)
+        || source_count != 3
         || query_count == 0
         || admission.records.len() > u32::MAX as usize
         || !admission.supports.is_empty()
     {
         return Err(invalid(
-            "editable task admission has incomplete source records",
+            "editable task admission requires exactly three visible source records",
         ));
     }
     let overflow = || invalid("editable source allocation extent overflow");
@@ -616,12 +615,7 @@ fn editable_source_segment(
         ),
     };
     let (image_declaration, declaration_owner) =
-        super::program_image::ProgramImageDeclaration::from_source(
-            sources
-                .last()
-                .expect("complete original source includes image material"),
-            budget,
-        )?;
+        super::program_image::ProgramImageDeclaration::from_source(&sources[2], budget)?;
     let image_owner = budget
         .map(|budget| {
             budget
@@ -639,11 +633,6 @@ fn editable_source_segment(
     Ok(Some(EditableTaskSource {
         program: Arc::new(program),
         image_declaration,
-        observer_source: if source_count == 4 {
-            sources.get(2).cloned()
-        } else {
-            None
-        },
         initial_source: xlog_gpu::logic::positive_task_source(
             &sources[0],
             &sources[1],
@@ -763,7 +752,6 @@ impl AuthoredTaskSource {
         task_admission(
             &self.initial_theory,
             &self.input_facts,
-            self.observer_program.as_deref(),
             &self.statements,
             &self.statement_records,
             self.program_image.source(),
@@ -855,7 +843,6 @@ fn schema(columns: Vec<(&str, ScalarType, &str)>, key_columns: Vec<usize>) -> Py
 fn task_admission(
     initial_theory: &str,
     input_facts: &str,
-    observer_program: Option<&str>,
     statements: &[(String, u8)],
     query_records: &[u32],
     image_source: &str,
@@ -882,9 +869,10 @@ fn task_admission(
         ],
         vec![0],
     )?;
-    let mut sources = vec![initial_theory, input_facts];
-    sources.extend(observer_program);
-    sources.push(image_source);
+    // Never admit the hidden observer program into SemanticAdmissionRecords;
+    // admitted input records enter both statement feedback qualifiers and
+    // device operand codebooks visible to the proposal policy.
+    let sources = [initial_theory, input_facts, image_source];
     if statements
         .len()
         .checked_add(sources.len())
@@ -958,4 +946,76 @@ fn task_admission(
         records,
         supports: Vec::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_admission_emits_only_three_visible_sources() {
+        let initial_theory = "pred edge(Symbol, Symbol).";
+        let input_facts = "edge(a, b).";
+        let image_source = "image:test-hex";
+        let statements = vec![("edge(a, b)".to_owned(), 3u8)];
+        let admission =
+            task_admission(initial_theory, input_facts, &statements, &[0], image_source)
+                .expect("three-source task admission");
+
+        let source_records: Vec<_> = admission
+            .records
+            .iter()
+            .filter(|record| record.predicate == RelId(2))
+            .collect();
+        assert_eq!(source_records.len(), 3);
+        assert_eq!(admission.records[0].predicate, RelId(1));
+        assert_eq!(admission.records[0].qualifiers, vec![1, 2, 3]);
+
+        let expected = [initial_theory, input_facts, image_source];
+        for (idx, (record, expected_text)) in source_records.iter().zip(expected).enumerate() {
+            assert_eq!(record.arguments[0], SemanticArgument::U32(idx as u32));
+            let SemanticArgument::Symbol(sym) = record.arguments[1] else {
+                panic!("expected symbol source content");
+            };
+            let resolved = xlog_core::symbol::resolve(sym);
+            assert_eq!(resolved, expected_text);
+        }
+    }
+
+    #[test]
+    fn editable_source_rejects_four_source_admission_with_observer() {
+        Python::initialize();
+        let mut admission = task_admission(
+            "pred edge(Symbol, Symbol).",
+            "edge(a, b).",
+            &[("edge(a, b)".to_owned(), 3u8)],
+            &[0],
+            "image:test-hex",
+        )
+        .expect("base three-source admission");
+
+        // Inject a legacy fourth RelId(2) source representing a leaked observer program.
+        let observer_record = SemanticTypedRecord {
+            predicate: RelId(2),
+            arguments: vec![
+                SemanticArgument::U32(2),
+                SemanticArgument::Symbol(xlog_core::symbol::intern(
+                    "pred edge(Symbol, Symbol).\nedge(a, b).\n?- edge(a, b).\n",
+                )),
+            ],
+            qualifiers: Vec::new(),
+        };
+        admission.records[3].arguments[0] = SemanticArgument::U32(3);
+        admission.records.insert(3, observer_record);
+        admission.records[0].qualifiers = vec![1, 2, 3, 4];
+
+        let err = editable_source_from_admission(&admission)
+            .err()
+            .expect("four-source admission must fail closed");
+        assert!(
+            err.to_string()
+                .contains("requires exactly three visible source records"),
+            "unexpected error: {err}"
+        );
+    }
 }

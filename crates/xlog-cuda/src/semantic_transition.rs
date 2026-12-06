@@ -1047,11 +1047,54 @@ type TaskContentSelection = (
     Vec<(u32, [u8; 32])>,
 );
 
+fn contains_observer_source(symbol: &str, program_source: &[u8], trimmed: &[u8]) -> bool {
+    let bytes = symbol.as_bytes();
+    if bytes == program_source {
+        return true;
+    }
+    if trimmed.is_empty() || bytes.len() < trimmed.len() {
+        return false;
+    }
+    match std::str::from_utf8(trimmed) {
+        Ok(needle) => symbol.contains(needle),
+        Err(_) => bytes.windows(trimmed.len()).any(|window| window == trimmed),
+    }
+}
+
+/// Fail closed when a logical task carries its independent observer reference
+/// source inside any admitted symbol argument. Admitted records populate both
+/// statement feedback payloads (`role == 16`) and device operand codebooks, so
+/// rejecting across `admission.symbols()` guards both policy-visible channels.
+fn reject_observer_program_leak(
+    admission: &SemanticAdmission,
+    task_ground: &SemanticTaskGround,
+    program_source: &[u8],
+) -> Result<(), SemanticTransitionError> {
+    if !matches!(task_ground, SemanticTaskGround::Logical) || program_source.is_empty() {
+        return Ok(());
+    }
+    let trimmed = program_source.trim_ascii();
+    if admission
+        .symbols()
+        .entries()
+        .iter()
+        .any(|(_, text)| contains_observer_source(text, program_source, trimmed))
+    {
+        return Err(publication_input_error(
+            "logical task admission contains hidden observer program source in policy-visible records",
+        ));
+    }
+    Ok(())
+}
+
 fn task_content_selection(
     admission: &SemanticAdmission,
     statement_records: &[u32],
     allowed_support_records: &[u32],
+    task_ground: &SemanticTaskGround,
+    observer_program_source: &[u8],
 ) -> Result<TaskContentSelection, SemanticTransitionError> {
+    reject_observer_program_leak(admission, task_ground, observer_program_source)?;
     let statements = statement_records.iter().map(|&record| {
         admission
             .statement_key(record)
@@ -1193,6 +1236,8 @@ impl TaskEvaluationBinding {
             admission,
             &spec.statement_records,
             &spec.allowed_support_records,
+            &spec.task_ground,
+            &observation.program_source,
         )?;
         let snapshot_statements = spec
             .program
@@ -1435,8 +1480,13 @@ impl TaskEvaluationBinding {
                     detail: format!("task binding: {detail}"),
                 })?;
         }
-        let (statements, statement_bytes, allowed_supports) =
-            task_content_selection(admission, statement_records, allowed_support_records)?;
+        let (statements, statement_bytes, allowed_supports) = task_content_selection(
+            admission,
+            statement_records,
+            allowed_support_records,
+            task_ground,
+            &observation.program_source,
+        )?;
         let content = task_content_identity(
             admission.identity(),
             admission.schema_generation(),
@@ -1450,6 +1500,42 @@ impl TaskEvaluationBinding {
             rule_library,
         );
         Ok((content, observation.actual_truths))
+    }
+
+    #[doc(hidden)]
+    pub(crate) fn observe_cold_task_statement_bytes_for_test(
+        records: SemanticAdmissionRecords,
+        limits: crate::SemanticAdmissionLimits,
+        statement_records: &[u32],
+        allowed_support_records: &[u32],
+        observation: SemanticTaskObservation,
+        task_ground: &SemanticTaskGround,
+    ) -> Result<(SemanticTaskContentIdentity, Vec<Vec<u8>>), SemanticTransitionError> {
+        let admission =
+            crate::semantic_hypergraph::admit_semantic_records_for_test(records, limits)
+                .map_err(SemanticTransitionError::Semantic)?;
+        let program_source = observation.program_source.clone();
+        let (identity, _) = Self::cold_content(
+            &admission,
+            statement_records,
+            allowed_support_records,
+            None,
+            observation,
+            task_ground,
+            None,
+        )?;
+        let (_, statement_bytes, _) = task_content_selection(
+            &admission,
+            statement_records,
+            allowed_support_records,
+            task_ground,
+            &program_source,
+        )?;
+        let payloads = statement_records
+            .iter()
+            .map(|record| statement_bytes[record].clone())
+            .collect();
+        Ok((identity, payloads))
     }
 
     pub(crate) fn expected_truth(&self) -> Option<&[crate::SemanticTruth]> {
