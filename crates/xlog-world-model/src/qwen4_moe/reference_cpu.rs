@@ -1,0 +1,702 @@
+//! Pure-CPU unit tests and reference numerical verification for Qwen4 MoE text engine.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+
+use safetensors::tensor::{Dtype, TensorView};
+use serde_json::json;
+
+use super::config::{
+    build_ple_head_tables, build_ple_layer_multipliers, compute_ple_ngram_row_ids, PleStorageMode,
+    Qwen4LayerKind, Qwen4TextConfig,
+};
+use super::loader::Qwen4CheckpointPlan;
+use super::Qwen4LoopSchedule;
+
+fn temp_test_dir(tag: &str) -> PathBuf {
+    let mut dir = std::env::temp_dir();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    dir.push(format!("xlog_qwen4_{tag}_{}_{}", std::process::id(), nanos));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn zero_bf16(shape: &[usize]) -> Vec<u8> {
+    let elems: usize = shape.iter().product();
+    vec![0u8; elems * 2]
+}
+
+fn write_synthetic_qwen4_checkpoint(
+    dir: &std::path::Path,
+    sharded_ple: bool,
+    extra_unexpected_key: Option<&str>,
+) -> serde_json::Value {
+    let vocab = 64usize;
+    let hidden = 16usize;
+    let hc_count = 4usize;
+    let hc_hidden = hc_count * hidden;
+    let hc_lowrank = 8usize;
+    let heads = 4usize;
+    let kv_heads = 2usize;
+    let head_dim = 16usize;
+    let lin_k_heads = 2usize;
+    let lin_v_heads = 4usize;
+    let lin_head_dim = 8usize;
+    let lin_conv_k = 4usize;
+    let lin_conv_dim = 2 * lin_k_heads * lin_head_dim + lin_v_heads * lin_head_dim;
+    let lin_v_dim = lin_v_heads * lin_head_dim;
+    let num_experts = 4usize;
+    let moe_inter = 8usize;
+    let sh_inter = 8usize;
+    let idx_n_heads = 2usize;
+    let idx_kv_heads = 1usize;
+    let idx_head_dim = 8usize;
+    let ple_embed_dim = 16usize;
+    let ngram_size = 3usize;
+    let heads_per_ngram = 2usize;
+    let ngram_heads = (ngram_size - 1) * heads_per_ngram;
+    let ple_head_dim = ple_embed_dim / ngram_heads;
+    let ple_base = 31u64;
+    let ple_div = 8u64;
+    let split_parts = 4usize;
+
+    let config: serde_json::Value = serde_json::from_str(&format!(
+        r#"{{
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "model_type": "qwen4_moe",
+        "tie_word_embeddings": false,
+        "text_config": {{
+            "attention_bias": false,
+            "attention_dropout": 0.0,
+            "bos_token_id": 1,
+            "dtype": "bfloat16",
+            "eos_token_id": 2,
+            "hc_count": {hc_count},
+            "hc_lowrank": {hc_lowrank},
+            "head_dim": {head_dim},
+            "heads_per_ngram": {heads_per_ngram},
+            "hidden_act": "silu",
+            "hidden_size": {hidden},
+            "indexer_budget": 16,
+            "indexer_compress_ratio": 4,
+            "indexer_head_dim": {idx_head_dim},
+            "indexer_kv_heads": {idx_kv_heads},
+            "indexer_n_heads": {idx_n_heads},
+            "layer_types": ["linear_attention", "linear_attention", "full_attention"],
+            "linear_conv_kernel_dim": {lin_conv_k},
+            "linear_key_head_dim": {lin_head_dim},
+            "linear_num_key_heads": {lin_k_heads},
+            "linear_num_value_heads": {lin_v_heads},
+            "linear_value_head_dim": {lin_head_dim},
+            "make_ngram_vocab_size_divisible_by": {ple_div},
+            "max_position_embeddings": 1024,
+            "model_type": "qwen4_moe_text",
+            "moe_intermediate_size": {moe_inter},
+            "ngram_size": {ngram_size},
+            "ngram_vocab_size_base": {ple_base},
+            "num_attention_heads": {heads},
+            "num_experts": {num_experts},
+            "num_experts_per_tok": 2,
+            "num_hidden_layers": 3,
+            "num_key_value_heads": {kv_heads},
+            "output_gate_type": "sigmoid",
+            "partial_rotary_factor": 0.5,
+            "ple_conv_kernel_size": 4,
+            "ple_embed_dim": {ple_embed_dim},
+            "ple_layer_ids": [2],
+            "rms_norm_eps": 1e-6,
+            "rope_parameters": {{
+                "mrope_interleaved": true,
+                "mrope_section": [2, 1, 1],
+                "partial_rotary_factor": 0.5,
+                "rope_theta": 10000000,
+                "rope_type": "default"
+            }},
+            "shared_expert_intermediate_size": {sh_inter},
+            "split_ngram_parts": {split_parts},
+            "tie_word_embeddings": false,
+            "vocab_size": {vocab}
+        }}
+    }}"#
+    ))
+    .unwrap();
+    fs::write(
+        dir.join("config.json"),
+        serde_json::to_vec_pretty(&config).unwrap(),
+    )
+    .unwrap();
+
+    let mut shard0: BTreeMap<String, (Dtype, Vec<usize>, Vec<u8>)> = BTreeMap::new();
+    let mut shard1: BTreeMap<String, (Dtype, Vec<usize>, Vec<u8>)> = BTreeMap::new();
+
+    let add_bf16 = |map: &mut BTreeMap<String, (Dtype, Vec<usize>, Vec<u8>)>,
+                    name: String,
+                    shape: Vec<usize>| {
+        let data = zero_bf16(&shape);
+        map.insert(name, (Dtype::BF16, shape, data));
+    };
+
+    let p = "model.language_model.";
+    add_bf16(
+        &mut shard0,
+        format!("{p}embed_tokens.weight"),
+        vec![vocab, hidden],
+    );
+    add_bf16(&mut shard0, "lm_head.weight".into(), vec![vocab, hidden]);
+    add_bf16(
+        &mut shard0,
+        format!("{p}hyper_connection_mixer.hc_norm.weight"),
+        vec![hc_hidden],
+    );
+    add_bf16(
+        &mut shard0,
+        format!("{p}hyper_connection_mixer.input_mix_weight_down.weight"),
+        vec![hc_lowrank, hc_hidden],
+    );
+    add_bf16(
+        &mut shard0,
+        format!("{p}hyper_connection_mixer.input_mix_weight_up.weight"),
+        vec![hc_hidden, hc_lowrank],
+    );
+
+    // Ignored MTP and vision weights must pass validation cleanly.
+    add_bf16(
+        &mut shard1,
+        "mtp.fc_hidden.weight".into(),
+        vec![hidden, hidden],
+    );
+    add_bf16(
+        &mut shard1,
+        "model.visual.pos_embed.weight".into(),
+        vec![16, 16],
+    );
+    if let Some(extra) = extra_unexpected_key {
+        add_bf16(&mut shard1, extra.into(), vec![hidden]);
+    }
+
+    for layer_idx in 0..3usize {
+        let lp = format!("{p}layers.{layer_idx}");
+        let dst = if layer_idx < 2 {
+            &mut shard0
+        } else {
+            &mut shard1
+        };
+        for hc in ["attn_hyper_connection", "mlp_hyper_connection"] {
+            add_bf16(dst, format!("{lp}.{hc}.hc_norm.weight"), vec![hc_hidden]);
+            add_bf16(
+                dst,
+                format!("{lp}.{hc}.input_mix_weight_down.weight"),
+                vec![hc_lowrank, hc_hidden],
+            );
+            add_bf16(
+                dst,
+                format!("{lp}.{hc}.input_mix_weight_up.weight"),
+                vec![hc_hidden, hc_lowrank],
+            );
+            add_bf16(
+                dst,
+                format!("{lp}.{hc}.block_inject_weight.weight"),
+                vec![hc_count, hc_hidden],
+            );
+        }
+
+        if layer_idx < 2 {
+            let la = format!("{lp}.linear_attn");
+            add_bf16(
+                dst,
+                format!("{la}.in_proj_qkv.weight"),
+                vec![lin_conv_dim, hidden],
+            );
+            add_bf16(
+                dst,
+                format!("{la}.in_proj_z.weight"),
+                vec![lin_v_dim, hidden],
+            );
+            add_bf16(
+                dst,
+                format!("{la}.in_proj_b.weight"),
+                vec![lin_v_heads, hidden],
+            );
+            add_bf16(
+                dst,
+                format!("{la}.in_proj_a.weight"),
+                vec![lin_v_heads, hidden],
+            );
+            add_bf16(
+                dst,
+                format!("{la}.conv1d.weight"),
+                vec![lin_conv_dim, 1, lin_conv_k],
+            );
+            add_bf16(dst, format!("{la}.A_log"), vec![lin_v_heads]);
+            add_bf16(dst, format!("{la}.dt_bias"), vec![lin_v_heads]);
+            add_bf16(dst, format!("{la}.norm.weight"), vec![lin_head_dim]);
+            add_bf16(
+                dst,
+                format!("{la}.out_proj.weight"),
+                vec![hidden, lin_v_dim],
+            );
+        } else {
+            let sa = format!("{lp}.self_attn");
+            add_bf16(
+                dst,
+                format!("{sa}.q_proj.weight"),
+                vec![heads * head_dim * 2, hidden],
+            );
+            add_bf16(
+                dst,
+                format!("{sa}.k_proj.weight"),
+                vec![kv_heads * head_dim, hidden],
+            );
+            add_bf16(
+                dst,
+                format!("{sa}.v_proj.weight"),
+                vec![kv_heads * head_dim, hidden],
+            );
+            add_bf16(
+                dst,
+                format!("{sa}.o_proj.weight"),
+                vec![hidden, heads * head_dim],
+            );
+            add_bf16(dst, format!("{sa}.q_norm.weight"), vec![head_dim]);
+            add_bf16(dst, format!("{sa}.k_norm.weight"), vec![head_dim]);
+            add_bf16(
+                dst,
+                format!("{sa}.indexer.index_qk_proj.weight"),
+                vec![(idx_n_heads + idx_kv_heads) * idx_head_dim, hidden],
+            );
+            add_bf16(
+                dst,
+                format!("{sa}.indexer.q_layernorm.weight"),
+                vec![idx_head_dim],
+            );
+            add_bf16(
+                dst,
+                format!("{sa}.indexer.k_layernorm.weight"),
+                vec![idx_head_dim],
+            );
+        }
+
+        let mlp = format!("{lp}.mlp");
+        add_bf16(dst, format!("{mlp}.gate.weight"), vec![num_experts, hidden]);
+        add_bf16(
+            dst,
+            format!("{mlp}.experts.gate_up_proj"),
+            vec![num_experts, 2 * moe_inter, hidden],
+        );
+        add_bf16(
+            dst,
+            format!("{mlp}.experts.down_proj"),
+            vec![num_experts, hidden, moe_inter],
+        );
+        add_bf16(
+            dst,
+            format!("{mlp}.shared_expert.gate_proj.weight"),
+            vec![sh_inter, hidden],
+        );
+        add_bf16(
+            dst,
+            format!("{mlp}.shared_expert.up_proj.weight"),
+            vec![sh_inter, hidden],
+        );
+        add_bf16(
+            dst,
+            format!("{mlp}.shared_expert.down_proj.weight"),
+            vec![hidden, sh_inter],
+        );
+        add_bf16(
+            dst,
+            format!("{mlp}.shared_expert_gate.weight"),
+            vec![1, hidden],
+        );
+
+        if layer_idx == 1 {
+            let ple = format!("{lp}.ple");
+            add_bf16(
+                dst,
+                format!("{ple}.key_proj.weight"),
+                vec![hc_hidden, ple_embed_dim],
+            );
+            add_bf16(
+                dst,
+                format!("{ple}.value_proj.weight"),
+                vec![hidden, ple_embed_dim],
+            );
+            add_bf16(dst, format!("{ple}.norm_key.weight"), vec![hc_hidden]);
+            add_bf16(dst, format!("{ple}.norm_query.weight"), vec![hc_hidden]);
+            add_bf16(dst, format!("{ple}.norm_conv.weight"), vec![hc_hidden]);
+            add_bf16(dst, format!("{ple}.conv1d.weight"), vec![hc_hidden, 1, 4]);
+            let (vs, offs, padded) = build_ple_head_tables(ple_base, ngram_heads, 0, ple_div);
+            let mult = build_ple_layer_multipliers(vocab, ngram_size, 0, 1234);
+            let to_i64_bytes =
+                |v: &[i64]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+            dst.insert(
+                format!("{ple}.ple_embedding.layer_multipliers"),
+                (Dtype::I64, vec![ngram_size], to_i64_bytes(&mult)),
+            );
+            dst.insert(
+                format!("{ple}.ple_embedding.ngram_heads_vocab_sizes"),
+                (Dtype::I64, vec![ngram_heads], to_i64_bytes(&vs)),
+            );
+            dst.insert(
+                format!("{ple}.ple_embedding.ngram_heads_offsets"),
+                (Dtype::I64, vec![ngram_heads], to_i64_bytes(&offs)),
+            );
+            if sharded_ple {
+                let rows_per_shard = (padded / split_parts as u64) as usize;
+                for s in 0..split_parts {
+                    add_bf16(
+                        &mut shard1,
+                        format!("{ple}.ple_embedding.ngram_embedding.shard_{s}.weight"),
+                        vec![rows_per_shard, ple_head_dim],
+                    );
+                }
+            } else {
+                add_bf16(
+                    &mut shard1,
+                    format!("{ple}.ple_embedding.ngram_embedding.weight"),
+                    vec![padded as usize, ple_head_dim],
+                );
+            }
+        }
+    }
+
+    let mut weight_map = serde_json::Map::new();
+    for (shard_file, tensors) in [
+        ("model-00001-of-00002.safetensors", &shard0),
+        ("model-00002-of-00002.safetensors", &shard1),
+    ] {
+        let mut views = BTreeMap::new();
+        for (name, (dtype, shape, bytes)) in tensors {
+            views.insert(
+                name.as_str(),
+                TensorView::new(*dtype, shape.clone(), bytes.as_slice()).unwrap(),
+            );
+            weight_map.insert(name.clone(), json!(shard_file));
+        }
+        let serialized = safetensors::tensor::serialize(&views, None).unwrap();
+        fs::write(dir.join(shard_file), serialized).unwrap();
+    }
+    let index = json!({ "weight_map": weight_map });
+    fs::write(
+        dir.join("model.safetensors.index.json"),
+        serde_json::to_vec_pretty(&index).unwrap(),
+    )
+    .unwrap();
+    config
+}
+
+#[test]
+fn parses_full_35b_a3b_config_and_matches_golden_ple_tables_and_hashes() {
+    let mut layer_types = Vec::with_capacity(40);
+    for i in 0..40 {
+        layer_types.push(if (i + 1) % 4 == 0 {
+            "full_attention"
+        } else {
+            "linear_attention"
+        });
+    }
+    let layer_types_json = serde_json::to_string(&layer_types).unwrap();
+    let cfg_json: serde_json::Value = serde_json::from_str(&format!(
+        r#"{{
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "model_type": "qwen4_moe",
+        "tie_word_embeddings": false,
+        "text_config": {{
+            "attention_bias": false,
+            "attention_dropout": 0.0,
+            "dtype": "bfloat16",
+            "eos_token_id": 248044,
+            "hc_count": 4,
+            "hc_lowrank": 256,
+            "head_dim": 256,
+            "heads_per_ngram": 8,
+            "hidden_act": "silu",
+            "hidden_size": 2048,
+            "indexer_budget": 2048,
+            "indexer_compress_ratio": 4,
+            "indexer_head_dim": 128,
+            "indexer_kv_heads": 1,
+            "indexer_n_heads": 4,
+            "layer_types": {layer_types_json},
+            "linear_conv_kernel_dim": 4,
+            "linear_key_head_dim": 128,
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 32,
+            "linear_value_head_dim": 128,
+            "make_ngram_vocab_size_divisible_by": 512,
+            "max_position_embeddings": 1048576,
+            "model_type": "qwen4_moe_text",
+            "moe_intermediate_size": 512,
+            "ngram_size": 3,
+            "ngram_vocab_size_base": 10000000,
+            "num_attention_heads": 16,
+            "num_experts": 256,
+            "num_experts_per_tok": 8,
+            "num_hidden_layers": 40,
+            "num_key_value_heads": 2,
+            "output_gate_type": "sigmoid",
+            "partial_rotary_factor": 0.25,
+            "ple_conv_kernel_size": 4,
+            "ple_embed_dim": 2048,
+            "ple_layer_ids": [2],
+            "rms_norm_eps": 1e-6,
+            "rope_parameters": {{
+                "mrope_interleaved": true,
+                "mrope_section": [11, 11, 10],
+                "partial_rotary_factor": 0.25,
+                "rope_theta": 10000000,
+                "rope_type": "default"
+            }},
+            "shared_expert_intermediate_size": 512,
+            "split_ngram_parts": 128,
+            "tie_word_embeddings": false,
+            "vocab_size": 248320
+        }}
+    }}"#
+    ))
+    .unwrap();
+
+    let cfg = Qwen4TextConfig::from_json(&cfg_json, 32768).unwrap();
+    assert_eq!(cfg.model_prefix, "model.language_model.");
+    assert_eq!(cfg.rotary_dim, 64);
+    assert_eq!(cfg.hc_hidden_size(), 8192);
+    assert_eq!(cfg.linear_conv_dim(), 8192);
+    assert_eq!(cfg.linear_value_dim(), 4096);
+    assert_eq!(cfg.ngram_heads(), 16);
+    assert_eq!(cfg.head_dim_per_ngram(), 128);
+    assert_eq!(cfg.ple_short_conv_state_len(), 9);
+    assert!(cfg.output_gate_use_sigmoid);
+    assert!(cfg.norm_topk_prob);
+    assert_eq!(cfg.ple_layer_index(0), None);
+    assert_eq!(cfg.ple_layer_index(1), Some(0));
+    assert_eq!(cfg.layer_types[0], Qwen4LayerKind::LinearAttention);
+    assert_eq!(cfg.layer_types[3], Qwen4LayerKind::FullAttention);
+
+    let mult = build_ple_layer_multipliers(cfg.vocab_size, cfg.ngram_size, 0, cfg.seed);
+    assert_eq!(
+        mult,
+        vec![23_703_573_157_769, 20_109_073_645_365, 8_052_911_324_071]
+    );
+
+    let (vs, offs, padded) = build_ple_head_tables(
+        cfg.ngram_vocab_size_base,
+        cfg.ngram_heads(),
+        0,
+        cfg.make_ngram_vocab_size_divisible_by,
+    );
+    assert_eq!(padded, 160_003_584);
+    assert_eq!(padded / cfg.split_ngram_parts as u64, 1_250_028);
+
+    // Golden check against reference Python Qwen4MoeTextNGramEmbedding including EOS resets.
+    let seq = [10u32, 20, 248_044, 30, 40];
+    let (full_rows, full_ctx) = compute_ple_ngram_row_ids(
+        &seq,
+        None,
+        cfg.eos_token_id,
+        cfg.ngram_size,
+        cfg.heads_per_ngram,
+        &mult,
+        &vs,
+        &offs,
+    );
+    assert_eq!(full_ctx, vec![30, 40]);
+    assert_eq!(
+        &full_rows[0..4],
+        &[5_034_035, 15_106_116, 23_687_950, 32_831_337]
+    );
+    assert_eq!(
+        &full_rows[16..20],
+        &[2_576_470, 13_502_223, 29_878_907, 32_163_675]
+    );
+    assert_eq!(
+        &full_rows[32..36],
+        &[372_247, 14_984_337, 29_363_104, 37_096_898]
+    );
+    assert_eq!(
+        &full_rows[48..52],
+        &[7_504_151, 12_174_247, 28_605_638, 31_139_916]
+    );
+    assert_eq!(
+        &full_rows[64 + 8..64 + 12],
+        &[82_018_282, 90_958_602, 106_408_538, 111_101_573]
+    );
+
+    // Chunked streaming (prefill [10, 20] + decode 1 token at a time) must be bit-identical.
+    let (r0, mut ctx) = compute_ple_ngram_row_ids(
+        &seq[..2],
+        None,
+        cfg.eos_token_id,
+        cfg.ngram_size,
+        cfg.heads_per_ngram,
+        &mult,
+        &vs,
+        &offs,
+    );
+    let mut streamed = r0;
+    for &tok in &seq[2..] {
+        let (rk, next_ctx) = compute_ple_ngram_row_ids(
+            &[tok],
+            Some(&ctx),
+            cfg.eos_token_id,
+            cfg.ngram_size,
+            cfg.heads_per_ngram,
+            &mult,
+            &vs,
+            &offs,
+        );
+        streamed.extend_from_slice(&rk);
+        ctx = next_ctx;
+    }
+    assert_eq!(streamed, full_rows);
+    assert_eq!(ctx, full_ctx);
+}
+
+#[test]
+fn checkpoint_plan_validates_sharded_and_unsharded_ple_and_vram_accounting() {
+    let dir_sharded = temp_test_dir("sharded");
+    write_synthetic_qwen4_checkpoint(&dir_sharded, true, None);
+
+    let host_plan =
+        Qwen4CheckpointPlan::open(&dir_sharded, 128, PleStorageMode::HostPinned).unwrap();
+    let dev_plan = Qwen4CheckpointPlan::open(&dir_sharded, 128, PleStorageMode::Device).unwrap();
+    let (_, _, padded) = build_ple_head_tables(31, 4, 0, 8);
+    let ple_bytes = padded * (16 / 4) * 2;
+    assert_eq!(
+        dev_plan.vram_weight_bytes - host_plan.vram_weight_bytes,
+        ple_bytes
+    );
+
+    let dir_single = temp_test_dir("single");
+    write_synthetic_qwen4_checkpoint(&dir_single, false, None);
+    let single_dev = Qwen4CheckpointPlan::open(&dir_single, 128, PleStorageMode::Device).unwrap();
+    assert_eq!(single_dev.vram_weight_bytes, dev_plan.vram_weight_bytes);
+
+    // Unexpected non-MTP/non-vision key must fail closed.
+    let dir_bad = temp_test_dir("bad_key");
+    write_synthetic_qwen4_checkpoint(&dir_bad, true, Some("stray.mystery.weight"));
+    assert!(Qwen4CheckpointPlan::open(&dir_bad, 128, PleStorageMode::HostPinned).is_err());
+
+    let _ = fs::remove_dir_all(&dir_sharded);
+    let _ = fs::remove_dir_all(&dir_single);
+    let _ = fs::remove_dir_all(&dir_bad);
+}
+
+#[test]
+fn loop_schedule_indexes_repeated_middle_layers_by_layer_and_pass() {
+    let single = Qwen4LoopSchedule::single_pass(40);
+    assert_eq!(single.steps.len(), 40);
+    assert!(single
+        .steps
+        .iter()
+        .enumerate()
+        .all(|(i, &(l, p))| l == i && p == 0));
+
+    let looped = Qwen4LoopSchedule::with_repeated_range(40, 12, 28, 3).unwrap();
+    assert_eq!(looped.steps.len(), 40 + 16 * 2);
+    // Prefix 0..12 has pass 0.
+    assert_eq!(looped.steps[11], (11, 0));
+    // First pass through 12..28.
+    assert_eq!(looped.steps[12], (12, 0));
+    assert_eq!(looped.steps[27], (27, 0));
+    // Second and third passes through 12..28 get distinct loop_pass indices 1 and 2.
+    assert_eq!(looped.steps[28], (12, 1));
+    assert_eq!(looped.steps[43], (27, 1));
+    assert_eq!(looped.steps[44], (12, 2));
+    assert_eq!(looped.steps[59], (27, 2));
+    // Suffix 28..40 has pass 0.
+    assert_eq!(looped.steps[60], (28, 0));
+    assert_eq!(looped.steps[71], (39, 0));
+}
+
+#[test]
+fn cpu_deltanet_recurrent_prefill_matches_step_by_step_decode_and_mrope_interleaving() {
+    // Verify recurrent Gated DeltaNet FP32 state law matches prefill == token-by-token decode.
+    let head_k = 4usize;
+    let head_v = 4usize;
+    let seq = 5usize;
+    let mut q = vec![vec![0.0f32; head_k]; seq];
+    let mut k = vec![vec![0.0f32; head_k]; seq];
+    let mut v = vec![vec![0.0f32; head_v]; seq];
+    let mut g = vec![0.0f32; seq];
+    let mut beta = vec![0.0f32; seq];
+    for t in 0..seq {
+        for i in 0..head_k {
+            q[t][i] = ((t * 7 + i * 3) as f32 * 0.17).sin();
+            k[t][i] = ((t * 5 + i * 11) as f32 * 0.13).cos();
+        }
+        for j in 0..head_v {
+            v[t][j] = ((t * 3 + j * 13) as f32 * 0.19).sin();
+        }
+        g[t] = -0.15 * (1.0 + t as f32 * 0.1);
+        beta[t] = 1.0 / (1.0 + (-(0.2 * t as f32 - 0.4)).exp());
+    }
+
+    let run_scan = |state: &mut Vec<f32>, range: std::ops::Range<usize>| -> Vec<Vec<f32>> {
+        let mut outs = Vec::new();
+        for t in range {
+            let q_norm: f32 = (q[t].iter().map(|x| x * x).sum::<f32>() + 1e-6).sqrt();
+            let k_norm: f32 = (k[t].iter().map(|x| x * x).sum::<f32>() + 1e-6).sqrt();
+            let q_t: Vec<f32> = q[t]
+                .iter()
+                .map(|x| x / q_norm / (head_k as f32).sqrt())
+                .collect();
+            let k_t: Vec<f32> = k[t].iter().map(|x| x / k_norm).collect();
+            let decay = g[t].exp();
+            for s in state.iter_mut() {
+                *s *= decay;
+            }
+            let mut kv_mem = vec![0.0f32; head_v];
+            for i in 0..head_k {
+                for j in 0..head_v {
+                    kv_mem[j] += state[i * head_v + j] * k_t[i];
+                }
+            }
+            for i in 0..head_k {
+                for j in 0..head_v {
+                    let delta = (v[t][j] - kv_mem[j]) * beta[t];
+                    state[i * head_v + j] += k_t[i] * delta;
+                }
+            }
+            let mut out = vec![0.0f32; head_v];
+            for i in 0..head_k {
+                for j in 0..head_v {
+                    out[j] += state[i * head_v + j] * q_t[i];
+                }
+            }
+            outs.push(out);
+        }
+        outs
+    };
+
+    let mut state_full = vec![0.0f32; head_k * head_v];
+    let out_full = run_scan(&mut state_full, 0..seq);
+
+    let mut state_inc = vec![0.0f32; head_k * head_v];
+    let mut out_inc = run_scan(&mut state_inc, 0..3);
+    out_inc.extend(run_scan(&mut state_inc, 3..4));
+    out_inc.extend(run_scan(&mut state_inc, 4..5));
+
+    assert_eq!(out_full, out_inc);
+    assert_eq!(state_full, state_inc);
+
+    // Verify interleaved 3D M-RoPE axis selection matches [11, 11, 10] across 32 pairs.
+    let sec_h = 11usize;
+    let sec_w = 10usize;
+    let mut counts = [0usize; 3];
+    for pair in 0..32usize {
+        let axis = if pair % 3 == 1 && pair < sec_h * 3 {
+            1
+        } else if pair % 3 == 2 && pair < sec_w * 3 {
+            2
+        } else {
+            0
+        };
+        counts[axis] += 1;
+    }
+    // Exactly 11 T, 11 H, 10 W pairs summing to 32 (rotary_dim = 64).
+    assert_eq!(counts, [11, 11, 10]);
+}

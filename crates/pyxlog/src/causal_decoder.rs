@@ -8,7 +8,8 @@ use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use pyo3::types::PyDict;
 use xlog_world_model::causal_decoder::grid::GridFitScope;
-use xlog_world_model::causal_decoder::{NativeCausalModel, NativeLogits};
+use xlog_world_model::causal_decoder::{NativeCausalModel, NativeHiddenState, NativeLogits};
+use xlog_world_model::qwen4_moe::{PleStorageMode, Qwen4HybridCache};
 
 use super::{dlpack_capsule_from_tensor, types::xlog_err};
 
@@ -44,6 +45,68 @@ fn parse_snapshot_identity(snapshot_identity: &str) -> PyResult<[u8; 32]> {
             .map_err(|_| PyValueError::new_err("invalid snapshot SHA256"))?;
     }
     Ok(identity)
+}
+
+/// Stateful incremental KV/QSA/DeltaNet/PLE cache for Qwen4 MoE decoding,
+/// indexed internally by `(layer_idx, loop_pass)`.
+#[pyclass(name = "NativeCausalCache", module = "pyxlog._native")]
+pub(crate) struct PyNativeCausalCache {
+    inner: Qwen4HybridCache,
+}
+
+#[pymethods]
+impl PyNativeCausalCache {
+    #[getter]
+    fn seq_len(&self) -> usize {
+        self.inner.seq_len()
+    }
+
+    #[getter]
+    fn max_seq_len(&self) -> usize {
+        self.inner.max_seq_len
+    }
+
+    #[getter]
+    fn populated_slots(&self) -> usize {
+        self.inner.populated_slot_count()
+    }
+}
+
+/// Retained `[1, hidden_size]` FP32 final hidden state on the model CUDA device.
+#[pyclass(name = "NativeHiddenState", module = "pyxlog._native")]
+pub(crate) struct PyNativeHiddenState {
+    inner: NativeHiddenState,
+}
+
+#[pymethods]
+impl PyNativeHiddenState {
+    #[getter]
+    fn shape(&self) -> (usize, usize) {
+        (1, self.inner.hidden_size)
+    }
+
+    #[getter]
+    fn hidden_size(&self) -> usize {
+        self.inner.hidden_size
+    }
+
+    fn __dlpack_device__(&self) -> (i32, usize) {
+        (2, self.inner.device)
+    }
+
+    #[pyo3(signature = (stream=None))]
+    fn __dlpack__(&self, py: Python<'_>, stream: Option<i64>) -> PyResult<Py<PyAny>> {
+        if stream.is_some_and(|value| value == 0 || value < -1) {
+            return Err(PyValueError::new_err("invalid DLPack CUDA stream"));
+        }
+        let tensor = py.detach(|| self.inner.export()).map_err(xlog_err)?;
+        dlpack_capsule_from_tensor(py, tensor)
+    }
+
+    #[cfg(feature = "host-io")]
+    fn read(&self, py: Python<'_>) -> PyResult<Vec<f32>> {
+        py.detach(|| self.inner.read()).map_err(xlog_err)
+    }
 }
 
 /// Native BF16 causal decoder imported from a local SafeTensors checkpoint.
@@ -93,26 +156,48 @@ impl PyNativeCausalModel {
 
     /// Import config.json and model.safetensors or its indexed shards.
     /// The explicit byte budget covers weights, activations and cuBLAS workspace.
+    /// For Qwen4 MoE checkpoints, `ple_storage` chooses `"host_pinned"` (default) or `"device"`.
     #[staticmethod]
-    #[pyo3(signature = (directory, *, device, memory_budget_bytes, max_context))]
+    #[pyo3(signature = (directory, *, device, memory_budget_bytes, max_context, ple_storage="host_pinned"))]
     fn from_checkpoint(
         py: Python<'_>,
         directory: PathBuf,
         device: usize,
         memory_budget_bytes: u64,
         max_context: usize,
+        ple_storage: &str,
     ) -> PyResult<Self> {
+        let storage = PleStorageMode::parse(ple_storage).map_err(xlog_err)?;
         py.detach(move || {
-            NativeCausalModel::from_checkpoint(&directory, device, memory_budget_bytes, max_context)
+            NativeCausalModel::from_checkpoint_with_options(
+                &directory,
+                device,
+                memory_budget_bytes,
+                max_context,
+                storage,
+            )
         })
         .map(|inner| Self { inner })
         .map_err(xlog_err)
     }
 
+    /// Allocate a fresh hybrid incremental cache for stateful Qwen4 MoE decoding.
+    #[pyo3(signature = (max_seq_len=None))]
+    fn new_cache(
+        &self,
+        py: Python<'_>,
+        max_seq_len: Option<usize>,
+    ) -> PyResult<PyNativeCausalCache> {
+        py.detach(|| self.inner.new_qwen4_cache(max_seq_len))
+            .map(|inner| PyNativeCausalCache { inner })
+            .map_err(xlog_err)
+    }
+
     /// Use original token IDs and a zero-based prediction position. This computes
     /// next-token logits at that position, with full-prefix causal attention.
     /// Excluding acquired residuals retains the current trained backbone weights.
-    #[pyo3(signature = (token_ids, *, prediction_position, history_span=None, include_acquired=true, disabled_definition=None))]
+    #[pyo3(signature = (token_ids, *, prediction_position, history_span=None, include_acquired=true, disabled_definition=None, cache=None))]
+    #[allow(clippy::too_many_arguments)]
     fn forward(
         &self,
         py: Python<'_>,
@@ -121,7 +206,24 @@ impl PyNativeCausalModel {
         history_span: Option<(usize, usize)>,
         include_acquired: bool,
         disabled_definition: Option<&str>,
+        mut cache: Option<PyRefMut<'_, PyNativeCausalCache>>,
     ) -> PyResult<PyNativeLogits> {
+        if let Some(cache_ref) = cache.as_deref_mut() {
+            if history_span.is_some() || disabled_definition.is_some() {
+                return Err(PyValueError::new_err(
+                    "cache cannot be combined with history_span or disabled_definition",
+                ));
+            }
+            let _ = include_acquired;
+            let cache_inner = &mut cache_ref.inner;
+            return py
+                .detach(|| {
+                    self.inner
+                        .forward_with_cache(&token_ids, prediction_position, cache_inner)
+                })
+                .map(|inner| PyNativeLogits { inner })
+                .map_err(xlog_err);
+        }
         py.detach(|| {
             self.inner.forward_with_intervention(
                 &token_ids,
@@ -718,6 +820,21 @@ impl PyNativeCausalModel {
     fn vocabulary_size(&self) -> usize {
         self.inner.vocabulary_size()
     }
+
+    #[getter]
+    fn model_type(&self) -> &str {
+        self.inner.model_type()
+    }
+
+    #[getter]
+    fn hidden_size(&self) -> Option<usize> {
+        self.inner.hidden_size()
+    }
+
+    #[getter]
+    fn ple_storage(&self) -> Option<&'static str> {
+        self.inner.ple_storage().map(PleStorageMode::as_str)
+    }
 }
 
 /// Retained native FP32 logits for one prediction position.
@@ -812,6 +929,20 @@ impl PyNativeLogits {
     #[getter]
     fn shape(&self) -> (usize, usize) {
         (1, self.inner.vocabulary_size)
+    }
+
+    /// Optional `[1, hidden_size]` FP32 final hidden state supporting DLPack export.
+    #[getter]
+    fn last_hidden_state(&self) -> Option<PyNativeHiddenState> {
+        self.inner
+            .last_hidden_state()
+            .map(|inner| PyNativeHiddenState { inner })
+    }
+
+    /// Hidden width if `last_hidden_state` is present.
+    #[getter]
+    fn hidden_size(&self) -> Option<usize> {
+        self.inner.hidden_size()
     }
 
     fn __dlpack_device__(&self) -> (i32, usize) {

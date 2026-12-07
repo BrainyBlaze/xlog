@@ -3,6 +3,7 @@
 pub mod causal_decoder;
 pub mod causal_snapshot;
 pub mod checkpoint;
+pub mod qwen4_moe;
 mod tensor_archive;
 
 pub use causal_decoder::grid_world::{
@@ -15,5 +16,9 @@ pub use causal_decoder::grid_world::{
     SceneFacts, SceneRelationData, SymbolicGridPrediction, BUILTIN_INITIAL_ACQUISITION_RULE,
     DEFAULT_CONFIDENCE_BP, MAX_CONFIDENCE_BP,
 };
-pub use causal_decoder::{NativeCausalModel, NativeLogits};
+pub use causal_decoder::{NativeCausalModel, NativeHiddenState, NativeLogits};
 pub use checkpoint::CausalDecoderCheckpoint;
+pub use qwen4_moe::{
+    PleStorageMode, Qwen4ForwardOutput, Qwen4HybridCache, Qwen4LayerKind, Qwen4LoopSchedule,
+    Qwen4MoeEngine, Qwen4TextConfig,
+};

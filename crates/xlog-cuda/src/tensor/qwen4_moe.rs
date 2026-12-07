@@ -1,0 +1,1361 @@
+//! Native BF16/FP32 CUDA kernel wrappers for Qwen4 hybrid DeltaNet + QSA + Sparse MoE + PLE models.
+
+use super::*;
+
+fn grid_128(blocks: usize) -> Result<LaunchConfig> {
+    Ok(LaunchConfig {
+        grid_dim: (dimension(blocks)?, 1, 1),
+        block_dim: (128, 1, 1),
+        shared_mem_bytes: 0,
+    })
+}
+
+/// Device-resident FP32/BF16 linear-attention cache for one `(layer_idx, loop_pass)` slot.
+pub struct Qwen4LinearAttnState {
+    /// `[conv_state_len, conv_dim]` BF16 depthwise convolution history.
+    pub conv_state: Option<NativeTensor>,
+    /// `[num_v_heads * head_k_dim, head_v_dim]` FP32 recurrent DeltaNet state.
+    pub recurrent_state: NativeTensor,
+}
+
+/// Device-resident QSA full-attention KV and compressed-key cache for one `(layer_idx, loop_pass)`.
+pub struct Qwen4FullAttnState {
+    /// Preallocated `[max_context, kv_heads * head_dim]` BF16 key cache.
+    pub k_cache: NativeTensor,
+    /// Preallocated `[max_context, kv_heads * head_dim]` BF16 value cache.
+    pub v_cache: NativeTensor,
+    /// Preallocated `[max_groups, index_head_dim]` BF16 compressed indexer key cache.
+    pub compressed_k_cache: NativeTensor,
+    /// `[compress_ratio, index_head_dim]` BF16 unfinished compression tail keys.
+    pub tail_k: NativeTensor,
+    /// `[3 * compress_ratio]` int32 unfinished compression tail 3D positions.
+    pub tail_pos: TrackedCudaSlice<i32>,
+    /// Number of valid tokens stored in `tail_k` (`0..compress_ratio`).
+    pub tail_len: usize,
+    /// Number of complete compressed groups stored in `compressed_k_cache`.
+    pub num_compressed_groups: usize,
+    /// Number of tokens currently stored in `k_cache` and `v_cache`.
+    pub seq_len: usize,
+}
+
+/// Device-resident PLE dilated convolution history for one `(layer_idx, loop_pass)` slot.
+pub struct Qwen4PleState {
+    /// Previous `ngram_size - 1` token IDs (padded with `eos_token_id` initially).
+    pub prev_token_ids: Vec<u32>,
+    /// `[short_conv_state_len, hc_count * hidden_size]` BF16 dilated conv history.
+    pub short_conv_state: Option<NativeTensor>,
+}
+
+/// Output of the sparse MoE top-k router on GPU (copied to host for deterministic expert grouping).
+pub struct Qwen4RouterSelection {
+    pub topk_indices: Vec<u32>,
+    pub topk_weights: Vec<f32>,
+}
+
+impl TensorExecutor {
+    /// CUDA device ordinal owned by this executor.
+    pub fn device_ordinal(&self) -> usize {
+        self.provider.device().ordinal()
+    }
+
+    pub(super) fn launch_qwen4<P>(
+        &self,
+        recorder: LaunchRecorder,
+        name: &str,
+        config: LaunchConfig,
+        parameters: P,
+    ) -> Result<()>
+    where
+        CudaFunction: LaunchAsync<P>,
+    {
+        let function = self
+            .provider
+            .device()
+            .inner()
+            .get_func("xlog_qwen4_moe", name)
+            .ok_or_else(|| failure(format!("missing Qwen4 kernel {name}")))?;
+        let runtime = self
+            .provider
+            .memory()
+            .runtime()
+            .ok_or_else(|| failure("missing runtime"))?;
+        // SAFETY: callers validate extents and register every device buffer in `recorder`.
+        unsafe {
+            recorder.enqueue(runtime, |enqueue| {
+                function
+                    .launch_in(enqueue, config, parameters)
+                    .map_err(failure)
+            })
+        }
+        .map_err(enqueue_error)?
+        .commit()
+        .map_err(failure)
+    }
+
+    /// Allocate a zero-initialized BF16 tensor of shape `[rows, columns]`.
+    pub fn allocate_zero_bf16(&self, rows: usize, columns: usize) -> Result<NativeTensor> {
+        let out = self.allocate_tensor(TensorValueShape {
+            rows,
+            columns,
+            float32: false,
+        })?;
+        self.qwen4_zero_bf16(&out)?;
+        Ok(out)
+    }
+
+    /// Allocate a zero-initialized FP32 tensor of shape `[rows, columns]`.
+    pub fn allocate_zero_f32(&self, rows: usize, columns: usize) -> Result<NativeTensor> {
+        let out = self.allocate_tensor(TensorValueShape {
+            rows,
+            columns,
+            float32: true,
+        })?;
+        let mut recorder = LaunchRecorder::new_strict(self.stream);
+        recorder.write(out.storage.as_ref());
+        self.launch(
+            recorder,
+            "tensor_fill_f32",
+            grid(out.elements().div_ceil(256))?,
+            (out.pointer(), out.elements() as u64),
+        )?;
+        Ok(out)
+    }
+
+    /// Zero-fill an existing BF16 tensor in place.
+    pub fn qwen4_zero_bf16(&self, output: &NativeTensor) -> Result<()> {
+        if output.shape.float32 {
+            return Err(failure("qwen4_zero_bf16 requires BF16 tensor"));
+        }
+        let mut recorder = LaunchRecorder::new_strict(self.stream);
+        recorder.write(output.storage.as_ref());
+        self.launch_qwen4(
+            recorder,
+            "qwen4_zero_bf16",
+            grid(output.elements().div_ceil(256))?,
+            (output.pointer(), output.elements() as u64),
+        )
+    }
+
+    /// Upload BF16 raw bytes as a `[rows, columns]` BF16 `NativeTensor`.
+    pub fn upload_bf16_matrix(
+        &self,
+        rows: usize,
+        columns: usize,
+        bytes: &[u8],
+    ) -> Result<NativeTensor> {
+        let expected = rows
+            .checked_mul(columns)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| failure("BF16 upload byte count overflow"))?;
+        if bytes.len() != expected {
+            return Err(failure(format!(
+                "BF16 upload length {} differs from expected {expected}",
+                bytes.len()
+            )));
+        }
+        let mut tensor = self.allocate_parameter(rows, columns)?;
+        self.write_tensor(&mut tensor, 0, bytes)?;
+        Ok(tensor)
+    }
+
+    /// Upload an `i32` slice onto this executor's device.
+    pub fn upload_i32_slice(&self, values: &[i32]) -> Result<TrackedCudaSlice<i32>> {
+        let mut buf = self.workspace_buffer::<i32>(values.len())?;
+        self.provider
+            .htod_sync_copy_into_tracked(values, &mut buf)?;
+        Ok(buf)
+    }
+
+    /// Allocate a zero-filled `i32` buffer on this executor's device.
+    pub fn allocate_zero_i32(&self, len: usize) -> Result<TrackedCudaSlice<i32>> {
+        let zeros = vec![0i32; len];
+        self.upload_i32_slice(&zeros)
+    }
+
+    /// Upload a `u64` slice onto this executor's device.
+    pub fn upload_u64_slice(&self, values: &[u64]) -> Result<TrackedCudaSlice<u64>> {
+        let mut buf = self.workspace_buffer::<u64>(values.len())?;
+        self.provider
+            .htod_sync_copy_into_tracked(values, &mut buf)?;
+        Ok(buf)
+    }
+
+    /// BF16 embedding lookup: `weight[token_ids]` -> `[token_ids.len(), hidden_size]` BF16.
+    pub fn qwen4_embedding_bf16(
+        &self,
+        weight: &NativeTensor,
+        token_ids: &[u32],
+    ) -> Result<NativeTensor> {
+        if weight.shape.float32 || token_ids.is_empty() {
+            return Err(failure(
+                "embedding lookup requires BF16 weight and nonempty tokens",
+            ));
+        }
+        let vocab = weight.shape.rows;
+        if token_ids.iter().any(|&id| id as usize >= vocab) {
+            return Err(failure("token ID out of vocabulary range"));
+        }
+        let mut tokens = self.workspace_buffer::<u32>(token_ids.len())?;
+        self.provider
+            .htod_sync_copy_into_tracked(token_ids, &mut tokens)?;
+        let out = self.allocate_parameter(token_ids.len(), weight.shape.columns)?;
+        let mut recorder = self.recorder(&[weight], &out);
+        recorder.read(&tokens);
+        self.launch(
+            recorder,
+            "tensor_embedding_bf16",
+            grid(out.elements().div_ceil(256))?,
+            (
+                tokens.device_ptr_value(),
+                weight.pointer(),
+                out.pointer(),
+                out.elements() as u64,
+                weight.shape.columns as u32,
+            ),
+        )?;
+        Ok(out)
+    }
+
+    /// Dense BF16 linear projection `input @ weight^T` (`[rows, in_dim] x [out_dim, in_dim]`).
+    pub fn qwen4_linear_bf16(
+        &self,
+        input: &NativeTensor,
+        weight: &NativeTensor,
+    ) -> Result<NativeTensor> {
+        if input.shape.float32
+            || weight.shape.float32
+            || input.shape.columns != weight.shape.columns
+        {
+            return Err(failure("BF16 linear shape or dtype mismatch"));
+        }
+        let out = self.allocate_parameter(input.shape.rows, weight.shape.rows)?;
+        self.gemm(
+            weight,
+            input,
+            &out,
+            true,
+            false,
+            weight.shape.rows,
+            input.shape.rows,
+            input.shape.columns,
+            1,
+        )?;
+        Ok(out)
+    }
+
+    /// BF16 linear projection against one expert slice of a packed 3D tensor
+    /// `[num_experts * out_dim, in_dim]` without copying expert weights.
+    pub fn qwen4_linear_bf16_slice(
+        &self,
+        input: &NativeTensor,
+        packed_weight: &NativeTensor,
+        expert_idx: usize,
+        out_dim: usize,
+    ) -> Result<NativeTensor> {
+        if input.shape.float32
+            || packed_weight.shape.float32
+            || input.shape.columns != packed_weight.shape.columns
+        {
+            return Err(failure("BF16 expert linear shape or dtype mismatch"));
+        }
+        let in_dim = input.shape.columns;
+        let row_start = expert_idx
+            .checked_mul(out_dim)
+            .ok_or_else(|| failure("expert slice row offset overflow"))?;
+        let row_end = row_start
+            .checked_add(out_dim)
+            .ok_or_else(|| failure("expert slice row end overflow"))?;
+        if row_end > packed_weight.shape.rows {
+            return Err(failure("expert index exceeds packed expert tensor rows"));
+        }
+        let byte_offset = row_start
+            .checked_mul(in_dim)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| failure("expert slice byte offset overflow"))?;
+        let out = self.allocate_parameter(input.shape.rows, out_dim)?;
+        let (m, n, k) = (
+            dimension(out_dim)? as i32,
+            dimension(input.shape.rows)? as i32,
+            dimension(in_dim)? as i32,
+        );
+        let state = self
+            .blas
+            .lock()
+            .map_err(|_| failure("cuBLAS ownership lock poisoned"))?;
+        let mut recorder = self.recorder(&[packed_weight, input], &out);
+        recorder.write(&state.workspace);
+        let runtime = self
+            .provider
+            .memory()
+            .runtime()
+            .ok_or_else(|| failure("missing runtime"))?;
+        let alpha = 1.0f32;
+        let beta = 0.0f32;
+        let a_ptr = packed_weight.pointer() + byte_offset as u64;
+        // SAFETY: row_end <= packed_weight.shape.rows validated above; packed_weight, input, out,
+        // and cuBLAS workspace are all registered in `recorder` on this stream.
+        unsafe {
+            recorder.enqueue(runtime, |enqueue| {
+                enqueue
+                    .stream()
+                    .context()
+                    .bind_to_thread()
+                    .map_err(failure)?;
+                blas_result::gemm_strided_batched_ex(
+                    *state.handle.handle(),
+                    blas_sys::cublasOperation_t::CUBLAS_OP_T,
+                    blas_sys::cublasOperation_t::CUBLAS_OP_N,
+                    m,
+                    n,
+                    k,
+                    (&alpha as *const f32).cast(),
+                    a_ptr as usize as *const c_void,
+                    blas_sys::cudaDataType::CUDA_R_16BF,
+                    k,
+                    i64::from(m) * i64::from(k),
+                    input.pointer() as usize as *const c_void,
+                    blas_sys::cudaDataType::CUDA_R_16BF,
+                    k,
+                    i64::from(k) * i64::from(n),
+                    (&beta as *const f32).cast(),
+                    out.pointer() as usize as *mut c_void,
+                    blas_sys::cudaDataType::CUDA_R_16BF,
+                    m,
+                    i64::from(m) * i64::from(n),
+                    1,
+                    blas_sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                    blas_sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+                )
+                .map_err(failure)
+            })
+        }
+        .map_err(enqueue_error)?
+        .commit()
+        .map_err(failure)?;
+        Ok(out)
+    }
+
+    /// Elementwise BF16 addition `left + right`.
+    pub fn qwen4_add_bf16(
+        &self,
+        left: &NativeTensor,
+        right: &NativeTensor,
+    ) -> Result<NativeTensor> {
+        if left.shape != right.shape || left.shape.float32 {
+            return Err(failure("qwen4_add_bf16 requires matching BF16 shapes"));
+        }
+        let out = self.allocate_parameter(left.shape.rows, left.shape.columns)?;
+        self.launch(
+            self.recorder(&[left, right], &out),
+            "tensor_add_bf16",
+            grid(out.elements().div_ceil(256))?,
+            (
+                left.pointer(),
+                right.pointer(),
+                out.pointer(),
+                out.elements() as u64,
+            ),
+        )?;
+        Ok(out)
+    }
+
+    /// Extract one row from a BF16 matrix as `[1, columns]` BF16.
+    pub fn qwen4_select_row_bf16(
+        &self,
+        input: &NativeTensor,
+        position: usize,
+    ) -> Result<NativeTensor> {
+        if input.shape.float32 || position >= input.shape.rows {
+            return Err(failure("qwen4_select_row_bf16 position out of range"));
+        }
+        let out = self.allocate_parameter(1, input.shape.columns)?;
+        self.launch(
+            self.recorder(&[input], &out),
+            "tensor_prediction_row_bf16",
+            grid(out.elements().div_ceil(256))?,
+            (
+                input.pointer(),
+                out.pointer(),
+                input.shape.columns as u32,
+                position as u32,
+            ),
+        )?;
+        Ok(out)
+    }
+
+    /// Cast a BF16 tensor to FP32 with identical shape.
+    pub fn qwen4_bf16_to_f32(&self, input: &NativeTensor) -> Result<NativeTensor> {
+        if input.shape.float32 {
+            return Err(failure("qwen4_bf16_to_f32 expects BF16 input"));
+        }
+        let out = self.allocate_tensor(TensorValueShape {
+            rows: input.shape.rows,
+            columns: input.shape.columns,
+            float32: true,
+        })?;
+        self.launch(
+            self.recorder(&[input], &out),
+            "tensor_bf16_to_f32",
+            grid(out.elements().div_ceil(256))?,
+            (input.pointer(), out.pointer(), out.elements() as u64),
+        )?;
+        Ok(out)
+    }
+
+    /// Verify all FP32 values in `tensor` are finite, failing closed otherwise.
+    pub fn check_f32_finite(&self, tensor: &NativeTensor, role: &str) -> Result<()> {
+        self.require_finite(tensor, role)
+    }
+
+    /// `Qwen4MoeTextRMSNorm`: optional per-group norm with `(1.0 + weight)` scaling.
+    pub fn qwen4_rms_norm_one_plus_bf16(
+        &self,
+        input: &NativeTensor,
+        weight: &NativeTensor,
+        group_size: usize,
+        epsilon: f32,
+    ) -> Result<NativeTensor> {
+        let width = weight.elements();
+        if input.shape.float32
+            || weight.shape.float32
+            || input.elements() % width != 0
+            || group_size == 0
+            || width % group_size != 0
+        {
+            return Err(failure(
+                "qwen4_rms_norm_one_plus_bf16 invalid width or group_size",
+            ));
+        }
+        let logical_rows = input.elements() / width;
+        let num_groups = width / group_size;
+        let out = self.allocate_parameter(input.shape.rows, input.shape.columns)?;
+        self.launch_qwen4(
+            self.recorder(&[input, weight], &out),
+            "qwen4_rms_norm_one_plus_bf16",
+            grid(logical_rows * num_groups)?,
+            (
+                input.pointer(),
+                weight.pointer(),
+                out.pointer(),
+                width as u32,
+                group_size as u32,
+                epsilon,
+            ),
+        )?;
+        Ok(out)
+    }
+
+    /// `Qwen4MoeTextRMSNormGated`: `weight * rms_norm(x) * act(gate)` (`use_sigmoid`: true = sigmoid, false = silu).
+    pub fn qwen4_rms_norm_gated_bf16(
+        &self,
+        input: &NativeTensor,
+        gate: &NativeTensor,
+        weight: &NativeTensor,
+        epsilon: f32,
+        use_sigmoid: bool,
+    ) -> Result<NativeTensor> {
+        let width = weight.elements();
+        if input.shape != gate.shape
+            || input.shape.float32
+            || weight.shape.float32
+            || input.elements() % width != 0
+        {
+            return Err(failure("qwen4_rms_norm_gated_bf16 shape mismatch"));
+        }
+        let logical_rows = input.elements() / width;
+        let out = self.allocate_parameter(input.shape.rows, input.shape.columns)?;
+        self.launch_qwen4(
+            self.recorder(&[input, gate, weight], &out),
+            "qwen4_rms_norm_gated_bf16",
+            grid(logical_rows)?,
+            (
+                input.pointer(),
+                gate.pointer(),
+                weight.pointer(),
+                out.pointer(),
+                width as u32,
+                epsilon,
+                u32::from(!use_sigmoid),
+            ),
+        )?;
+        Ok(out)
+    }
+
+    /// Broadcast `[seq_len, hidden_size]` into `[seq_len, hc_count * hidden_size]`.
+    pub fn qwen4_repeat_streams_bf16(
+        &self,
+        input: &NativeTensor,
+        hc_count: usize,
+    ) -> Result<NativeTensor> {
+        let seq_len = input.shape.rows;
+        let hidden = input.shape.columns;
+        let out = self.allocate_parameter(seq_len, hc_count * hidden)?;
+        self.launch_qwen4(
+            self.recorder(&[input], &out),
+            "qwen4_repeat_streams_bf16",
+            grid(out.elements().div_ceil(256))?,
+            (
+                input.pointer(),
+                out.pointer(),
+                seq_len as u32,
+                hidden as u32,
+                hc_count as u32,
+            ),
+        )?;
+        Ok(out)
+    }
+
+    /// `F.silu(input / hc_count)`.
+    pub fn qwen4_hc_silu_scale_bf16(
+        &self,
+        input: &NativeTensor,
+        hc_count: usize,
+    ) -> Result<NativeTensor> {
+        let out = self.allocate_parameter(input.shape.rows, input.shape.columns)?;
+        self.launch_qwen4(
+            self.recorder(&[input], &out),
+            "qwen4_hc_silu_scale_bf16",
+            grid(out.elements().div_ceil(256))?,
+            (
+                input.pointer(),
+                out.pointer(),
+                out.elements() as u64,
+                1.0f32 / hc_count as f32,
+            ),
+        )?;
+        Ok(out)
+    }
+
+    /// `mean_s(sigmoid(mix_logits[t, s, c]) * normed[t, s, c])` -> `[seq_len, hidden_size]`.
+    pub fn qwen4_hc_mix_streams_bf16(
+        &self,
+        normed: &NativeTensor,
+        mix_logits: &NativeTensor,
+        hidden_size: usize,
+        hc_count: usize,
+    ) -> Result<NativeTensor> {
+        if normed.shape != mix_logits.shape || normed.shape.columns != hc_count * hidden_size {
+            return Err(failure("qwen4_hc_mix_streams_bf16 shape mismatch"));
+        }
+        let seq_len = normed.shape.rows;
+        let out = self.allocate_parameter(seq_len, hidden_size)?;
+        self.launch_qwen4(
+            self.recorder(&[normed, mix_logits], &out),
+            "qwen4_hc_mix_streams_bf16",
+            grid(out.elements().div_ceil(256))?,
+            (
+                normed.pointer(),
+                mix_logits.pointer(),
+                out.pointer(),
+                seq_len as u32,
+                hidden_size as u32,
+                hc_count as u32,
+            ),
+        )?;
+        Ok(out)
+    }
+
+    /// `hyper_input + (block_out.unsqueeze(-2) * (2 * sigmoid(inject_logits / hc_count)).unsqueeze(-1)).flatten(-2)`.
+    pub fn qwen4_hc_inject_add_bf16(
+        &self,
+        hyper_input: &NativeTensor,
+        block_out: &NativeTensor,
+        inject_logits: &NativeTensor,
+        hc_count: usize,
+    ) -> Result<NativeTensor> {
+        let seq_len = block_out.shape.rows;
+        let hidden = block_out.shape.columns;
+        if hyper_input.shape.rows != seq_len
+            || hyper_input.shape.columns != hc_count * hidden
+            || inject_logits.shape.rows != seq_len
+            || inject_logits.shape.columns != hc_count
+        {
+            return Err(failure("qwen4_hc_inject_add_bf16 shape mismatch"));
+        }
+        let out = self.allocate_parameter(seq_len, hc_count * hidden)?;
+        self.launch_qwen4(
+            self.recorder(&[hyper_input, block_out, inject_logits], &out),
+            "qwen4_hc_inject_add_bf16",
+            grid(out.elements().div_ceil(256))?,
+            (
+                hyper_input.pointer(),
+                block_out.pointer(),
+                inject_logits.pointer(),
+                out.pointer(),
+                seq_len as u32,
+                hidden as u32,
+                hc_count as u32,
+            ),
+        )?;
+        Ok(out)
+    }
+
+    /// Gather device-resident sharded PLE n-gram rows into `[seq_len, ngram_heads * head_dim]` BF16.
+    pub fn qwen4_ple_gather_device_bf16(
+        &self,
+        row_ids: &[u64],
+        shards: &[NativeTensor],
+        seq_len: usize,
+        ngram_heads: usize,
+        head_dim: usize,
+        shard_rows: u64,
+    ) -> Result<NativeTensor> {
+        if row_ids.len() != seq_len * ngram_heads || shards.is_empty() || shard_rows == 0 {
+            return Err(failure("qwen4_ple_gather_device_bf16 invalid arguments"));
+        }
+        let row_ids_dev = self.upload_u64_slice(row_ids)?;
+        let shard_ptrs: Vec<u64> = shards.iter().map(NativeTensor::pointer).collect();
+        let shard_ptrs_dev = self.upload_u64_slice(&shard_ptrs)?;
+        let out = self.allocate_parameter(seq_len, ngram_heads * head_dim)?;
+        let mut recorder = LaunchRecorder::new_strict(self.stream);
+        recorder.read(&row_ids_dev).read(&shard_ptrs_dev);
+        for shard in shards {
+            recorder.read(shard.storage.as_ref());
+        }
+        recorder.write(out.storage.as_ref());
+        self.launch_qwen4(
+            recorder,
+            "qwen4_ple_gather_bf16",
+            grid(out.elements().div_ceil(256))?,
+            (
+                row_ids_dev.device_ptr_value(),
+                shard_ptrs_dev.device_ptr_value(),
+                out.pointer(),
+                seq_len as u32,
+                ngram_heads as u32,
+                head_dim as u32,
+                shard_rows,
+                shards.len() as u32,
+            ),
+        )?;
+        Ok(out)
+    }
+
+    /// PLE signed-sqrt stream gate: `sigmoid(sqrt(max(|dot|, 1e-6)) * sign(dot)) * value`.
+    pub fn qwen4_ple_gate_bf16(
+        &self,
+        key_normed: &NativeTensor,
+        query_normed: &NativeTensor,
+        value: &NativeTensor,
+        hc_count: usize,
+    ) -> Result<NativeTensor> {
+        let seq_len = value.shape.rows;
+        let hidden = value.shape.columns;
+        if key_normed.shape != query_normed.shape
+            || key_normed.shape.rows != seq_len
+            || key_normed.shape.columns != hc_count * hidden
+        {
+            return Err(failure("qwen4_ple_gate_bf16 shape mismatch"));
+        }
+        let out = self.allocate_parameter(seq_len, hc_count * hidden)?;
+        self.launch_qwen4(
+            self.recorder(&[key_normed, query_normed, value], &out),
+            "qwen4_ple_gate_bf16",
+            grid(seq_len * hc_count)?,
+            (
+                key_normed.pointer(),
+                query_normed.pointer(),
+                value.pointer(),
+                out.pointer(),
+                seq_len as u32,
+                hidden as u32,
+                hc_count as u32,
+            ),
+        )?;
+        Ok(out)
+    }
+
+    /// Causal depthwise conv1d + SiLU with optional dilation and rolling history state.
+    /// Returns `(output [seq_len, channels], new_conv_state [state_len, channels])`.
+    pub fn qwen4_causal_conv1d_silu_bf16(
+        &self,
+        input: &NativeTensor,
+        conv_state_in: Option<&NativeTensor>,
+        weight: &NativeTensor,
+        kernel_size: usize,
+        dilation: usize,
+        state_len: usize,
+    ) -> Result<(NativeTensor, Option<NativeTensor>)> {
+        let seq_len = input.shape.rows;
+        let channels = input.shape.columns;
+        if weight.elements() != channels * kernel_size {
+            return Err(failure(
+                "qwen4_causal_conv1d_silu_bf16 weight size mismatch",
+            ));
+        }
+        let out = self.allocate_parameter(seq_len, channels)?;
+        let mut recorder = self.recorder(&[input, weight], &out);
+        let state_in_ptr = if let Some(st) = conv_state_in {
+            if st.shape.rows != state_len || st.shape.columns != channels {
+                return Err(failure("conv_state_in shape mismatch"));
+            }
+            recorder.read(st.storage.as_ref());
+            st.pointer()
+        } else {
+            0u64
+        };
+        self.launch_qwen4(
+            recorder,
+            "qwen4_causal_conv1d_silu_bf16",
+            grid(out.elements().div_ceil(256))?,
+            (
+                input.pointer(),
+                state_in_ptr,
+                weight.pointer(),
+                out.pointer(),
+                seq_len as u32,
+                channels as u32,
+                kernel_size as u32,
+                dilation as u32,
+                state_len as u32,
+            ),
+        )?;
+
+        let new_state = if state_len > 0 {
+            let st_out = self.allocate_parameter(state_len, channels)?;
+            let mut st_rec = self.recorder(&[input], &st_out);
+            if let Some(st) = conv_state_in {
+                st_rec.read(st.storage.as_ref());
+            }
+            self.launch_qwen4(
+                st_rec,
+                "qwen4_update_conv_state_bf16",
+                grid(st_out.elements().div_ceil(256))?,
+                (
+                    state_in_ptr,
+                    input.pointer(),
+                    st_out.pointer(),
+                    seq_len as u32,
+                    channels as u32,
+                    state_len as u32,
+                ),
+            )?;
+            Some(st_out)
+        } else {
+            None
+        };
+        Ok((out, new_state))
+    }
+
+    /// Compute FP32 `g = -exp(A_log) * softplus(a + dt_bias)` and `beta = sigmoid(b)`.
+    pub fn qwen4_deltanet_prep_decay_beta_f32(
+        &self,
+        a_in: &NativeTensor,
+        b_in: &NativeTensor,
+        a_log: &NativeTensor,
+        dt_bias: &NativeTensor,
+    ) -> Result<(NativeTensor, NativeTensor)> {
+        let seq_len = a_in.shape.rows;
+        let num_v_heads = a_in.shape.columns;
+        if b_in.shape != a_in.shape
+            || a_log.elements() != num_v_heads
+            || dt_bias.elements() != num_v_heads
+        {
+            return Err(failure("qwen4_deltanet_prep_decay_beta_f32 shape mismatch"));
+        }
+        let g_out = self.allocate_tensor(TensorValueShape {
+            rows: seq_len,
+            columns: num_v_heads,
+            float32: true,
+        })?;
+        let beta_out = self.allocate_tensor(TensorValueShape {
+            rows: seq_len,
+            columns: num_v_heads,
+            float32: true,
+        })?;
+        let mut recorder = LaunchRecorder::new_strict(self.stream);
+        recorder
+            .read(a_in.storage.as_ref())
+            .read(b_in.storage.as_ref())
+            .read(a_log.storage.as_ref())
+            .read(dt_bias.storage.as_ref())
+            .write(g_out.storage.as_ref())
+            .write(beta_out.storage.as_ref());
+        self.launch_qwen4(
+            recorder,
+            "qwen4_deltanet_prep_decay_beta_f32",
+            grid(g_out.elements().div_ceil(256))?,
+            (
+                a_in.pointer(),
+                b_in.pointer(),
+                a_log.pointer(),
+                dt_bias.pointer(),
+                g_out.pointer(),
+                beta_out.pointer(),
+                seq_len as u32,
+                num_v_heads as u32,
+            ),
+        )?;
+        Ok((g_out, beta_out))
+    }
+
+    /// Exact FP32 recurrent Gated DeltaNet scan (updates `state_inout` in place).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qwen4_deltanet_recurrent_bf16(
+        &self,
+        mixed_qkv: &NativeTensor,
+        g_decay: &NativeTensor,
+        beta: &NativeTensor,
+        state_inout: &NativeTensor,
+        num_k_heads: usize,
+        num_v_heads: usize,
+        head_k_dim: usize,
+        head_v_dim: usize,
+    ) -> Result<NativeTensor> {
+        let seq_len = mixed_qkv.shape.rows;
+        if head_k_dim == 0
+            || head_k_dim > 128
+            || num_k_heads == 0
+            || num_v_heads % num_k_heads != 0
+            || !state_inout.shape.float32
+            || state_inout.shape.rows != num_v_heads * head_k_dim
+            || state_inout.shape.columns != head_v_dim
+        {
+            return Err(failure(
+                "qwen4_deltanet_recurrent_bf16 invalid geometry or state shape",
+            ));
+        }
+        let out = self.allocate_parameter(seq_len, num_v_heads * head_v_dim)?;
+        let tiles_per_head = head_v_dim.div_ceil(16);
+        let mut recorder = LaunchRecorder::new_strict(self.stream);
+        recorder
+            .read(mixed_qkv.storage.as_ref())
+            .read(g_decay.storage.as_ref())
+            .read(beta.storage.as_ref())
+            .read_write(state_inout.storage.as_ref())
+            .write(out.storage.as_ref());
+        self.launch_qwen4(
+            recorder,
+            "qwen4_deltanet_recurrent_bf16",
+            grid_128(num_v_heads * tiles_per_head)?,
+            (
+                mixed_qkv.pointer(),
+                g_decay.pointer(),
+                beta.pointer(),
+                state_inout.pointer(),
+                out.pointer(),
+                seq_len as u32,
+                num_k_heads as u32,
+                num_v_heads as u32,
+                head_k_dim as u32,
+                head_v_dim as u32,
+            ),
+        )?;
+        Ok(out)
+    }
+
+    /// Split `[seq_len, heads, 2 * head_dim]` into `(q, gate)` of `[seq_len, heads * head_dim]`.
+    pub fn qwen4_split_q_gate_bf16(
+        &self,
+        q_gate: &NativeTensor,
+        heads: usize,
+        head_dim: usize,
+    ) -> Result<(NativeTensor, NativeTensor)> {
+        let seq_len = q_gate.shape.rows;
+        if q_gate.shape.columns != heads * head_dim * 2 {
+            return Err(failure("qwen4_split_q_gate_bf16 width mismatch"));
+        }
+        let q_out = self.allocate_parameter(seq_len, heads * head_dim)?;
+        let gate_out = self.allocate_parameter(seq_len, heads * head_dim)?;
+        let mut recorder = LaunchRecorder::new_strict(self.stream);
+        recorder
+            .read(q_gate.storage.as_ref())
+            .write(q_out.storage.as_ref())
+            .write(gate_out.storage.as_ref());
+        self.launch_qwen4(
+            recorder,
+            "qwen4_split_q_gate_bf16",
+            grid(q_out.elements().div_ceil(256))?,
+            (
+                q_gate.pointer(),
+                q_out.pointer(),
+                gate_out.pointer(),
+                seq_len as u32,
+                heads as u32,
+                head_dim as u32,
+            ),
+        )?;
+        Ok((q_out, gate_out))
+    }
+
+    /// Split `[seq_len, first_width + second_width]` along the last dimension.
+    pub fn qwen4_split_last_dim_bf16(
+        &self,
+        input: &NativeTensor,
+        first_width: usize,
+        second_width: usize,
+    ) -> Result<(NativeTensor, NativeTensor)> {
+        let seq_len = input.shape.rows;
+        if input.shape.columns != first_width + second_width {
+            return Err(failure("qwen4_split_last_dim_bf16 width mismatch"));
+        }
+        let first = self.allocate_parameter(seq_len, first_width)?;
+        let second = self.allocate_parameter(seq_len, second_width)?;
+        let mut recorder = LaunchRecorder::new_strict(self.stream);
+        recorder
+            .read(input.storage.as_ref())
+            .write(first.storage.as_ref())
+            .write(second.storage.as_ref());
+        self.launch_qwen4(
+            recorder,
+            "qwen4_split_last_dim_bf16",
+            grid(input.elements().div_ceil(256))?,
+            (
+                input.pointer(),
+                first.pointer(),
+                second.pointer(),
+                seq_len as u32,
+                first_width as u32,
+                second_width as u32,
+            ),
+        )?;
+        Ok((first, second))
+    }
+
+    /// Partial interleaved 3D M-RoPE on `[seq_len, heads * head_dim]` BF16.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qwen4_partial_mrope_bf16(
+        &self,
+        input: &NativeTensor,
+        pos_ids_3xs: &TrackedCudaSlice<i32>,
+        heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        mrope_section: [usize; 3],
+        theta: f32,
+    ) -> Result<NativeTensor> {
+        let seq_len = input.shape.rows;
+        if input.shape.columns != heads * head_dim || rotary_dim > head_dim || rotary_dim % 2 != 0 {
+            return Err(failure("qwen4_partial_mrope_bf16 invalid geometry"));
+        }
+        let out = self.allocate_parameter(seq_len, heads * head_dim)?;
+        let mut recorder = self.recorder(&[input], &out);
+        recorder.read(pos_ids_3xs);
+        self.launch_qwen4(
+            recorder,
+            "qwen4_partial_mrope_bf16",
+            grid(out.elements().div_ceil(256))?,
+            (
+                input.pointer(),
+                pos_ids_3xs.device_ptr_value(),
+                out.pointer(),
+                seq_len as u32,
+                heads as u32,
+                head_dim as u32,
+                rotary_dim as u32,
+                mrope_section[1] as u32,
+                mrope_section[2] as u32,
+                theta,
+            ),
+        )?;
+        Ok(out)
+    }
+
+    /// Append `[seq_len, width]` BF16 rows into a preallocated cache starting at row `past_len`.
+    pub fn qwen4_append_kv_cache_bf16(
+        &self,
+        src: &NativeTensor,
+        dst_cache: &NativeTensor,
+        past_len: usize,
+    ) -> Result<()> {
+        let seq_len = src.shape.rows;
+        let width = src.shape.columns;
+        if dst_cache.shape.columns != width || past_len + seq_len > dst_cache.shape.rows {
+            return Err(failure("KV cache capacity exceeded"));
+        }
+        let mut recorder = LaunchRecorder::new_strict(self.stream);
+        recorder
+            .read(src.storage.as_ref())
+            .read_write(dst_cache.storage.as_ref());
+        self.launch_qwen4(
+            recorder,
+            "qwen4_append_kv_cache_bf16",
+            grid(src.elements().div_ceil(256))?,
+            (
+                src.pointer(),
+                dst_cache.pointer(),
+                past_len as u32,
+                seq_len as u32,
+                width as u32,
+            ),
+        )
+    }
+
+    /// Compress QSA indexer keys into complete groups of size `compress_ratio`, updating tail state.
+    /// Returns `(Option<(compressed_k_raw, group_pos_3xg)>, new_tail_k, new_tail_pos, new_tail_len)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qwen4_qsa_compress_groups_bf16(
+        &self,
+        k_in: &NativeTensor,
+        pos_ids_3xs: &TrackedCudaSlice<i32>,
+        tail_k_in: &NativeTensor,
+        tail_pos_in: &TrackedCudaSlice<i32>,
+        tail_len: usize,
+        compress_ratio: usize,
+    ) -> Result<(
+        Option<(NativeTensor, TrackedCudaSlice<i32>)>,
+        NativeTensor,
+        TrackedCudaSlice<i32>,
+        usize,
+    )> {
+        let seq_len = k_in.shape.rows;
+        let head_dim = k_in.shape.columns;
+        let total_tokens = tail_len + seq_len;
+        let num_groups = total_tokens / compress_ratio;
+        let new_tail_len = total_tokens % compress_ratio;
+
+        let new_tail_k = self.allocate_parameter(compress_ratio, head_dim)?;
+        let new_tail_pos = self.workspace_buffer::<i32>(3 * compress_ratio)?;
+
+        let compressed_pair = if num_groups > 0 {
+            let ck = self.allocate_parameter(num_groups, head_dim)?;
+            let gp = self.workspace_buffer::<i32>(3 * num_groups)?;
+            Some((ck, gp))
+        } else {
+            None
+        };
+
+        let work = (num_groups + compress_ratio) * head_dim;
+        let mut recorder = LaunchRecorder::new_strict(self.stream);
+        recorder
+            .read(k_in.storage.as_ref())
+            .read(pos_ids_3xs)
+            .read(tail_k_in.storage.as_ref())
+            .read(tail_pos_in)
+            .write(new_tail_k.storage.as_ref())
+            .write(&new_tail_pos);
+        let (ck_ptr, gp_ptr) = if let Some((ck, gp)) = compressed_pair.as_ref() {
+            recorder.write(ck.storage.as_ref()).write(gp);
+            (ck.pointer(), gp.device_ptr_value())
+        } else {
+            (0u64, 0u64)
+        };
+        self.launch_qwen4(
+            recorder,
+            "qwen4_qsa_compress_groups_bf16",
+            grid(work.div_ceil(256))?,
+            (
+                k_in.pointer(),
+                pos_ids_3xs.device_ptr_value(),
+                tail_k_in.pointer(),
+                tail_pos_in.device_ptr_value(),
+                ck_ptr,
+                gp_ptr,
+                new_tail_k.pointer(),
+                new_tail_pos.device_ptr_value(),
+                tail_len as u32,
+                seq_len as u32,
+                head_dim as u32,
+                compress_ratio as u32,
+            ),
+        )?;
+        Ok((compressed_pair, new_tail_k, new_tail_pos, new_tail_len))
+    }
+
+    /// Score compressed QSA key groups and select top-`token_budget` KV indices + unfinished tail.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qwen4_qsa_select_topk_i32(
+        &self,
+        index_q: &NativeTensor,
+        compressed_k_cache: &NativeTensor,
+        seq_len: usize,
+        past_len: usize,
+        num_compressed_groups: usize,
+        index_n_heads: usize,
+        index_head_dim: usize,
+        compress_ratio: usize,
+        token_budget: usize,
+    ) -> Result<TrackedCudaSlice<i32>> {
+        let max_selected = token_budget + compress_ratio.saturating_sub(1);
+        let topk_out = self.workspace_buffer::<i32>(seq_len * max_selected)?;
+        let max_groups = num_compressed_groups.max(1);
+        let scores = self.workspace_buffer::<f32>(seq_len * max_groups)?;
+
+        let mut score_rec = LaunchRecorder::new_strict(self.stream);
+        score_rec
+            .read(index_q.storage.as_ref())
+            .read(compressed_k_cache.storage.as_ref())
+            .write(&scores);
+        self.launch_qwen4(
+            score_rec,
+            "qwen4_qsa_score_groups_f32",
+            grid(seq_len * max_groups)?,
+            (
+                index_q.pointer(),
+                compressed_k_cache.pointer(),
+                scores.device_ptr_value(),
+                seq_len as u32,
+                past_len as u32,
+                max_groups as u32,
+                index_n_heads as u32,
+                index_head_dim as u32,
+                compress_ratio as u32,
+            ),
+        )?;
+
+        let mut sel_rec = LaunchRecorder::new_strict(self.stream);
+        sel_rec.read_write(&scores).write(&topk_out);
+        self.launch_qwen4(
+            sel_rec,
+            "qwen4_qsa_select_topk_i32",
+            grid(seq_len)?,
+            (
+                scores.device_ptr_value(),
+                topk_out.device_ptr_value(),
+                seq_len as u32,
+                past_len as u32,
+                max_groups as u32,
+                token_budget as u32,
+                compress_ratio as u32,
+            ),
+        )?;
+        Ok(topk_out)
+    }
+
+    /// Online-softmax GQA attention with optional QSA `topk_kv_indices` and fused sigmoid gate.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qwen4_qsa_attention_bf16(
+        &self,
+        query: &NativeTensor,
+        k_cache: &NativeTensor,
+        v_cache: &NativeTensor,
+        gate: &NativeTensor,
+        topk_kv_indices: Option<&TrackedCudaSlice<i32>>,
+        past_len: usize,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        max_selected: usize,
+    ) -> Result<NativeTensor> {
+        let seq_len = query.shape.rows;
+        if head_dim == 0 || head_dim > 256 || heads % kv_heads != 0 {
+            return Err(failure("qwen4_qsa_attention_bf16 invalid head geometry"));
+        }
+        let out = self.allocate_parameter(seq_len, heads * head_dim)?;
+        let mut recorder = self.recorder(&[query, k_cache, v_cache, gate], &out);
+        let topk_ptr = if let Some(idx) = topk_kv_indices {
+            recorder.read(idx);
+            idx.device_ptr_value()
+        } else {
+            0u64
+        };
+        let scale = (head_dim as f32).powf(-0.5);
+        self.launch_qwen4(
+            recorder,
+            "qwen4_qsa_attention_bf16",
+            grid(seq_len * heads)?,
+            (
+                query.pointer(),
+                k_cache.pointer(),
+                v_cache.pointer(),
+                gate.pointer(),
+                topk_ptr,
+                out.pointer(),
+                seq_len as u32,
+                past_len as u32,
+                heads as u32,
+                kv_heads as u32,
+                head_dim as u32,
+                scale,
+                max_selected as u32,
+            ),
+        )?;
+        Ok(out)
+    }
+
+    /// Sparse MoE top-k router in FP32, downloading compact `(topk_indices, topk_weights)` to host.
+    pub fn qwen4_moe_topk_router(
+        &self,
+        router_logits: &NativeTensor,
+        top_k: usize,
+        norm_topk_prob: bool,
+    ) -> Result<Qwen4RouterSelection> {
+        let seq_len = router_logits.shape.rows;
+        let num_experts = router_logits.shape.columns;
+        if num_experts == 0 || num_experts > 1024 || top_k == 0 || top_k > num_experts {
+            return Err(failure("qwen4_moe_topk_router invalid expert geometry"));
+        }
+        let total = seq_len * top_k;
+        let topk_indices_dev = self.workspace_buffer::<u32>(total)?;
+        let topk_weights_dev = self.workspace_buffer::<f32>(total)?;
+        let mut recorder = LaunchRecorder::new_strict(self.stream);
+        recorder
+            .read(router_logits.storage.as_ref())
+            .write(&topk_indices_dev)
+            .write(&topk_weights_dev);
+        self.launch_qwen4(
+            recorder,
+            "qwen4_moe_topk_router_f32",
+            grid(seq_len)?,
+            (
+                router_logits.pointer(),
+                topk_indices_dev.device_ptr_value(),
+                topk_weights_dev.device_ptr_value(),
+                seq_len as u32,
+                num_experts as u32,
+                top_k as u32,
+                u32::from(norm_topk_prob),
+            ),
+        )?;
+        let mut topk_indices = vec![0u32; total];
+        let mut topk_weights = vec![0.0f32; total];
+        self.provider
+            .dtoh_sync_copy_into_tracked(&topk_indices_dev, &mut topk_indices)?;
+        self.provider
+            .dtoh_sync_copy_into_tracked(&topk_weights_dev, &mut topk_weights)?;
+        Ok(Qwen4RouterSelection {
+            topk_indices,
+            topk_weights,
+        })
+    }
+
+    /// Gather rows from `[seq_len, width]` BF16 by host `token_indices`.
+    pub fn qwen4_gather_rows_bf16(
+        &self,
+        input: &NativeTensor,
+        token_indices: &[u32],
+    ) -> Result<NativeTensor> {
+        if token_indices.is_empty() {
+            return Err(failure("qwen4_gather_rows_bf16 requires nonempty indices"));
+        }
+        let width = input.shape.columns;
+        let mut idx_dev = self.workspace_buffer::<u32>(token_indices.len())?;
+        self.provider
+            .htod_sync_copy_into_tracked(token_indices, &mut idx_dev)?;
+        let out = self.allocate_parameter(token_indices.len(), width)?;
+        let mut recorder = self.recorder(&[input], &out);
+        recorder.read(&idx_dev);
+        self.launch_qwen4(
+            recorder,
+            "qwen4_gather_rows_bf16",
+            grid(out.elements().div_ceil(256))?,
+            (
+                input.pointer(),
+                idx_dev.device_ptr_value(),
+                out.pointer(),
+                token_indices.len() as u32,
+                width as u32,
+            ),
+        )?;
+        Ok(out)
+    }
+
+    /// SwiGLU on `[rows, 2 * intermediate_dim]` -> `[rows, intermediate_dim]` BF16.
+    pub fn qwen4_swiglu_split_bf16(&self, gate_up: &NativeTensor) -> Result<NativeTensor> {
+        if gate_up.shape.float32 || gate_up.shape.columns % 2 != 0 {
+            return Err(failure("qwen4_swiglu_split_bf16 requires even BF16 width"));
+        }
+        let rows = gate_up.shape.rows;
+        let intermediate = gate_up.shape.columns / 2;
+        let out = self.allocate_parameter(rows, intermediate)?;
+        self.launch_qwen4(
+            self.recorder(&[gate_up], &out),
+            "qwen4_swiglu_split_bf16",
+            grid(out.elements().div_ceil(256))?,
+            (
+                gate_up.pointer(),
+                out.pointer(),
+                rows as u32,
+                intermediate as u32,
+            ),
+        )?;
+        Ok(out)
+    }
+
+    /// Accumulate weighted expert output rows back into `accum_bf16` (unique `token_indices`).
+    pub fn qwen4_scatter_weighted_add_bf16(
+        &self,
+        expert_out: &NativeTensor,
+        token_indices: &[u32],
+        weights: &[f32],
+        accum_bf16: &NativeTensor,
+    ) -> Result<()> {
+        if token_indices.len() != weights.len()
+            || expert_out.shape.rows != token_indices.len()
+            || expert_out.shape.columns != accum_bf16.shape.columns
+        {
+            return Err(failure("qwen4_scatter_weighted_add_bf16 shape mismatch"));
+        }
+        let mut idx_dev = self.workspace_buffer::<u32>(token_indices.len())?;
+        self.provider
+            .htod_sync_copy_into_tracked(token_indices, &mut idx_dev)?;
+        let mut w_dev = self.workspace_buffer::<f32>(weights.len())?;
+        self.provider
+            .htod_sync_copy_into_tracked(weights, &mut w_dev)?;
+        let mut recorder = LaunchRecorder::new_strict(self.stream);
+        recorder
+            .read(expert_out.storage.as_ref())
+            .read(&idx_dev)
+            .read(&w_dev)
+            .read_write(accum_bf16.storage.as_ref());
+        self.launch_qwen4(
+            recorder,
+            "qwen4_scatter_weighted_add_bf16",
+            grid(expert_out.elements().div_ceil(256))?,
+            (
+                expert_out.pointer(),
+                idx_dev.device_ptr_value(),
+                w_dev.device_ptr_value(),
+                accum_bf16.pointer(),
+                token_indices.len() as u32,
+                expert_out.shape.columns as u32,
+            ),
+        )
+    }
+
+    /// Combine sparse MoE output with sigmoid-gated shared expert output.
+    pub fn qwen4_shared_expert_gate_add_bf16(
+        &self,
+        moe_out: &NativeTensor,
+        shared_out: &NativeTensor,
+        shared_gate_logit: &NativeTensor,
+    ) -> Result<NativeTensor> {
+        if moe_out.shape != shared_out.shape
+            || shared_gate_logit.shape.rows != moe_out.shape.rows
+            || shared_gate_logit.shape.columns != 1
+        {
+            return Err(failure("qwen4_shared_expert_gate_add_bf16 shape mismatch"));
+        }
+        let out = self.allocate_parameter(moe_out.shape.rows, moe_out.shape.columns)?;
+        self.launch_qwen4(
+            self.recorder(&[moe_out, shared_out, shared_gate_logit], &out),
+            "qwen4_shared_expert_gate_add_bf16",
+            grid(out.elements().div_ceil(256))?,
+            (
+                moe_out.pointer(),
+                shared_out.pointer(),
+                shared_gate_logit.pointer(),
+                out.pointer(),
+                moe_out.shape.rows as u32,
+                moe_out.shape.columns as u32,
+            ),
+        )?;
+        Ok(out)
+    }
+
+    /// Elementwise BF16 SiLU-gate (`silu(gate) * value`), reusing `tensor_silu_gate_bf16`.
+    pub fn qwen4_silu_gate_bf16(
+        &self,
+        gate: &NativeTensor,
+        value: &NativeTensor,
+    ) -> Result<NativeTensor> {
+        if gate.shape != value.shape || gate.shape.float32 {
+            return Err(failure(
+                "qwen4_silu_gate_bf16 requires matching BF16 shapes",
+            ));
+        }
+        let out = self.allocate_parameter(gate.shape.rows, gate.shape.columns)?;
+        self.launch(
+            self.recorder(&[gate, value], &out),
+            "tensor_silu_gate_bf16",
+            grid(out.elements().div_ceil(256))?,
+            (
+                gate.pointer(),
+                value.pointer(),
+                out.pointer(),
+                out.elements() as u64,
+            ),
+        )?;
+        Ok(out)
+    }
+}
