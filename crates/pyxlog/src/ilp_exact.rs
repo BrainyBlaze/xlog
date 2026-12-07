@@ -19,18 +19,24 @@
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList, PyString};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 
 use xlog_core::{RelId, ScalarType, Schema};
 use xlog_cuda::{CudaBuffer, CudaKernelProvider};
 use xlog_induce::{
+    evaluate_ensemble_and_grads, evaluate_ensemble_vjp, fit_soft_rule_ensemble,
     induce_exact as induce_exact_engine, induce_exact_nary as induce_exact_nary_engine,
     induce_soft_gpu, ExactInductionConfig, ExactInductionResult, InduceExactNaryRequest,
-    InduceExactRequest, InduceSoftGpuRequest, NaryEnumerationConfig, NaryInductionConfig,
-    NaryInductionResult, PatternVar, SoftLogicSemantics, SoftScoringConfig, SoftScoringResult,
+    InduceExactRequest, InduceSoftGpuRequest, LabeledPairQuery, NaryEnumerationConfig,
+    NaryInductionConfig, NaryInductionResult, PatternVar, SoftCandidateRule,
+    SoftEnsembleTrainConfig, SoftLogicSemantics, SoftRuleEnsemble, SoftScoringConfig,
+    SoftScoringResult, Topology, WeightedPairFact, WeightedPairRelation,
 };
+use xlog_prob::exact::GpuConfig;
 
-use super::{dlpack_from_py, types, CompiledIlpProgram};
+use super::{
+    dlpack_capsule_from_tensor, dlpack_from_py, provider_from_config, types, CompiledIlpProgram,
+};
 
 #[pymethods]
 impl CompiledIlpProgram {
@@ -551,6 +557,919 @@ impl CompiledIlpProgram {
         let result = induce_soft_gpu(&self.provider, &request).map_err(types::xlog_err)?;
         soft_result_to_py_dict(py, &result, &head_relation, &cand_names)
     }
+
+    /// Evaluate a weighted Noisy-OR ensemble of soft 2-body rules over probabilistic binary
+    /// relations and return exact reverse-mode gradients (`∂L/∂theta`, `∂L/∂logit`, `∂L/∂p_fact`).
+    #[pyo3(signature = (
+        relations,
+        queries,
+        rules,
+        rule_logits,
+        *,
+        semantics = "noisy_or",
+        beta = 10.0,
+        l1_penalty = 0.0,
+        return_dlpack_grads = false,
+    ))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the Python binding exposes each soft-ILP ensemble input as a named argument"
+    )]
+    pub fn evaluate_soft_ensemble_and_grads<'py>(
+        &self,
+        py: Python<'py>,
+        relations: &Bound<'py, PyAny>,
+        queries: &Bound<'py, PyAny>,
+        rules: &Bound<'py, PyAny>,
+        rule_logits: &Bound<'py, PyAny>,
+        semantics: &str,
+        beta: f64,
+        l1_penalty: f64,
+        return_dlpack_grads: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let mut provider = LazyProvider::Borrowed(&self.provider);
+        evaluate_soft_ensemble_and_grads_impl(
+            py,
+            &mut provider,
+            relations,
+            queries,
+            rules,
+            rule_logits,
+            semantics,
+            beta,
+            l1_penalty,
+            return_dlpack_grads,
+        )
+    }
+
+    /// Evaluate a weighted Noisy-OR ensemble across `(arg0, arg1)` query pairs and propagate
+    /// an arbitrary upstream cotangent `∂L/∂pred[q]` backward into `∂L/∂theta`, `∂L/∂logit`,
+    /// and `∂L/∂p_fact`.
+    #[pyo3(signature = (
+        relations,
+        query_pairs,
+        rules,
+        rule_logits,
+        upstream_grad_pred,
+        *,
+        semantics = "noisy_or",
+        beta = 10.0,
+        l1_penalty = 0.0,
+        return_dlpack_grads = false,
+    ))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the Python binding exposes each soft-ILP VJP input as a named argument"
+    )]
+    pub fn evaluate_soft_ensemble_vjp<'py>(
+        &self,
+        py: Python<'py>,
+        relations: &Bound<'py, PyAny>,
+        query_pairs: &Bound<'py, PyAny>,
+        rules: &Bound<'py, PyAny>,
+        rule_logits: &Bound<'py, PyAny>,
+        upstream_grad_pred: &Bound<'py, PyAny>,
+        semantics: &str,
+        beta: f64,
+        l1_penalty: f64,
+        return_dlpack_grads: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let mut provider = LazyProvider::Borrowed(&self.provider);
+        evaluate_soft_ensemble_vjp_impl(
+            py,
+            &mut provider,
+            relations,
+            query_pairs,
+            rules,
+            rule_logits,
+            upstream_grad_pred,
+            semantics,
+            beta,
+            l1_penalty,
+            return_dlpack_grads,
+        )
+    }
+
+    /// Optimize rule logits of a soft 2-body rule ensemble with Adam over smoothed BCE + L1.
+    #[pyo3(signature = (
+        relations,
+        queries,
+        rules,
+        *,
+        initial_logits = None,
+        semantics = "noisy_or",
+        beta = 10.0,
+        learning_rate = 0.05,
+        steps = 100,
+        l1_penalty = 0.0,
+    ))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the Python binding exposes each soft-ILP training hyperparameter explicitly"
+    )]
+    pub fn fit_soft_rule_ensemble<'py>(
+        &self,
+        py: Python<'py>,
+        relations: &Bound<'py, PyAny>,
+        queries: &Bound<'py, PyAny>,
+        rules: &Bound<'py, PyAny>,
+        initial_logits: Option<&Bound<'py, PyAny>>,
+        semantics: &str,
+        beta: f64,
+        learning_rate: f64,
+        steps: usize,
+        l1_penalty: f64,
+    ) -> PyResult<Py<PyAny>> {
+        let mut provider = LazyProvider::Borrowed(&self.provider);
+        fit_soft_rule_ensemble_impl(
+            py,
+            &mut provider,
+            relations,
+            queries,
+            rules,
+            initial_logits,
+            semantics,
+            beta,
+            learning_rate,
+            steps,
+            l1_penalty,
+        )
+    }
+}
+
+/// Standalone soft-ILP ensemble forward + reverse-mode gradients (`∂L/∂theta`, `∂L/∂logit`, `∂L/∂p_fact`).
+#[pyfunction]
+#[pyo3(signature = (
+    relations,
+    queries,
+    rules,
+    rule_logits,
+    *,
+    semantics = "noisy_or",
+    beta = 10.0,
+    l1_penalty = 0.0,
+    return_dlpack_grads = false,
+    device = 0,
+))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "standalone Python entrypoint exposes each soft-ILP ensemble input as a named argument"
+)]
+pub(crate) fn evaluate_soft_ensemble_and_grads<'py>(
+    py: Python<'py>,
+    relations: &Bound<'py, PyAny>,
+    queries: &Bound<'py, PyAny>,
+    rules: &Bound<'py, PyAny>,
+    rule_logits: &Bound<'py, PyAny>,
+    semantics: &str,
+    beta: f64,
+    l1_penalty: f64,
+    return_dlpack_grads: bool,
+    device: usize,
+) -> PyResult<Py<PyAny>> {
+    let mut provider = LazyProvider::Owned(None, device);
+    evaluate_soft_ensemble_and_grads_impl(
+        py,
+        &mut provider,
+        relations,
+        queries,
+        rules,
+        rule_logits,
+        semantics,
+        beta,
+        l1_penalty,
+        return_dlpack_grads,
+    )
+}
+
+/// Standalone soft-ILP ensemble reverse-mode VJP propagating arbitrary `∂L/∂pred[q]` into `∂L/∂p_fact`.
+#[pyfunction]
+#[pyo3(signature = (
+    relations,
+    query_pairs,
+    rules,
+    rule_logits,
+    upstream_grad_pred,
+    *,
+    semantics = "noisy_or",
+    beta = 10.0,
+    l1_penalty = 0.0,
+    return_dlpack_grads = false,
+    device = 0,
+))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "standalone Python entrypoint exposes each soft-ILP VJP input as a named argument"
+)]
+pub(crate) fn evaluate_soft_ensemble_vjp<'py>(
+    py: Python<'py>,
+    relations: &Bound<'py, PyAny>,
+    query_pairs: &Bound<'py, PyAny>,
+    rules: &Bound<'py, PyAny>,
+    rule_logits: &Bound<'py, PyAny>,
+    upstream_grad_pred: &Bound<'py, PyAny>,
+    semantics: &str,
+    beta: f64,
+    l1_penalty: f64,
+    return_dlpack_grads: bool,
+    device: usize,
+) -> PyResult<Py<PyAny>> {
+    let mut provider = LazyProvider::Owned(None, device);
+    evaluate_soft_ensemble_vjp_impl(
+        py,
+        &mut provider,
+        relations,
+        query_pairs,
+        rules,
+        rule_logits,
+        upstream_grad_pred,
+        semantics,
+        beta,
+        l1_penalty,
+        return_dlpack_grads,
+    )
+}
+
+/// Standalone Adam training of a soft 2-body rule ensemble over smoothed BCE + L1.
+#[pyfunction]
+#[pyo3(name = "fit_soft_rule_ensemble")]
+#[pyo3(signature = (
+    relations,
+    queries,
+    rules,
+    *,
+    initial_logits = None,
+    semantics = "noisy_or",
+    beta = 10.0,
+    learning_rate = 0.05,
+    steps = 100,
+    l1_penalty = 0.0,
+    device = 0,
+))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "standalone Python entrypoint exposes each soft-ILP training hyperparameter explicitly"
+)]
+pub(crate) fn fit_soft_rule_ensemble_py<'py>(
+    py: Python<'py>,
+    relations: &Bound<'py, PyAny>,
+    queries: &Bound<'py, PyAny>,
+    rules: &Bound<'py, PyAny>,
+    initial_logits: Option<&Bound<'py, PyAny>>,
+    semantics: &str,
+    beta: f64,
+    learning_rate: f64,
+    steps: usize,
+    l1_penalty: f64,
+    device: usize,
+) -> PyResult<Py<PyAny>> {
+    let mut provider = LazyProvider::Owned(None, device);
+    fit_soft_rule_ensemble_impl(
+        py,
+        &mut provider,
+        relations,
+        queries,
+        rules,
+        initial_logits,
+        semantics,
+        beta,
+        learning_rate,
+        steps,
+        l1_penalty,
+    )
+}
+
+enum LazyProvider<'a> {
+    Borrowed(&'a CudaKernelProvider),
+    Owned(Option<CudaKernelProvider>, usize),
+}
+
+impl<'a> LazyProvider<'a> {
+    fn get_or_init(&mut self) -> PyResult<&CudaKernelProvider> {
+        match self {
+            Self::Borrowed(p) => Ok(p),
+            Self::Owned(slot, device) => {
+                if slot.is_none() {
+                    let mut config = GpuConfig::default();
+                    config.device_ordinal = *device;
+                    *slot = Some(provider_from_config(config).map_err(types::xlog_err)?);
+                }
+                Ok(slot.as_ref().expect("initialized above"))
+            }
+        }
+    }
+}
+
+fn is_scalar_py_number(obj: &Bound<'_, PyAny>) -> bool {
+    obj.is_instance_of::<PyInt>()
+        || obj.is_instance_of::<PyFloat>()
+        || obj.is_instance_of::<PyBool>()
+}
+
+fn extract_u64_column(
+    obj: &Bound<'_, PyAny>,
+    provider: &mut LazyProvider<'_>,
+    label: &str,
+) -> PyResult<Vec<u64>> {
+    if obj.is_instance_of::<PyString>() || obj.is_instance_of::<PyBytes>() {
+        return Err(PyValueError::new_err(format!(
+            "{label}: expected CUDA DLPack integer tensor or sequence of unsigned integers"
+        )));
+    }
+    if obj.hasattr("__dlpack__")? {
+        let dmt = dlpack_from_py(obj)?;
+        let prov = provider.get_or_init()?;
+        let buf = prov
+            .from_dlpack_tensors(vec![dmt])
+            .map_err(types::xlog_err)?;
+        let ty = buf.schema().column_type(0).ok_or_else(|| {
+            PyValueError::new_err(format!("{label}: DLPack tensor missing column type"))
+        })?;
+        return match ty {
+            ScalarType::U64 => prov
+                .download_column::<u64>(&buf, 0)
+                .map_err(types::xlog_err),
+            ScalarType::I64 => {
+                let vals = prov
+                    .download_column::<i64>(&buf, 0)
+                    .map_err(types::xlog_err)?;
+                vals.into_iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        u64::try_from(v).map_err(|_| {
+                            PyValueError::new_err(format!(
+                                "{label}: DLPack i64 value at index {i} must be non-negative, got {v}"
+                            ))
+                        })
+                    })
+                    .collect()
+            }
+            ScalarType::U32 | ScalarType::Symbol => Ok(prov
+                .download_column::<u32>(&buf, 0)
+                .map_err(types::xlog_err)?
+                .into_iter()
+                .map(u64::from)
+                .collect()),
+            ScalarType::I32 => {
+                let vals = prov
+                    .download_column::<i32>(&buf, 0)
+                    .map_err(types::xlog_err)?;
+                vals.into_iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        u64::try_from(v).map_err(|_| {
+                            PyValueError::new_err(format!(
+                                "{label}: DLPack i32 value at index {i} must be non-negative, got {v}"
+                            ))
+                        })
+                    })
+                    .collect()
+            }
+            other => Err(PyValueError::new_err(format!(
+                "{label}: unsupported DLPack integer dtype {other:?}"
+            ))),
+        };
+    }
+
+    let iter = obj.try_iter().map_err(|_| {
+        PyValueError::new_err(format!(
+            "{label}: expected CUDA DLPack integer tensor or sequence of unsigned integers"
+        ))
+    })?;
+    let mut out = Vec::new();
+    for item_res in iter {
+        let item = item_res?;
+        if item.is_instance_of::<PyBool>() {
+            return Err(PyValueError::new_err(format!(
+                "{label}: entity IDs must be unsigned integers, not bool"
+            )));
+        }
+        let val: u64 = item.extract().map_err(|_| {
+            PyValueError::new_err(format!(
+                "{label}: entity IDs must be non-negative u64 integers"
+            ))
+        })?;
+        out.push(val);
+    }
+    Ok(out)
+}
+
+fn extract_f64_column(
+    obj: &Bound<'_, PyAny>,
+    provider: &mut LazyProvider<'_>,
+    label: &str,
+) -> PyResult<Vec<f64>> {
+    if obj.is_instance_of::<PyString>() || obj.is_instance_of::<PyBytes>() {
+        return Err(PyValueError::new_err(format!(
+            "{label}: expected CUDA DLPack float tensor or sequence of floats"
+        )));
+    }
+    if obj.hasattr("__dlpack__")? {
+        let dmt = dlpack_from_py(obj)?;
+        let prov = provider.get_or_init()?;
+        let buf = prov
+            .from_dlpack_tensors(vec![dmt])
+            .map_err(types::xlog_err)?;
+        let ty = buf.schema().column_type(0).ok_or_else(|| {
+            PyValueError::new_err(format!("{label}: DLPack tensor missing column type"))
+        })?;
+        return match ty {
+            ScalarType::F64 => prov
+                .download_column::<f64>(&buf, 0)
+                .map_err(types::xlog_err),
+            ScalarType::F32 => Ok(prov
+                .download_column::<f32>(&buf, 0)
+                .map_err(types::xlog_err)?
+                .into_iter()
+                .map(f64::from)
+                .collect()),
+            other => Err(PyValueError::new_err(format!(
+                "{label}: unsupported DLPack float dtype {other:?}; expected float64 or float32"
+            ))),
+        };
+    }
+
+    let iter = obj.try_iter().map_err(|_| {
+        PyValueError::new_err(format!(
+            "{label}: expected CUDA DLPack float tensor or sequence of floats"
+        ))
+    })?;
+    let mut out = Vec::new();
+    for item_res in iter {
+        let item = item_res?;
+        if item.is_instance_of::<PyBool>() {
+            return Err(PyValueError::new_err(format!(
+                "{label}: float values must be numeric, not bool"
+            )));
+        }
+        let val: f64 = item.extract().map_err(|_| {
+            PyValueError::new_err(format!(
+                "{label}: elements must be finite floating-point numbers"
+            ))
+        })?;
+        out.push(val);
+    }
+    Ok(out)
+}
+
+fn parse_weighted_relations(
+    relations: &Bound<'_, PyAny>,
+    provider: &mut LazyProvider<'_>,
+    label: &str,
+) -> PyResult<(Vec<String>, Vec<WeightedPairRelation>)> {
+    let iter = relations.try_iter().map_err(|_| {
+        PyValueError::new_err(format!(
+            "{label}: relations must be a sequence of (name, arg0, arg1, prob) or (name, rows)"
+        ))
+    })?;
+    let mut names = Vec::new();
+    let mut parsed = Vec::new();
+    for (rel_idx, entry_res) in iter.enumerate() {
+        let entry = entry_res?;
+        let items: Vec<Bound<'_, PyAny>> = entry
+            .try_iter()
+            .map_err(|_| {
+                PyValueError::new_err(format!(
+                    "{label}: relations[{rel_idx}] must be a 4-tuple (name, arg0, arg1, prob) or 2-tuple (name, rows)"
+                ))
+            })?
+            .collect::<PyResult<Vec<_>>>()?;
+        let name: String = items
+            .first()
+            .ok_or_else(|| {
+                PyValueError::new_err(format!("{label}: relations[{rel_idx}] is empty"))
+            })?
+            .extract()
+            .map_err(|_| {
+                PyValueError::new_err(format!(
+                    "{label}: relations[{rel_idx}] name must be a string"
+                ))
+            })?;
+        if names.iter().any(|existing| existing == &name) {
+            return Err(PyValueError::new_err(format!(
+                "{label}: duplicate relation name {name:?}"
+            )));
+        }
+        let facts = match items.len() {
+            4 => {
+                let a0 = extract_u64_column(&items[1], provider, &format!("{label}[{name}].arg0"))?;
+                let a1 = extract_u64_column(&items[2], provider, &format!("{label}[{name}].arg1"))?;
+                let p = extract_f64_column(&items[3], provider, &format!("{label}[{name}].prob"))?;
+                if a0.len() != a1.len() || a0.len() != p.len() {
+                    return Err(PyValueError::new_err(format!(
+                        "{label}: relation {name:?} column lengths mismatch (arg0={}, arg1={}, prob={})",
+                        a0.len(),
+                        a1.len(),
+                        p.len()
+                    )));
+                }
+                a0.into_iter()
+                    .zip(a1)
+                    .zip(p)
+                    .map(|((x, y), prob)| WeightedPairFact::new(x, y, prob))
+                    .collect()
+            }
+            2 => {
+                let rows_iter = items[1].try_iter().map_err(|_| {
+                    PyValueError::new_err(format!(
+                        "{label}: relation {name:?} rows must be a sequence of (arg0, arg1, prob)"
+                    ))
+                })?;
+                let mut rows = Vec::new();
+                for (row_idx, row_res) in rows_iter.enumerate() {
+                    let (x, y, prob): (u64, u64, f64) = row_res?.extract().map_err(|_| {
+                        PyValueError::new_err(format!(
+                            "{label}: relation {name:?} row {row_idx} must be (u64, u64, float)"
+                        ))
+                    })?;
+                    rows.push(WeightedPairFact::new(x, y, prob));
+                }
+                rows
+            }
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "{label}: relations[{rel_idx}] expected 2 or 4 items, got {other}"
+                )));
+            }
+        };
+        names.push(name);
+        parsed.push(WeightedPairRelation {
+            rel_id: RelId(rel_idx as u32),
+            facts,
+        });
+    }
+    Ok((names, parsed))
+}
+
+fn parse_labeled_queries(
+    queries: &Bound<'_, PyAny>,
+    provider: &mut LazyProvider<'_>,
+    label: &str,
+) -> PyResult<Vec<LabeledPairQuery>> {
+    if let Ok(tuple) = queries.cast::<PyTuple>() {
+        if tuple.len() == 3 {
+            let first = tuple.get_item(0)?;
+            let is_columnar = first.hasattr("__dlpack__")? || !is_scalar_py_number(&first);
+            if is_columnar {
+                let a0 = extract_u64_column(&first, provider, &format!("{label}.arg0"))?;
+                let a1 =
+                    extract_u64_column(&tuple.get_item(1)?, provider, &format!("{label}.arg1"))?;
+                let y =
+                    extract_f64_column(&tuple.get_item(2)?, provider, &format!("{label}.label"))?;
+                if a0.len() != a1.len() || a0.len() != y.len() {
+                    return Err(PyValueError::new_err(format!(
+                        "{label}: columnar query lengths mismatch (arg0={}, arg1={}, label={})",
+                        a0.len(),
+                        a1.len(),
+                        y.len()
+                    )));
+                }
+                return Ok(a0
+                    .into_iter()
+                    .zip(a1)
+                    .zip(y)
+                    .map(|((x, z), lbl)| LabeledPairQuery::new(x, z, lbl))
+                    .collect());
+            }
+        }
+    }
+    let iter = queries.try_iter().map_err(|_| {
+        PyValueError::new_err(format!(
+            "{label}: queries must be (arg0_col, arg1_col, label_col) or sequence of (arg0, arg1, label)"
+        ))
+    })?;
+    let mut out = Vec::new();
+    for (idx, row_res) in iter.enumerate() {
+        let (x, y, lbl): (u64, u64, f64) = row_res?.extract().map_err(|_| {
+            PyValueError::new_err(format!("{label}: query[{idx}] must be (u64, u64, float)"))
+        })?;
+        out.push(LabeledPairQuery::new(x, y, lbl));
+    }
+    Ok(out)
+}
+
+fn parse_query_pairs(
+    query_pairs: &Bound<'_, PyAny>,
+    provider: &mut LazyProvider<'_>,
+    label: &str,
+) -> PyResult<Vec<(u64, u64)>> {
+    if let Ok(tuple) = query_pairs.cast::<PyTuple>() {
+        if tuple.len() == 2 {
+            let first = tuple.get_item(0)?;
+            let is_columnar = first.hasattr("__dlpack__")? || !is_scalar_py_number(&first);
+            if is_columnar {
+                let a0 = extract_u64_column(&first, provider, &format!("{label}.arg0"))?;
+                let a1 =
+                    extract_u64_column(&tuple.get_item(1)?, provider, &format!("{label}.arg1"))?;
+                if a0.len() != a1.len() {
+                    return Err(PyValueError::new_err(format!(
+                        "{label}: columnar query_pairs lengths mismatch (arg0={}, arg1={})",
+                        a0.len(),
+                        a1.len()
+                    )));
+                }
+                return Ok(a0.into_iter().zip(a1).collect());
+            }
+        }
+    }
+    let iter = query_pairs.try_iter().map_err(|_| {
+        PyValueError::new_err(format!(
+            "{label}: query_pairs must be (arg0_col, arg1_col) or sequence of (arg0, arg1)"
+        ))
+    })?;
+    let mut out = Vec::new();
+    for (idx, row_res) in iter.enumerate() {
+        let (x, y): (u64, u64) = row_res?.extract().map_err(|_| {
+            PyValueError::new_err(format!("{label}: query_pairs[{idx}] must be (u64, u64)"))
+        })?;
+        out.push((x, y));
+    }
+    Ok(out)
+}
+
+fn parse_topology_str(raw: &str, label: &str) -> PyResult<Topology> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "chain" => Ok(Topology::Chain),
+        "star" => Ok(Topology::Star),
+        "fanout" => Ok(Topology::Fanout),
+        "fanin" => Ok(Topology::Fanin),
+        other => Err(PyValueError::new_err(format!(
+            "{label}: unsupported topology {other:?}; expected 'chain', 'star', 'fanout', or 'fanin'"
+        ))),
+    }
+}
+
+fn parse_soft_rules(
+    rules: &Bound<'_, PyAny>,
+    rel_names: &[String],
+    label: &str,
+) -> PyResult<Vec<SoftCandidateRule>> {
+    let resolve = |name: &str, side: &str, rule_idx: usize| -> PyResult<usize> {
+        rel_names.iter().position(|r| r == name).ok_or_else(|| {
+            PyValueError::new_err(format!(
+                "{label}: rule[{rule_idx}] references unknown {side} relation {name:?}"
+            ))
+        })
+    };
+    let iter = rules.try_iter().map_err(|_| {
+        PyValueError::new_err(format!(
+            "{label}: rules must be a sequence of (topology, left_relation, right_relation) or candidate dicts"
+        ))
+    })?;
+    let mut out = Vec::new();
+    for (rule_idx, item_res) in iter.enumerate() {
+        let item = item_res?;
+        let (topo_str, left_name, right_name): (String, String, String) = if let Ok(dict) =
+            item.cast::<PyDict>()
+        {
+            let t: String = dict
+                .get_item("topology")?
+                .ok_or_else(|| {
+                    PyValueError::new_err(format!(
+                        "{label}: rule[{rule_idx}] dict missing 'topology'"
+                    ))
+                })?
+                .extract()?;
+            let l: String = dict
+                .get_item("left_relation")?
+                .ok_or_else(|| {
+                    PyValueError::new_err(format!(
+                        "{label}: rule[{rule_idx}] dict missing 'left_relation'"
+                    ))
+                })?
+                .extract()?;
+            let r: String = dict
+                .get_item("right_relation")?
+                .ok_or_else(|| {
+                    PyValueError::new_err(format!(
+                        "{label}: rule[{rule_idx}] dict missing 'right_relation'"
+                    ))
+                })?
+                .extract()?;
+            (t, l, r)
+        } else {
+            item.extract().map_err(|_| {
+                    PyValueError::new_err(format!(
+                        "{label}: rule[{rule_idx}] must be (topology, left_relation, right_relation) or candidate dict"
+                    ))
+                })?
+        };
+        let topology = parse_topology_str(&topo_str, label)?;
+        let left_idx = resolve(&left_name, "left", rule_idx)?;
+        let right_idx = resolve(&right_name, "right", rule_idx)?;
+        out.push(SoftCandidateRule {
+            topology,
+            head_rel_idx: RelId(0),
+            left_idx,
+            right_idx,
+            left_rel_idx: RelId(left_idx as u32),
+            right_rel_idx: RelId(right_idx as u32),
+        });
+    }
+    Ok(out)
+}
+
+fn export_grad_fact_probs<'py>(
+    py: Python<'py>,
+    rel_names: &[String],
+    grad_fact_probs: &[Vec<f64>],
+    return_dlpack_grads: bool,
+    provider: &mut LazyProvider<'_>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    if return_dlpack_grads {
+        let prov = provider.get_or_init()?;
+        let schema = Schema::new(vec![("col0".to_string(), ScalarType::F64)]);
+        for (name, grads) in rel_names.iter().zip(grad_fact_probs.iter()) {
+            let buf = if grads.is_empty() {
+                prov.create_empty_buffer(schema.clone())
+                    .map_err(types::xlog_err)?
+            } else {
+                prov.create_buffer_from_slice::<f64>(grads, schema.clone())
+                    .map_err(types::xlog_err)?
+            };
+            let tensor = prov
+                .to_dlpack_table(buf)
+                .column(0)
+                .map_err(types::xlog_err)?;
+            let cap = dlpack_capsule_from_tensor(py, tensor)?;
+            out.set_item(name, cap)?;
+        }
+    } else {
+        for (name, grads) in rel_names.iter().zip(grad_fact_probs.iter()) {
+            out.set_item(name, grads.as_slice())?;
+        }
+    }
+    Ok(out)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared implementation for method and standalone Python bindings"
+)]
+fn evaluate_soft_ensemble_and_grads_impl<'py>(
+    py: Python<'py>,
+    provider: &mut LazyProvider<'_>,
+    relations: &Bound<'py, PyAny>,
+    queries: &Bound<'py, PyAny>,
+    rules: &Bound<'py, PyAny>,
+    rule_logits: &Bound<'py, PyAny>,
+    semantics: &str,
+    beta: f64,
+    l1_penalty: f64,
+    return_dlpack_grads: bool,
+) -> PyResult<Py<PyAny>> {
+    let label = "evaluate_soft_ensemble_and_grads";
+    let parsed_semantics = parse_soft_ilp_semantics(semantics, beta)?;
+    let (rel_names, parsed_relations) = parse_weighted_relations(relations, provider, label)?;
+    let parsed_queries = parse_labeled_queries(queries, provider, label)?;
+    let parsed_rules = parse_soft_rules(rules, &rel_names, label)?;
+    let parsed_logits = extract_f64_column(rule_logits, provider, &format!("{label}.rule_logits"))?;
+    let ensemble = SoftRuleEnsemble {
+        rules: parsed_rules,
+        rule_logits: parsed_logits,
+        l1_penalty,
+    };
+    let result = py
+        .detach(|| {
+            evaluate_ensemble_and_grads(
+                &parsed_relations,
+                &parsed_queries,
+                &ensemble,
+                parsed_semantics,
+            )
+        })
+        .map_err(types::xlog_err)?;
+
+    let grad_fact_dict = export_grad_fact_probs(
+        py,
+        &rel_names,
+        &result.grad_fact_probs,
+        return_dlpack_grads,
+        provider,
+    )?;
+    let d = PyDict::new(py);
+    d.set_item("loss", result.loss)?;
+    d.set_item("bce_loss", result.bce_loss)?;
+    d.set_item("l1_loss", result.l1_loss)?;
+    d.set_item("predictions", result.predictions)?;
+    d.set_item("rule_weights", result.rule_weights)?;
+    d.set_item("grad_rule_weights", result.grad_rule_weights)?;
+    d.set_item("grad_rule_logits", result.grad_rule_logits)?;
+    d.set_item("grad_fact_probs", grad_fact_dict)?;
+    Ok(d.into())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared implementation for method and standalone Python bindings"
+)]
+fn evaluate_soft_ensemble_vjp_impl<'py>(
+    py: Python<'py>,
+    provider: &mut LazyProvider<'_>,
+    relations: &Bound<'py, PyAny>,
+    query_pairs: &Bound<'py, PyAny>,
+    rules: &Bound<'py, PyAny>,
+    rule_logits: &Bound<'py, PyAny>,
+    upstream_grad_pred: &Bound<'py, PyAny>,
+    semantics: &str,
+    beta: f64,
+    l1_penalty: f64,
+    return_dlpack_grads: bool,
+) -> PyResult<Py<PyAny>> {
+    let label = "evaluate_soft_ensemble_vjp";
+    let parsed_semantics = parse_soft_ilp_semantics(semantics, beta)?;
+    let (rel_names, parsed_relations) = parse_weighted_relations(relations, provider, label)?;
+    let parsed_pairs = parse_query_pairs(query_pairs, provider, label)?;
+    let parsed_rules = parse_soft_rules(rules, &rel_names, label)?;
+    let parsed_logits = extract_f64_column(rule_logits, provider, &format!("{label}.rule_logits"))?;
+    let parsed_upstream = extract_f64_column(
+        upstream_grad_pred,
+        provider,
+        &format!("{label}.upstream_grad_pred"),
+    )?;
+    let ensemble = SoftRuleEnsemble {
+        rules: parsed_rules,
+        rule_logits: parsed_logits,
+        l1_penalty,
+    };
+    let result = py
+        .detach(|| {
+            evaluate_ensemble_vjp(
+                &parsed_relations,
+                &parsed_pairs,
+                &ensemble,
+                parsed_semantics,
+                &parsed_upstream,
+            )
+        })
+        .map_err(types::xlog_err)?;
+
+    let grad_fact_dict = export_grad_fact_probs(
+        py,
+        &rel_names,
+        &result.grad_fact_probs,
+        return_dlpack_grads,
+        provider,
+    )?;
+    let d = PyDict::new(py);
+    d.set_item("predictions", result.predictions)?;
+    d.set_item("rule_weights", result.rule_weights)?;
+    d.set_item("grad_rule_weights", result.grad_rule_weights)?;
+    d.set_item("grad_rule_logits", result.grad_rule_logits)?;
+    d.set_item("grad_fact_probs", grad_fact_dict)?;
+    Ok(d.into())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared implementation for method and standalone Python bindings"
+)]
+fn fit_soft_rule_ensemble_impl<'py>(
+    py: Python<'py>,
+    provider: &mut LazyProvider<'_>,
+    relations: &Bound<'py, PyAny>,
+    queries: &Bound<'py, PyAny>,
+    rules: &Bound<'py, PyAny>,
+    initial_logits: Option<&Bound<'py, PyAny>>,
+    semantics: &str,
+    beta: f64,
+    learning_rate: f64,
+    steps: usize,
+    l1_penalty: f64,
+) -> PyResult<Py<PyAny>> {
+    let label = "fit_soft_rule_ensemble";
+    let parsed_semantics = parse_soft_ilp_semantics(semantics, beta)?;
+    let (rel_names, parsed_relations) = parse_weighted_relations(relations, provider, label)?;
+    let parsed_queries = parse_labeled_queries(queries, provider, label)?;
+    let parsed_rules = parse_soft_rules(rules, &rel_names, label)?;
+    let parsed_initial = initial_logits
+        .map(|obj| extract_f64_column(obj, provider, &format!("{label}.initial_logits")))
+        .transpose()?;
+    let config = SoftEnsembleTrainConfig {
+        semantics: parsed_semantics,
+        learning_rate,
+        steps,
+        l1_penalty,
+    };
+    let result = py
+        .detach(|| {
+            fit_soft_rule_ensemble(
+                &parsed_relations,
+                &parsed_queries,
+                parsed_rules,
+                parsed_initial,
+                config,
+            )
+        })
+        .map_err(types::xlog_err)?;
+
+    let d = PyDict::new(py);
+    d.set_item("initial_loss", result.initial_loss)?;
+    d.set_item("final_loss", result.final_loss)?;
+    d.set_item("rule_logits", result.ensemble.rule_logits)?;
+    d.set_item("rule_weights", result.rule_weights)?;
+    Ok(d.into())
 }
 
 fn parse_soft_ilp_semantics(semantics: &str, beta: f64) -> PyResult<SoftLogicSemantics> {
@@ -897,4 +1816,108 @@ fn nary_result_to_py_dict(
     d.set_item("positive_count", result.positive_count)?;
     d.set_item("negative_count", result.negative_count)?;
     Ok(d.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn soft_ilp_pyo3_bindings_roundtrip_grads_vjp_and_fit_on_cpu() {
+        Python::initialize();
+        Python::attach(|py| {
+            let rels = py
+                .eval(
+                    c"[('parent', [1, 2, 1, 4], [2, 3, 4, 3], [0.8, 0.7, 0.4, 0.9]), ('other', [(1, 2, 0.5), (3, 2, 0.3)])]",
+                    None,
+                    None,
+                )
+                .unwrap();
+            let queries = py.eval(c"[(1, 3, 1.0), (2, 3, 0.0)]", None, None).unwrap();
+            let rules = py
+                .eval(
+                    c"[{'topology': 'chain', 'left_relation': 'parent', 'right_relation': 'parent'}, ('fanout', 'parent', 'other')]",
+                    None,
+                    None,
+                )
+                .unwrap();
+            let logits = py.eval(c"[0.4, -0.5]", None, None).unwrap();
+
+            let grads_obj = evaluate_soft_ensemble_and_grads(
+                py, &rels, &queries, &rules, &logits, "noisy_or", 10.0, 0.01, false, 0,
+            )
+            .unwrap();
+            let grads = grads_obj.bind(py).cast::<PyDict>().unwrap();
+            let loss: f64 = grads.get_item("loss").unwrap().unwrap().extract().unwrap();
+            assert!(loss.is_finite() && loss > 0.0);
+            let fact_grads_any = grads.get_item("grad_fact_probs").unwrap().unwrap();
+            let fact_grads = fact_grads_any.cast::<PyDict>().unwrap();
+            let parent_g: Vec<f64> = fact_grads
+                .get_item("parent")
+                .unwrap()
+                .unwrap()
+                .extract()
+                .unwrap();
+            assert_eq!(parent_g.len(), 4);
+            assert!(parent_g.iter().any(|&g| g.abs() > 1e-4));
+
+            // VJP with columnar query_pairs and arbitrary upstream gradient.
+            let q_pairs = py.eval(c"([1, 2], [3, 3])", None, None).unwrap();
+            let upstream = py.eval(c"[-0.25, 0.5]", None, None).unwrap();
+            let vjp_obj = evaluate_soft_ensemble_vjp(
+                py,
+                &rels,
+                &q_pairs,
+                &rules,
+                &logits,
+                &upstream,
+                "smooth_max",
+                8.0,
+                0.0,
+                false,
+                0,
+            )
+            .unwrap();
+            let vjp = vjp_obj.bind(py).cast::<PyDict>().unwrap();
+            let preds: Vec<f64> = vjp
+                .get_item("predictions")
+                .unwrap()
+                .unwrap()
+                .extract()
+                .unwrap();
+            assert_eq!(preds.len(), 2);
+
+            // Adam fitting reduces loss.
+            let fit_obj = fit_soft_rule_ensemble_py(
+                py, &rels, &queries, &rules, None, "noisy_or", 10.0, 0.1, 40, 0.01, 0,
+            )
+            .unwrap();
+            let fit = fit_obj.bind(py).cast::<PyDict>().unwrap();
+            let init_l: f64 = fit
+                .get_item("initial_loss")
+                .unwrap()
+                .unwrap()
+                .extract()
+                .unwrap();
+            let final_l: f64 = fit
+                .get_item("final_loss")
+                .unwrap()
+                .unwrap()
+                .extract()
+                .unwrap();
+            assert!(
+                final_l < init_l,
+                "expected loss decrease: {init_l} -> {final_l}"
+            );
+
+            // Unknown relation fails closed.
+            let bad_rules = py
+                .eval(c"[('chain', 'parent', 'missing')]", None, None)
+                .unwrap();
+            assert!(evaluate_soft_ensemble_and_grads(
+                py, &rels, &queries, &bad_rules, &logits, "noisy_or", 10.0, 0.0, false, 0
+            )
+            .is_err());
+        });
+    }
 }
