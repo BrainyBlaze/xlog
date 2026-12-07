@@ -9,9 +9,9 @@ use pyo3::types::PyBytes;
 use pyo3::types::PyDict;
 use xlog_world_model::causal_decoder::grid::GridFitScope;
 use xlog_world_model::causal_decoder::{NativeCausalModel, NativeHiddenState, NativeLogits};
-use xlog_world_model::qwen4_moe::{PleStorageMode, Qwen4HybridCache};
+use xlog_world_model::qwen4_moe::{PleStorageMode, Qwen4HybridCache, Qwen4PixelValues};
 
-use super::{dlpack_capsule_from_tensor, types::xlog_err};
+use super::{dlpack_capsule_from_tensor, dlpack_from_py, types::xlog_err};
 
 mod acquisition;
 mod edits;
@@ -70,6 +70,36 @@ impl PyNativeCausalCache {
     fn populated_slots(&self) -> usize {
         self.inner.populated_slot_count()
     }
+
+    #[getter]
+    fn rope_delta(&self) -> i32 {
+        self.inner.rope_delta
+    }
+}
+
+enum ExtractedPixelValues {
+    Host(Vec<f32>),
+    Dlpack(xlog_cuda::DlpackManagedTensor),
+}
+
+fn extract_pixel_values(obj: &Bound<'_, PyAny>) -> PyResult<ExtractedPixelValues> {
+    if obj.hasattr("__dlpack__")? || obj.is_instance_of::<pyo3::types::PyCapsule>() {
+        return Ok(ExtractedPixelValues::Dlpack(dlpack_from_py(obj)?));
+    }
+    if let Ok(flat) = obj.extract::<Vec<f32>>() {
+        return Ok(ExtractedPixelValues::Host(flat));
+    }
+    if let Ok(rows) = obj.extract::<Vec<Vec<f32>>>() {
+        let total: usize = rows.iter().map(Vec::len).sum();
+        let mut flat = Vec::with_capacity(total);
+        for row in rows {
+            flat.extend_from_slice(&row);
+        }
+        return Ok(ExtractedPixelValues::Host(flat));
+    }
+    Err(PyValueError::new_err(
+        "pixel_values must be a CUDA DLPack tensor (BF16/FP32) or a 1D/2D sequence of floats",
+    ))
 }
 
 /// Retained `[1, hidden_size]` FP32 final hidden state on the model CUDA device.
@@ -196,7 +226,9 @@ impl PyNativeCausalModel {
     /// Use original token IDs and a zero-based prediction position. This computes
     /// next-token logits at that position, with full-prefix causal attention.
     /// Excluding acquired residuals retains the current trained backbone weights.
-    #[pyo3(signature = (token_ids, *, prediction_position, history_span=None, include_acquired=true, disabled_definition=None, cache=None))]
+    /// When `pixel_values` and `grid_thw` are supplied on a multimodal Qwen4 MoE model,
+    /// runs the native 27-layer ViT + PatchMerger with 3D M-RoPE.
+    #[pyo3(signature = (token_ids, *, prediction_position, history_span=None, include_acquired=true, disabled_definition=None, cache=None, pixel_values=None, grid_thw=None, image_token_spans=None))]
     #[allow(clippy::too_many_arguments)]
     fn forward(
         &self,
@@ -207,7 +239,42 @@ impl PyNativeCausalModel {
         include_acquired: bool,
         disabled_definition: Option<&str>,
         mut cache: Option<PyRefMut<'_, PyNativeCausalCache>>,
+        pixel_values: Option<&Bound<'_, PyAny>>,
+        grid_thw: Option<Vec<[usize; 3]>>,
+        image_token_spans: Option<Vec<(usize, usize)>>,
     ) -> PyResult<PyNativeLogits> {
+        if pixel_values.is_some() || grid_thw.is_some() || image_token_spans.is_some() {
+            if history_span.is_some() || disabled_definition.is_some() {
+                return Err(PyValueError::new_err(
+                    "multimodal forward cannot be combined with history_span or disabled_definition",
+                ));
+            }
+            let pv_obj = pixel_values.ok_or_else(|| {
+                PyValueError::new_err("grid_thw/image_token_spans require pixel_values")
+            })?;
+            let grids =
+                grid_thw.ok_or_else(|| PyValueError::new_err("pixel_values requires grid_thw"))?;
+            let extracted = extract_pixel_values(pv_obj)?;
+            let cache_opt = cache.as_deref_mut().map(|c| &mut c.inner);
+            let _ = include_acquired;
+            return py
+                .detach(|| {
+                    let pv_ref = match &extracted {
+                        ExtractedPixelValues::Host(v) => Qwen4PixelValues::HostF32(v.as_slice()),
+                        ExtractedPixelValues::Dlpack(d) => Qwen4PixelValues::Dlpack(d),
+                    };
+                    self.inner.forward_multimodal(
+                        &token_ids,
+                        pv_ref,
+                        &grids,
+                        image_token_spans.as_deref(),
+                        prediction_position,
+                        cache_opt,
+                    )
+                })
+                .map(|inner| PyNativeLogits { inner })
+                .map_err(xlog_err);
+        }
         if let Some(cache_ref) = cache.as_deref_mut() {
             if history_span.is_some() || disabled_definition.is_some() {
                 return Err(PyValueError::new_err(
@@ -834,6 +901,16 @@ impl PyNativeCausalModel {
     #[getter]
     fn ple_storage(&self) -> Option<&'static str> {
         self.inner.ple_storage().map(PleStorageMode::as_str)
+    }
+
+    #[getter]
+    fn has_vision(&self) -> bool {
+        self.inner.has_vision()
+    }
+
+    #[getter]
+    fn image_token_id(&self) -> Option<u32> {
+        self.inner.image_token_id()
     }
 }
 

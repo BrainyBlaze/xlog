@@ -20,5 +20,5 @@ pub use causal_decoder::{NativeCausalModel, NativeHiddenState, NativeLogits};
 pub use checkpoint::CausalDecoderCheckpoint;
 pub use qwen4_moe::{
     PleStorageMode, Qwen4ForwardOutput, Qwen4HybridCache, Qwen4LayerKind, Qwen4LoopSchedule,
-    Qwen4MoeEngine, Qwen4TextConfig,
+    Qwen4MoeEngine, Qwen4PixelValues, Qwen4TextConfig, Qwen4VisionConfig,
 };

@@ -1358,4 +1358,371 @@ impl TensorExecutor {
         )?;
         Ok(out)
     }
+
+    /// Upload a host FP32 matrix as `[rows, cols]` BF16 on device.
+    pub fn upload_f32_matrix_as_bf16(
+        &self,
+        rows: usize,
+        cols: usize,
+        values: &[f32],
+    ) -> Result<NativeTensor> {
+        let expected = rows
+            .checked_mul(cols)
+            .ok_or_else(|| failure("FP32 matrix element count overflow"))?;
+        if values.len() != expected {
+            return Err(failure(format!(
+                "FP32 matrix length {} differs from expected {expected}",
+                values.len()
+            )));
+        }
+        let mut src_dev = self.workspace_buffer::<f32>(expected)?;
+        self.provider
+            .htod_sync_copy_into_tracked(values, &mut src_dev)?;
+        let out = self.allocate_parameter(rows, cols)?;
+        let mut recorder = LaunchRecorder::new_strict(self.stream);
+        recorder.read(&src_dev).write(out.storage.as_ref());
+        self.launch_qwen4(
+            recorder,
+            "qwen4_f32_to_bf16",
+            grid(expected.div_ceil(256))?,
+            (src_dev.device_ptr_value(), out.pointer(), expected as u64),
+        )?;
+        Ok(out)
+    }
+
+    /// Copy a contiguous 2D CUDA DLPack tensor (`BF16` or `FP32`) into a freshly owned
+    /// `[expected_rows, expected_cols]` BF16 `NativeTensor` on this executor's device.
+    pub fn import_dlpack_matrix_as_bf16(
+        &self,
+        tensor: &DlpackManagedTensor,
+        expected_rows: usize,
+        expected_cols: usize,
+    ) -> Result<NativeTensor> {
+        let raw_ptr = tensor.as_ptr();
+        if raw_ptr.is_null() {
+            return Err(failure("null DLManagedTensor pointer"));
+        }
+        // SAFETY: `tensor` owns a valid `DLManagedTensor` for the duration of this call.
+        let dl = unsafe { &(*raw_ptr).dl_tensor };
+        if dl.device.device_type != crate::dlpack::K_DLCUDA
+            || dl.device.device_id != self.device_ordinal() as i32
+        {
+            return Err(failure(format!(
+                "DLPack pixel_values must reside on CUDA device {}",
+                self.device_ordinal()
+            )));
+        }
+        if dl.ndim != 2 || dl.shape.is_null() {
+            return Err(failure("DLPack pixel_values must be a 2D tensor"));
+        }
+        // SAFETY: ndim == 2 and shape is non-null.
+        let (rows, cols) = unsafe { (*dl.shape, *dl.shape.add(1)) };
+        if rows < 0 || cols < 0 || rows as usize != expected_rows || cols as usize != expected_cols
+        {
+            return Err(failure(format!(
+                "DLPack pixel_values shape [{rows}, {cols}] differs from expected [{expected_rows}, {expected_cols}]"
+            )));
+        }
+        if !dl.strides.is_null() {
+            // SAFETY: ndim == 2 and strides is non-null.
+            let (s0, s1) = unsafe { (*dl.strides, *dl.strides.add(1)) };
+            if s1 != 1 || (expected_rows > 1 && s0 != expected_cols as i64) {
+                return Err(failure("DLPack pixel_values must be row-major contiguous"));
+            }
+        }
+        let is_bf16 = dl.dtype.code == 4 && dl.dtype.bits == 16 && dl.dtype.lanes == 1;
+        let is_f32 =
+            dl.dtype.code == crate::dlpack::K_DLFLOAT && dl.dtype.bits == 32 && dl.dtype.lanes == 1;
+        if !is_bf16 && !is_f32 {
+            return Err(failure("DLPack pixel_values must have dtype BF16 or FP32"));
+        }
+        let src_ptr = (dl.data as usize as u64)
+            .checked_add(dl.byte_offset)
+            .ok_or_else(|| failure("DLPack pointer overflow"))?;
+        let elements = expected_rows
+            .checked_mul(expected_cols)
+            .ok_or_else(|| failure("DLPack element count overflow"))?;
+        let out = self.allocate_parameter(expected_rows, expected_cols)?;
+        let mut recorder = LaunchRecorder::new_strict(self.stream);
+        recorder.write(out.storage.as_ref());
+        let kernel = if is_bf16 {
+            "qwen4_copy_bf16"
+        } else {
+            "qwen4_f32_to_bf16"
+        };
+        self.launch_qwen4(
+            recorder,
+            kernel,
+            grid(elements.div_ceil(256))?,
+            (src_ptr, out.pointer(), elements as u64),
+        )?;
+        // Synchronize before returning so the caller may safely release the foreign DLPack buffer.
+        let runtime = self
+            .provider
+            .memory()
+            .runtime()
+            .ok_or_else(|| failure("missing runtime"))?;
+        let cuda_stream = runtime
+            .stream_pool()
+            .resolve(self.stream)
+            .ok_or_else(|| failure("unresolved stream"))?;
+        cuda_stream.synchronize().map_err(failure)?;
+        Ok(out)
+    }
+
+    /// Add 1D BF16 bias `[width]` to `[rows, width]` BF16.
+    pub fn qwen4_add_bias_bf16(
+        &self,
+        input: &NativeTensor,
+        bias: &NativeTensor,
+    ) -> Result<NativeTensor> {
+        let rows = input.shape.rows;
+        let width = input.shape.columns;
+        if input.shape.float32 || bias.shape.float32 || bias.elements() != width {
+            return Err(failure("qwen4_add_bias_bf16 shape mismatch"));
+        }
+        let out = self.allocate_parameter(rows, width)?;
+        self.launch_qwen4(
+            self.recorder(&[input, bias], &out),
+            "qwen4_add_bias_bf16",
+            grid(out.elements().div_ceil(256))?,
+            (
+                input.pointer(),
+                bias.pointer(),
+                out.pointer(),
+                rows as u32,
+                width as u32,
+            ),
+        )?;
+        Ok(out)
+    }
+
+    /// Dense BF16 affine linear layer `input @ weight^T + bias`.
+    pub fn qwen4_linear_bias_bf16(
+        &self,
+        input: &NativeTensor,
+        weight: &NativeTensor,
+        bias: &NativeTensor,
+    ) -> Result<NativeTensor> {
+        let proj = self.qwen4_linear_bf16(input, weight)?;
+        self.qwen4_add_bias_bf16(&proj, bias)
+    }
+
+    /// Standard affine `LayerNorm(width, eps)` in FP32 -> BF16.
+    pub fn qwen4_layer_norm_bf16(
+        &self,
+        input: &NativeTensor,
+        weight: &NativeTensor,
+        bias: &NativeTensor,
+        epsilon: f32,
+    ) -> Result<NativeTensor> {
+        let width = weight.elements();
+        if input.shape.float32
+            || weight.shape.float32
+            || bias.shape.float32
+            || bias.elements() != width
+            || input.shape.columns != width
+        {
+            return Err(failure("qwen4_layer_norm_bf16 shape mismatch"));
+        }
+        let out = self.allocate_parameter(input.shape.rows, width)?;
+        self.launch_qwen4(
+            self.recorder(&[input, weight, bias], &out),
+            "qwen4_layer_norm_bf16",
+            grid(input.shape.rows)?,
+            (
+                input.pointer(),
+                weight.pointer(),
+                bias.pointer(),
+                out.pointer(),
+                width as u32,
+                epsilon,
+            ),
+        )?;
+        Ok(out)
+    }
+
+    /// Elementwise GELU on BF16 (`approx_tanh == true` -> `gelu_pytorch_tanh`, `false` -> exact erf).
+    pub fn qwen4_gelu_bf16(&self, input: &NativeTensor, approx_tanh: bool) -> Result<NativeTensor> {
+        if input.shape.float32 {
+            return Err(failure("qwen4_gelu_bf16 requires BF16 tensor"));
+        }
+        let out = self.allocate_parameter(input.shape.rows, input.shape.columns)?;
+        self.launch_qwen4(
+            self.recorder(&[input], &out),
+            "qwen4_gelu_bf16",
+            grid(out.elements().div_ceil(256))?,
+            (
+                input.pointer(),
+                out.pointer(),
+                out.elements() as u64,
+                u32::from(approx_tanh),
+            ),
+        )?;
+        Ok(out)
+    }
+
+    /// Add bilinear 4-tap interpolated learned position embeddings to vision patch embeddings.
+    pub fn qwen4_vision_pos_embed_add_bf16(
+        &self,
+        hidden: &NativeTensor,
+        pos_table: &NativeTensor,
+        interp_indices: &[u32],
+        interp_weights: &[f32],
+    ) -> Result<NativeTensor> {
+        let num_patches = hidden.shape.rows;
+        let hidden_size = hidden.shape.columns;
+        if interp_indices.len() != num_patches * 4
+            || interp_weights.len() != num_patches * 4
+            || pos_table.shape.columns != hidden_size
+        {
+            return Err(failure("qwen4_vision_pos_embed_add_bf16 shape mismatch"));
+        }
+        let mut idx_dev = self.workspace_buffer::<u32>(interp_indices.len())?;
+        self.provider
+            .htod_sync_copy_into_tracked(interp_indices, &mut idx_dev)?;
+        let mut w_dev = self.workspace_buffer::<f32>(interp_weights.len())?;
+        self.provider
+            .htod_sync_copy_into_tracked(interp_weights, &mut w_dev)?;
+        let out = self.allocate_parameter(num_patches, hidden_size)?;
+        let mut recorder = self.recorder(&[hidden, pos_table], &out);
+        recorder.read(&idx_dev).read(&w_dev);
+        self.launch_qwen4(
+            recorder,
+            "qwen4_vision_pos_embed_add_bf16",
+            grid(out.elements().div_ceil(256))?,
+            (
+                hidden.pointer(),
+                pos_table.pointer(),
+                idx_dev.device_ptr_value(),
+                w_dev.device_ptr_value(),
+                out.pointer(),
+                num_patches as u32,
+                hidden_size as u32,
+            ),
+        )?;
+        Ok(out)
+    }
+
+    /// Split vision QKV and apply 2D axial rotary embeddings to Q and K.
+    pub fn qwen4_vision_qkv_rope_bf16(
+        &self,
+        qkv: &NativeTensor,
+        pos_ids_2d: &TrackedCudaSlice<i32>,
+        num_heads: usize,
+        head_dim: usize,
+        theta: f32,
+    ) -> Result<(NativeTensor, NativeTensor, NativeTensor)> {
+        let seq_len = qkv.shape.rows;
+        let width = num_heads * head_dim;
+        if qkv.shape.columns != 3 * width || head_dim % 4 != 0 {
+            return Err(failure("qwen4_vision_qkv_rope_bf16 invalid geometry"));
+        }
+        let q_out = self.allocate_parameter(seq_len, width)?;
+        let k_out = self.allocate_parameter(seq_len, width)?;
+        let v_out = self.allocate_parameter(seq_len, width)?;
+        let mut recorder = LaunchRecorder::new_strict(self.stream);
+        recorder
+            .read(qkv.storage.as_ref())
+            .read(pos_ids_2d)
+            .write(q_out.storage.as_ref())
+            .write(k_out.storage.as_ref())
+            .write(v_out.storage.as_ref());
+        self.launch_qwen4(
+            recorder,
+            "qwen4_vision_qkv_rope_bf16",
+            grid(q_out.elements().div_ceil(256))?,
+            (
+                qkv.pointer(),
+                pos_ids_2d.device_ptr_value(),
+                q_out.pointer(),
+                k_out.pointer(),
+                v_out.pointer(),
+                seq_len as u32,
+                num_heads as u32,
+                head_dim as u32,
+                theta,
+            ),
+        )?;
+        Ok((q_out, k_out, v_out))
+    }
+
+    /// Packed variable-length bidirectional vision self-attention via online softmax.
+    pub fn qwen4_vision_attention_bf16(
+        &self,
+        q: &NativeTensor,
+        k: &NativeTensor,
+        v: &NativeTensor,
+        seg_bounds: &TrackedCudaSlice<i32>,
+        num_heads: usize,
+        head_dim: usize,
+    ) -> Result<NativeTensor> {
+        let seq_len = q.shape.rows;
+        let width = num_heads * head_dim;
+        if q.shape != k.shape || q.shape != v.shape || q.shape.columns != width || head_dim > 128 {
+            return Err(failure("qwen4_vision_attention_bf16 shape mismatch"));
+        }
+        let out = self.allocate_parameter(seq_len, width)?;
+        let mut recorder = self.recorder(&[q, k, v], &out);
+        recorder.read(seg_bounds);
+        let scale = (head_dim as f32).powf(-0.5);
+        self.launch_qwen4(
+            recorder,
+            "qwen4_vision_attention_bf16",
+            grid_128(seq_len * num_heads)?,
+            (
+                q.pointer(),
+                k.pointer(),
+                v.pointer(),
+                seg_bounds.device_ptr_value(),
+                out.pointer(),
+                seq_len as u32,
+                num_heads as u32,
+                head_dim as u32,
+                scale,
+            ),
+        )?;
+        Ok(out)
+    }
+
+    /// Scatter merged vision embeddings into freshly allocated text embeddings at `dst_positions`.
+    pub fn qwen4_scatter_vision_embeds_bf16(
+        &self,
+        vision_embeds: &NativeTensor,
+        dst_positions: &[u32],
+        text_embeds_inout: &NativeTensor,
+    ) -> Result<()> {
+        let num_vision = dst_positions.len();
+        let hidden = text_embeds_inout.shape.columns;
+        if vision_embeds.shape.rows != num_vision
+            || vision_embeds.shape.columns != hidden
+            || dst_positions
+                .iter()
+                .any(|&p| p as usize >= text_embeds_inout.shape.rows)
+        {
+            return Err(failure(
+                "qwen4_scatter_vision_embeds_bf16 shape or position mismatch",
+            ));
+        }
+        let mut pos_dev = self.workspace_buffer::<u32>(num_vision)?;
+        self.provider
+            .htod_sync_copy_into_tracked(dst_positions, &mut pos_dev)?;
+        let mut recorder = LaunchRecorder::new_strict(self.stream);
+        recorder
+            .read(vision_embeds.storage.as_ref())
+            .read(&pos_dev)
+            .read_write(text_embeds_inout.storage.as_ref());
+        self.launch_qwen4(
+            recorder,
+            "qwen4_scatter_vision_embeds_bf16",
+            grid(vision_embeds.elements().div_ceil(256))?,
+            (
+                vision_embeds.pointer(),
+                pos_dev.device_ptr_value(),
+                text_embeds_inout.pointer(),
+                num_vision as u32,
+                hidden as u32,
+            ),
+        )
+    }
 }
