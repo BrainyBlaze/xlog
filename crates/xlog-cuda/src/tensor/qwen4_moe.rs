@@ -1725,4 +1725,217 @@ impl TensorExecutor {
             ),
         )
     }
+
+    /// Single-row FP32 transposed matvec against a BF16 matrix:
+    /// `d_in[1, in_cols] = d_out[1, out_rows] @ weight_bf16[out_rows, in_cols]`.
+    pub fn qwen4_matvec_t_bf16_f32(
+        &self,
+        d_out: &NativeTensor,
+        weight_bf16: &NativeTensor,
+    ) -> Result<NativeTensor> {
+        let out_rows = weight_bf16.shape.rows;
+        let in_cols = weight_bf16.shape.columns;
+        if !d_out.shape.float32 || weight_bf16.shape.float32 || d_out.elements() != out_rows {
+            return Err(failure("qwen4_matvec_t_bf16_f32 shape or dtype mismatch"));
+        }
+        let d_in = self.allocate_tensor(TensorValueShape {
+            rows: 1,
+            columns: in_cols,
+            float32: true,
+        })?;
+        self.launch_qwen4(
+            self.recorder(&[d_out, weight_bf16], &d_in),
+            "qwen4_matvec_t_bf16_f32",
+            grid(in_cols)?,
+            (
+                d_out.pointer(),
+                weight_bf16.pointer(),
+                d_in.pointer(),
+                out_rows as u32,
+                in_cols as u32,
+            ),
+        )?;
+        Ok(d_in)
+    }
+
+    /// Reverse-mode VJP through single-row hyper-connection stream mixing.
+    pub fn qwen4_hc_mix_streams_vjp_f32(
+        &self,
+        normed_bf16: &NativeTensor,
+        mix_logits_bf16: &NativeTensor,
+        d_mixed_f32: &NativeTensor,
+        hidden_size: usize,
+        hc_count: usize,
+    ) -> Result<(NativeTensor, NativeTensor)> {
+        let total = hc_count * hidden_size;
+        if normed_bf16.elements() != total
+            || mix_logits_bf16.elements() != total
+            || !d_mixed_f32.shape.float32
+            || d_mixed_f32.elements() != hidden_size
+        {
+            return Err(failure("qwen4_hc_mix_streams_vjp_f32 shape mismatch"));
+        }
+        let d_normed = self.allocate_tensor(TensorValueShape {
+            rows: 1,
+            columns: total,
+            float32: true,
+        })?;
+        let d_mix_logits = self.allocate_tensor(TensorValueShape {
+            rows: 1,
+            columns: total,
+            float32: true,
+        })?;
+        let mut recorder = LaunchRecorder::new_strict(self.stream);
+        recorder
+            .read(normed_bf16.storage.as_ref())
+            .read(mix_logits_bf16.storage.as_ref())
+            .read(d_mixed_f32.storage.as_ref())
+            .write(d_normed.storage.as_ref())
+            .write(d_mix_logits.storage.as_ref());
+        self.launch_qwen4(
+            recorder,
+            "qwen4_hc_mix_streams_vjp_f32",
+            grid(total.div_ceil(256))?,
+            (
+                normed_bf16.pointer(),
+                mix_logits_bf16.pointer(),
+                d_mixed_f32.pointer(),
+                d_normed.pointer(),
+                d_mix_logits.pointer(),
+                hidden_size as u32,
+                hc_count as u32,
+            ),
+        )?;
+        Ok((d_normed, d_mix_logits))
+    }
+
+    /// Reverse-mode VJP through `silu(down / hc_count)`.
+    pub fn qwen4_hc_silu_scale_vjp_f32(
+        &self,
+        down_bf16: &NativeTensor,
+        d_act_f32: &NativeTensor,
+        hc_count: usize,
+    ) -> Result<NativeTensor> {
+        if !d_act_f32.shape.float32 || down_bf16.elements() != d_act_f32.elements() {
+            return Err(failure("qwen4_hc_silu_scale_vjp_f32 shape mismatch"));
+        }
+        let d_down = self.allocate_tensor(d_act_f32.shape)?;
+        self.launch_qwen4(
+            self.recorder(&[down_bf16, d_act_f32], &d_down),
+            "qwen4_hc_silu_scale_vjp_f32",
+            grid(d_down.elements().div_ceil(256))?,
+            (
+                down_bf16.pointer(),
+                d_act_f32.pointer(),
+                d_down.pointer(),
+                d_down.elements() as u64,
+                1.0f32 / hc_count as f32,
+            ),
+        )?;
+        Ok(d_down)
+    }
+
+    /// Elementwise FP32 addition `left + right`, reusing `tensor_accumulate_f32`.
+    pub fn qwen4_add_f32(&self, left: &NativeTensor, right: &NativeTensor) -> Result<NativeTensor> {
+        if !left.shape.float32 || left.shape != right.shape {
+            return Err(failure("qwen4_add_f32 requires matching FP32 shapes"));
+        }
+        let out = self.allocate_tensor(left.shape)?;
+        self.launch(
+            self.recorder(&[left, right], &out),
+            "tensor_accumulate_f32",
+            grid(out.elements().div_ceil(256))?,
+            (
+                left.pointer(),
+                right.pointer(),
+                out.pointer(),
+                out.elements() as u64,
+            ),
+        )?;
+        Ok(out)
+    }
+
+    /// Reverse-mode VJP through single-row grouped `(1 + weight)` RMSNorm.
+    pub fn qwen4_rms_norm_one_plus_vjp_f32(
+        &self,
+        input_bf16: &NativeTensor,
+        weight_bf16: &NativeTensor,
+        d_out_f32: &NativeTensor,
+        group_size: usize,
+        epsilon: f32,
+    ) -> Result<NativeTensor> {
+        let width = weight_bf16.elements();
+        if !d_out_f32.shape.float32
+            || input_bf16.elements() != width
+            || d_out_f32.elements() != width
+            || group_size == 0
+            || width % group_size != 0
+        {
+            return Err(failure("qwen4_rms_norm_one_plus_vjp_f32 shape mismatch"));
+        }
+        let d_in = self.allocate_tensor(d_out_f32.shape)?;
+        self.launch_qwen4(
+            self.recorder(&[input_bf16, weight_bf16, d_out_f32], &d_in),
+            "qwen4_rms_norm_one_plus_vjp_f32",
+            grid(width / group_size)?,
+            (
+                input_bf16.pointer(),
+                weight_bf16.pointer(),
+                d_out_f32.pointer(),
+                d_in.pointer(),
+                width as u32,
+                group_size as u32,
+                epsilon,
+            ),
+        )?;
+        Ok(d_in)
+    }
+
+    /// Fused top-layer gradient accumulation into `grad_down_accum [hidden_size, intermediate_size]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qwen4_top_shared_down_grad_f32(
+        &self,
+        d_h_out_f32: &NativeTensor,
+        mlp_inject_logits_bf16: &NativeTensor,
+        shared_gate_logit_bf16: &NativeTensor,
+        shared_mid_bf16: &NativeTensor,
+        grad_down_accum_f32: &NativeTensor,
+        hc_count: usize,
+        scale: f32,
+    ) -> Result<()> {
+        let hidden = grad_down_accum_f32.shape.rows;
+        let inter = grad_down_accum_f32.shape.columns;
+        if !d_h_out_f32.shape.float32
+            || !grad_down_accum_f32.shape.float32
+            || d_h_out_f32.elements() != hc_count * hidden
+            || mlp_inject_logits_bf16.elements() != hc_count
+            || shared_gate_logit_bf16.elements() != 1
+            || shared_mid_bf16.elements() != inter
+        {
+            return Err(failure("qwen4_top_shared_down_grad_f32 shape mismatch"));
+        }
+        let mut recorder = LaunchRecorder::new_strict(self.stream);
+        recorder
+            .read(d_h_out_f32.storage.as_ref())
+            .read(mlp_inject_logits_bf16.storage.as_ref())
+            .read(shared_gate_logit_bf16.storage.as_ref())
+            .read(shared_mid_bf16.storage.as_ref())
+            .read_write(grad_down_accum_f32.storage.as_ref());
+        self.launch_qwen4(
+            recorder,
+            "qwen4_top_shared_down_grad_f32",
+            grid(grad_down_accum_f32.elements().div_ceil(256))?,
+            (
+                d_h_out_f32.pointer(),
+                mlp_inject_logits_bf16.pointer(),
+                shared_gate_logit_bf16.pointer(),
+                shared_mid_bf16.pointer(),
+                grad_down_accum_f32.pointer(),
+                hidden as u32,
+                inter as u32,
+                hc_count as u32,
+                scale,
+            ),
+        )
+    }
 }

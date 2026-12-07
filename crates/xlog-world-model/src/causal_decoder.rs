@@ -10,8 +10,8 @@ use crate::causal_snapshot::{
 use crate::checkpoint::CausalDecoderCheckpoint;
 use crate::qwen4_moe::loader::read_json_file as read_qwen4_json_file;
 use crate::qwen4_moe::{
-    PleStorageMode, Qwen4HybridCache, Qwen4LoopSchedule, Qwen4MoeEngine, Qwen4PixelValues,
-    Qwen4TextConfig,
+    is_qwen4_delta_snapshot, PleStorageMode, Qwen4HybridCache, Qwen4LoopSchedule, Qwen4MoeEngine,
+    Qwen4PixelValues, Qwen4TextConfig,
 };
 use xlog_core::{MemoryBudget, Result, XlogError};
 use xlog_cuda::tensor::{
@@ -320,11 +320,8 @@ impl NativeCausalModel {
     /// application payload. Existing paths are never overwritten. The returned
     /// identity is SHA256 of this entire self-contained SafeTensors snapshot.
     pub fn save_snapshot(&self, path: &Path, application_state: Vec<u8>) -> Result<[u8; 32]> {
-        if self.qwen4.is_some() {
-            return Err(XlogError::Compilation(
-                "delta snapshot persistence for Qwen4 MoE checkpoints is not yet enabled on the text inference backend"
-                    .into(),
-            ));
+        if let Some(engine) = self.qwen4.as_deref() {
+            return engine.save_delta_snapshot(path, &application_state);
         }
         let optimizers = self
             .optimizers
@@ -351,15 +348,56 @@ impl NativeCausalModel {
         })
     }
 
-    /// Restore the exact saved bytes on a fresh native provider, without an
-    /// external checkpoint. Application bytes are returned only after SHA256 and
-    /// numerical optimizer checks succeed; their semantics remain caller-owned.
+    /// Restore the exact saved bytes on a fresh native provider. Supports both full Qwen3
+    /// snapshots and compact SHA-256-verified Qwen4 MoE delta snapshots.
     pub fn from_snapshot(
         path: &Path,
         expected_identity: [u8; 32],
         device: usize,
         memory_budget_bytes: u64,
     ) -> Result<(Self, Vec<u8>)> {
+        Self::from_snapshot_with_base(path, expected_identity, device, memory_budget_bytes, None)
+    }
+
+    /// Cold-restore from a snapshot with an optional `base_checkpoint_dir` override for
+    /// Qwen4 MoE delta snapshots (whose `base_checkpoint_identity` SHA-256 is always verified).
+    pub fn from_snapshot_with_base(
+        path: &Path,
+        expected_identity: [u8; 32],
+        device: usize,
+        memory_budget_bytes: u64,
+        base_checkpoint_dir: Option<&Path>,
+    ) -> Result<(Self, Vec<u8>)> {
+        if is_qwen4_delta_snapshot(path)? {
+            let (engine, application_state) = Qwen4MoeEngine::from_delta_snapshot(
+                path,
+                expected_identity,
+                device,
+                memory_budget_bytes,
+                base_checkpoint_dir,
+            )?;
+            let executor = Arc::clone(engine.executor());
+            let checkpoint_identity = *engine.checkpoint_identity();
+            let completed_updates = engine.completed_updates();
+            return Ok((
+                Self {
+                    executor,
+                    parameters: Vec::new(),
+                    functions: Arc::new(FunctionRegistry::new()),
+                    version: Arc::new(()),
+                    entrypoint: "qwen4_moe::forward".into(),
+                    checkpoint_identity,
+                    device,
+                    optimizers: BTreeMap::new(),
+                    adaptation: NativeAdaptation {
+                        completed_updates,
+                        ..NativeAdaptation::default()
+                    },
+                    qwen4: Some(Box::new(engine)),
+                },
+                application_state,
+            ));
+        }
         let snapshot = CausalDecoderSnapshot::open(path, expected_identity)?;
         let roster = snapshot.description().tensors()?;
         let state_bytes = roster.iter().try_fold(0u64, |total, tensor| {
@@ -419,11 +457,20 @@ impl NativeCausalModel {
     /// Fork a candidate with one trainable MLP down projection. Frozen weights
     /// and existing optimizer versions share storage until a successful update.
     pub fn fork_trainable(&self, down_projection_layer: usize) -> Result<Self> {
-        if self.qwen4.is_some() {
-            return Err(XlogError::Compilation(
-                "trainable adaptation on Qwen4 MoE checkpoints is not yet enabled on the text inference backend"
-                    .into(),
-            ));
+        if let Some(engine) = self.qwen4.as_deref() {
+            let forked = engine.fork_trainable(down_projection_layer)?;
+            return Ok(Self {
+                executor: Arc::clone(&self.executor),
+                parameters: Vec::new(),
+                functions: Arc::clone(&self.functions),
+                version: Arc::new(()),
+                entrypoint: self.entrypoint.clone(),
+                checkpoint_identity: self.checkpoint_identity,
+                device: self.device,
+                optimizers: BTreeMap::new(),
+                adaptation: self.adaptation.clone(),
+                qwen4: Some(Box::new(forked)),
+            });
         }
         let name = format!("model.layers.{down_projection_layer}.mlp.down_proj.weight");
         let parameter = self
@@ -556,11 +603,17 @@ impl NativeCausalModel {
         history_spans: Option<&[(usize, usize)]>,
         down_only: bool,
     ) -> Result<TensorTrainingResult> {
-        if self.qwen4.is_some() {
-            return Err(XlogError::Compilation(
-                "gradient fitting on Qwen4 MoE checkpoints is not yet enabled on the text inference backend"
-                    .into(),
-            ));
+        if let Some(engine) = self.qwen4.as_deref_mut() {
+            if history_spans.is_some() {
+                return Err(XlogError::Compilation(
+                    "history_spans is not used by Qwen4 MoE top-block fitting".into(),
+                ));
+            }
+            let _ = down_only;
+            let result = engine.fit_losses(token_ids, prediction_positions, losses)?;
+            self.version = Arc::new(());
+            self.adaptation.completed_updates = result.step;
+            return Ok(result);
         }
         if token_ids.is_empty()
             || prediction_positions.len() != token_ids.len()
@@ -855,8 +908,8 @@ impl NativeCausalModel {
     /// Canonical parameter names and completed native optimizer updates.
     /// Imported models return an empty map; frozen trained versions retain their counters.
     pub fn optimizer_steps(&self) -> BTreeMap<String, u64> {
-        if self.qwen4.is_some() {
-            return BTreeMap::new();
+        if let Some(engine) = self.qwen4.as_deref() {
+            return engine.optimizer_steps();
         }
         self.optimizers
             .iter()
