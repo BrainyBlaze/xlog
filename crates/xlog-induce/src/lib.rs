@@ -25,11 +25,12 @@ pub mod types;
 mod validate;
 
 pub use differentiable::{
-    enumerate_soft_candidate_rules, evaluate_ensemble_and_grads, fit_soft_rule_ensemble,
-    induce_soft_gpu, score_soft_candidate_rules, InduceSoftGpuRequest, LabeledPairQuery,
-    SoftCandidateRule, SoftEnsembleFitResult, SoftEnsembleGradients, SoftEnsembleTrainConfig,
-    SoftLogicSemantics, SoftRuleEnsemble, SoftScoredCandidate, SoftScoringConfig,
-    SoftScoringResult, WeightedPairFact, WeightedPairRelation, SOFT_BCE_EPS,
+    enumerate_soft_candidate_rules, evaluate_ensemble_and_grads, evaluate_ensemble_vjp,
+    fit_soft_rule_ensemble, induce_soft_gpu, score_soft_candidate_rules, InduceSoftGpuRequest,
+    LabeledPairQuery, SoftCandidateRule, SoftEnsembleFitResult, SoftEnsembleGradients,
+    SoftEnsembleTrainConfig, SoftEnsembleVjp, SoftLogicSemantics, SoftRuleEnsemble,
+    SoftScoredCandidate, SoftScoringConfig, SoftScoringResult, WeightedPairFact,
+    WeightedPairRelation, SOFT_BCE_EPS,
 };
 
 pub use nary::{

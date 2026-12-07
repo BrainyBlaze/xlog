@@ -1350,6 +1350,12 @@ fn pyxlog(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<IlpProgramFactory>()?;
     m.add_class::<CompiledIlpProgram>()?;
     m.add_class::<IlpTaggedCreditDeviceResult>()?;
+    m.add_function(wrap_pyfunction!(
+        ilp_exact::evaluate_soft_ensemble_and_grads,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(ilp_exact::evaluate_soft_ensemble_vjp, m)?)?;
+    m.add_function(wrap_pyfunction!(ilp_exact::fit_soft_rule_ensemble_py, m)?)?;
     m.add_function(wrap_pyfunction!(training::train_model, m)?)?;
     m.add_function(wrap_pyfunction!(training::train_model_tensor, m)?)?;
     m.add_function(wrap_pyfunction!(dlpack::dlpack_roundtrip, m)?)?;

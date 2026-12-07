@@ -7,6 +7,11 @@ from pyxlog.ilp.exact_induce import (
     induce_exact,
     induce_exact_nary,
 )
+from pyxlog.ilp.soft_induce import (
+    evaluate_soft_ensemble_and_grads,
+    evaluate_soft_ensemble_vjp,
+    fit_soft_rule_ensemble,
+)
 from pyxlog.ilp.exceptions import IlpCandidateError, IlpConfigError, IlpTrainingError
 from pyxlog.ilp.holdout import loo_holdout_f1
 from pyxlog.ilp.inventory import RuleInventory, RuleInventoryClause, build_rule_inventory
@@ -33,6 +38,9 @@ __all__ = [
     "ScoredCandidate",
     "induce_exact",
     "induce_exact_nary",
+    "evaluate_soft_ensemble_and_grads",
+    "evaluate_soft_ensemble_vjp",
+    "fit_soft_rule_ensemble",
     "AdaptiveTempController",
     "TempMode",
     "DenseMaskBackend",

@@ -238,6 +238,22 @@ pub struct SoftRuleEnsemble {
     pub l1_penalty: f64,
 }
 
+/// Forward values and exact reverse-mode gradients for a [`SoftRuleEnsemble`]
+/// with respect to an arbitrary upstream cotangent `∂L / ∂pred[q]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SoftEnsembleVjp {
+    /// Predicted Noisy-OR probability for each query in `[0.0, 1.0]`.
+    pub predictions: Vec<f64>,
+    /// Activated rule weights `theta_r = sigmoid(rule_logits[r])`.
+    pub rule_weights: Vec<f64>,
+    /// Exact partial derivatives `∂L / ∂theta_r` (including `l1_penalty` if non-zero).
+    pub grad_rule_weights: Vec<f64>,
+    /// Exact partial derivatives `∂L / ∂rule_logits[r]`.
+    pub grad_rule_logits: Vec<f64>,
+    /// Exact partial derivatives `∂L / ∂relations[rel].facts[row].prob`.
+    pub grad_fact_probs: Vec<Vec<f64>>,
+}
+
 /// Forward values and exact reverse-mode gradients for a [`SoftRuleEnsemble`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct SoftEnsembleGradients {
@@ -473,6 +489,106 @@ pub fn induce_soft_gpu(
         candidate_count,
         positive_count: pos_count,
         negative_count: neg_count,
+    })
+}
+
+/// Evaluate a [`SoftRuleEnsemble`] across `(arg0, arg1)` query pairs and propagate
+/// an arbitrary upstream cotangent `upstream_grad_pred[q] = ∂L / ∂pred[q]` backward
+/// into rule weights, rule logits, and every input fact probability `∂L / ∂p_fact`.
+///
+/// If `ensemble.l1_penalty > 0.0`, the L1 penalty derivative is added to
+/// `grad_rule_weights` before applying the sigmoid Jacobian; set `l1_penalty = 0.0`
+/// for pure downstream VJP composition.
+pub fn evaluate_ensemble_vjp(
+    relations: &[WeightedPairRelation],
+    query_pairs: &[(u64, u64)],
+    ensemble: &SoftRuleEnsemble,
+    semantics: SoftLogicSemantics,
+    upstream_grad_pred: &[f64],
+) -> Result<SoftEnsembleVjp> {
+    semantics.validate()?;
+    validate_relations(relations)?;
+    validate_ensemble(ensemble, relations.len())?;
+    if upstream_grad_pred.len() != query_pairs.len() {
+        return Err(XlogError::Execution(format!(
+            "soft_ilp: upstream_grad_pred length {} != query_pairs length {}",
+            upstream_grad_pred.len(),
+            query_pairs.len()
+        )));
+    }
+    for (q_idx, &g) in upstream_grad_pred.iter().enumerate() {
+        if !g.is_finite() {
+            return Err(XlogError::Execution(format!(
+                "soft_ilp: upstream_grad_pred[{q_idx}] must be finite, got {g}"
+            )));
+        }
+    }
+
+    let m = ensemble.rules.len();
+    let rule_weights: Vec<f64> = ensemble.rule_logits.iter().map(|&z| sigmoid(z)).collect();
+    let mut grad_rule_weights = vec![0.0f64; m];
+    let mut grad_fact_probs: Vec<Vec<f64>> = relations
+        .iter()
+        .map(|rel| vec![0.0f64; rel.facts.len()])
+        .collect();
+
+    let mut predictions = Vec::with_capacity(query_pairs.len());
+    let mut activations = vec![0.0f64; m];
+    let mut contributions = vec![0.0f64; m];
+
+    for (&(arg0, arg1), &grad_pred) in query_pairs.iter().zip(upstream_grad_pred.iter()) {
+        for (r_idx, rule) in ensemble.rules.iter().enumerate() {
+            let a = eval_rule_query_forward(
+                rule.topology,
+                &relations[rule.left_idx].facts,
+                &relations[rule.right_idx].facts,
+                arg0,
+                arg1,
+                semantics,
+            );
+            activations[r_idx] = a;
+            contributions[r_idx] = rule_weights[r_idx] * a;
+        }
+
+        let pred = noisy_or_forward(&contributions);
+        predictions.push(pred);
+
+        if grad_pred != 0.0 {
+            let grad_contrib = noisy_or_backward(&contributions, grad_pred);
+            for (r_idx, rule) in ensemble.rules.iter().enumerate() {
+                let g_c = grad_contrib[r_idx];
+                grad_rule_weights[r_idx] += g_c * activations[r_idx];
+                let grad_a = g_c * rule_weights[r_idx];
+                if grad_a != 0.0 {
+                    backprop_rule_query(
+                        rule.topology,
+                        rule.left_idx,
+                        rule.right_idx,
+                        relations,
+                        arg0,
+                        arg1,
+                        semantics,
+                        grad_a,
+                        &mut grad_fact_probs,
+                    );
+                }
+            }
+        }
+    }
+
+    let mut grad_rule_logits = Vec::with_capacity(m);
+    for r_idx in 0..m {
+        grad_rule_weights[r_idx] += ensemble.l1_penalty;
+        let w = rule_weights[r_idx];
+        grad_rule_logits.push(grad_rule_weights[r_idx] * w * (1.0 - w));
+    }
+
+    Ok(SoftEnsembleVjp {
+        predictions,
+        rule_weights,
+        grad_rule_weights,
+        grad_rule_logits,
+        grad_fact_probs,
     })
 }
 
@@ -1603,5 +1719,190 @@ mod tests {
             SoftLogicSemantics::ProbabilisticNoisyOr,
         )
         .is_err());
+
+        // VJP rejects length mismatch and non-finite upstream gradients.
+        assert!(evaluate_ensemble_vjp(
+            &good_rel,
+            &[(1, 2)],
+            &ensemble,
+            SoftLogicSemantics::ProbabilisticNoisyOr,
+            &[],
+        )
+        .is_err());
+        assert!(evaluate_ensemble_vjp(
+            &good_rel,
+            &[(1, 2)],
+            &ensemble,
+            SoftLogicSemantics::ProbabilisticNoisyOr,
+            &[f64::NAN],
+        )
+        .is_err());
+        assert!(evaluate_ensemble_vjp(
+            &good_rel,
+            &[(1, 2)],
+            &ensemble,
+            SoftLogicSemantics::ProbabilisticNoisyOr,
+            &[f64::INFINITY],
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn evaluate_ensemble_vjp_matches_bce_grads_and_finite_differences() {
+        let relations = vec![
+            rel(0, &[(1, 2, 0.72), (2, 3, 0.65), (1, 4, 0.41), (4, 3, 0.83)]),
+            rel(1, &[(1, 2, 0.58), (3, 2, 0.37), (4, 3, 0.77)]),
+        ];
+        let rules = vec![
+            SoftCandidateRule {
+                topology: Topology::Chain,
+                head_rel_idx: RelId(2),
+                left_idx: 0,
+                right_idx: 0,
+                left_rel_idx: RelId(0),
+                right_rel_idx: RelId(0),
+            },
+            SoftCandidateRule {
+                topology: Topology::Fanout,
+                head_rel_idx: RelId(2),
+                left_idx: 0,
+                right_idx: 1,
+                left_rel_idx: RelId(0),
+                right_rel_idx: RelId(1),
+            },
+            SoftCandidateRule {
+                topology: Topology::Star,
+                head_rel_idx: RelId(2),
+                left_idx: 0,
+                right_idx: 1,
+                left_rel_idx: RelId(0),
+                right_rel_idx: RelId(1),
+            },
+        ];
+        let ensemble = SoftRuleEnsemble {
+            rules,
+            rule_logits: vec![0.45, -0.3, 0.15],
+            l1_penalty: 0.03,
+        };
+        let labeled_queries = vec![
+            LabeledPairQuery::new(1, 3, 1.0),
+            LabeledPairQuery::new(2, 3, 0.0),
+            LabeledPairQuery::new(1, 2, 0.8),
+        ];
+        let query_pairs: Vec<(u64, u64)> =
+            labeled_queries.iter().map(|q| (q.arg0, q.arg1)).collect();
+
+        // 1. Exact parity with evaluate_ensemble_and_grads across all 3 semantics.
+        for semantics in [
+            SoftLogicSemantics::ProbabilisticNoisyOr,
+            SoftLogicSemantics::GodelMaxMin,
+            SoftLogicSemantics::SmoothMaxProduct { beta: 8.0 },
+        ] {
+            let full =
+                evaluate_ensemble_and_grads(&relations, &labeled_queries, &ensemble, semantics)
+                    .expect("full eval");
+            let inv_n = 1.0 / (labeled_queries.len() as f64);
+            let upstream: Vec<f64> = full
+                .predictions
+                .iter()
+                .zip(labeled_queries.iter())
+                .map(|(&p, q)| inv_n * smoothed_bce_grad(p, q.label))
+                .collect();
+            let vjp =
+                evaluate_ensemble_vjp(&relations, &query_pairs, &ensemble, semantics, &upstream)
+                    .expect("vjp eval");
+            assert_eq!(vjp.predictions, full.predictions);
+            assert_eq!(vjp.rule_weights, full.rule_weights);
+            for (a, b) in vjp.grad_rule_weights.iter().zip(&full.grad_rule_weights) {
+                assert!(
+                    (a - b).abs() < 1e-13,
+                    "grad_rule_weights mismatch: {a} vs {b}"
+                );
+            }
+            for (a, b) in vjp.grad_rule_logits.iter().zip(&full.grad_rule_logits) {
+                assert!(
+                    (a - b).abs() < 1e-13,
+                    "grad_rule_logits mismatch: {a} vs {b}"
+                );
+            }
+            for (r_a, r_b) in vjp.grad_fact_probs.iter().zip(&full.grad_fact_probs) {
+                for (a, b) in r_a.iter().zip(r_b) {
+                    assert!(
+                        (a - b).abs() < 1e-13,
+                        "grad_fact_probs mismatch: {a} vs {b}"
+                    );
+                }
+            }
+        }
+
+        // 2. Finite-difference verification with a non-BCE weighted quadratic downstream loss.
+        let targets = [0.9, 0.1, 0.5];
+        let weights = [1.7, 0.6, 2.3];
+        let pure_ensemble = SoftRuleEnsemble {
+            rules: ensemble.rules.clone(),
+            rule_logits: ensemble.rule_logits.clone(),
+            l1_penalty: 0.0,
+        };
+        let eval_quad = |rels: &[WeightedPairRelation], logits: &[f64], sem: SoftLogicSemantics| {
+            let ens = SoftRuleEnsemble {
+                rules: pure_ensemble.rules.clone(),
+                rule_logits: logits.to_vec(),
+                l1_penalty: 0.0,
+            };
+            let zero_up = vec![0.0; query_pairs.len()];
+            let out = evaluate_ensemble_vjp(rels, &query_pairs, &ens, sem, &zero_up).unwrap();
+            let loss: f64 = out
+                .predictions
+                .iter()
+                .enumerate()
+                .map(|(i, &p)| 0.5 * weights[i] * (p - targets[i]).powi(2))
+                .sum();
+            (loss, out.predictions)
+        };
+        let eps = 1e-6;
+        for sem in [
+            SoftLogicSemantics::ProbabilisticNoisyOr,
+            SoftLogicSemantics::SmoothMaxProduct { beta: 8.0 },
+        ] {
+            let (_, preds) = eval_quad(&relations, &pure_ensemble.rule_logits, sem);
+            let upstream: Vec<f64> = preds
+                .iter()
+                .enumerate()
+                .map(|(i, &p)| weights[i] * (p - targets[i]))
+                .collect();
+            let vjp =
+                evaluate_ensemble_vjp(&relations, &query_pairs, &pure_ensemble, sem, &upstream)
+                    .unwrap();
+            for r_idx in 0..pure_ensemble.rule_logits.len() {
+                let mut plus = pure_ensemble.rule_logits.clone();
+                let mut minus = pure_ensemble.rule_logits.clone();
+                plus[r_idx] += eps;
+                minus[r_idx] -= eps;
+                let fd = (eval_quad(&relations, &plus, sem).0
+                    - eval_quad(&relations, &minus, sem).0)
+                    / (2.0 * eps);
+                assert!(
+                    (vjp.grad_rule_logits[r_idx] - fd).abs() < 1e-5,
+                    "logit[{r_idx}] analytic={} fd={fd}",
+                    vjp.grad_rule_logits[r_idx]
+                );
+            }
+            for rel_idx in 0..relations.len() {
+                for f_idx in 0..relations[rel_idx].facts.len() {
+                    let mut plus = relations.clone();
+                    let mut minus = relations.clone();
+                    plus[rel_idx].facts[f_idx].prob += eps;
+                    minus[rel_idx].facts[f_idx].prob -= eps;
+                    let fd = (eval_quad(&plus, &pure_ensemble.rule_logits, sem).0
+                        - eval_quad(&minus, &pure_ensemble.rule_logits, sem).0)
+                        / (2.0 * eps);
+                    assert!(
+                        (vjp.grad_fact_probs[rel_idx][f_idx] - fd).abs() < 1e-5,
+                        "fact[{rel_idx}][{f_idx}] analytic={} fd={fd}",
+                        vjp.grad_fact_probs[rel_idx][f_idx]
+                    );
+                }
+            }
+        }
     }
 }
