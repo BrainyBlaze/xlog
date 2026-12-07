@@ -59,7 +59,7 @@ static_assert(sizeof(ModelCanaryStreamPosition)==280,"model canary stream positi
 static_assert(sizeof(ModelCanaryStreamReceipt)==200,"model canary stream receipt ABI");
 static_assert(sizeof(ModelCanaryStreamInputs)==232,"model canary stream inputs ABI");
 
-constexpr uint64_t MODEL_STREAM_LEAF_BYTES=4096;
+constexpr uint64_t MODEL_STREAM_LEAF_BYTES=65536;
 
 __device__ void semantic_stream_seed(uint64_t row,uint64_t role,uint64_t rows,
         uint64_t capacity,uint64_t vocabulary,uint64_t scalar_type,uint64_t* digest,
@@ -71,25 +71,38 @@ __device__ void semantic_stream_seed(uint64_t row,uint64_t role,uint64_t rows,
 struct ModelStreamLeafBytes {
     uint64_t prefix[8];
     const uint8_t* values;
-    semantic_graph::NativeWorkTally* work;
     __device__ uint8_t operator[](uint64_t index) const {
-        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,1);
         return index<sizeof(prefix) ? reinterpret_cast<const uint8_t*>(prefix)[index] :
             values[index-sizeof(prefix)];
     }
 };
 
+__device__ XLOG_SEMANTIC_FORCEINLINE uint32_t sha256_load_word(const ModelStreamLeafBytes& input,uint64_t offset) {
+    if(offset<sizeof(input.prefix)) {
+        return semantic_graph::sha256_load_word(reinterpret_cast<const uint8_t*>(input.prefix),offset);
+    }
+    return semantic_graph::sha256_load_word(input.values,offset-sizeof(input.prefix));
+}
+
 struct ModelStreamDigestBytes {
     uint64_t prefix[8];
     const ModelStreamLeaf* leaves;
-    semantic_graph::NativeWorkTally* work;
     __device__ uint8_t operator[](uint64_t index) const {
-        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,1);
         if(index<sizeof(prefix))return reinterpret_cast<const uint8_t*>(prefix)[index];
         index-=sizeof(prefix);
-        return reinterpret_cast<const uint8_t*>(leaves[index/32].digest)[index%32];
+        return reinterpret_cast<const uint8_t*>(leaves[index>>5].digest)[index&31ULL];
     }
 };
+
+__device__ XLOG_SEMANTIC_FORCEINLINE uint32_t sha256_load_word(const ModelStreamDigestBytes& input,uint64_t offset) {
+    if(offset<sizeof(input.prefix)) {
+        return semantic_graph::sha256_load_word(reinterpret_cast<const uint8_t*>(input.prefix),offset);
+    }
+    const uint64_t rel=offset-sizeof(input.prefix);
+    const uint64_t leaf=rel>>5;
+    const uint32_t word=static_cast<uint32_t>((rel&31ULL)>>2);
+    return semantic_graph::sha256_bswap32(reinterpret_cast<const uint32_t*>(input.leaves[leaf].digest)[word]);
+}
 
 __device__ void semantic_stream_merge_native(semantic_graph::NativeWorkTally* destination,
         const semantic_graph::NativeWorkTally& source) {
@@ -115,12 +128,37 @@ __device__ void semantic_stream_leaf(uint64_t pointer,uint64_t bytes,uint64_t ro
     const uint64_t offset=index*MODEL_STREAM_LEAF_BYTES;
     const uint64_t length=bytes-offset<MODEL_STREAM_LEAF_BYTES ? bytes-offset : MODEL_STREAM_LEAF_BYTES;
     const uint64_t element=scalar_type==6 ? 4 : 2;
-    for(uint64_t byte=0;byte<length;byte+=element) {
-        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::Category,1);
-        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,element);
+    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::Category,length/element);
+    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,length);
+    const uint8_t* base=reinterpret_cast<const uint8_t*>(pointer+offset);
+    uint64_t byte=0;
+    if((reinterpret_cast<uintptr_t>(base)&7ULL)==0ULL) {
+        if(scalar_type==6) {
+            for(;byte+8<=length;byte+=8) {
+                const uint64_t w=*reinterpret_cast<const uint64_t*>(base+byte);
+                if(((w&0x7f800000ULL)==0x7f800000ULL) ||
+                   (((w>>32)&0x7f800000ULL)==0x7f800000ULL))leaf.finite=0;
+            }
+        } else {
+            const uint16_t exponent=scalar_type==5 ? 0x7f80U : 0x7c00U;
+            const uint64_t mask=static_cast<uint64_t>(exponent) |
+                                (static_cast<uint64_t>(exponent)<<16) |
+                                (static_cast<uint64_t>(exponent)<<32) |
+                                (static_cast<uint64_t>(exponent)<<48);
+            for(;byte+8<=length;byte+=8) {
+                const uint64_t w=*reinterpret_cast<const uint64_t*>(base+byte);
+                const uint64_t eq=w&mask;
+                if((static_cast<uint16_t>(eq)==exponent) ||
+                   (static_cast<uint16_t>(eq>>16)==exponent) ||
+                   (static_cast<uint16_t>(eq>>32)==exponent) ||
+                   (static_cast<uint16_t>(eq>>48)==exponent))leaf.finite=0;
+            }
+        }
+    }
+    for(;byte<length;byte+=element) {
         // IEEE finite classification needs no conversion, exponentiation or
         // reduction. It is identical to isfinite on the canonical scalar load.
-        const auto* source=reinterpret_cast<const uint8_t*>(pointer+offset+byte);
+        const auto* source=base+byte;
         if(scalar_type==6) {
             if((*reinterpret_cast<const uint32_t*>(source)&0x7f800000U)==0x7f800000U)leaf.finite=0;
         } else {
@@ -133,7 +171,8 @@ __device__ void semantic_stream_leaf(uint64_t pointer,uint64_t bytes,uint64_t ro
     input.prefix[0]=0x6661656c6d616572ULL;input.prefix[1]=1;input.prefix[2]=row;
     input.prefix[3]=begin;input.prefix[4]=count;input.prefix[5]=role;
     input.prefix[6]=index;input.prefix[7]=length;
-    input.values=reinterpret_cast<const uint8_t*>(pointer+offset);input.work=work;
+    input.values=base;
+    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(input.prefix)+length);
     semantic_graph::sha256(input,sizeof(input.prefix)+length,leaf.digest,work);
     semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(leaf));
     destination[index]=leaf;
@@ -159,8 +198,10 @@ __device__ void semantic_stream_fold_block(const ModelStreamLeaf* leaves,uint64_
     ModelStreamDigestBytes input{};
     for(uint32_t word=0;word<4;++word)input.prefix[word]=digest[word];
     input.prefix[4]=row;input.prefix[5]=begin;input.prefix[6]=count;input.prefix[7]=bytes;
-    input.leaves=leaves;input.work=work;
-    semantic_graph::sha256(input,sizeof(input.prefix)+leaf_count*32,digest,work);
+    input.leaves=leaves;
+    const uint64_t total_bytes=sizeof(input.prefix)+leaf_count*32;
+    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,total_bytes);
+    semantic_graph::sha256(input,total_bytes,digest,work);
 }
 
 __device__ void semantic_stream_copy_identity(uint64_t* destination,const uint64_t* source,

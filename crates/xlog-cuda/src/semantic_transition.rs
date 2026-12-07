@@ -19500,7 +19500,7 @@ impl PolicyUniformBuffers {
     }
 
     fn record(&self, recorder: &mut LaunchRecorder) {
-        recorder.read(&self.descriptor);
+        recorder.read_write(&self.descriptor);
         for buffer in self.outputs.iter().chain(&self.roots).chain(&self.scratch) {
             recorder.read_write(buffer);
         }

@@ -1993,10 +1993,63 @@ __device__ uint64_t publication_validate_storage(const PublicationControl& contr
         semantic_graph::NativeWorkTally* work=nullptr) {
     if(!control.storage || !control.storage_count)return 1;
     const auto* storage=reinterpret_cast<const PublicationStorageEntry*>(control.storage);
-    for(uint64_t i=0;i<control.storage_count;++i) {
-        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
-        if((!storage[i].pointer != !storage[i].bytes) || !storage[i].generation ||
-           storage[i].pointer>UINT64_MAX-storage[i].bytes)return 1;
+    const uint64_t count=control.storage_count;
+    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,count);
+    bool sorted_disjoint=true;
+    uint64_t prev_end=0;
+    uint64_t nonzero_count=0;
+    for(uint64_t i=0;i<count;++i) {
+        const uint64_t ptr=storage[i].pointer;
+        const uint64_t len=storage[i].bytes;
+        if((!ptr != !len) || !storage[i].generation || ptr>UINT64_MAX-len)return 1;
+        if(len) {
+            ++nonzero_count;
+            if(ptr<prev_end)sorted_disjoint=false;
+            else prev_end=ptr+len;
+        }
+    }
+    if(sorted_disjoint || nonzero_count<=1)return 0;
+    constexpr uint32_t kMaxSortSlots=1024;
+    if(count<=kMaxSortSlots) {
+        uint16_t order[kMaxSortSlots];
+        uint32_t nz=0;
+        for(uint32_t i=0;i<static_cast<uint32_t>(count);++i) {
+            if(storage[i].bytes)order[nz++]=static_cast<uint16_t>(i);
+        }
+        auto less_at=[&](uint16_t a,uint16_t b) -> bool {
+            const uint64_t pa=storage[a].pointer;
+            const uint64_t pb=storage[b].pointer;
+            return pa<pb || (pa==pb && storage[a].bytes<storage[b].bytes);
+        };
+        auto sift_down=[&](uint32_t root,uint32_t end) {
+            while(true) {
+                uint32_t child=root*2u+1u;
+                if(child>=end)break;
+                if(child+1u<end && less_at(order[child],order[child+1u]))++child;
+                if(!less_at(order[root],order[child]))break;
+                const uint16_t tmp=order[root];
+                order[root]=order[child];
+                order[child]=tmp;
+                root=child;
+            }
+        };
+        for(uint32_t start=nz/2u;start>0u;--start)sift_down(start-1u,nz);
+        for(uint32_t end=nz;end>1u;--end) {
+            const uint16_t tmp=order[0];
+            order[0]=order[end-1u];
+            order[end-1u]=tmp;
+            sift_down(0u,end-1u);
+        }
+        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,nz-1u);
+        for(uint32_t k=1u;k<nz;++k) {
+            const auto& prev=storage[order[k-1u]];
+            const auto& curr=storage[order[k]];
+            if(curr.pointer<prev.pointer+prev.bytes)return 1;
+        }
+        return 0;
+    }
+    for(uint64_t i=0;i<count;++i) {
+        if(!storage[i].bytes)continue;
         for(uint64_t j=0;j<i;++j) {
             semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
             if(storage[i].pointer<storage[j].pointer+storage[j].bytes &&
@@ -2008,26 +2061,48 @@ __device__ uint64_t publication_validate_storage(const PublicationControl& contr
 __device__ uint64_t publication_validate_destinations(const PublicationControl& control,
         const PublicationRange* base,const PublicationRange* next,uint64_t count,
         semantic_graph::NativeWorkTally* work=nullptr) {
+    if(!count)return 0;
+    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,count);
     for(uint64_t i=0;i<count;++i) {
-        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
         uint8_t *base_bytes=nullptr,*next_bytes=nullptr;
         if(base[i].role!=next[i].role || base[i].index!=next[i].index ||
            !publication_resolve_range(control,base[i],&base_bytes) ||
            !publication_resolve_range(control,next[i],&next_bytes))return 1;
-        if(!publication_mutable_role(base[i].role))continue;
-        // Prefix and provenance arenas are append-only. Model views may share
-        // a declared backing within their bank, never with the acquired bank
-        // or a native control/cache owner.
         if(base[i].role==1 || base[i].role==2 || base[i].role==31) {
             if(base[i].storage_slot!=next[i].storage_slot || base[i].offset_bytes!=next[i].offset_bytes)return 1;
-        } else if(!(base[i].role>=18 && base[i].role<=25))for(uint64_t j=0;j<count;++j) {
-            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
-            if(next[i].storage_slot==base[j].storage_slot)return 1;
         }
-        for(uint64_t j=0;j<i;++j) {
-            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
-            if(publication_mutable_role(next[j].role) && next[i].storage_slot==next[j].storage_slot &&
-               !((next[i].role>=18 && next[i].role<=25) && (next[j].role>=18 && next[j].role<=25)))return 1;
+    }
+    // Windowed O(count * ceil(storage_count / 1024)) slot conflict validation,
+    // mathematically equivalent to the pairwise role/storage_slot invariant:
+    //   bit 0 (0x1): slot used by any base[j]
+    //   bit 1 (0x2): slot used by a mutable model view (role 18..25) in next
+    //   bit 2 (0x4): slot used by a non-model mutable role in next
+    constexpr uint64_t kSlotWindow=1024;
+    uint8_t slot_flags[kSlotWindow];
+    const uint64_t storage_count=control.storage_count;
+    for(uint64_t win=0;win<storage_count;win+=kSlotWindow) {
+        const uint64_t win_end=(storage_count-win<kSlotWindow) ? storage_count : (win+kSlotWindow);
+        const uint64_t win_len=win_end-win;
+        for(uint64_t s=0;s<win_len;++s)slot_flags[s]=0;
+        for(uint64_t i=0;i<count;++i) {
+            const uint64_t bs=base[i].storage_slot;
+            if(bs>=win && bs<win_end)slot_flags[bs-win]|=1u;
+        }
+        for(uint64_t i=0;i<count;++i) {
+            const uint64_t role=next[i].role;
+            if(!publication_mutable_role(role))continue;
+            const uint64_t ns=next[i].storage_slot;
+            if(ns<win || ns>=win_end)continue;
+            uint8_t& flags=slot_flags[ns-win];
+            const bool is_model=(role>=18 && role<=25);
+            if(!is_model && role!=1 && role!=2 && role!=31 && (flags&1u))return 1;
+            if(is_model) {
+                if(flags&4u)return 1;
+                flags|=2u;
+            } else {
+                if(flags&(2u|4u))return 1;
+                flags|=4u;
+            }
         }
     }
     return 0;

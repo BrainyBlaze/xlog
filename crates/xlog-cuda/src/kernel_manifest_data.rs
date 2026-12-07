@@ -878,6 +878,12 @@ pub const KERNEL_MODULES: &[KernelModuleSpec] = &[
             "semantic_group_critic_reduce",
             #[cfg(feature = "semantic-policy")]
             "semantic_policy_uniform_domains",
+            #[cfg(feature = "semantic-policy")]
+            "semantic_policy_uniform_domains_core",
+            #[cfg(feature = "semantic-policy")]
+            "semantic_policy_uniform_domains_text",
+            #[cfg(feature = "semantic-policy")]
+            "semantic_policy_uniform_admissible_text",
         ],
     },
 ];
