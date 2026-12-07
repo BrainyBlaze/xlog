@@ -716,14 +716,41 @@ fn tensor_layout_from_values(
 }
 
 fn parse_model_contract_layout(value: &ColdValue) -> PyResult<SemanticModelContractLayout> {
-    let [schema_begin, schema_bytes, schema_digest_offset, generation_offset, identity_offset] =
-        unsigned_array::<5>(value)?;
+    let items = value.sequence()?;
+    let (
+        schema_begin,
+        schema_bytes,
+        schema_digest_offset,
+        generation_offset,
+        identity_offset,
+        schema_digest_mode,
+    ) = match items.len() {
+        5 => {
+            let [a, b, c, d, e] = unsigned_array::<5>(value)?;
+            (a, b, c, d, e, 0u64)
+        }
+        6 => {
+            let [a, b, c, d, e, mode] = unsigned_array::<6>(value)?;
+            if mode > 1 {
+                return Err(invalid(
+                    "model_contract_layout schema_digest_mode must be 0 (v2) or 1 (v3)",
+                ));
+            }
+            (a, b, c, d, e, mode)
+        }
+        _ => {
+            return Err(invalid(
+                "model_contract_layout requires 5 (v2) or 6 (v2/v3) unsigned entries",
+            ));
+        }
+    };
     Ok(SemanticModelContractLayout {
         schema_begin,
         schema_bytes,
         schema_digest_offset,
         generation_offset,
         identity_offset,
+        schema_digest_mode,
     })
 }
 

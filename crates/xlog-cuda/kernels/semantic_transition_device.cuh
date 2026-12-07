@@ -425,7 +425,7 @@ static constexpr uint64_t PUBLICATION_ROLE_COUNT=60;
 static constexpr uint64_t SEMANTIC_WORLD_SOURCE_ROLE=59;
 static constexpr uint64_t SEMANTIC_WORLD_STATE_ROLE=60;
 struct ModelContractLayout {
-    uint64_t schema_begin,schema_bytes,schema_digest_offset,generation_offset,identity_offset;
+    uint64_t schema_begin,schema_bytes,schema_digest_offset,generation_offset,identity_offset,schema_digest_mode;
 };
 struct PublicationContract {
     uint64_t abi,range_capacity,prefix_capacity,window_capacity,feedback_capacity,max_position,pad_token;
@@ -1009,9 +1009,25 @@ __device__ void publication_copy_bytes_strided(uint8_t* to,const uint8_t* from,u
         const uint64_t vec_count=(count-head)>>4;
         auto* dst_vec=reinterpret_cast<PublicationCopyVec16*>(to+head);
         const auto* src_vec=reinterpret_cast<const PublicationCopyVec16*>(from+head);
-        for(uint64_t i=tid;i<vec_count;i+=nthreads)dst_vec[i]=src_vec[i];
+        const uint64_t stride=uint64_t(nthreads);
+        const uint64_t stride2=stride*2ULL;
+        const uint64_t stride3=stride*3ULL;
+        const uint64_t stride4=stride*4ULL;
+        const uint64_t vec_limit=vec_count>=stride3 ? vec_count-stride3 : 0ULL;
+        uint64_t i=tid;
+        for(;i<vec_limit;i+=stride4) {
+            const PublicationCopyVec16 v0=src_vec[i];
+            const PublicationCopyVec16 v1=src_vec[i+stride];
+            const PublicationCopyVec16 v2=src_vec[i+stride2];
+            const PublicationCopyVec16 v3=src_vec[i+stride3];
+            dst_vec[i]=v0;
+            dst_vec[i+stride]=v1;
+            dst_vec[i+stride2]=v2;
+            dst_vec[i+stride3]=v3;
+        }
+        for(;i<vec_count;i+=stride)dst_vec[i]=src_vec[i];
         const uint64_t tail_start=head+(vec_count<<4);
-        for(uint64_t i=tail_start+tid;i<count;i+=nthreads)to[i]=from[i];
+        for(uint64_t j=tail_start+tid;j<count;j+=nthreads)to[j]=from[j];
         return;
     }
     if(((dst_addr^src_addr)&7u)==0 && count>=16) {
@@ -1305,8 +1321,8 @@ static_assert(sizeof(PublicationRange)==64,"publication range ABI");
 static_assert(sizeof(PublicationHeader)==424,"publication header ABI");
 static_assert(sizeof(PublicationControl)==144,"publication control ABI");
 static_assert(sizeof(PublicationBank)==47152,"publication bank ABI");
-static_assert(sizeof(ModelContractLayout)==40,"model contract byte layout ABI");
-static_assert(sizeof(PublicationContract)==416,"publication contract ABI");
+static_assert(sizeof(ModelContractLayout)==48,"model contract byte layout ABI");
+static_assert(sizeof(PublicationContract)==424,"publication contract ABI");
 static_assert(sizeof(PendingContinuation)==360 && alignof(PendingContinuation)==8 &&
     offsetof(PendingContinuation,capacity_refusal)==352,"pending continuation ABI");
 static_assert(sizeof(ContinuationInputs)==248 && alignof(ContinuationInputs)==8 &&
@@ -1933,6 +1949,8 @@ __device__ void semantic_content_integrity_trap() {
 // generation and original branch from the acquired bank.
 __device__ uint64_t publication_validate_selected_model(const PublicationControl& control,
         const PublicationBank& bank,semantic_graph::NativeWorkTally* work=nullptr);
+__device__ uint64_t publication_validate_selected_model_convergent(const PublicationControl& control,
+        const PublicationBank& bank,semantic_graph::NativeWorkTally* work=nullptr);
 
 
 __device__ uint64_t publication_validate_directory(const PublicationControl& control,
@@ -2352,204 +2370,236 @@ __device__ uint64_t publication_validate_continuation(const PublicationControl& 
     }
     return 0;
 }
+// Convergent across all threads in the launch block (works for blockDim.x == 1 and 256).
+__device__ uint64_t publication_prepare_continuation_convergent(PublicationControl& control,
+        const PublicationLease& lease,ContinuationInputs inputs,semantic_graph::NativeWorkTally* work) {
+    __shared__ uint32_t s_err;
+    __shared__ const PublicationBank* s_base;
+    __shared__ ContinuationInputs s_inputs;
+    if(threadIdx.x==0) {
+        s_err=0;s_base=nullptr;s_inputs=inputs;
+        const uint64_t requested_kind=s_inputs.transition_kind;
+        if((publication_pending_model(requested_kind))!=(s_inputs.training_selection!=0) ||
+           (s_inputs.capacity_refusal_source==0)!=(s_inputs.capacity_refusal==0) ||
+           (!s_inputs.capacity_refusal_source && (s_inputs.capacity_allocation_ordinal || s_inputs.capacity_bytes)) ||
+           (s_inputs.capacity_refusal_source && (!publication_pending_model(requested_kind) ||
+            !publication_pointer_span(s_inputs.capacity_refusal_source,sizeof(SemanticCapacityRefusalRecord),
+                alignof(SemanticCapacityRefusalRecord)) ||
+            !publication_pointer_span(s_inputs.capacity_refusal,sizeof(SemanticCapacityRefusalRecord),
+                alignof(SemanticCapacityRefusalRecord)))) ||
+           (s_inputs.training_selection && (s_inputs.training_selection%alignof(uint64_t) ||
+            s_inputs.training_selection>UINT64_MAX-sizeof(uint64_t))) ||
+           (s_inputs.model_update_bindings==0)!=(s_inputs.model_update_binding_count==0) ||
+            (publication_pending_model(requested_kind))!=(s_inputs.model_update_bindings!=0) ||
+            (publication_pending_model(requested_kind))!=(s_inputs.model_update_admissibility!=0) ||
+            (publication_pending_model(requested_kind))!=(s_inputs.model_update_refusal!=0) ||
+            (publication_pending_model(requested_kind))!=(s_inputs.model_update_canary_results!=0) ||
+            (publication_pending_model(requested_kind))!=(s_inputs.model_update_canaries!=0) ||
+           (s_inputs.model_update_bindings &&
+            (s_inputs.model_update_bindings%alignof(ModelUpdateBinding) ||
+             s_inputs.model_update_binding_count>
+                 (UINT64_MAX-s_inputs.model_update_bindings)/sizeof(ModelUpdateBinding)))) {
+            s_err=1;
+        } else {
+            if(lease.transition_kind)s_inputs.transition_kind=lease.transition_kind;
+            if(s_inputs.capacity_refusal_source && !publication_pending_model(s_inputs.transition_kind)) {
+                s_err=1;
+            } else if(!publication_acquired_bank(control,lease,work) ||
+               !control.directories[lease.bank] || !control.contract || !control.continuation ||
+               control.contract%alignof(PublicationContract) || control.continuation%alignof(PendingContinuation) ||
+               control.contract>UINT64_MAX-sizeof(PublicationContract) ||
+               control.continuation>UINT64_MAX-sizeof(PendingContinuation) || publication_validate_storage(control,work)) {
+                s_err=1;
+            } else {
+                const auto& base=*reinterpret_cast<const PublicationBank*>(control.banks[lease.bank]);
+                const auto& contract=*reinterpret_cast<const PublicationContract*>(control.contract);
+                if(!publication_bank_matches(control,base,lease.word,work) || contract.abi!=1 ||
+                   base.header.range_count>contract.range_capacity) {
+                    s_err=1;
+                } else {
+                    s_base=&base;
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if(s_err)return 1;
+    if(publication_validate_selected_model_convergent(control,*s_base,threadIdx.x==0 ? work : nullptr))return 1;
+    if(threadIdx.x==0) {
+        inputs=s_inputs;
+        const auto& base=*s_base;
+        const auto& contract=*reinterpret_cast<const PublicationContract*>(control.contract);
+        auto& pending=*reinterpret_cast<PendingContinuation*>(control.continuation);
+        uint64_t capacity=0,active_bytes=0,end=0;
+        do {
+            if(base.header.authority_generation!=contract.authority_generation || pending.abi!=1 ||
+               inputs.transition_kind<1 || inputs.transition_kind>5 || !inputs.authority_bytes || !pending.ranges ||
+               pending.ranges%alignof(PublicationRange) || pending.range_count>contract.range_capacity ||
+               pending.range_count>(UINT64_MAX-pending.ranges)/sizeof(PublicationRange) ||
+               !semantic_graph::checked_add(32,contract.feedback_capacity,&capacity) ||
+               !semantic_graph::checked_mul(capacity,sizeof(ActiveRow),&active_bytes) ||
+               !inputs.active_rows || inputs.active_rows%alignof(ActiveRow) || inputs.active_rows>UINT64_MAX-active_bytes ||
+               !inputs.active_row_count || inputs.active_row_count%alignof(uint64_t) ||
+               inputs.active_row_count>UINT64_MAX-sizeof(uint64_t) ||
+               !inputs.numerical_admissibility || inputs.numerical_admissibility==UINT64_MAX ||
+               *reinterpret_cast<const uint8_t*>(inputs.numerical_admissibility)>1 ||
+               !validate_text_binding(base.source,inputs.text,work) ||
+               (inputs.transition_kind!=1 && text_any_selected(inputs.text,work)) ||
+               publication_validate_source(base,contract,&end,work)) { s_err=1;break; }
+            if(inputs.capacity_refusal_source) {
+                const auto& refusal=*reinterpret_cast<const SemanticCapacityRefusalRecord*>(inputs.capacity_refusal_source);
+                if(!publication_capacity_refusal_valid(refusal,work) ||
+                   (refusal.reason && (refusal.allocation_ordinal!=inputs.capacity_allocation_ordinal ||
+                    refusal.capacity_bytes!=inputs.capacity_bytes ||
+                    *reinterpret_cast<const uint8_t*>(inputs.numerical_admissibility)!=0))) { s_err=1;break; }
+                *reinterpret_cast<SemanticCapacityRefusalRecord*>(inputs.capacity_refusal)=refusal;
+                semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,
+                    sizeof(SemanticCapacityRefusalRecord));
+            }
+            const uint64_t active_count=*reinterpret_cast<const uint64_t*>(inputs.active_row_count);
+            if(active_count>capacity) { s_err=1;break; }
+            auto* ranges=reinterpret_cast<PublicationRange*>(pending.ranges);
+            const auto* bank_ranges=reinterpret_cast<const PublicationRange*>(control.directories[lease.bank]);
+            if(inputs.model_contract || inputs.model_contract_bytes) {
+                const auto& layout=contract.model_contract_layout;
+                if((inputs.transition_kind!=1 && inputs.transition_kind!=4) || !inputs.numerical_blocks ||
+                   !inputs.model_contract || !inputs.model_contract_bytes ||
+                   inputs.model_contract>UINT64_MAX-inputs.model_contract_bytes ||
+                   layout.schema_digest_offset>inputs.model_contract_bytes ||
+                   32>inputs.model_contract_bytes-layout.schema_digest_offset ||
+                   layout.identity_offset>inputs.model_contract_bytes ||
+                   32>inputs.model_contract_bytes-layout.identity_offset ||
+                   inputs.model_schema_digest[0] || inputs.model_schema_digest[1] ||
+                   inputs.model_schema_digest[2] || inputs.model_schema_digest[3] ||
+                   inputs.model_identity[0] || inputs.model_identity[1] ||
+                   inputs.model_identity[2] || inputs.model_identity[3]) { s_err=1;break; }
+                const auto* original=reinterpret_cast<const uint8_t*>(inputs.model_contract);
+                auto* schema_bytes=reinterpret_cast<uint8_t*>(inputs.model_schema_digest);
+                auto* identity_bytes=reinterpret_cast<uint8_t*>(inputs.model_identity);
+                for(uint32_t i=0;i<32;++i) {
+                    schema_bytes[i]=original[layout.schema_digest_offset+i];
+                    identity_bytes[i]=original[layout.identity_offset+i];
+                    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,2);
+                }
+                if(!(inputs.model_schema_digest[0] || inputs.model_schema_digest[1] ||
+                     inputs.model_schema_digest[2] || inputs.model_schema_digest[3]) ||
+                   !(inputs.model_identity[0] || inputs.model_identity[1] ||
+                     inputs.model_identity[2] || inputs.model_identity[3])) { s_err=1;break; }
+            }
+            if(inputs.numerical_blocks && (inputs.transition_kind==1 || inputs.transition_kind==4)) {
+                uint64_t block_bytes=0;
+                if(!inputs.physical_blocks ||
+                   !semantic_graph::checked_mul(inputs.physical_blocks,6*sizeof(double),&block_bytes) ||
+                   !publication_pointer_span(inputs.numerical_blocks,block_bytes,alignof(double)) ||
+                   !publication_model_block_identity(control,base,contract,
+                       inputs.model_schema_digest,inputs.model_identity,work)) { s_err=1;break; }
+            } else if(inputs.numerical_blocks || inputs.physical_blocks ||
+                      inputs.model_schema_digest[0] || inputs.model_schema_digest[1] ||
+                      inputs.model_schema_digest[2] || inputs.model_schema_digest[3] ||
+                      inputs.model_identity[0] || inputs.model_identity[1] ||
+                      inputs.model_identity[2] || inputs.model_identity[3]) { s_err=1;break; }
+            const auto* prefix=publication_find_range(bank_ranges,base.header.range_count,3,0,work);
+            if(!prefix || prefix->length_bytes!=32 || !publication_range_bytes(control,*prefix)) { s_err=1;break; }
+            auto* authority=const_cast<PublicationRange*>(publication_find_range(ranges,pending.range_count,39,0,work));
+            if(!authority) { s_err=1;break; }
+            PublicationRange actual_authority=*authority;actual_authority.length_bytes=inputs.authority_bytes;
+            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(PublicationRange)+sizeof(uint64_t));
+            if(!publication_range_bytes(control,actual_authority)) { s_err=1;break; }
+            TensorLayoutTableView table{};
+            if(!publication_tensor_table(control,ranges,pending.range_count,&table,work) ||
+               table.header->active_computed!=1 || table.header->active_row_count>capacity) { s_err=1;break; }
+            auto* table_range=const_cast<PublicationRange*>(publication_find_range(ranges,pending.range_count,55,0,work));
+            uint64_t layout_bytes=0,table_bytes=0;
+            if(!semantic_graph::checked_mul(table.header->layout_count,sizeof(PublicationTensorLayout),&layout_bytes) ||
+               !semantic_graph::checked_add(sizeof(TensorLayoutTableHeader),layout_bytes,&table_bytes)) { s_err=1;break; }
+            PublicationRange full_table=*table_range;
+            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(PublicationRange));
+            if(!semantic_graph::checked_add(table_bytes,active_bytes,&full_table.length_bytes) ||
+               !publication_range_bytes(control,full_table)) { s_err=1;break; }
+            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(uint64_t));
+            uint64_t row_bytes=0;
+            if(!semantic_graph::checked_mul(active_count,sizeof(ActiveRow),&row_bytes) ||
+               !semantic_graph::checked_add(table_bytes,row_bytes,&table_range->length_bytes)) { s_err=1;break; }
+            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(uint64_t));
+            auto* header=const_cast<TensorLayoutTableHeader*>(table.header);
+            auto* rows=const_cast<ActiveRow*>(table.rows);
+            header->active_row_count=active_count;
+            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(uint64_t));
+            const auto* actual_rows=reinterpret_cast<const ActiveRow*>(inputs.active_rows);
+            for(uint64_t i=0;i<active_count;++i) {
+                semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
+                rows[i]=actual_rows[i];
+                semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(ActiveRow));
+            }
+            if(!publication_validate_active_origin(control,contract,base,bank_ranges,table,work)) { s_err=1;break; }
+            authority->length_bytes=inputs.authority_bytes;
+            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(uint64_t));
+            pending.transition_kind=inputs.transition_kind;
+            pending.base_word=lease.word;
+            semantic_graph::copy_identity(pending.instance,base.header.instance);
+            pending.model_generation=base.header.model_generation;
+            pending.authority_generation=base.header.authority_generation;
+            semantic_graph::copy_identity(pending.topology_identity,contract.topology_identity);
+            semantic_graph::copy_identity(pending.table_identity,contract.table_identity);
+            semantic_graph::copy_identity(pending.prefix_identity,
+                reinterpret_cast<const uint64_t*>(publication_range_bytes(control,*prefix)));
+            pending.text=inputs.text;
+            pending.numerical_admissibility=inputs.transition_kind==3 ? 0 : inputs.numerical_admissibility;
+            pending.numerical_blocks=inputs.numerical_blocks;
+            pending.physical_blocks=inputs.physical_blocks;
+            semantic_graph::copy_identity(pending.model_schema_digest,inputs.model_schema_digest);
+            semantic_graph::copy_identity(pending.model_identity,inputs.model_identity);
+            pending.training_selection=publication_pending_model(inputs.transition_kind) ? inputs.training_selection : 0;
+            pending.model_update_bindings=publication_pending_model(inputs.transition_kind) ? inputs.model_update_bindings : 0;
+            pending.model_update_binding_count=publication_pending_model(inputs.transition_kind) ? inputs.model_update_binding_count : 0;
+            pending.model_update_admissibility=publication_pending_model(inputs.transition_kind) ? inputs.model_update_admissibility : 0;
+            pending.model_update_refusal=publication_pending_model(inputs.transition_kind) ? inputs.model_update_refusal : 0;
+            pending.model_update_canary_results=publication_pending_model(inputs.transition_kind) ? inputs.model_update_canary_results : 0;
+            pending.model_update_canaries=publication_pending_model(inputs.transition_kind) ? inputs.model_update_canaries : 0;
+            pending.capacity_refusal=publication_pending_model(inputs.transition_kind) ? inputs.capacity_refusal : 0;
+            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(PendingContinuation)-3*sizeof(uint64_t));
+            for(uint64_t i=0;i<pending.range_count;++i) {
+                semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
+                auto& range=ranges[i];
+                if(range.role==1 || range.role==4 || range.role==5) {
+                    range.logical_begin=(publication_pending_model(inputs.transition_kind) && (range.role==4 || range.role==5)) ?
+                        0 : base.header.prefix_extent;
+                    range.logical_end=end;
+                } else if(range.role>=51 && range.role<=54) {
+                    range.logical_begin=0;range.logical_end=active_count;
+                } else range.logical_begin=range.logical_end=0;
+                semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,2*sizeof(uint64_t));
+                if(range.role!=1)continue;
+                PublicationRange full_source=range;full_source.length_bytes=32*sizeof(SourceSlot);
+                semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(PublicationRange)+sizeof(uint64_t));
+                if(!publication_range_bytes(control,full_source)) { s_err=1;break; }
+                const uint64_t count=end-base.header.prefix_extent;
+                range.length_bytes=count*sizeof(SourceSlot);
+                semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(uint64_t));
+                auto* source=reinterpret_cast<SourceSlot*>(publication_range_bytes(control,range));
+                if(!source) { s_err=1;break; }
+                for(uint64_t row=0;row<count;++row) {
+                    const SourceSlot* original=nullptr;
+                    for(uint32_t slot=0;slot<32;++slot) {
+                        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
+                        if(base.source[slot].kind==1 &&
+                            base.source[slot].logical_position==base.header.prefix_extent+row)original=&base.source[slot];
+                    }
+                    if(!original) { s_err=1;break; }
+                    source[row]=*original;source[row].committed=source[row].recomputed=1;
+                    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(SourceSlot)+2*sizeof(uint64_t));
+                }
+                if(s_err)break;
+            }
+            if(!s_err && publication_validate_continuation(control,contract,base,pending,end,work))s_err=1;
+        } while(false);
+    }
+    __syncthreads();
+    return s_err;
+}
 __device__ uint64_t publication_prepare_continuation(PublicationControl& control,
         const PublicationLease& lease,ContinuationInputs inputs,semantic_graph::NativeWorkTally* work) {
-    const uint64_t requested_kind=inputs.transition_kind;
-    if((publication_pending_model(requested_kind))!=(inputs.training_selection!=0) ||
-       (inputs.capacity_refusal_source==0)!=(inputs.capacity_refusal==0) ||
-       (!inputs.capacity_refusal_source && (inputs.capacity_allocation_ordinal || inputs.capacity_bytes)) ||
-       (inputs.capacity_refusal_source && (!publication_pending_model(requested_kind) ||
-        !publication_pointer_span(inputs.capacity_refusal_source,sizeof(SemanticCapacityRefusalRecord),
-            alignof(SemanticCapacityRefusalRecord)) ||
-        !publication_pointer_span(inputs.capacity_refusal,sizeof(SemanticCapacityRefusalRecord),
-            alignof(SemanticCapacityRefusalRecord)))) ||
-       (inputs.training_selection && (inputs.training_selection%alignof(uint64_t) ||
-        inputs.training_selection>UINT64_MAX-sizeof(uint64_t))) ||
-       (inputs.model_update_bindings==0)!=(inputs.model_update_binding_count==0) ||
-        (publication_pending_model(requested_kind))!=(inputs.model_update_bindings!=0) ||
-        (publication_pending_model(requested_kind))!=(inputs.model_update_admissibility!=0) ||
-        (publication_pending_model(requested_kind))!=(inputs.model_update_refusal!=0) ||
-        (publication_pending_model(requested_kind))!=(inputs.model_update_canary_results!=0) ||
-        (publication_pending_model(requested_kind))!=(inputs.model_update_canaries!=0) ||
-       (inputs.model_update_bindings &&
-        (inputs.model_update_bindings%alignof(ModelUpdateBinding) ||
-         inputs.model_update_binding_count>
-             (UINT64_MAX-inputs.model_update_bindings)/sizeof(ModelUpdateBinding))))return 1;
-    if(lease.transition_kind)inputs.transition_kind=lease.transition_kind;
-    if(inputs.capacity_refusal_source && !publication_pending_model(inputs.transition_kind))return 1;
-    if(!publication_acquired_bank(control,lease,work) ||
-       !control.directories[lease.bank] || !control.contract || !control.continuation ||
-       control.contract%alignof(PublicationContract) || control.continuation%alignof(PendingContinuation) ||
-       control.contract>UINT64_MAX-sizeof(PublicationContract) ||
-       control.continuation>UINT64_MAX-sizeof(PendingContinuation) || publication_validate_storage(control,work))return 1;
-    const auto& base=*reinterpret_cast<const PublicationBank*>(control.banks[lease.bank]);
-    const auto& contract=*reinterpret_cast<const PublicationContract*>(control.contract);
-    auto& pending=*reinterpret_cast<PendingContinuation*>(control.continuation);
-    uint64_t capacity=0,active_bytes=0,end=0;
-    if(!publication_bank_matches(control,base,lease.word,work) || contract.abi!=1 ||
-       base.header.range_count>contract.range_capacity || publication_validate_selected_model(control,base,work) ||
-       base.header.authority_generation!=contract.authority_generation || pending.abi!=1 ||
-       inputs.transition_kind<1 || inputs.transition_kind>5 || !inputs.authority_bytes || !pending.ranges ||
-       pending.ranges%alignof(PublicationRange) || pending.range_count>contract.range_capacity ||
-       pending.range_count>(UINT64_MAX-pending.ranges)/sizeof(PublicationRange) ||
-       !semantic_graph::checked_add(32,contract.feedback_capacity,&capacity) ||
-       !semantic_graph::checked_mul(capacity,sizeof(ActiveRow),&active_bytes) ||
-       !inputs.active_rows || inputs.active_rows%alignof(ActiveRow) || inputs.active_rows>UINT64_MAX-active_bytes ||
-       !inputs.active_row_count || inputs.active_row_count%alignof(uint64_t) ||
-       inputs.active_row_count>UINT64_MAX-sizeof(uint64_t) ||
-       !inputs.numerical_admissibility || inputs.numerical_admissibility==UINT64_MAX ||
-       *reinterpret_cast<const uint8_t*>(inputs.numerical_admissibility)>1 ||
-       !validate_text_binding(base.source,inputs.text,work) ||
-       (inputs.transition_kind!=1 && text_any_selected(inputs.text,work)) ||
-       publication_validate_source(base,contract,&end,work))return 1;
-    if(inputs.capacity_refusal_source) {
-        const auto& refusal=*reinterpret_cast<const SemanticCapacityRefusalRecord*>(inputs.capacity_refusal_source);
-        if(!publication_capacity_refusal_valid(refusal,work) ||
-           (refusal.reason && (refusal.allocation_ordinal!=inputs.capacity_allocation_ordinal ||
-            refusal.capacity_bytes!=inputs.capacity_bytes ||
-            *reinterpret_cast<const uint8_t*>(inputs.numerical_admissibility)!=0)))return 1;
-        *reinterpret_cast<SemanticCapacityRefusalRecord*>(inputs.capacity_refusal)=refusal;
-        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,
-            sizeof(SemanticCapacityRefusalRecord));
-    }
-    const uint64_t active_count=*reinterpret_cast<const uint64_t*>(inputs.active_row_count);
-    if(active_count>capacity)return 1;
-    auto* ranges=reinterpret_cast<PublicationRange*>(pending.ranges);
-    const auto* bank_ranges=reinterpret_cast<const PublicationRange*>(control.directories[lease.bank]);
-    if(inputs.model_contract || inputs.model_contract_bytes) {
-        // The native-acquired role44 snapshot carries this invocation's
-        // structural schema, model generation and original branch identity.
-        const auto& layout=contract.model_contract_layout;
-        if((inputs.transition_kind!=1 && inputs.transition_kind!=4) || !inputs.numerical_blocks ||
-           !inputs.model_contract || !inputs.model_contract_bytes ||
-           inputs.model_contract>UINT64_MAX-inputs.model_contract_bytes ||
-           layout.schema_digest_offset>inputs.model_contract_bytes ||
-           32>inputs.model_contract_bytes-layout.schema_digest_offset ||
-           layout.identity_offset>inputs.model_contract_bytes ||
-           32>inputs.model_contract_bytes-layout.identity_offset ||
-           inputs.model_schema_digest[0] || inputs.model_schema_digest[1] ||
-           inputs.model_schema_digest[2] || inputs.model_schema_digest[3] ||
-           inputs.model_identity[0] || inputs.model_identity[1] ||
-           inputs.model_identity[2] || inputs.model_identity[3])return 1;
-        const auto* original=reinterpret_cast<const uint8_t*>(inputs.model_contract);
-        auto* schema_bytes=reinterpret_cast<uint8_t*>(inputs.model_schema_digest);
-        auto* identity_bytes=reinterpret_cast<uint8_t*>(inputs.model_identity);
-        for(uint32_t i=0;i<32;++i) {
-            schema_bytes[i]=original[layout.schema_digest_offset+i];
-            identity_bytes[i]=original[layout.identity_offset+i];
-            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,2);
-        }
-        if(!(inputs.model_schema_digest[0] || inputs.model_schema_digest[1] ||
-             inputs.model_schema_digest[2] || inputs.model_schema_digest[3]) ||
-           !(inputs.model_identity[0] || inputs.model_identity[1] ||
-             inputs.model_identity[2] || inputs.model_identity[3]))return 1;
-    }
-    // Authenticate supplied bounds against the acquired model and versioned roster.
-    if(inputs.numerical_blocks && (inputs.transition_kind==1 || inputs.transition_kind==4)) {
-        uint64_t block_bytes=0;
-        if(!inputs.physical_blocks ||
-           !semantic_graph::checked_mul(inputs.physical_blocks,6*sizeof(double),&block_bytes) ||
-           !publication_pointer_span(inputs.numerical_blocks,block_bytes,alignof(double)) ||
-           !publication_model_block_identity(control,base,contract,
-               inputs.model_schema_digest,inputs.model_identity,work))return 1;
-    } else if(inputs.numerical_blocks || inputs.physical_blocks ||
-              inputs.model_schema_digest[0] || inputs.model_schema_digest[1] ||
-              inputs.model_schema_digest[2] || inputs.model_schema_digest[3] ||
-              inputs.model_identity[0] || inputs.model_identity[1] ||
-              inputs.model_identity[2] || inputs.model_identity[3])return 1;
-    const auto* prefix=publication_find_range(bank_ranges,base.header.range_count,3,0,work);
-    if(!prefix || prefix->length_bytes!=32 || !publication_range_bytes(control,*prefix))return 1;
-    auto* authority=const_cast<PublicationRange*>(publication_find_range(ranges,pending.range_count,39,0,work));
-    if(!authority)return 1;
-    PublicationRange actual_authority=*authority;actual_authority.length_bytes=inputs.authority_bytes;
-    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(PublicationRange)+sizeof(uint64_t));
-    if(!publication_range_bytes(control,actual_authority))return 1;
-    TensorLayoutTableView table{};
-    if(!publication_tensor_table(control,ranges,pending.range_count,&table,work) ||
-       table.header->active_computed!=1 || table.header->active_row_count>capacity)return 1;
-    auto* table_range=const_cast<PublicationRange*>(publication_find_range(ranges,pending.range_count,55,0,work));
-    uint64_t layout_bytes=0,table_bytes=0;
-    if(!semantic_graph::checked_mul(table.header->layout_count,sizeof(PublicationTensorLayout),&layout_bytes) ||
-       !semantic_graph::checked_add(sizeof(TensorLayoutTableHeader),layout_bytes,&table_bytes))return 1;
-    PublicationRange full_table=*table_range;
-    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(PublicationRange));
-    if(!semantic_graph::checked_add(table_bytes,active_bytes,&full_table.length_bytes) ||
-       !publication_range_bytes(control,full_table))return 1;
-    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(uint64_t));
-    uint64_t row_bytes=0;
-    if(!semantic_graph::checked_mul(active_count,sizeof(ActiveRow),&row_bytes) ||
-       !semantic_graph::checked_add(table_bytes,row_bytes,&table_range->length_bytes))return 1;
-    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(uint64_t));
-    auto* header=const_cast<TensorLayoutTableHeader*>(table.header);
-    auto* rows=const_cast<ActiveRow*>(table.rows);
-    header->active_row_count=active_count;
-    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(uint64_t));
-    const auto* actual_rows=reinterpret_cast<const ActiveRow*>(inputs.active_rows);
-    for(uint64_t i=0;i<active_count;++i) {
-        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
-        rows[i]=actual_rows[i];
-        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(ActiveRow));
-    }
-    if(!publication_validate_active_origin(control,contract,base,bank_ranges,table,work))return 1;
-    authority->length_bytes=inputs.authority_bytes;
-    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(uint64_t));
-    pending.transition_kind=inputs.transition_kind;
-    pending.base_word=lease.word;
-    semantic_graph::copy_identity(pending.instance,base.header.instance);
-    pending.model_generation=base.header.model_generation;
-    pending.authority_generation=base.header.authority_generation;
-    semantic_graph::copy_identity(pending.topology_identity,contract.topology_identity);
-    semantic_graph::copy_identity(pending.table_identity,contract.table_identity);
-    semantic_graph::copy_identity(pending.prefix_identity,
-        reinterpret_cast<const uint64_t*>(publication_range_bytes(control,*prefix)));
-    pending.text=inputs.text;
-    pending.numerical_admissibility=inputs.transition_kind==3 ? 0 : inputs.numerical_admissibility;
-    pending.numerical_blocks=inputs.numerical_blocks;
-    pending.physical_blocks=inputs.physical_blocks;
-    semantic_graph::copy_identity(pending.model_schema_digest,inputs.model_schema_digest);
-    semantic_graph::copy_identity(pending.model_identity,inputs.model_identity);
-    pending.training_selection=publication_pending_model(inputs.transition_kind) ? inputs.training_selection : 0;
-    pending.model_update_bindings=publication_pending_model(inputs.transition_kind) ? inputs.model_update_bindings : 0;
-    pending.model_update_binding_count=publication_pending_model(inputs.transition_kind) ? inputs.model_update_binding_count : 0;
-    pending.model_update_admissibility=publication_pending_model(inputs.transition_kind) ? inputs.model_update_admissibility : 0;
-    pending.model_update_refusal=publication_pending_model(inputs.transition_kind) ? inputs.model_update_refusal : 0;
-    pending.model_update_canary_results=publication_pending_model(inputs.transition_kind) ? inputs.model_update_canary_results : 0;
-    pending.model_update_canaries=publication_pending_model(inputs.transition_kind) ? inputs.model_update_canaries : 0;
-    pending.capacity_refusal=publication_pending_model(inputs.transition_kind) ? inputs.capacity_refusal : 0;
-    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(PendingContinuation)-3*sizeof(uint64_t));
-    for(uint64_t i=0;i<pending.range_count;++i) {
-        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
-        auto& range=ranges[i];
-        if(range.role==1 || range.role==4 || range.role==5) {
-            range.logical_begin=(publication_pending_model(inputs.transition_kind) && (range.role==4 || range.role==5)) ?
-                0 : base.header.prefix_extent;
-            range.logical_end=end;
-        } else if(range.role>=51 && range.role<=54) {
-            range.logical_begin=0;range.logical_end=active_count;
-        } else range.logical_begin=range.logical_end=0;
-        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,2*sizeof(uint64_t));
-        if(range.role!=1)continue;
-        PublicationRange full_source=range;full_source.length_bytes=32*sizeof(SourceSlot);
-        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(PublicationRange)+sizeof(uint64_t));
-        if(!publication_range_bytes(control,full_source))return 1;
-        const uint64_t count=end-base.header.prefix_extent;
-        range.length_bytes=count*sizeof(SourceSlot);
-        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(uint64_t));
-        auto* source=reinterpret_cast<SourceSlot*>(publication_range_bytes(control,range));
-        if(!source)return 1;
-        for(uint64_t row=0;row<count;++row) {
-            const SourceSlot* original=nullptr;
-            for(uint32_t slot=0;slot<32;++slot) {
-                semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
-                if(base.source[slot].kind==1 &&
-                    base.source[slot].logical_position==base.header.prefix_extent+row)original=&base.source[slot];
-            }
-            if(!original)return 1;
-            source[row]=*original;source[row].committed=source[row].recomputed=1;
-            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(SourceSlot)+2*sizeof(uint64_t));
-        }
-    }
-    return publication_validate_continuation(control,contract,base,pending,end,work);
+    return publication_prepare_continuation_convergent(control,lease,inputs,work);
 }
 __device__ double semantic_canary_logit(uint64_t pointer,uint64_t scalar_type,uint64_t offset) {
     const auto* bytes=reinterpret_cast<const uint8_t*>(pointer+offset);
@@ -2691,8 +2741,9 @@ __device__ uint64_t publication_apply_continuation(const PublicationControl& con
     __shared__ uint8_t* s_copy_dst;
     __shared__ const uint8_t* s_copy_src;
     __shared__ PublicationTensorCopyDesc s_tensor_desc;
+    __shared__ uint64_t s_cursor;
     if(threadIdx.x==0) {
-        s_err=0;
+        s_err=0;s_cursor=0;
         s_from=reinterpret_cast<const PublicationRange*>(pending.ranges);
         s_old=reinterpret_cast<const PublicationRange*>(control.directories[pending.base_word&1]);
         s_to=reinterpret_cast<PublicationRange*>(control.directories[(pending.base_word&1)^1]);
@@ -2704,69 +2755,76 @@ __device__ uint64_t publication_apply_continuation(const PublicationControl& con
     }
     __syncthreads();
     if(s_err)return 1;
-    for(uint64_t i=0;i<s_range_count;++i) {
+    while(true) {
         if(threadIdx.x==0) {
             s_copy_dst=nullptr;s_copy_src=nullptr;s_copy_len=0;
             const PublicationRange* old=s_old;
             PublicationRange* to=s_to;
-            do {
-                semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
-                if(!publication_mutable_role(old[i].role)) {
-                    to[i]=old[i];semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(PublicationRange));
-                }
-                if(old[i].role==1 || old[i].role==2 || old[i].role==31) {
-                    to[i]=old[i];semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(PublicationRange));
-                }
-                if((old[i].role==4 || old[i].role==5) && !publication_pending_model(pending.transition_kind)) {
-                    const auto* storage=reinterpret_cast<const PublicationStorageEntry*>(control.storage);
-                    if(old[i].storage_slot>=control.storage_count || to[i].storage_slot>=control.storage_count ||
-                       old[i].storage_slot==to[i].storage_slot) { s_err=1;break; }
-                    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,2);
-                    const auto& source=storage[old[i].storage_slot];
-                    const auto& destination=storage[to[i].storage_slot];
-                    if(source.bytes!=destination.bytes || (source.bytes && source.pointer==destination.pointer)) { s_err=1;break; }
-                    if(source.bytes)semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,source.bytes);
-                    s_copy_dst=reinterpret_cast<uint8_t*>(destination.pointer);
-                    s_copy_src=reinterpret_cast<const uint8_t*>(source.pointer);
-                    s_copy_len=source.bytes;
-                }
-                if(old[i].role==32 || old[i].role==44 || old[i].role==56 || old[i].role==57 ||
-                   old[i].role==semantic_task_ground::kPublicationRole || old[i].role==SEMANTIC_WORLD_STATE_ROLE) {
-                    uint8_t* dst=nullptr;const uint8_t* src=nullptr;uint64_t len=0;
-                    if(publication_preserve_range_plan(control,old,base.header.range_count,old[i],to[i],&dst,&src,&len,work)) { s_err=1;break; }
-                    s_copy_dst=dst;s_copy_src=src;s_copy_len=len;
-                }
-                if(old[i].role>=18 && old[i].role<=25) {
-                    if(!publication_pending_model(pending.transition_kind)) {
-                        to[i]=old[i];
-                        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(PublicationRange));
-                        break;
+            while(s_cursor<s_range_count && !s_err && !s_copy_len) {
+                const uint64_t i=s_cursor++;
+                do {
+                    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
+                    if(!publication_mutable_role(old[i].role)) {
+                        to[i]=old[i];semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(PublicationRange));
                     }
-                    const auto* bindings=reinterpret_cast<const ModelUpdateBinding*>(pending.model_update_bindings);
-                    const auto* storage=reinterpret_cast<const PublicationStorageEntry*>(control.storage);
-                    bool found=false;
-                    for(uint64_t item=0;item<pending.model_update_binding_count;++item) {
-                        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
-                        if(bindings[item].slots[0]==old[i].storage_slot) {
-                            const uint64_t destination_slot=bindings[item].slots[1];
-                            if(destination_slot>=control.storage_count) { s_err=1;break; }
+                    if(old[i].role==1 || old[i].role==2 || old[i].role==31) {
+                        to[i]=old[i];semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(PublicationRange));
+                    }
+                    if((old[i].role==4 || old[i].role==5) && !publication_pending_model(pending.transition_kind)) {
+                        const auto* storage=reinterpret_cast<const PublicationStorageEntry*>(control.storage);
+                        if(old[i].storage_slot>=control.storage_count || to[i].storage_slot>=control.storage_count ||
+                           old[i].storage_slot==to[i].storage_slot) { s_err=1;break; }
+                        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,2);
+                        const auto& source=storage[old[i].storage_slot];
+                        const auto& destination=storage[to[i].storage_slot];
+                        if(source.bytes!=destination.bytes || (source.bytes && source.pointer==destination.pointer)) { s_err=1;break; }
+                        if(source.bytes)semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,source.bytes);
+                        s_copy_dst=reinterpret_cast<uint8_t*>(destination.pointer);
+                        s_copy_src=reinterpret_cast<const uint8_t*>(source.pointer);
+                        s_copy_len=source.bytes;
+                    }
+                    if(old[i].role==32 || old[i].role==44 || old[i].role==56 || old[i].role==57 ||
+                       old[i].role==semantic_task_ground::kPublicationRole || old[i].role==SEMANTIC_WORLD_STATE_ROLE) {
+                        uint8_t* dst=nullptr;const uint8_t* src=nullptr;uint64_t len=0;
+                        if(publication_preserve_range_plan(control,old,base.header.range_count,old[i],to[i],&dst,&src,&len,work)) { s_err=1;break; }
+                        s_copy_dst=dst;s_copy_src=src;s_copy_len=len;
+                    }
+                    if(old[i].role>=18 && old[i].role<=25) {
+                        if(!publication_pending_model(pending.transition_kind)) {
                             to[i]=old[i];
-                            to[i].storage_slot=destination_slot;
-                            to[i].generation=storage[destination_slot].generation;
-                            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
-                            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(PublicationRange)+2*sizeof(uint64_t));
-                            found=true;
+                            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(PublicationRange));
                             break;
                         }
+                        const auto* bindings=reinterpret_cast<const ModelUpdateBinding*>(pending.model_update_bindings);
+                        const auto* storage=reinterpret_cast<const PublicationStorageEntry*>(control.storage);
+                        bool found=false;
+                        for(uint64_t item=0;item<pending.model_update_binding_count;++item) {
+                            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
+                            if(bindings[item].slots[0]==old[i].storage_slot) {
+                                const uint64_t destination_slot=bindings[item].slots[1];
+                                if(destination_slot>=control.storage_count) { s_err=1;break; }
+                                to[i]=old[i];
+                                to[i].storage_slot=destination_slot;
+                                to[i].generation=storage[destination_slot].generation;
+                                semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
+                                semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(PublicationRange)+2*sizeof(uint64_t));
+                                found=true;
+                                break;
+                            }
+                        }
+                        if(s_err || !found) { s_err=1;break; }
                     }
-                    if(s_err || !found) { s_err=1;break; }
-                }
-            } while(false);
+                } while(false);
+            }
         }
         __syncthreads();
         if(s_err)return 1;
-        if(s_copy_len)publication_copy_bytes_strided(s_copy_dst,s_copy_src,s_copy_len,threadIdx.x,blockDim.x);
-        __syncthreads();
+        if(s_copy_len) {
+            publication_copy_bytes_strided(s_copy_dst,s_copy_src,s_copy_len,threadIdx.x,blockDim.x);
+            __syncthreads();
+        } else {
+            break;
+        }
     }
     for(uint64_t i=0;i<s_pending_count;++i) {
         if(threadIdx.x==0) {
@@ -2859,7 +2917,12 @@ __device__ uint64_t publication_apply_continuation(const PublicationControl& con
         else if(s_mode==2)publication_copy_tensor_strided(s_tensor_desc,threadIdx.x,blockDim.x);
         __syncthreads();
     }
+    __shared__ uint8_t *s_row_dst;
+    __shared__ const uint8_t *s_row_src;
+    __shared__ uint64_t s_row_len;
     if(threadIdx.x==0) {
+        s_copy_dst=nullptr;s_copy_src=nullptr;s_copy_len=0;
+        s_row_dst=nullptr;s_row_src=nullptr;s_row_len=0;
         const PublicationRange* old=s_old;
         PublicationRange* to=s_to;
         do {
@@ -2884,12 +2947,26 @@ __device__ uint64_t publication_apply_continuation(const PublicationControl& con
             header->active_computed=s_pending_table.header->active_computed;
             header->active_row_count=s_pending_table.header->active_row_count;
             semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,2*sizeof(uint64_t));
-            publication_copy_bytes(output+sizeof(TensorLayoutTableHeader),reinterpret_cast<const uint8_t*>(original.layouts),layout_bytes,work);
-            publication_copy_bytes(output+sizeof(TensorLayoutTableHeader)+layout_bytes,reinterpret_cast<const uint8_t*>(s_pending_table.rows),row_bytes,work);
+            if(layout_bytes) {
+                semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,layout_bytes);
+                s_copy_dst=output+sizeof(TensorLayoutTableHeader);
+                s_copy_src=reinterpret_cast<const uint8_t*>(original.layouts);
+                s_copy_len=layout_bytes;
+            }
+            if(row_bytes) {
+                semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,row_bytes);
+                s_row_dst=output+sizeof(TensorLayoutTableHeader)+layout_bytes;
+                s_row_src=reinterpret_cast<const uint8_t*>(s_pending_table.rows);
+                s_row_len=row_bytes;
+            }
         } while(false);
     }
     __syncthreads();
-    return s_err;
+    if(s_err)return 1;
+    if(s_copy_len)publication_copy_bytes_strided(s_copy_dst,s_copy_src,s_copy_len,threadIdx.x,blockDim.x);
+    if(s_row_len)publication_copy_bytes_strided(s_row_dst,s_row_src,s_row_len,threadIdx.x,blockDim.x);
+    __syncthreads();
+    return 0;
 }
 __device__ bool publication_receipt_runtime_word(uint64_t word) {
     // Owner receipt 3..12 are root/fork/statement/support/version slot+generation
@@ -3035,6 +3112,7 @@ __device__ uint64_t publication_seal_action_batch(const PublicationControl& cont
 }
 
 __device__ bool publication_model_contract_layout(const ModelContractLayout& layout,uint64_t bytes) {
+    if(layout.schema_digest_mode>1)return false;
     const uint64_t begin[]={layout.schema_begin,layout.schema_digest_offset,layout.generation_offset,layout.identity_offset};
     const uint64_t length[]={layout.schema_bytes,32,8,32};
     for(uint32_t i=0;i<4;++i) {
@@ -3042,26 +3120,26 @@ __device__ bool publication_model_contract_layout(const ModelContractLayout& lay
         for(uint32_t j=0;j<i;++j)
             if(begin[i]<begin[j]+length[j] && begin[j]<begin[i]+length[i])return false;
     }
-    return layout.schema_bytes<=UINT64_MAX/8;
+    const uint64_t max_schema=layout.schema_digest_mode==1 ? (UINT64_MAX/8ULL-64ULL) : (UINT64_MAX/8ULL);
+    return layout.schema_bytes<=max_schema;
 }
 
-__device__ uint64_t publication_finalize_model_contract(const PublicationControl& control,
-        const PublicationHeader& header,const PublicationRange& record,bool compare_only,
-        semantic_graph::NativeWorkTally* work=nullptr) {
-    const auto& layout=reinterpret_cast<const PublicationContract*>(control.contract)->model_contract_layout;
-    auto* bytes=publication_range_bytes(control,record);
-    if(record.role!=44 || record.index || record.logical_begin || record.logical_end || !bytes ||
-       !publication_model_contract_layout(layout,record.length_bytes))return 1;
-    uint64_t schema_digest[4],identity[4];uint8_t generation[8];
-    semantic_graph::sha256(bytes+layout.schema_begin,layout.schema_bytes,schema_digest,work);
+__device__ uint64_t publication_model_contract_finish_fields(uint8_t* bytes,
+        const ModelContractLayout& layout,const PublicationHeader& header,
+        const uint64_t schema_digest[4],bool compare_only,
+        semantic_graph::NativeWorkTally* work) {
+    uint64_t identity[4];uint8_t generation[8];
     for(uint32_t i=0;i<8;++i)
         generation[i]=semantic_graph::written_byte(uint8_t(header.model_generation>>(8*i)),work);
-    const char domain[]="xlog.semantic.model-identity.v2";
-    uint8_t input[sizeof(domain)+32+8+32];
-    publication_copy_bytes(input,reinterpret_cast<const uint8_t*>(domain),sizeof(domain),work);
-    publication_copy_bytes(input+sizeof(domain),reinterpret_cast<const uint8_t*>(schema_digest),32,work);
-    publication_copy_bytes(input+sizeof(domain)+32,generation,8,work);
-    publication_copy_bytes(input+sizeof(domain)+40,reinterpret_cast<const uint8_t*>(header.original_instance),32,work);
+    const char domain_v2[]="xlog.semantic.model-identity.v2";
+    const char domain_v3[]="xlog.semantic.model-identity.v3";
+    static_assert(sizeof(domain_v2)==sizeof(domain_v3),"model identity domain sizes");
+    const char* domain=layout.schema_digest_mode==1 ? domain_v3 : domain_v2;
+    uint8_t input[sizeof(domain_v2)+32+8+32];
+    publication_copy_bytes(input,reinterpret_cast<const uint8_t*>(domain),sizeof(domain_v2),work);
+    publication_copy_bytes(input+sizeof(domain_v2),reinterpret_cast<const uint8_t*>(schema_digest),32,work);
+    publication_copy_bytes(input+sizeof(domain_v2)+32,generation,8,work);
+    publication_copy_bytes(input+sizeof(domain_v2)+40,reinterpret_cast<const uint8_t*>(header.original_instance),32,work);
     semantic_graph::sha256(input,sizeof(input),identity,work);
     const uint64_t offsets[]={layout.schema_digest_offset,layout.generation_offset,layout.identity_offset};
     const uint64_t lengths[]={32,8,32};
@@ -3077,11 +3155,80 @@ __device__ uint64_t publication_finalize_model_contract(const PublicationControl
     return 0;
 }
 
+__device__ uint64_t publication_finalize_model_contract(const PublicationControl& control,
+        const PublicationHeader& header,const PublicationRange& record,bool compare_only,
+        semantic_graph::NativeWorkTally* work=nullptr) {
+    const auto& layout=reinterpret_cast<const PublicationContract*>(control.contract)->model_contract_layout;
+    auto* bytes=publication_range_bytes(control,record);
+    if(record.role!=44 || record.index || record.logical_begin || record.logical_end || !bytes ||
+       !publication_model_contract_layout(layout,record.length_bytes))return 1;
+    uint64_t schema_digest[4];
+    if(layout.schema_digest_mode==1) {
+        semantic_graph::sha256_model_schema_v3_convergent(
+            bytes+layout.schema_begin,layout.schema_bytes,schema_digest,0u,1u,work);
+    } else {
+        semantic_graph::sha256(bytes+layout.schema_begin,layout.schema_bytes,schema_digest,work);
+    }
+    return publication_model_contract_finish_fields(bytes,layout,header,schema_digest,compare_only,work);
+}
+
+// Convergent across all threads in the launch block (works for blockDim.x == 1 and 256).
+__device__ XLOG_SEMANTIC_NOINLINE uint64_t publication_finalize_model_contract_convergent(
+        const PublicationControl& control,const PublicationHeader& header,
+        const PublicationRange& record,bool compare_only,
+        semantic_graph::NativeWorkTally* work=nullptr) {
+    __shared__ uint8_t* s_bytes;
+    __shared__ uint64_t s_schema_begin,s_schema_bytes,s_mode;
+    __shared__ uint32_t s_err;
+    if(threadIdx.x==0) {
+        s_err=0;
+        const auto& layout=reinterpret_cast<const PublicationContract*>(control.contract)->model_contract_layout;
+        s_bytes=publication_range_bytes(control,record);
+        if(record.role!=44 || record.index || record.logical_begin || record.logical_end || !s_bytes ||
+           !publication_model_contract_layout(layout,record.length_bytes)) {
+            s_err=1;
+        } else {
+            s_schema_begin=layout.schema_begin;
+            s_schema_bytes=layout.schema_bytes;
+            s_mode=layout.schema_digest_mode;
+        }
+    }
+    __syncthreads();
+    if(s_err)return 1;
+    uint64_t schema_digest[4];
+    if(s_mode==1) {
+        semantic_graph::sha256_model_schema_v3_convergent(
+            s_bytes+s_schema_begin,s_schema_bytes,schema_digest,
+            threadIdx.x,blockDim.x,threadIdx.x==0 ? work : nullptr);
+    } else if(threadIdx.x==0) {
+        semantic_graph::sha256(s_bytes+s_schema_begin,s_schema_bytes,schema_digest,work);
+    }
+    if(threadIdx.x==0) {
+        const auto& layout=reinterpret_cast<const PublicationContract*>(control.contract)->model_contract_layout;
+        s_err=publication_model_contract_finish_fields(
+            s_bytes,layout,header,schema_digest,compare_only,work) ? 1u : 0u;
+    }
+    __syncthreads();
+    return s_err;
+}
+
 __device__ uint64_t publication_finalize_model_origin(const PublicationControl& control,PublicationBank& bank,
         bool restored=false,semantic_graph::NativeWorkTally* work=nullptr) {
     const auto* ranges=reinterpret_cast<const PublicationRange*>(control.directories[bank.header.publication_word&1]);
     const auto* model=publication_find_range(ranges,bank.header.range_count,44,0,work);
     return !model || publication_finalize_model_contract(control,bank.header,*model,restored,work);
+}
+
+__device__ uint64_t publication_finalize_model_origin_convergent(const PublicationControl& control,
+        PublicationBank& bank,bool restored=false,semantic_graph::NativeWorkTally* work=nullptr) {
+    __shared__ const PublicationRange* s_model;
+    if(threadIdx.x==0) {
+        const auto* ranges=reinterpret_cast<const PublicationRange*>(control.directories[bank.header.publication_word&1]);
+        s_model=publication_find_range(ranges,bank.header.range_count,44,0,work);
+    }
+    __syncthreads();
+    if(!s_model)return 1;
+    return publication_finalize_model_contract_convergent(control,bank.header,*s_model,restored,work);
 }
 enum class PublicationOriginKind : uint64_t {
     Proposal=1,Recompute=2,Drain=3,Update=4,DeliveryAcknowledgement=5,
@@ -3134,6 +3281,31 @@ __device__ uint64_t publication_validate_selected_model(const PublicationControl
     const auto* ranges=reinterpret_cast<const PublicationRange*>(directory);
     const auto* model=publication_find_range(ranges,header.range_count,44,0,work);
     return !model || publication_finalize_model_contract(control,header,*model,true,work);
+}
+
+__device__ uint64_t publication_validate_selected_model_convergent(const PublicationControl& control,
+        const PublicationBank& bank,semantic_graph::NativeWorkTally* work) {
+    __shared__ const PublicationRange* s_model;
+    if(threadIdx.x==0) {
+        s_model=nullptr;
+        if(control.contract && !(control.contract%alignof(PublicationContract)) &&
+           control.contract<=UINT64_MAX-sizeof(PublicationContract)) {
+            const auto& contract=*reinterpret_cast<const PublicationContract*>(control.contract);
+            const auto& header=bank.header;
+            const uint64_t directory=control.directories[header.publication_word&1];
+            if(contract.abi==1 && contract.model_generation && header.model_generation>=contract.model_generation &&
+               header.model_generation<=UINT32_MAX && header.range_count<=contract.range_capacity &&
+               directory && !(directory%alignof(PublicationRange)) &&
+               header.range_count<=(UINT64_MAX-directory)/sizeof(PublicationRange) &&
+               publication_bank_matches(control,bank,header.publication_word,work)) {
+                const auto* ranges=reinterpret_cast<const PublicationRange*>(directory);
+                s_model=publication_find_range(ranges,header.range_count,44,0,work);
+            }
+        }
+    }
+    __syncthreads();
+    if(!s_model)return 1;
+    return publication_finalize_model_contract_convergent(control,bank.header,*s_model,true,work);
 }
 
 
@@ -4130,11 +4302,25 @@ __device__ uint64_t publication_initialize(const Descriptor& descriptor,Publicat
 }
 // These destinations remain inert until the original publication word commits.
 // The same transaction publishes the acknowledgement and the complete replay payload.
-__device__ uint64_t publication_append_replay(PublicationControl& control,const PublicationBank& base,
+struct PublicationAppendReplayPlan {
+    PublicationRange* next_entries;
+    PublicationRange* next_payload;
+    const uint8_t* old_bytes;
+    const uint8_t* old_payload;
+    uint64_t prior_entries_len;
+    uint64_t prior_payload_used;
+    uint64_t entries_length;
+    uint64_t used;
+    uint64_t eligible_added;
+    uint64_t header_count;
+    uint64_t header_eligible_count;
+    uint64_t chain[4];
+};
+__device__ uint64_t publication_append_replay_validate(PublicationControl& control,const PublicationBank& base,
         const PublicationRange* old,PublicationRange* next_ranges,const PublicationRange& entries_template,
         const PublicationRange& payload_template,const PublicationReplayDeliveryInput& input,
         const IntentEntry& intent,uint64_t mask_weighting,uint64_t clean_conditioning,
-        semantic_graph::NativeWorkTally* work=nullptr,bool commit=true) {
+        PublicationAppendReplayPlan* out_plan,semantic_graph::NativeWorkTally* work=nullptr) {
     const auto& contract=*reinterpret_cast<const PublicationContract*>(control.contract);
     const auto* prior_entries=publication_find_range(old,base.header.range_count,56,0,work);
     const auto* prior_payload=publication_find_range(old,base.header.range_count,57,0,work);
@@ -4242,39 +4428,124 @@ __device__ uint64_t publication_append_replay(PublicationControl& control,const 
     uint8_t* staged=nullptr;
     if(!publication_resolve_range(control,staged_entries,&staged) ||
        !publication_resolve_range(control,staged_payload,&staged))return 1;
-    if(!commit || !input.row_count)return 0;
-    next_entries->storage_slot=entries_template.storage_slot;
-    next_entries->length_bytes=entries_length;next_entries->logical_begin=0;next_entries->logical_end=header.count+input.row_count;
-    next_payload->storage_slot=payload_template.storage_slot;
-    next_payload->length_bytes=used;next_payload->logical_begin=0;next_payload->logical_end=used;
-    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,8*sizeof(uint64_t));
-    auto* target_entries=publication_range_bytes(control,*next_entries);
-    auto* target_payload=publication_range_bytes(control,*next_payload);
-    if(!target_entries || !target_payload)return 1;
-    publication_copy_bytes(target_entries,old_bytes,prior_entries->length_bytes,work);
-    if(header.payload_used_bytes)publication_copy_bytes(target_payload,old_payload,header.payload_used_bytes,work);
-    uint64_t physical=contract.replay_original_slot_boundary+header.eligible_count;
-    for(uint64_t index=0;index<input.row_count;++index) {
-        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
-        const auto& value=rows[index];const auto& added=value.entry;const auto& row=value.row_descriptor;
-        publication_copy_bytes(target_payload+added.payload_offset_bytes,reinterpret_cast<const uint8_t*>(value.payload),value.payload_bytes,work);
-        reinterpret_cast<SemanticTrainingReplayAppendEntry*>(target_entries+sizeof(header))[header.count+index]=added;
-        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(added));
-        uint64_t digest[4];semantic_graph::sha256(reinterpret_cast<const uint8_t*>(&added),sizeof(added),digest,work);
-        publication_fold(chain,56,header.count+index,digest,work);
-        semantic_graph::sha256(reinterpret_cast<const uint8_t*>(value.payload),value.payload_bytes,digest,work);
-        publication_fold(chain,57,header.count+index,digest,work);
-        if(added.disposition==1) {
-            publication_copy_bytes(reinterpret_cast<uint8_t*>(input.arena_raw+row.raw_offset),
-                reinterpret_cast<const uint8_t*>(value.row_bytes),row.raw_bytes,work);
-            reinterpret_cast<TrainingViewRowDescriptor*>(input.arena_descriptors)[physical++]=row;
-            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(row));
+    if(out_plan) {
+        out_plan->next_entries=next_entries;
+        out_plan->next_payload=next_payload;
+        out_plan->old_bytes=old_bytes;
+        out_plan->old_payload=old_payload;
+        out_plan->prior_entries_len=prior_entries->length_bytes;
+        out_plan->prior_payload_used=header.payload_used_bytes;
+        out_plan->entries_length=entries_length;
+        out_plan->used=used;
+        out_plan->eligible_added=eligible_added;
+        out_plan->header_count=header.count;
+        out_plan->header_eligible_count=header.eligible_count;
+        for(uint32_t i=0;i<4;++i)out_plan->chain[i]=chain[i];
+    }
+    return 0;
+}
+// Convergent across all threads in the launch block (works for blockDim.x == 1 and 256).
+__device__ uint64_t publication_append_replay_commit_convergent(PublicationControl& control,const PublicationBank& base,
+        const PublicationRange* old,PublicationRange* next_ranges,const PublicationRange& entries_template,
+        const PublicationRange& payload_template,const PublicationReplayDeliveryInput& input,
+        const IntentEntry& intent,uint64_t mask_weighting,uint64_t clean_conditioning,
+        semantic_graph::NativeWorkTally* work=nullptr) {
+    __shared__ uint32_t s_err,s_skip;
+    __shared__ uint64_t s_row_count;
+    __shared__ uint8_t *s_dst0,*s_dst1;
+    __shared__ const uint8_t *s_src0,*s_src1;
+    __shared__ uint64_t s_len0,s_len1;
+    __shared__ uint8_t *s_target_entries,*s_target_payload;
+    PublicationAppendReplayPlan plan{};
+    if(threadIdx.x==0) {
+        s_err=0;s_skip=0;s_row_count=0;
+        s_dst0=s_dst1=nullptr;s_src0=s_src1=nullptr;s_len0=s_len1=0;
+        s_target_entries=s_target_payload=nullptr;
+        if(publication_append_replay_validate(control,base,old,next_ranges,entries_template,
+                payload_template,input,intent,mask_weighting,clean_conditioning,&plan,work)) {
+            s_err=1;
+        } else if(!input.row_count) {
+            s_skip=1;
+        } else {
+            plan.next_entries->storage_slot=entries_template.storage_slot;
+            plan.next_entries->length_bytes=plan.entries_length;
+            plan.next_entries->logical_begin=0;
+            plan.next_entries->logical_end=plan.header_count+input.row_count;
+            plan.next_payload->storage_slot=payload_template.storage_slot;
+            plan.next_payload->length_bytes=plan.used;
+            plan.next_payload->logical_begin=0;
+            plan.next_payload->logical_end=plan.used;
+            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,8*sizeof(uint64_t));
+            s_target_entries=publication_range_bytes(control,*plan.next_entries);
+            s_target_payload=publication_range_bytes(control,*plan.next_payload);
+            if(!s_target_entries || !s_target_payload) {
+                s_err=1;
+            } else {
+                if(plan.prior_entries_len) {
+                    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,plan.prior_entries_len);
+                    s_dst0=s_target_entries;s_src0=plan.old_bytes;s_len0=plan.prior_entries_len;
+                }
+                if(plan.prior_payload_used) {
+                    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,plan.prior_payload_used);
+                    s_dst1=s_target_payload;s_src1=plan.old_payload;s_len1=plan.prior_payload_used;
+                }
+                s_row_count=input.row_count;
+            }
         }
     }
-    auto* next_header=reinterpret_cast<SemanticTrainingReplayAppendHeader*>(target_entries);
-    next_header->count+=input.row_count;next_header->payload_used_bytes=used;next_header->eligible_count+=eligible_added;
-    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,3*sizeof(uint64_t));
-    semantic_graph::copy_identity(next_header->chain_head,chain,work);
+    __syncthreads();
+    if(s_err)return 1;
+    if(s_skip)return 0;
+    if(s_len0)publication_copy_bytes_strided(s_dst0,s_src0,s_len0,threadIdx.x,blockDim.x);
+    if(s_len1)publication_copy_bytes_strided(s_dst1,s_src1,s_len1,threadIdx.x,blockDim.x);
+    __syncthreads();
+    uint64_t physical=0;
+    const PublicationReplayDeliveryRow* rows=nullptr;
+    if(threadIdx.x==0) {
+        const auto& contract=*reinterpret_cast<const PublicationContract*>(control.contract);
+        physical=contract.replay_original_slot_boundary+plan.header_eligible_count;
+        rows=reinterpret_cast<const PublicationReplayDeliveryRow*>(input.rows);
+    }
+    for(uint64_t index=0;index<s_row_count;++index) {
+        if(threadIdx.x==0) {
+            s_dst0=s_dst1=nullptr;s_src0=s_src1=nullptr;s_len0=s_len1=0;
+            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
+            const auto& value=rows[index];const auto& added=value.entry;const auto& row=value.row_descriptor;
+            if(value.payload_bytes) {
+                semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,value.payload_bytes);
+                s_dst0=s_target_payload+added.payload_offset_bytes;
+                s_src0=reinterpret_cast<const uint8_t*>(value.payload);
+                s_len0=value.payload_bytes;
+            }
+            reinterpret_cast<SemanticTrainingReplayAppendEntry*>(s_target_entries+sizeof(SemanticTrainingReplayAppendHeader))[plan.header_count+index]=added;
+            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(added));
+            uint64_t digest[4];semantic_graph::sha256(reinterpret_cast<const uint8_t*>(&added),sizeof(added),digest,work);
+            publication_fold(plan.chain,56,plan.header_count+index,digest,work);
+            semantic_graph::sha256(reinterpret_cast<const uint8_t*>(value.payload),value.payload_bytes,digest,work);
+            publication_fold(plan.chain,57,plan.header_count+index,digest,work);
+            if(added.disposition==1) {
+                if(row.raw_bytes) {
+                    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,row.raw_bytes);
+                    s_dst1=reinterpret_cast<uint8_t*>(input.arena_raw+row.raw_offset);
+                    s_src1=reinterpret_cast<const uint8_t*>(value.row_bytes);
+                    s_len1=row.raw_bytes;
+                }
+                reinterpret_cast<TrainingViewRowDescriptor*>(input.arena_descriptors)[physical++]=row;
+                semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(row));
+            }
+        }
+        __syncthreads();
+        if(s_len0)publication_copy_bytes_strided(s_dst0,s_src0,s_len0,threadIdx.x,blockDim.x);
+        if(s_len1)publication_copy_bytes_strided(s_dst1,s_src1,s_len1,threadIdx.x,blockDim.x);
+        __syncthreads();
+    }
+    if(threadIdx.x==0) {
+        auto* next_header=reinterpret_cast<SemanticTrainingReplayAppendHeader*>(s_target_entries);
+        next_header->count+=input.row_count;next_header->payload_used_bytes=plan.used;next_header->eligible_count+=plan.eligible_added;
+        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,3*sizeof(uint64_t));
+        semantic_graph::copy_identity(next_header->chain_head,plan.chain,work);
+    }
+    __syncthreads();
     return 0;
 }
 // Reuse the semantic owner's retirement operation only after the publication
@@ -4373,487 +4644,674 @@ __device__ uint64_t publication_acknowledgement_chain(const uint8_t* bytes,uint6
     return cursor==length && publication_identity_equal(chain,queue.chain_head,work) ? 0 : 1;
 }
 
+// Convergent across all threads in the launch block (works for blockDim.x == 1 and 256).
 __device__ uint64_t publication_acknowledge(const Descriptor& descriptor,PublicationControl& control,
         const PublicationDeliveryInput& input,const PublicationReplayDeliveryInput* replay=nullptr) {
-    auto* cold_work=replay && replay->native_work
-        ? reinterpret_cast<semantic_graph::NativeWorkTally*>(replay->native_work) : nullptr;
-    semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::Command,1);
-    if(!input.lease || !input.receipt || input.receipt_len<169 || !control.contract ||
-       !publication_compare_exchange(control.reader_gate,0,1))return 2;
-    semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(control.reader_gate));
-    uint64_t status=1;
+    __shared__ uint64_t s_status,s_cursor,s_range_count,s_copy_len,s_len1,s_len2,s_mask_w,s_clean_c;
+    __shared__ uint32_t s_held,s_phase_err,s_do_replay_commit;
+    __shared__ const PublicationBank* s_base;
+    __shared__ const PublicationRange* s_old;
+    __shared__ PublicationRange* s_next_ranges;
+    __shared__ const IntentEntry* s_selected;
+    __shared__ PublicationRange s_append_entries_tpl,s_append_payload_tpl;
+    __shared__ uint8_t *s_copy_dst,*s_dst1,*s_dst2;
+    __shared__ const uint8_t *s_copy_src,*s_src1,*s_src2;
+    // Per-thread state used solely by thread 0 across convergent phases.
+    semantic_graph::NativeWorkTally* cold_work=nullptr;
     semantic_graph::ResidentHandle protected_root{};
     semantic_graph::Receipt candidate{},sealed{};
     ExecutionWork work{};
     bool candidate_live=false,sealed_live=false;
     PublicationBank* staged_bank=nullptr;
     uint64_t charged_events[9]={};
-    do {
-        const auto& lease=*reinterpret_cast<const PublicationLease*>(input.lease);
-        const uint64_t word=publication_load(control.word);
-        const auto* base=publication_acquired_bank(control,lease);
-        if(!replay && reinterpret_cast<const PublicationContract*>(control.contract)->nonterminal_intent_mode==1)break;
-        if(!base || lease.word!=word || (replay ? (base->header.terminal!=0 && base->header.terminal!=2) : base->header.terminal!=2) || !base->header.fuel ||
-           control.reader_counts[(word&1)^1] || (word>>1)==(UINT64_MAX>>1) ||
-           publication_validate_selected_model(control,*base,cold_work)) { status=3;break; }
-        protected_root={base->header.semantic_owner,semantic_graph::kRootKind,
-            base->header.semantic_slot,base->header.semantic_generation};
-        const auto* old=reinterpret_cast<const PublicationRange*>(control.directories[word&1]);
-        auto* next_ranges=reinterpret_cast<PublicationRange*>(control.directories[(word&1)^1]);
-        if(!old || !next_ranges || publication_validate_intents(control,old,base->header.range_count,UINT64_MAX,cold_work))break;
-        const auto* intent_range=publication_find_range(old,base->header.range_count,30,0,cold_work);
-        const auto* payload_range=publication_find_range(old,base->header.range_count,31,0,cold_work);
-        const auto* prior_ack=publication_find_range(old,base->header.range_count,32,0,cold_work);
-        auto* ack_target=const_cast<PublicationRange*>(publication_find_range(next_ranges,base->header.range_count,32,0,cold_work));
-        auto* attempt_target=const_cast<PublicationRange*>(publication_find_range(next_ranges,base->header.range_count,33,0,cold_work));
-        if(!intent_range || !payload_range || !prior_ack || !ack_target || !attempt_target ||
-           prior_ack->length_bytes<sizeof(AcknowledgementQueueHeader))break;
-        const PublicationRange ack_template=*ack_target,attempt_template=*attempt_target;
-        PublicationRange append_entries_template{},append_payload_template{};
-        if(replay) {
-            const auto& contract=*reinterpret_cast<const PublicationContract*>(control.contract);
-            const auto* entry_target=publication_find_range(next_ranges,base->header.range_count,56,0,cold_work);
-            const auto* payload_target=publication_find_range(next_ranges,base->header.range_count,57,0,cold_work);
-            if(contract.nonterminal_intent_mode!=1 || !entry_target || !payload_target)break;
-            append_entries_template=*entry_target;append_payload_template=*payload_target;
-        }
-        const auto* intents=reinterpret_cast<const IntentQueueHeader*>(publication_range_bytes(control,*intent_range));
-        const auto* payload=publication_range_bytes(control,*payload_range);
-        const auto* old_queue=reinterpret_cast<const AcknowledgementQueueHeader*>(publication_range_bytes(control,*prior_ack));
-        if(!intents || !payload || !old_queue || old_queue->abi!=1 ||
-           old_queue->count>old_queue->capacity ||
-           old_queue->payload_used_bytes!=prior_ack->length_bytes-sizeof(AcknowledgementQueueHeader) ||
-           old_queue->capacity>(UINT64_MAX-sizeof(AcknowledgementQueueHeader))/sizeof(AcknowledgementEntry) ||
-           old_queue->payload_capacity_bytes>UINT64_MAX-sizeof(AcknowledgementQueueHeader)-
-               old_queue->capacity*sizeof(AcknowledgementEntry))break;
-        const auto* receipt=reinterpret_cast<const uint8_t*>(input.receipt);
-        const char domain[]="xlog.delivery.receipt.v1";
-        bool exact=true;
-        for(uint32_t i=0;i<sizeof(domain);++i) {
-            semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::TableSlot,1);
-            exact &= receipt[i]==uint8_t(domain[i]);
-        }
-        for(uint32_t i=0;i<32;++i) {
-            semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::TableSlot,1);
-            exact &= receipt[57+i]==reinterpret_cast<const uint8_t*>(input.recipient_id)[i];
-        }
-        if(!exact)break;
-        uint64_t effect_len=0;
-        for(uint32_t i=0;i<8;++i)effect_len|=uint64_t(receipt[89+i])<<(8*i);
-        if(effect_len!=intents->effect_length_bytes || effect_len>input.receipt_len-169)break;
-        const uint64_t payload_length_offset=97+effect_len;
-        uint64_t output_len=0;
-        for(uint32_t i=0;i<8;++i)output_len|=uint64_t(receipt[payload_length_offset+i])<<(8*i);
-        if(output_len>input.receipt_len-169-effect_len ||
-           input.receipt_len!=169+effect_len+output_len)break;
-        for(uint64_t i=0;i<effect_len;++i) {
-            semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::TableSlot,1);
-            if(receipt[97+i]!=payload[i]){exact=false;break;}
-        }
-        if(!exact)break;
-        const IntentEntry* selected=nullptr;
-        const auto* entries=reinterpret_cast<const IntentEntry*>(intents+1);
-        for(uint64_t i=0;i<intents->count;++i) {
-            semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::TableSlot,1);
-            const auto& entry=entries[i];
-            if(entry.payload_len!=output_len)continue;
-            bool same=true;
-            for(uint32_t b=0;b<32;++b) {
-                semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::TableSlot,1);
-                same &= receipt[25+b]==reinterpret_cast<const uint8_t*>(entry.stable_identity)[b];
+    uint64_t word=0,cursor=0,outcome_bytes=0,joint_bytes=0;
+    uint64_t digest[4]={},chain[4]={};
+    const PublicationRange* prior_ack=nullptr;
+    PublicationRange ack_template{},attempt_template{};
+    const AcknowledgementQueueHeader* old_queue=nullptr;
+    const uint8_t* receipt=nullptr;
+    const uint8_t* old_bytes=nullptr;
+    uint8_t* next_bytes=nullptr;
+    PublicationRange* next_attempt=nullptr;
+    semantic_task_ground::Task result_task{};
+    if(threadIdx.x==0) {
+        s_status=1;s_held=0;s_phase_err=0;s_do_replay_commit=0;
+        s_base=nullptr;s_old=nullptr;s_next_ranges=nullptr;s_selected=nullptr;
+        s_cursor=0;s_range_count=0;s_copy_len=0;s_len1=0;s_len2=0;
+        cold_work=replay && replay->native_work
+            ? reinterpret_cast<semantic_graph::NativeWorkTally*>(replay->native_work) : nullptr;
+        semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::Command,1);
+        if(!input.lease || !input.receipt || input.receipt_len<169 || !control.contract ||
+           !publication_compare_exchange(control.reader_gate,0,1)) {
+            s_status=2;s_phase_err=1;
+        } else {
+            s_held=1;
+            semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(control.reader_gate));
+            const auto& lease=*reinterpret_cast<const PublicationLease*>(input.lease);
+            word=publication_load(control.word);
+            s_base=publication_acquired_bank(control,lease);
+            if(!replay && reinterpret_cast<const PublicationContract*>(control.contract)->nonterminal_intent_mode==1) {
+                s_phase_err=1;
+            } else if(!s_base || lease.word!=word ||
+               (replay ? (s_base->header.terminal!=0 && s_base->header.terminal!=2) : s_base->header.terminal!=2) ||
+               !s_base->header.fuel || control.reader_counts[(word&1)^1] || (word>>1)==(UINT64_MAX>>1)) {
+                s_status=3;s_phase_err=1;
             }
-            if(same){selected=&entry;break;}
         }
-        if(!selected || output_len>intents->payload_used_bytes ||
-           selected->payload_offset>intents->payload_used_bytes-output_len)break;
-        for(uint64_t i=0;i<output_len;++i) {
-            semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::TableSlot,1);
-            if(receipt[payload_length_offset+8+i]!=payload[selected->payload_offset+i]){exact=false;break;}
-        }
-        if(!exact)break;
-        const uint64_t outcome_bytes=replay ? replay->receiver_outcome_bytes : 0;
-        uint64_t joint_bytes=0,retained_bytes=0;
-        if(old_queue->count>old_queue->payload_used_bytes/sizeof(AcknowledgementEntry) ||
-           !semantic_graph::checked_add(input.receipt_len,outcome_bytes,&joint_bytes))break;
-        retained_bytes=old_queue->payload_used_bytes-old_queue->count*sizeof(AcknowledgementEntry);
-        if(retained_bytes>old_queue->payload_capacity_bytes ||
-           joint_bytes>old_queue->payload_capacity_bytes)break;
-        semantic_task_ground::Task result_task{};
-        if(replay) {
-            if(!semantic_task_ground::decode(reinterpret_cast<const uint64_t*>(descriptor.task),
-                    descriptor.task_words,&result_task) || !result_task.coding ||
-               !result_task.bindings || (replay->receiver_disposition!=1 && replay->receiver_disposition!=2) ||
-               replay->receiver_outcome_bytes<265 ||
-               !publication_pointer_span(replay->receiver_outcome,replay->receiver_outcome_bytes,1))break;
-            const bool completed=replay->receiver_disposition==1;
-            uint64_t expected_observations=0,batches=0;
-            if((!completed && replay->row_count) ||
-               !semantic_graph::checked_add(replay->row_count,1,&batches) ||
-               (completed && !semantic_graph::checked_mul(batches,result_task.bindings,&expected_observations)) ||
-               replay->observation_count!=expected_observations ||
-               replay->observation_count>UINT64_MAX/sizeof(semantic_task_ground::Observation) ||
-               replay->observation_count>UINT64_MAX/sizeof(semantic_graph::DecodedStatement) ||
-               replay->observation_count>UINT64_MAX/sizeof(semantic_graph::DecodedSupport) ||
-               (replay->observation_count && (
-                !publication_pointer_span(replay->observations,replay->observation_count*sizeof(semantic_task_ground::Observation),alignof(semantic_task_ground::Observation)) ||
-                !publication_pointer_span(replay->statements,replay->observation_count*sizeof(semantic_graph::DecodedStatement),alignof(semantic_graph::DecodedStatement)) ||
-                !publication_pointer_span(replay->supports,replay->observation_count*sizeof(semantic_graph::DecodedSupport),alignof(semantic_graph::DecodedSupport)))))break;
-            const auto* terminal=reinterpret_cast<const uint8_t*>(replay->receiver_outcome);
-            const char outcome_domain[]="xlog.receiver.outcome.v1";
-            for(uint32_t index=0;index<sizeof(outcome_domain);++index) {
-                semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::TableSlot,1);
-                if(terminal[index]!=uint8_t(outcome_domain[index]))exact=false;
+    }
+    __syncthreads();
+    if(!s_held)return s_status;
+    if(!s_phase_err) {
+        const uint64_t model_err=publication_validate_selected_model_convergent(
+            control,*s_base,threadIdx.x==0 ? cold_work : nullptr);
+        if(threadIdx.x==0 && model_err) { s_status=3;s_phase_err=1; }
+        __syncthreads();
+    }
+    if(!s_phase_err && threadIdx.x==0) {
+        const auto* base=s_base;
+        do {
+            protected_root={base->header.semantic_owner,semantic_graph::kRootKind,
+                base->header.semantic_slot,base->header.semantic_generation};
+            s_old=reinterpret_cast<const PublicationRange*>(control.directories[word&1]);
+            s_next_ranges=reinterpret_cast<PublicationRange*>(control.directories[(word&1)^1]);
+            const auto* old=s_old;
+            auto* next_ranges=s_next_ranges;
+            if(!old || !next_ranges || publication_validate_intents(control,old,base->header.range_count,UINT64_MAX,cold_work)) { s_phase_err=1;break; }
+            const auto* intent_range=publication_find_range(old,base->header.range_count,30,0,cold_work);
+            const auto* payload_range=publication_find_range(old,base->header.range_count,31,0,cold_work);
+            prior_ack=publication_find_range(old,base->header.range_count,32,0,cold_work);
+            auto* ack_target=const_cast<PublicationRange*>(publication_find_range(next_ranges,base->header.range_count,32,0,cold_work));
+            auto* attempt_target=const_cast<PublicationRange*>(publication_find_range(next_ranges,base->header.range_count,33,0,cold_work));
+            if(!intent_range || !payload_range || !prior_ack || !ack_target || !attempt_target ||
+               prior_ack->length_bytes<sizeof(AcknowledgementQueueHeader)) { s_phase_err=1;break; }
+            ack_template=*ack_target;attempt_template=*attempt_target;
+            s_append_entries_tpl=PublicationRange{};s_append_payload_tpl=PublicationRange{};
+            if(replay) {
+                const auto& contract=*reinterpret_cast<const PublicationContract*>(control.contract);
+                const auto* entry_target=publication_find_range(next_ranges,base->header.range_count,56,0,cold_work);
+                const auto* payload_target=publication_find_range(next_ranges,base->header.range_count,57,0,cold_work);
+                if(contract.nonterminal_intent_mode!=1 || !entry_target || !payload_target) { s_phase_err=1;break; }
+                s_append_entries_tpl=*entry_target;s_append_payload_tpl=*payload_target;
             }
-            uint64_t terminal_status=0,content_bytes=0;
-            for(uint32_t index=0;index<8;++index) {
-                semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::TableSlot,2);
-                terminal_status|=uint64_t(terminal[217+index])<<(8*index);
-                content_bytes|=uint64_t(terminal[225+index])<<(8*index);
-            }
-            if(!exact || terminal_status!=replay->receiver_disposition ||
-               content_bytes!=replay->receiver_outcome_bytes-265 || !content_bytes ||
-               (!completed && content_bytes>4096))break;
-            const uint64_t* expected_ids[]={selected->stable_identity,input.recipient_id,selected->effect_digest,
-                selected->payload_digest,input.receipt_digest};
-            for(uint32_t identity=0;identity<5;++identity)for(uint32_t byte=0;byte<32;++byte) {
+            const auto* intents=reinterpret_cast<const IntentQueueHeader*>(publication_range_bytes(control,*intent_range));
+            const auto* payload=publication_range_bytes(control,*payload_range);
+            old_queue=reinterpret_cast<const AcknowledgementQueueHeader*>(publication_range_bytes(control,*prior_ack));
+            if(!intents || !payload || !old_queue || old_queue->abi!=1 ||
+               old_queue->count>old_queue->capacity ||
+               old_queue->payload_used_bytes!=prior_ack->length_bytes-sizeof(AcknowledgementQueueHeader) ||
+               old_queue->capacity>(UINT64_MAX-sizeof(AcknowledgementQueueHeader))/sizeof(AcknowledgementEntry) ||
+               old_queue->payload_capacity_bytes>UINT64_MAX-sizeof(AcknowledgementQueueHeader)-
+                   old_queue->capacity*sizeof(AcknowledgementEntry)) { s_phase_err=1;break; }
+            receipt=reinterpret_cast<const uint8_t*>(input.receipt);
+            const char domain[]="xlog.delivery.receipt.v1";
+            bool exact=true;
+            for(uint32_t i=0;i<sizeof(domain);++i) {
                 semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::TableSlot,1);
-                if(terminal[25+identity*32+byte]!=reinterpret_cast<const uint8_t*>(expected_ids[identity])[byte])exact=false;
+                exact &= receipt[i]==uint8_t(domain[i]);
             }
-            uint8_t checkpoint=0;
-            for(uint32_t byte=0;byte<32;++byte) {
+            for(uint32_t i=0;i<32;++i) {
                 semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::TableSlot,1);
-                checkpoint|=terminal[185+byte];
+                exact &= receipt[57+i]==reinterpret_cast<const uint8_t*>(input.recipient_id)[i];
             }
-            uint64_t terminal_digest[4];semantic_graph::sha256(terminal,replay->receiver_outcome_bytes,terminal_digest,cold_work);
-            if(!exact || !checkpoint || !publication_identity_equal(terminal_digest,replay->receiver_outcome_digest,cold_work))break;
-            const auto* observations=reinterpret_cast<const semantic_task_ground::Observation*>(replay->observations);
-            const auto* statements=reinterpret_cast<const semantic_graph::DecodedStatement*>(replay->statements);
-            const auto* supports=reinterpret_cast<const semantic_graph::DecodedSupport*>(replay->supports);
-            for(uint64_t ordinal=0;ordinal<replay->observation_count && exact;++ordinal) {
+            if(!exact) { s_phase_err=1;break; }
+            uint64_t effect_len=0;
+            for(uint32_t i=0;i<8;++i)effect_len|=uint64_t(receipt[89+i])<<(8*i);
+            if(effect_len!=intents->effect_length_bytes || effect_len>input.receipt_len-169) { s_phase_err=1;break; }
+            const uint64_t payload_length_offset=97+effect_len;
+            uint64_t output_len=0;
+            for(uint32_t i=0;i<8;++i)output_len|=uint64_t(receipt[payload_length_offset+i])<<(8*i);
+            if(output_len>input.receipt_len-169-effect_len ||
+               input.receipt_len!=169+effect_len+output_len) { s_phase_err=1;break; }
+            for(uint64_t i=0;i<effect_len;++i) {
                 semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::TableSlot,1);
-                const auto& observation=observations[ordinal];
-                const auto& statement=statements[ordinal];const auto& support=supports[ordinal];
-                const uint32_t binding=uint32_t(ordinal%result_task.bindings);
-                const auto& common=observations[binding];
-                if(observation.present!=(ordinal<result_task.bindings ? 2 : 1) ||
-                   (observation.truth!=1 && observation.truth!=2) ||
-                   (ordinal<result_task.bindings && !publication_identity_equal(observation.action,observation.intent,cold_work)) ||
-                   (ordinal>=result_task.bindings && (observation.truth!=common.truth ||
-                    !publication_identity_equal(observation.receipt,common.receipt,cold_work))) ||
-                   statement.record!=result_task.binding(binding)[1] || support.record!=UINT32_MAX ||
-                   support.polarity!=observation.truth ||
-                   !publication_identity_equal(observation.intent,selected->stable_identity,cold_work)) { exact=false;break; }
-                for(uint32_t field=0;field<10;++field) {
+                if(receipt[97+i]!=payload[i]){exact=false;break;}
+            }
+            if(!exact) { s_phase_err=1;break; }
+            const IntentEntry* selected=nullptr;
+            const auto* entries=reinterpret_cast<const IntentEntry*>(intents+1);
+            for(uint64_t i=0;i<intents->count;++i) {
+                semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::TableSlot,1);
+                const auto& entry=entries[i];
+                if(entry.payload_len!=output_len)continue;
+                bool same=true;
+                for(uint32_t b=0;b<32;++b) {
                     semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::TableSlot,1);
-                    if(statement.reconstruction[field])exact=false;
+                    same &= receipt[25+b]==reinterpret_cast<const uint8_t*>(entry.stable_identity)[b];
                 }
-                const uint64_t* identities[]={observation.receipt,observation.action,observation.intent,observation.support};
-                const uint32_t* decoded[]={support.provenance_words,support.source_words,support.context_words,support.scope_words};
-                for(uint32_t identity=0;identity<4;++identity) {
-                    if(!(identities[identity][0]|identities[identity][1]|identities[identity][2]|identities[identity][3]))exact=false;
-                    for(uint32_t word=0;word<4;++word) {
+                if(same){selected=&entry;break;}
+            }
+            if(!selected || output_len>intents->payload_used_bytes ||
+               selected->payload_offset>intents->payload_used_bytes-output_len) { s_phase_err=1;break; }
+            s_selected=selected;
+            for(uint64_t i=0;i<output_len;++i) {
+                semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::TableSlot,1);
+                if(receipt[payload_length_offset+8+i]!=payload[selected->payload_offset+i]){exact=false;break;}
+            }
+            if(!exact) { s_phase_err=1;break; }
+            outcome_bytes=replay ? replay->receiver_outcome_bytes : 0;
+            uint64_t retained_bytes=0;
+            if(old_queue->count>old_queue->payload_used_bytes/sizeof(AcknowledgementEntry) ||
+               !semantic_graph::checked_add(input.receipt_len,outcome_bytes,&joint_bytes)) { s_phase_err=1;break; }
+            retained_bytes=old_queue->payload_used_bytes-old_queue->count*sizeof(AcknowledgementEntry);
+            if(retained_bytes>old_queue->payload_capacity_bytes ||
+               joint_bytes>old_queue->payload_capacity_bytes) { s_phase_err=1;break; }
+            if(replay) {
+                if(!semantic_task_ground::decode(reinterpret_cast<const uint64_t*>(descriptor.task),
+                        descriptor.task_words,&result_task) || !result_task.coding ||
+                   !result_task.bindings || (replay->receiver_disposition!=1 && replay->receiver_disposition!=2) ||
+                   replay->receiver_outcome_bytes<265 ||
+                   !publication_pointer_span(replay->receiver_outcome,replay->receiver_outcome_bytes,1)) { s_phase_err=1;break; }
+                const bool completed=replay->receiver_disposition==1;
+                uint64_t expected_observations=0,batches=0;
+                if((!completed && replay->row_count) ||
+                   !semantic_graph::checked_add(replay->row_count,1,&batches) ||
+                   (completed && !semantic_graph::checked_mul(batches,result_task.bindings,&expected_observations)) ||
+                   replay->observation_count!=expected_observations ||
+                   replay->observation_count>UINT64_MAX/sizeof(semantic_task_ground::Observation) ||
+                   replay->observation_count>UINT64_MAX/sizeof(semantic_graph::DecodedStatement) ||
+                   replay->observation_count>UINT64_MAX/sizeof(semantic_graph::DecodedSupport) ||
+                   (replay->observation_count && (
+                    !publication_pointer_span(replay->observations,replay->observation_count*sizeof(semantic_task_ground::Observation),alignof(semantic_task_ground::Observation)) ||
+                    !publication_pointer_span(replay->statements,replay->observation_count*sizeof(semantic_graph::DecodedStatement),alignof(semantic_graph::DecodedStatement)) ||
+                    !publication_pointer_span(replay->supports,replay->observation_count*sizeof(semantic_graph::DecodedSupport),alignof(semantic_graph::DecodedSupport))))) { s_phase_err=1;break; }
+                const auto* terminal=reinterpret_cast<const uint8_t*>(replay->receiver_outcome);
+                const char outcome_domain[]="xlog.receiver.outcome.v1";
+                for(uint32_t index=0;index<sizeof(outcome_domain);++index) {
+                    semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::TableSlot,1);
+                    if(terminal[index]!=uint8_t(outcome_domain[index]))exact=false;
+                }
+                uint64_t terminal_status=0,content_bytes=0;
+                for(uint32_t index=0;index<8;++index) {
+                    semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::TableSlot,2);
+                    terminal_status|=uint64_t(terminal[217+index])<<(8*index);
+                    content_bytes|=uint64_t(terminal[225+index])<<(8*index);
+                }
+                if(!exact || terminal_status!=replay->receiver_disposition ||
+                   content_bytes!=replay->receiver_outcome_bytes-265 || !content_bytes ||
+                   (!completed && content_bytes>4096)) { s_phase_err=1;break; }
+                const uint64_t* expected_ids[]={selected->stable_identity,input.recipient_id,selected->effect_digest,
+                    selected->payload_digest,input.receipt_digest};
+                for(uint32_t identity=0;identity<5;++identity)for(uint32_t byte=0;byte<32;++byte) {
+                    semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::TableSlot,1);
+                    if(terminal[25+identity*32+byte]!=reinterpret_cast<const uint8_t*>(expected_ids[identity])[byte])exact=false;
+                }
+                uint8_t checkpoint=0;
+                for(uint32_t byte=0;byte<32;++byte) {
+                    semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::TableSlot,1);
+                    checkpoint|=terminal[185+byte];
+                }
+                uint64_t terminal_digest[4];semantic_graph::sha256(terminal,replay->receiver_outcome_bytes,terminal_digest,cold_work);
+                if(!exact || !checkpoint || !publication_identity_equal(terminal_digest,replay->receiver_outcome_digest,cold_work)) { s_phase_err=1;break; }
+                const auto* observations=reinterpret_cast<const semantic_task_ground::Observation*>(replay->observations);
+                const auto* statements=reinterpret_cast<const semantic_graph::DecodedStatement*>(replay->statements);
+                const auto* supports=reinterpret_cast<const semantic_graph::DecodedSupport*>(replay->supports);
+                for(uint64_t ordinal=0;ordinal<replay->observation_count && exact;++ordinal) {
+                    semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::TableSlot,1);
+                    const auto& observation=observations[ordinal];
+                    const auto& statement=statements[ordinal];const auto& support=supports[ordinal];
+                    const uint32_t binding=uint32_t(ordinal%result_task.bindings);
+                    const auto& common=observations[binding];
+                    if(observation.present!=(ordinal<result_task.bindings ? 2 : 1) ||
+                       (observation.truth!=1 && observation.truth!=2) ||
+                       (ordinal<result_task.bindings && !publication_identity_equal(observation.action,observation.intent,cold_work)) ||
+                       (ordinal>=result_task.bindings && (observation.truth!=common.truth ||
+                        !publication_identity_equal(observation.receipt,common.receipt,cold_work))) ||
+                       statement.record!=result_task.binding(binding)[1] || support.record!=UINT32_MAX ||
+                       support.polarity!=observation.truth ||
+                       !publication_identity_equal(observation.intent,selected->stable_identity,cold_work)) { exact=false;break; }
+                    for(uint32_t field=0;field<10;++field) {
                         semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::TableSlot,1);
-                        if(identities[identity][word]!=(uint64_t(decoded[identity][word*2])|
-                            (uint64_t(decoded[identity][word*2+1])<<32)))exact=false;
+                        if(statement.reconstruction[field])exact=false;
+                    }
+                    const uint64_t* identities[]={observation.receipt,observation.action,observation.intent,observation.support};
+                    const uint32_t* decoded[]={support.provenance_words,support.source_words,support.context_words,support.scope_words};
+                    for(uint32_t identity=0;identity<4;++identity) {
+                        if(!(identities[identity][0]|identities[identity][1]|identities[identity][2]|identities[identity][3]))exact=false;
+                        for(uint32_t word_i=0;word_i<4;++word_i) {
+                            semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::TableSlot,1);
+                            if(identities[identity][word_i]!=(uint64_t(decoded[identity][word_i*2])|
+                                (uint64_t(decoded[identity][word_i*2+1])<<32)))exact=false;
+                        }
+                    }
+                    const auto* original=result_task.observation(binding);
+                    for(uint32_t word_i=0;word_i<4;++word_i) {
+                        semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::TableSlot,1);
+                        if(original[word_i]!=(uint64_t(statement.identity_words[word_i*2])|
+                            (uint64_t(statement.identity_words[word_i*2+1])<<32)))exact=false;
                     }
                 }
-                const auto* original=result_task.observation(binding);
-                for(uint32_t word=0;word<4;++word) {
-                    semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::TableSlot,1);
-                    if(original[word]!=(uint64_t(statement.identity_words[word*2])|
-                        (uint64_t(statement.identity_words[word*2+1])<<32)))exact=false;
+                if(!exact) { s_phase_err=1;break; }
+            }
+            semantic_graph::sha256(receipt,input.receipt_len,digest,cold_work);
+            if(!publication_identity_equal(digest,input.receipt_digest,cold_work)) { s_phase_err=1;break; }
+            old_bytes=publication_range_bytes(control,*prior_ack);
+            uint64_t receipt_used=0;
+            const uint64_t acknowledged=publication_acknowledgement_chain(old_bytes,prior_ack->length_bytes,
+                *old_queue,selected,digest,nullptr,&receipt_used,chain,cold_work,replay ? replay->receiver_outcome_digest : nullptr);
+            if(acknowledged) { s_status=acknowledged;s_phase_err=1;break; }
+            cursor=prior_ack->length_bytes;
+            if(old_queue->count==old_queue->capacity ||
+               joint_bytes>old_queue->payload_capacity_bytes-receipt_used) { s_phase_err=1;break; }
+            const auto* storage=reinterpret_cast<const PublicationStorageEntry*>(control.storage);
+            if(ack_template.storage_slot>=control.storage_count || attempt_template.storage_slot>=control.storage_count ||
+               ack_template.storage_slot==prior_ack->storage_slot ||
+               ack_template.storage_slot==attempt_template.storage_slot ||
+               joint_bytes>UINT64_MAX-sizeof(AcknowledgementEntry) ||
+               cursor>storage[ack_template.storage_slot].bytes ||
+               sizeof(AcknowledgementEntry)+joint_bytes>storage[ack_template.storage_slot].bytes-cursor) { s_phase_err=1;break; }
+            if(replay && publication_append_replay_validate(control,*base,old,next_ranges,
+                s_append_entries_tpl,s_append_payload_tpl,*replay,*selected,result_task.mask_weighting,
+                result_task.clean_conditioning,nullptr,cold_work)) { s_phase_err=1;break; }
+            s_mask_w=result_task.mask_weighting;s_clean_c=result_task.clean_conditioning;
+            s_range_count=base->header.range_count;
+            s_cursor=0;
+        } while(false);
+    }
+    __syncthreads();
+    while(!s_phase_err) {
+        if(threadIdx.x==0) {
+            s_copy_dst=nullptr;s_copy_src=nullptr;s_copy_len=0;
+            const auto* old=s_old;
+            auto* next_ranges=s_next_ranges;
+            while(s_cursor<s_range_count && !s_phase_err && !s_copy_len) {
+                const uint64_t i=s_cursor++;
+                semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::TableSlot,1);
+                PublicationRange target=next_ranges[i];
+                semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(PublicationRange));
+                const uint64_t role=old[i].role;
+                next_ranges[i]=old[i];
+                semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(PublicationRange));
+                if(publication_mutable_role(role) && role!=1 && role!=2 && role!=31 &&
+                   !(role>=18 && role<=25) && role!=32 && role!=33 &&
+                   !(replay && replay->row_count && (role==56 || role==57))) {
+                    uint8_t* dst=nullptr;const uint8_t* src=nullptr;uint64_t len=0;
+                    if(publication_preserve_range_plan(control,old,s_range_count,old[i],target,&dst,&src,&len,cold_work)) {
+                        s_phase_err=1;break;
+                    }
+                    next_ranges[i]=target;
+                    semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(PublicationRange));
+                    s_copy_dst=dst;s_copy_src=src;s_copy_len=len;
                 }
             }
-            if(!exact)break;
         }
-        uint64_t digest[4];semantic_graph::sha256(receipt,input.receipt_len,digest,cold_work);
-        if(!publication_identity_equal(digest,input.receipt_digest,cold_work))break;
-        const uint8_t* old_bytes=publication_range_bytes(control,*prior_ack);
-        uint64_t chain[4]={},receipt_used=0;
-        const uint64_t acknowledged=publication_acknowledgement_chain(old_bytes,prior_ack->length_bytes,
-            *old_queue,selected,digest,nullptr,&receipt_used,chain,cold_work,replay ? replay->receiver_outcome_digest : nullptr);
-        if(acknowledged) { status=acknowledged;break; }
-        const uint64_t cursor=prior_ack->length_bytes;
-        if(old_queue->count==old_queue->capacity ||
-           joint_bytes>old_queue->payload_capacity_bytes-receipt_used)break;
-        const auto* storage=reinterpret_cast<const PublicationStorageEntry*>(control.storage);
-        if(ack_template.storage_slot>=control.storage_count || attempt_template.storage_slot>=control.storage_count ||
-           ack_template.storage_slot==prior_ack->storage_slot ||
-           ack_template.storage_slot==attempt_template.storage_slot ||
-           joint_bytes>UINT64_MAX-sizeof(AcknowledgementEntry) ||
-           cursor>storage[ack_template.storage_slot].bytes ||
-           sizeof(AcknowledgementEntry)+joint_bytes>storage[ack_template.storage_slot].bytes-cursor)break;
-        if(replay && publication_append_replay(control,*base,old,next_ranges,
-            append_entries_template,append_payload_template,*replay,*selected,result_task.mask_weighting,result_task.clean_conditioning,cold_work,false))break;
-        for(uint64_t i=0;i<base->header.range_count;++i) {
-            semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::TableSlot,1);
-            PublicationRange target=next_ranges[i];
-            semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(PublicationRange));
-            const uint64_t role=old[i].role;
-            next_ranges[i]=old[i];
-            semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(PublicationRange));
-            // Keep every unchanged owned mutable range in its original inactive
-            // backing. Aliasing the acquired directory would strand the next
-            // ordinary continuation or overwrite its still-read-leased source.
-            if(publication_mutable_role(role) && role!=1 && role!=2 && role!=31 &&
-               !(role>=18 && role<=25) && role!=32 && role!=33 &&
-               !(replay && replay->row_count && (role==56 || role==57))) {
-                if(publication_preserve_range(control,old,base->header.range_count,old[i],target,cold_work)) { exact=false;break; }
-                next_ranges[i]=target;
-                semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(PublicationRange));
-            }
+        __syncthreads();
+        if(s_phase_err)break;
+        if(s_copy_len) {
+            publication_copy_bytes_strided(s_copy_dst,s_copy_src,s_copy_len,threadIdx.x,blockDim.x);
+            __syncthreads();
+        } else {
+            break;
         }
-        if(!exact)break;
-        auto* next_ack=const_cast<PublicationRange*>(publication_find_range(next_ranges,base->header.range_count,32,0,cold_work));
-        auto* next_attempt=const_cast<PublicationRange*>(publication_find_range(next_ranges,base->header.range_count,33,0,cold_work));
-        next_ack->storage_slot=ack_template.storage_slot;
-        next_attempt->storage_slot=attempt_template.storage_slot;
-        next_ack->length_bytes=cursor+sizeof(AcknowledgementEntry)+joint_bytes;
-        next_ack->logical_begin=0;next_ack->logical_end=old_queue->count+1;
-        semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,5*sizeof(uint64_t));
-        auto* next_bytes=publication_range_bytes(control,*next_ack);
-        if(!next_bytes)break;
-        publication_copy_bytes(next_bytes,old_bytes,cursor,cold_work);
-        auto* queue=reinterpret_cast<AcknowledgementQueueHeader*>(next_bytes);
-        auto* added=reinterpret_cast<AcknowledgementEntry*>(next_bytes+cursor);
-        *added=AcknowledgementEntry{};
-        semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(*added));
-        semantic_graph::copy_identity(added->stable_identity,selected->stable_identity,cold_work);
-        semantic_graph::copy_identity(added->receipt_digest,digest,cold_work);
-        added->receipt_len=input.receipt_len;added->receiver_outcome_len=outcome_bytes;
-        semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(added->receiver_outcome_len));
-        if(replay)semantic_graph::copy_identity(added->receiver_outcome_digest,replay->receiver_outcome_digest,cold_work);
-        semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(added->receipt_len));
-        semantic_graph::copy_identity(added->previous_chain,chain,cold_work);
-        publication_fold(chain,32,old_queue->count,added->stable_identity,cold_work);
-        publication_fold(chain,32,old_queue->count,added->receipt_digest,cold_work);
-        publication_fold(chain,32,old_queue->count,added->receiver_outcome_digest,cold_work);
-        semantic_graph::copy_identity(added->chain,chain,cold_work);
-        publication_copy_bytes(next_bytes+cursor+sizeof(AcknowledgementEntry),receipt,input.receipt_len,cold_work);
-        if(replay)publication_copy_bytes(next_bytes+cursor+sizeof(AcknowledgementEntry)+input.receipt_len,
-            reinterpret_cast<const uint8_t*>(replay->receiver_outcome),outcome_bytes,cold_work);
-        ++queue->count;queue->payload_used_bytes+=sizeof(AcknowledgementEntry)+joint_bytes;
-        semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,2*sizeof(uint64_t));
-        semantic_graph::copy_identity(queue->chain_head,chain,cold_work);
-        if(replay && publication_append_replay(control,*base,old,next_ranges,
-            append_entries_template,append_payload_template,*replay,*selected,result_task.mask_weighting,result_task.clean_conditioning,cold_work))break;
-        auto& next=*publication_bank(control,word^1);
-        if(replay && next.header.abi==1) {
-            const semantic_graph::ResidentHandle retired{next.header.semantic_owner,semantic_graph::kRootKind,
-                next.header.semantic_slot,next.header.semantic_generation};
-            if(!publication_retire_root(descriptor,retired,protected_root,&work)){status=6;break;}
-            // The same inactive backing no longer owns a root even if a later
-            // pre-publication check refuses this append.
-            next.header.abi=0;
-            semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(next.header.abi));
-        }
-        next=*base;
-        semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(next));
-        if(replay && replay->receiver_disposition==1) {
-            staged_bank=&next;
-            auto* ground_range=const_cast<PublicationRange*>(publication_find_range(next_ranges,
-                base->header.range_count,semantic_task_ground::kPublicationRole,0,cold_work));
-            auto* ground_bytes=ground_range ? publication_range_bytes(control,*ground_range) : nullptr;
-            semantic_task_ground::Plane plane{};
-            if(!ground_bytes || !semantic_task_ground::decode_plane(reinterpret_cast<uint64_t>(ground_bytes),
-                ground_range->length_bytes,result_task,&plane))break;
-            const auto* observations=reinterpret_cast<const semantic_task_ground::Observation*>(replay->observations);
-            for(uint32_t ordinal=0;ordinal<result_task.bindings;++ordinal) {
-                const uint64_t accumulated=plane.observations[ordinal].truth|observations[ordinal].truth;
-                plane.observations[ordinal]=observations[ordinal];
-                plane.observations[ordinal].truth=accumulated;
-                semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,
-                    sizeof(semantic_task_ground::Observation));
-            }
-            semantic_call(descriptor,semantic_graph::kResidentForkAdmission,&protected_root,nullptr,&candidate,
-                nullptr,nullptr,&work);
-            candidate_live=candidate.words[41]!=0;
-            if(candidate.words[0]!=semantic_graph::kOk)break;
-            const auto* statements=reinterpret_cast<const semantic_graph::DecodedStatement*>(replay->statements);
-            const auto* supports=reinterpret_cast<const semantic_graph::DecodedSupport*>(replay->supports);
-            for(uint64_t ordinal=0;ordinal<replay->observation_count;++ordinal) {
-                semantic_call(descriptor,semantic_graph::kResidentInsertSupportAdmission,nullptr,&candidate,&candidate,
-                    statements+ordinal,supports+ordinal,&work);
-                if(candidate.words[0]!=semantic_graph::kOk)break;
-            }
-            if(candidate.words[0]!=semantic_graph::kOk)break;
-            semantic_call(descriptor,semantic_graph::kResidentSealAdmission,nullptr,&candidate,&sealed,
-                nullptr,nullptr,&work);
-            if(sealed.words[0]!=semantic_graph::kOk || sealed.words[33]!=semantic_graph::kRootKind)break;
-            candidate_live=false;sealed_live=sealed.words[1]!=semantic_graph::kOutcomeUnchanged;
-            next.header.semantic_owner=sealed.words[39];next.header.semantic_slot=sealed.words[34];
-            next.header.semantic_generation=sealed.words[35];
-            semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,3*sizeof(uint64_t));
-            semantic_graph::copy_identity(next.header.semantic_digest,sealed.words+16,cold_work);
-            for(uint32_t extent=0;extent<3;++extent)next.header.semantic_extents[extent]=sealed.words[13+extent];
-            semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(next.header.semantic_extents));
-            // Refresh the actual baseline through the same full program and
-            // authenticated dual-support engine used by ordinary execution.
-            // The other two candidate banks did not execute in this ingress.
-            next.state.task_evaluation={};next.state.execution_work=work;
-            semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(next.state.task_evaluation)+sizeof(next.state.execution_work));
-            for(uint64_t query=0;query<3*uint64_t(result_task.queries);++query) {
-                plane.query_rows[query]={};
-                semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,
-                    sizeof(semantic_task_ground::Query));
-            }
-            Descriptor result_descriptor=descriptor;
-            result_descriptor.task_ground=reinterpret_cast<uint64_t>(ground_bytes);
-            result_descriptor.task_ground_bytes=ground_range->length_bytes;
-            TaskProgramBank program_bank{};uint32_t derived=0;
-            const semantic_graph::ResidentHandle observed_root{next.header.semantic_owner,semantic_graph::kRootKind,
-                next.header.semantic_slot,next.header.semantic_generation};
-            if(!task_program_bank(reinterpret_cast<const uint64_t*>(descriptor.task),descriptor.task_words,&program_bank) ||
-               task_program_rebase_entry(result_descriptor,program_bank.task,plane,observed_root,cold_work)!=semantic_program::Status::Ok ||
-               task_program_queries(result_descriptor,reinterpret_cast<const uint64_t*>(descriptor.task),
-                    program_bank,0,&next.state)!=TaskProgramQueryOutcome::Ok ||
-               next.state.execution_work.overflow)break;
-            work=next.state.execution_work;
-        }
-        next.header.sealed_epoch=(word>>1)+1;
-        next.header.base_word=word;
-        next.header.publication_word=(next.header.sealed_epoch<<1)|((word&1)^1);
-        --next.header.fuel;
-        semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,4*sizeof(uint64_t));
-        publication_derive_origin(next,base->header,replay ? PublicationOriginKind::ReplayAcknowledgement :
-            PublicationOriginKind::DeliveryAcknowledgement,cold_work);
-        if(publication_write_attempt(control,next,*base,5,cold_work) || !next_attempt)break;
-        if(!publication_charge_native_work(cold_work,work,charged_events))break;
-        // The selector CAS, guaranteed gate retirement and caller's refusal
-        // record are the remaining canonical writes on success. Check their
-        // combined extent before exposing the successor, without charging an
-        // operation that has not yet reached its original write boundary.
-        if(cold_work && (cold_work->units>UINT64_MAX-3*sizeof(uint64_t) ||
-           cold_work->events[unsigned(semantic_graph::NativeWorkEvent::CanonicalByte)]>UINT64_MAX-3*sizeof(uint64_t))) {
-            cold_work->overflow=1;break;
-        }
-        semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(control.word));
-        status=publication_compare_exchange(control.word,word,next.header.publication_word) ? 0 : 3;
-    } while(false);
-    if(status!=0 && sealed_live) {
-        const semantic_graph::ResidentHandle refused{sealed.words[39],semantic_graph::kRootKind,
-            sealed.words[34],sealed.words[35]};
-        if(!publication_retire_root(descriptor,refused,protected_root,&work))status=6;
-    } else if(status!=0 && candidate_live) {
-        semantic_graph::Receipt cleanup{};
-        semantic_call(descriptor,semantic_graph::kResidentDiscardAdmission,nullptr,&candidate,&cleanup,
-            nullptr,nullptr,&work);
-        if(cleanup.words[0]!=semantic_graph::kOk)status=6;
     }
-    if(!publication_charge_native_work(cold_work,work,charged_events))status=6;
-    if(status!=0 && staged_bank) {
-        staged_bank->header.abi=0;
-        semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(staged_bank->header.abi));
+    if(!s_phase_err) {
+        if(threadIdx.x==0) {
+            s_copy_dst=s_dst1=s_dst2=nullptr;
+            s_copy_src=s_src1=s_src2=nullptr;
+            s_copy_len=s_len1=s_len2=0;
+            auto* next_ranges=s_next_ranges;
+            auto* next_ack=const_cast<PublicationRange*>(publication_find_range(next_ranges,s_range_count,32,0,cold_work));
+            next_attempt=const_cast<PublicationRange*>(publication_find_range(next_ranges,s_range_count,33,0,cold_work));
+            next_ack->storage_slot=ack_template.storage_slot;
+            next_attempt->storage_slot=attempt_template.storage_slot;
+            next_ack->length_bytes=cursor+sizeof(AcknowledgementEntry)+joint_bytes;
+            next_ack->logical_begin=0;next_ack->logical_end=old_queue->count+1;
+            semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,5*sizeof(uint64_t));
+            next_bytes=publication_range_bytes(control,*next_ack);
+            if(!next_bytes) {
+                s_phase_err=1;
+            } else {
+                if(cursor) {
+                    semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,cursor);
+                    s_copy_dst=next_bytes;s_copy_src=old_bytes;s_copy_len=cursor;
+                }
+                if(input.receipt_len) {
+                    semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,input.receipt_len);
+                    s_dst1=next_bytes+cursor+sizeof(AcknowledgementEntry);
+                    s_src1=receipt;s_len1=input.receipt_len;
+                }
+                if(replay && outcome_bytes) {
+                    semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,outcome_bytes);
+                    s_dst2=next_bytes+cursor+sizeof(AcknowledgementEntry)+input.receipt_len;
+                    s_src2=reinterpret_cast<const uint8_t*>(replay->receiver_outcome);s_len2=outcome_bytes;
+                }
+            }
+        }
+        __syncthreads();
+        if(!s_phase_err) {
+            if(s_copy_len)publication_copy_bytes_strided(s_copy_dst,s_copy_src,s_copy_len,threadIdx.x,blockDim.x);
+            if(s_len1)publication_copy_bytes_strided(s_dst1,s_src1,s_len1,threadIdx.x,blockDim.x);
+            if(s_len2)publication_copy_bytes_strided(s_dst2,s_src2,s_len2,threadIdx.x,blockDim.x);
+            __syncthreads();
+            if(threadIdx.x==0) {
+                auto* queue=reinterpret_cast<AcknowledgementQueueHeader*>(next_bytes);
+                auto* added=reinterpret_cast<AcknowledgementEntry*>(next_bytes+cursor);
+                *added=AcknowledgementEntry{};
+                semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(*added));
+                semantic_graph::copy_identity(added->stable_identity,s_selected->stable_identity,cold_work);
+                semantic_graph::copy_identity(added->receipt_digest,digest,cold_work);
+                added->receipt_len=input.receipt_len;added->receiver_outcome_len=outcome_bytes;
+                semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(added->receiver_outcome_len));
+                if(replay)semantic_graph::copy_identity(added->receiver_outcome_digest,replay->receiver_outcome_digest,cold_work);
+                semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(added->receipt_len));
+                semantic_graph::copy_identity(added->previous_chain,chain,cold_work);
+                publication_fold(chain,32,old_queue->count,added->stable_identity,cold_work);
+                publication_fold(chain,32,old_queue->count,added->receipt_digest,cold_work);
+                publication_fold(chain,32,old_queue->count,added->receiver_outcome_digest,cold_work);
+                semantic_graph::copy_identity(added->chain,chain,cold_work);
+                ++queue->count;queue->payload_used_bytes+=sizeof(AcknowledgementEntry)+joint_bytes;
+                semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,2*sizeof(uint64_t));
+                semantic_graph::copy_identity(queue->chain_head,chain,cold_work);
+                s_do_replay_commit=replay ? 1u : 0u;
+            }
+            __syncthreads();
+        }
     }
-    publication_store(control.reader_gate,0);
-    semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(control.reader_gate));
-    return status;
+    if(!s_phase_err && s_do_replay_commit) {
+        const uint64_t replay_err=publication_append_replay_commit_convergent(
+            control,*s_base,s_old,s_next_ranges,s_append_entries_tpl,s_append_payload_tpl,
+            *replay,*s_selected,s_mask_w,s_clean_c,threadIdx.x==0 ? cold_work : nullptr);
+        if(threadIdx.x==0 && replay_err)s_phase_err=1;
+        __syncthreads();
+    }
+    if(threadIdx.x==0) {
+        uint64_t status=s_status;
+        if(!s_phase_err) {
+            const auto* base=s_base;
+            auto* next_ranges=s_next_ranges;
+            do {
+                auto& next=*publication_bank(control,word^1);
+                if(replay && next.header.abi==1) {
+                    const semantic_graph::ResidentHandle retired{next.header.semantic_owner,semantic_graph::kRootKind,
+                        next.header.semantic_slot,next.header.semantic_generation};
+                    if(!publication_retire_root(descriptor,retired,protected_root,&work)){status=6;break;}
+                    next.header.abi=0;
+                    semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(next.header.abi));
+                }
+                next=*base;
+                semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(next));
+                if(replay && replay->receiver_disposition==1) {
+                    staged_bank=&next;
+                    auto* ground_range=const_cast<PublicationRange*>(publication_find_range(next_ranges,
+                        base->header.range_count,semantic_task_ground::kPublicationRole,0,cold_work));
+                    auto* ground_bytes=ground_range ? publication_range_bytes(control,*ground_range) : nullptr;
+                    semantic_task_ground::Plane plane{};
+                    if(!ground_bytes || !semantic_task_ground::decode_plane(reinterpret_cast<uint64_t>(ground_bytes),
+                        ground_range->length_bytes,result_task,&plane))break;
+                    const auto* observations=reinterpret_cast<const semantic_task_ground::Observation*>(replay->observations);
+                    for(uint32_t ordinal=0;ordinal<result_task.bindings;++ordinal) {
+                        const uint64_t accumulated=plane.observations[ordinal].truth|observations[ordinal].truth;
+                        plane.observations[ordinal]=observations[ordinal];
+                        plane.observations[ordinal].truth=accumulated;
+                        semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,
+                            sizeof(semantic_task_ground::Observation));
+                    }
+                    semantic_call(descriptor,semantic_graph::kResidentForkAdmission,&protected_root,nullptr,&candidate,
+                        nullptr,nullptr,&work);
+                    candidate_live=candidate.words[41]!=0;
+                    if(candidate.words[0]!=semantic_graph::kOk)break;
+                    const auto* statements=reinterpret_cast<const semantic_graph::DecodedStatement*>(replay->statements);
+                    const auto* supports=reinterpret_cast<const semantic_graph::DecodedSupport*>(replay->supports);
+                    for(uint64_t ordinal=0;ordinal<replay->observation_count;++ordinal) {
+                        semantic_call(descriptor,semantic_graph::kResidentInsertSupportAdmission,nullptr,&candidate,&candidate,
+                            statements+ordinal,supports+ordinal,&work);
+                        if(candidate.words[0]!=semantic_graph::kOk)break;
+                    }
+                    if(candidate.words[0]!=semantic_graph::kOk)break;
+                    semantic_call(descriptor,semantic_graph::kResidentSealAdmission,nullptr,&candidate,&sealed,
+                        nullptr,nullptr,&work);
+                    if(sealed.words[0]!=semantic_graph::kOk || sealed.words[33]!=semantic_graph::kRootKind)break;
+                    candidate_live=false;sealed_live=sealed.words[1]!=semantic_graph::kOutcomeUnchanged;
+                    next.header.semantic_owner=sealed.words[39];next.header.semantic_slot=sealed.words[34];
+                    next.header.semantic_generation=sealed.words[35];
+                    semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,3*sizeof(uint64_t));
+                    semantic_graph::copy_identity(next.header.semantic_digest,sealed.words+16,cold_work);
+                    for(uint32_t extent=0;extent<3;++extent)next.header.semantic_extents[extent]=sealed.words[13+extent];
+                    semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(next.header.semantic_extents));
+                    next.state.task_evaluation={};next.state.execution_work=work;
+                    semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(next.state.task_evaluation)+sizeof(next.state.execution_work));
+                    for(uint64_t query=0;query<3*uint64_t(result_task.queries);++query) {
+                        plane.query_rows[query]={};
+                        semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,
+                            sizeof(semantic_task_ground::Query));
+                    }
+                    Descriptor result_descriptor=descriptor;
+                    result_descriptor.task_ground=reinterpret_cast<uint64_t>(ground_bytes);
+                    result_descriptor.task_ground_bytes=ground_range->length_bytes;
+                    TaskProgramBank program_bank{};
+                    const semantic_graph::ResidentHandle observed_root{next.header.semantic_owner,semantic_graph::kRootKind,
+                        next.header.semantic_slot,next.header.semantic_generation};
+                    if(!task_program_bank(reinterpret_cast<const uint64_t*>(descriptor.task),descriptor.task_words,&program_bank) ||
+                       task_program_rebase_entry(result_descriptor,program_bank.task,plane,observed_root,cold_work)!=semantic_program::Status::Ok ||
+                       task_program_queries(result_descriptor,reinterpret_cast<const uint64_t*>(descriptor.task),
+                            program_bank,0,&next.state)!=TaskProgramQueryOutcome::Ok ||
+                       next.state.execution_work.overflow)break;
+                    work=next.state.execution_work;
+                }
+                next.header.sealed_epoch=(word>>1)+1;
+                next.header.base_word=word;
+                next.header.publication_word=(next.header.sealed_epoch<<1)|((word&1)^1);
+                --next.header.fuel;
+                semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,4*sizeof(uint64_t));
+                publication_derive_origin(next,base->header,replay ? PublicationOriginKind::ReplayAcknowledgement :
+                    PublicationOriginKind::DeliveryAcknowledgement,cold_work);
+                if(publication_write_attempt(control,next,*base,5,cold_work) || !next_attempt)break;
+                if(!publication_charge_native_work(cold_work,work,charged_events))break;
+                if(cold_work && (cold_work->units>UINT64_MAX-3*sizeof(uint64_t) ||
+                   cold_work->events[unsigned(semantic_graph::NativeWorkEvent::CanonicalByte)]>UINT64_MAX-3*sizeof(uint64_t))) {
+                    cold_work->overflow=1;break;
+                }
+                semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(control.word));
+                status=publication_compare_exchange(control.word,word,next.header.publication_word) ? 0 : 3;
+            } while(false);
+        }
+        if(status!=0 && sealed_live) {
+            const semantic_graph::ResidentHandle refused{sealed.words[39],semantic_graph::kRootKind,
+                sealed.words[34],sealed.words[35]};
+            if(!publication_retire_root(descriptor,refused,protected_root,&work))status=6;
+        } else if(status!=0 && candidate_live) {
+            semantic_graph::Receipt cleanup{};
+            semantic_call(descriptor,semantic_graph::kResidentDiscardAdmission,nullptr,&candidate,&cleanup,
+                nullptr,nullptr,&work);
+            if(cleanup.words[0]!=semantic_graph::kOk)status=6;
+        }
+        if(!publication_charge_native_work(cold_work,work,charged_events))status=6;
+        if(status!=0 && staged_bank) {
+            staged_bank->header.abi=0;
+            semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(staged_bank->header.abi));
+        }
+        publication_store(control.reader_gate,0);
+        semantic_graph::charge_native(cold_work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(control.reader_gate));
+        s_status=status;
+    }
+    __syncthreads();
+    return s_status;
 }
+// Convergent across all threads in the launch block (works for blockDim.x == 1 and 256).
 __device__ uint64_t publication_materialize_training(PublicationControl& control,
         const TrainingOriginalMaterializationInput& input,semantic_graph::NativeWorkTally* work) {
-    if(!input.lease || !control.contract || !publication_compare_exchange(control.reader_gate,0,1))return 2;
-    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,8);
-    uint64_t status=1;
-    do {
-        const auto& lease=*reinterpret_cast<const PublicationLease*>(input.lease);
-        const uint64_t word=publication_load(control.word);
-        const auto* base=publication_acquired_bank(control,lease,work);
-        const auto& contract=*reinterpret_cast<const PublicationContract*>(control.contract);
-        if(!base || word!=lease.word || base->header.terminal!=0 ||
-           control.reader_counts[word&1]!=1 || control.reader_counts[(word&1)^1] ||
-           (word>>1)==(UINT64_MAX>>1) || !contract.replay_row_capacity ||
-           contract.replay_original_slot_boundary>contract.replay_row_capacity ||
-           !input.original_count || input.original_count>contract.replay_original_slot_boundary ||
-           !(input.original_prefix_identity[0]|input.original_prefix_identity[1]|input.original_prefix_identity[2]|input.original_prefix_identity[3]) ||
-           publication_validate_selected_model(control,*base,work))break;
-        const auto* old=reinterpret_cast<const PublicationRange*>(control.directories[word&1]);
-        auto* next_ranges=reinterpret_cast<PublicationRange*>(control.directories[(word&1)^1]);
-        const auto* old_entries=publication_find_range(old,base->header.range_count,56,0,work);
-        const auto* target=publication_find_range(next_ranges,base->header.range_count,56,0,work);
-        if(!old_entries || !target || old_entries->length_bytes!=sizeof(SemanticTrainingReplayAppendHeader) ||
-           target->storage_slot==old_entries->storage_slot || target->storage_slot>=control.storage_count)break;
-        const auto* bytes=publication_range_bytes(control,*old_entries);
-        if(!bytes)break;
-        const auto& original=*reinterpret_cast<const SemanticTrainingReplayAppendHeader*>(bytes);
-        if(original.abi!=1 || original.original_stage || original.original_count || original.count || original.eligible_count ||
-           original.payload_used_bytes || original.capacity!=contract.replay_row_capacity-contract.replay_original_slot_boundary ||
-           original.payload_capacity_bytes!=contract.replay_payload_capacity_bytes ||
-           (original.original_prefix_identity[0]|original.original_prefix_identity[1]|original.original_prefix_identity[2]|original.original_prefix_identity[3]) ||
-           (original.chain_head[0]|original.chain_head[1]|original.chain_head[2]|original.chain_head[3]))break;
-        uint64_t total=0;bool valid=true;
-        for(uint32_t i=0;i<7;++i) {
-            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
-            if(input.lengths[i]>UINT64_MAX-total ||
-               (input.lengths[i] && !publication_pointer_span(input.destinations[i],input.lengths[i],8))) {valid=false;break;}
-            total+=input.lengths[i];
-        }
-        if(!valid || total!=input.source_bytes || !publication_pointer_span(input.source,total,8) ||
-           contract.replay_row_capacity>UINT64_MAX/sizeof(TrainingViewRowDescriptor) ||
-           input.lengths[0]!=contract.replay_row_capacity*sizeof(TrainingViewRowDescriptor) ||
-           input.lengths[1]!=contract.replay_raw_capacity_bytes || input.lengths[2]!=sizeof(SemanticTrainingObjectiveRecord) ||
-           input.lengths[3]!=8*sizeof(SemanticTrainingObjectiveGroupRecord) ||
-           contract.replay_row_capacity>UINT64_MAX/64 || input.lengths[4]!=contract.replay_row_capacity*64 ||
-           input.lengths[5]!=5*sizeof(SemanticTrainingCanaryRecord))break;
-        const auto* source=reinterpret_cast<const uint8_t*>(input.source);
-        const auto& objective=*reinterpret_cast<const SemanticTrainingObjectiveRecord*>(source+input.lengths[0]+input.lengths[1]);
-        if(objective.row_count!=input.original_count || objective.group_count!=8 || objective.canary_count!=5 ||
-           !objective.capacity || objective.capacity>UINT64_MAX/8 ||
-           !publication_identity_equal(objective.task_identity,contract.task_identity,work))break;
-        if(input.lengths[6]) {
-            if(objective.canary_source_words<13 || (objective.canary_source_words-13)%5 ||
-               objective.canary_source_offset>objective.protected_member_count ||
-               objective.canary_source_words>objective.protected_member_count-objective.canary_source_offset)break;
-            const uint64_t canary_statements=(objective.canary_source_words-13)/5;
-            if(canary_statements>(UINT64_MAX-13)/7)break;
-            const uint64_t protected_prefix=canary_statements*7+13;
-            if(protected_prefix>UINT64_MAX-objective.capacity)break;
-            const uint64_t protected_capacity=protected_prefix+objective.capacity;
-            if(protected_capacity>UINT64_MAX/8 || objective.protected_member_count>protected_capacity ||
-               input.lengths[6]!=protected_capacity*8)break;
-        }
-        const PublicationRange target_template=*target;
-        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(PublicationRange));
-        valid=true;
-        for(uint64_t i=0;i<base->header.range_count;++i) {
-            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
-            const uint64_t role=old[i].role;
-            if(!publication_mutable_role(role) || role==56 || role==1 || role==2 || role==31 || (role>=18 && role<=25)) {
-                next_ranges[i]=old[i];
-                semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(PublicationRange));
-            } else if(publication_preserve_range(control,old,base->header.range_count,old[i],next_ranges[i],work)) {
-                valid=false;break;
+    __shared__ uint64_t s_status,s_cursor,s_range_count,s_copy_len;
+    __shared__ uint32_t s_held,s_phase_err;
+    __shared__ const PublicationBank* s_base;
+    __shared__ const PublicationRange* s_old;
+    __shared__ PublicationRange* s_next_ranges;
+    __shared__ uint8_t* s_copy_dst;
+    __shared__ const uint8_t* s_copy_src;
+    // Per-thread state used solely by thread 0 across convergent phases.
+    uint64_t word=0,offset=0;
+    const uint8_t* source=nullptr;
+    PublicationRange target_template{};
+    SemanticTrainingReplayAppendHeader original{};
+    uint8_t* next_bytes=nullptr;
+    if(threadIdx.x==0) {
+        s_status=1;s_held=0;s_phase_err=0;s_cursor=0;s_range_count=0;s_copy_len=0;
+        s_base=nullptr;s_old=nullptr;s_next_ranges=nullptr;
+        if(!input.lease || !control.contract || !publication_compare_exchange(control.reader_gate,0,1)) {
+            s_status=2;s_phase_err=1;
+        } else {
+            s_held=1;
+            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,8);
+            const auto& lease=*reinterpret_cast<const PublicationLease*>(input.lease);
+            word=publication_load(control.word);
+            s_base=publication_acquired_bank(control,lease,work);
+            const auto& contract=*reinterpret_cast<const PublicationContract*>(control.contract);
+            if(!s_base || word!=lease.word || s_base->header.terminal!=0 ||
+               control.reader_counts[word&1]!=1 || control.reader_counts[(word&1)^1] ||
+               (word>>1)==(UINT64_MAX>>1) || !contract.replay_row_capacity ||
+               contract.replay_original_slot_boundary>contract.replay_row_capacity ||
+               !input.original_count || input.original_count>contract.replay_original_slot_boundary ||
+               !(input.original_prefix_identity[0]|input.original_prefix_identity[1]|input.original_prefix_identity[2]|input.original_prefix_identity[3])) {
+                s_phase_err=1;
             }
         }
-        if(!valid)break;
-        auto* next_entries=const_cast<PublicationRange*>(publication_find_range(next_ranges,base->header.range_count,56,0,work));
-        next_entries->storage_slot=target_template.storage_slot;
-        next_entries->generation=target_template.generation;
-        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,2*sizeof(uint64_t));
-        auto* next_bytes=publication_range_bytes(control,*next_entries);
-        if(!next_bytes)break;
-        uint64_t offset=0;
-        for(uint32_t i=0;i<7;++i) {
+    }
+    __syncthreads();
+    if(!s_held)return s_status;
+    if(!s_phase_err) {
+        const uint64_t model_err=publication_validate_selected_model_convergent(
+            control,*s_base,threadIdx.x==0 ? work : nullptr);
+        if(threadIdx.x==0 && model_err)s_phase_err=1;
+        __syncthreads();
+    }
+    if(!s_phase_err && threadIdx.x==0) {
+        const auto* base=s_base;
+        const auto& contract=*reinterpret_cast<const PublicationContract*>(control.contract);
+        do {
+            s_old=reinterpret_cast<const PublicationRange*>(control.directories[word&1]);
+            s_next_ranges=reinterpret_cast<PublicationRange*>(control.directories[(word&1)^1]);
+            const auto* old=s_old;
+            auto* next_ranges=s_next_ranges;
+            const auto* old_entries=publication_find_range(old,base->header.range_count,56,0,work);
+            const auto* target=publication_find_range(next_ranges,base->header.range_count,56,0,work);
+            if(!old_entries || !target || old_entries->length_bytes!=sizeof(SemanticTrainingReplayAppendHeader) ||
+               target->storage_slot==old_entries->storage_slot || target->storage_slot>=control.storage_count) { s_phase_err=1;break; }
+            const auto* bytes=publication_range_bytes(control,*old_entries);
+            if(!bytes) { s_phase_err=1;break; }
+            original=*reinterpret_cast<const SemanticTrainingReplayAppendHeader*>(bytes);
+            if(original.abi!=1 || original.original_stage || original.original_count || original.count || original.eligible_count ||
+               original.payload_used_bytes || original.capacity!=contract.replay_row_capacity-contract.replay_original_slot_boundary ||
+               original.payload_capacity_bytes!=contract.replay_payload_capacity_bytes ||
+               (original.original_prefix_identity[0]|original.original_prefix_identity[1]|original.original_prefix_identity[2]|original.original_prefix_identity[3]) ||
+               (original.chain_head[0]|original.chain_head[1]|original.chain_head[2]|original.chain_head[3])) { s_phase_err=1;break; }
+            uint64_t total=0;bool valid=true;
+            for(uint32_t i=0;i<7;++i) {
+                semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
+                if(input.lengths[i]>UINT64_MAX-total ||
+                   (input.lengths[i] && !publication_pointer_span(input.destinations[i],input.lengths[i],8))) {valid=false;break;}
+                total+=input.lengths[i];
+            }
+            if(!valid || total!=input.source_bytes || !publication_pointer_span(input.source,total,8) ||
+               contract.replay_row_capacity>UINT64_MAX/sizeof(TrainingViewRowDescriptor) ||
+               input.lengths[0]!=contract.replay_row_capacity*sizeof(TrainingViewRowDescriptor) ||
+               input.lengths[1]!=contract.replay_raw_capacity_bytes || input.lengths[2]!=sizeof(SemanticTrainingObjectiveRecord) ||
+               input.lengths[3]!=8*sizeof(SemanticTrainingObjectiveGroupRecord) ||
+               contract.replay_row_capacity>UINT64_MAX/64 || input.lengths[4]!=contract.replay_row_capacity*64 ||
+               input.lengths[5]!=5*sizeof(SemanticTrainingCanaryRecord)) { s_phase_err=1;break; }
+            source=reinterpret_cast<const uint8_t*>(input.source);
+            const auto& objective=*reinterpret_cast<const SemanticTrainingObjectiveRecord*>(source+input.lengths[0]+input.lengths[1]);
+            if(objective.row_count!=input.original_count || objective.group_count!=8 || objective.canary_count!=5 ||
+               !objective.capacity || objective.capacity>UINT64_MAX/8 ||
+               !publication_identity_equal(objective.task_identity,contract.task_identity,work)) { s_phase_err=1;break; }
+            if(input.lengths[6]) {
+                if(objective.canary_source_words<13 || (objective.canary_source_words-13)%5 ||
+                   objective.canary_source_offset>objective.protected_member_count ||
+                   objective.canary_source_words>objective.protected_member_count-objective.canary_source_offset) { s_phase_err=1;break; }
+                const uint64_t canary_statements=(objective.canary_source_words-13)/5;
+                if(canary_statements>(UINT64_MAX-13)/7) { s_phase_err=1;break; }
+                const uint64_t protected_prefix=canary_statements*7+13;
+                if(protected_prefix>UINT64_MAX-objective.capacity) { s_phase_err=1;break; }
+                const uint64_t protected_capacity=protected_prefix+objective.capacity;
+                if(protected_capacity>UINT64_MAX/8 || objective.protected_member_count>protected_capacity ||
+                   input.lengths[6]!=protected_capacity*8) { s_phase_err=1;break; }
+            }
+            target_template=*target;
+            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(PublicationRange));
+            s_range_count=base->header.range_count;
+            s_cursor=0;
+        } while(false);
+    }
+    __syncthreads();
+    while(!s_phase_err) {
+        if(threadIdx.x==0) {
+            s_copy_dst=nullptr;s_copy_src=nullptr;s_copy_len=0;
+            const auto* old=s_old;
+            auto* next_ranges=s_next_ranges;
+            while(s_cursor<s_range_count && !s_phase_err && !s_copy_len) {
+                const uint64_t i=s_cursor++;
+                semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
+                const uint64_t role=old[i].role;
+                if(!publication_mutable_role(role) || role==56 || role==1 || role==2 || role==31 || (role>=18 && role<=25)) {
+                    next_ranges[i]=old[i];
+                    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(PublicationRange));
+                } else {
+                    uint8_t* dst=nullptr;const uint8_t* src=nullptr;uint64_t len=0;
+                    if(publication_preserve_range_plan(control,old,s_range_count,old[i],next_ranges[i],&dst,&src,&len,work)) {
+                        s_phase_err=1;break;
+                    }
+                    s_copy_dst=dst;s_copy_src=src;s_copy_len=len;
+                }
+            }
+        }
+        __syncthreads();
+        if(s_phase_err)break;
+        if(s_copy_len) {
+            publication_copy_bytes_strided(s_copy_dst,s_copy_src,s_copy_len,threadIdx.x,blockDim.x);
+            __syncthreads();
+        } else {
+            break;
+        }
+    }
+    if(!s_phase_err) {
+        if(threadIdx.x==0) {
+            auto* next_entries=const_cast<PublicationRange*>(publication_find_range(s_next_ranges,s_range_count,56,0,work));
+            next_entries->storage_slot=target_template.storage_slot;
+            next_entries->generation=target_template.generation;
+            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,2*sizeof(uint64_t));
+            next_bytes=publication_range_bytes(control,*next_entries);
+            if(!next_bytes)s_phase_err=1;
+            offset=0;
+        }
+        __syncthreads();
+    }
+    for(uint32_t i=0;!s_phase_err && i<7;++i) {
+        if(threadIdx.x==0) {
+            s_copy_dst=nullptr;s_copy_src=nullptr;s_copy_len=0;
             semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
-            if(input.lengths[i])publication_copy_bytes(reinterpret_cast<uint8_t*>(input.destinations[i]),source+offset,input.lengths[i],work);
+            if(input.lengths[i]) {
+                semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,input.lengths[i]);
+                s_copy_dst=reinterpret_cast<uint8_t*>(input.destinations[i]);
+                s_copy_src=source+offset;
+                s_copy_len=input.lengths[i];
+            }
             offset+=input.lengths[i];
         }
-        auto sealed=original;
-        sealed.original_stage=1;sealed.original_count=input.original_count;
-        semantic_graph::copy_identity(sealed.original_prefix_identity,input.original_prefix_identity,work);
-        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,
-            2*sizeof(SemanticTrainingReplayAppendHeader)+2*sizeof(uint64_t));
-        *reinterpret_cast<SemanticTrainingReplayAppendHeader*>(next_bytes)=sealed;
-        auto& next=*publication_bank(control,word^1);next=*base;
-        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(PublicationBank)+3*sizeof(uint64_t));
-        next.header.sealed_epoch=(word>>1)+1;next.header.base_word=word;
-        next.header.publication_word=(next.header.sealed_epoch<<1)|((word&1)^1);
-        publication_derive_origin(next,base->header,PublicationOriginKind::TrainingMaterialization,work);
+        __syncthreads();
+        if(s_copy_len) {
+            publication_copy_bytes_strided(s_copy_dst,s_copy_src,s_copy_len,threadIdx.x,blockDim.x);
+            __syncthreads();
+        }
+    }
+    if(threadIdx.x==0) {
+        if(!s_phase_err) {
+            const auto* base=s_base;
+            auto sealed=original;
+            sealed.original_stage=1;sealed.original_count=input.original_count;
+            semantic_graph::copy_identity(sealed.original_prefix_identity,input.original_prefix_identity,work);
+            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,
+                2*sizeof(SemanticTrainingReplayAppendHeader)+2*sizeof(uint64_t));
+            *reinterpret_cast<SemanticTrainingReplayAppendHeader*>(next_bytes)=sealed;
+            auto& next=*publication_bank(control,word^1);next=*base;
+            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(PublicationBank)+3*sizeof(uint64_t));
+            next.header.sealed_epoch=(word>>1)+1;next.header.base_word=word;
+            next.header.publication_word=(next.header.sealed_epoch<<1)|((word&1)^1);
+            publication_derive_origin(next,base->header,PublicationOriginKind::TrainingMaterialization,work);
+            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,8);
+            s_status=publication_compare_exchange(control.word,word,next.header.publication_word) ? 0 : 3;
+        }
         semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,8);
-        status=publication_compare_exchange(control.word,word,next.header.publication_word) ? 0 : 3;
-    } while(false);
-    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,8);
-    publication_store(control.reader_gate,0);
-    return status;
+        publication_store(control.reader_gate,0);
+    }
+    __syncthreads();
+    return s_status;
 }
 
 __device__ bool publication_context_record_equal(const PublicationControl& source,const PublicationBank& source_bank,
@@ -5263,90 +5721,121 @@ __device__ bool publication_merge_policy_work(const Descriptor& descriptor,Execu
     return !target.overflow;
 }
 
+// Convergent across all threads in the launch block (works for blockDim.x == 1 and 256).
 __device__ uint64_t publication_begin(const Descriptor& descriptor,State* state,PublicationBank** acquired,
         uint64_t* word,uint64_t* end,bool* held,bool* staged) {
-    PublicationAttemptWork attempt(state->execution_work);auto* work=&attempt.actual;
-    auto& control=*reinterpret_cast<PublicationControl*>(descriptor.publication.control);
-    *held=false;*staged=false;*acquired=nullptr;
-    // The caller always stores this admission's returned refusal.
-    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(uint64_t));
-    if(control.abi!=1 || !control.contract || !control.continuation || !descriptor.task)return 1;
-    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(uint64_t));
-    if(!publication_compare_exchange(control.reader_gate,0,1))return 2;
-    // A held gate is released by the original caller on every remaining path.
-    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(uint64_t));
-    *held=true;*word=publication_load(control.word);
-    const uint64_t index=*word&1;
-    if(!control.banks[0] || !control.banks[1])return 1;
-    PublicationBank& bank=*publication_bank(control,*word);
-    PublicationBank& next=*publication_bank(control,*word^1);
-    if(!publication_bank_matches(control,bank,*word,work))return 3;
-    *acquired=&bank;
-    const auto& contract=*reinterpret_cast<const PublicationContract*>(control.contract);
-    const auto& pending=*reinterpret_cast<const PendingContinuation*>(control.continuation);
-    const uint64_t eligibility=publication_header_eligibility(control,bank,*word,pending.transition_kind,work);
-    if(eligibility)return eligibility;
-    if(descriptor.publication.lease) {
-        const auto& lease=*reinterpret_cast<const PublicationLease*>(descriptor.publication.lease);
-        if(lease.transition_kind && (publication_acquired_bank(control,lease,work)!=&bank ||
-           lease.word!=*word || lease.transition_kind!=pending.transition_kind))return 3;
-    }
-    if(pending.transition_kind==1 && (!descriptor.policy.z || descriptor.text.rows!=pending.text.rows || descriptor.text.count!=pending.text.count ||
-       descriptor.text.selected!=pending.text.selected || !validate_text_binding(bank.source,descriptor.text,work)))return 1;
-    if(pending.base_word!=*word)return 3;
-    if(contract.abi!=1 || bank.header.semantic_owner!=descriptor.arena[1] ||
-       publication_validate_selected_model(control,bank,work) || bank.header.authority_generation!=contract.authority_generation ||
-       bank.header.model_generation>UINT32_MAX || bank.header.neural_bank>1 || bank.header.proposal>UINT32_MAX ||
-       bank.header.stream_serial>(UINT64_MAX>>8) || bank.header.family_id>255 ||
-       bank.header.cache_generation==UINT64_MAX || !publication_identity_equal(contract.task_identity,
-           reinterpret_cast<const uint64_t*>(descriptor.task)+2,work))return 1;
-    auto* ranges=reinterpret_cast<PublicationRange*>(control.directories[index]);
-    auto* destinations=reinterpret_cast<PublicationRange*>(control.directories[index^1]);
-    if(publication_validate_source(bank,contract,end,work) || publication_source_records(control,bank,work) ||
-       publication_validate_directory(control,contract,ranges,bank.header.range_count,work) ||
-       publication_validate_directory(control,contract,destinations,bank.header.range_count,work) ||
-       publication_validate_destinations(control,ranges,destinations,bank.header.range_count,work) ||
-       (pending.transition_kind!=3 &&
-        publication_validate_continuation(control,contract,bank,pending,*end,work)))return 1;
-    if(bank.header.terminal==1 && *end!=bank.header.terminal_position+1)return 1;
-    const auto* source=publication_find_range(ranges,bank.header.range_count,1,0,work);
-    const auto* provenance=publication_find_range(ranges,bank.header.range_count,2,0,work);
-    const auto* storage=reinterpret_cast<const PublicationStorageEntry*>(control.storage);
-    uint64_t masks=0,terminal_bound=0;bool terminal_possible=false;
-    const auto* components=reinterpret_cast<const Component*>(descriptor.components);
-    const auto* support=reinterpret_cast<const uint8_t*>(descriptor.support);
-    const auto* terminals=reinterpret_cast<const uint64_t*>(contract.terminal_tokens);
-    for(uint32_t i=0;i<32;++i) {
-      semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
-      if(pending.transition_kind==1 && text_selected(pending.text,i)) {
-        ++masks;
-        for(uint32_t lane=0;lane<2;++lane)for(uint64_t t=0;t<contract.terminal_token_count;++t) {
-            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
-            if(terminals[t]<components[lane*68+i].cardinality && support[components[lane*68+i].offset+terminals[t]]) {
-                terminal_possible=true;
-                if(bank.source[i].logical_position>terminal_bound)terminal_bound=bank.source[i].logical_position;
+    PublicationAttemptWork attempt(threadIdx.x==0 ? &state->execution_work : nullptr);
+    auto* work=&attempt.actual;
+    __shared__ uint64_t s_ret;
+    __shared__ PublicationControl* s_control;
+    __shared__ PublicationBank* s_bank;
+    // Per-thread state used solely by thread 0 across convergent phases.
+    uint64_t index=0;
+    PublicationBank* next_ptr=nullptr;
+    const PublicationContract* contract_ptr=nullptr;
+    const PendingContinuation* pending_ptr=nullptr;
+    if(threadIdx.x==0) {
+        s_ret=0;
+        s_control=reinterpret_cast<PublicationControl*>(descriptor.publication.control);
+        s_bank=nullptr;
+        auto& control=*s_control;
+        *held=false;*staged=false;*acquired=nullptr;
+        do {
+            // The caller always stores this admission's returned refusal.
+            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(uint64_t));
+            if(control.abi!=1 || !control.contract || !control.continuation || !descriptor.task) { s_ret=1;break; }
+            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(uint64_t));
+            if(!publication_compare_exchange(control.reader_gate,0,1)) { s_ret=2;break; }
+            // A held gate is released by the original caller on every remaining path.
+            semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(uint64_t));
+            *held=true;*word=publication_load(control.word);
+            index=*word&1;
+            if(!control.banks[0] || !control.banks[1]) { s_ret=1;break; }
+            s_bank=publication_bank(control,*word);
+            PublicationBank& bank=*s_bank;
+            next_ptr=publication_bank(control,*word^1);
+            if(!publication_bank_matches(control,bank,*word,work)) { s_ret=3;break; }
+            *acquired=&bank;
+            contract_ptr=reinterpret_cast<const PublicationContract*>(control.contract);
+            pending_ptr=reinterpret_cast<const PendingContinuation*>(control.continuation);
+            const auto& contract=*contract_ptr;
+            const auto& pending=*pending_ptr;
+            const uint64_t eligibility=publication_header_eligibility(control,bank,*word,pending.transition_kind,work);
+            if(eligibility) { s_ret=eligibility;break; }
+            if(descriptor.publication.lease) {
+                const auto& lease=*reinterpret_cast<const PublicationLease*>(descriptor.publication.lease);
+                if(lease.transition_kind && (publication_acquired_bank(control,lease,work)!=&bank ||
+                   lease.word!=*word || lease.transition_kind!=pending.transition_kind)) { s_ret=3;break; }
             }
-        }
-      }
+            if(pending.transition_kind==1 && (!descriptor.policy.z || descriptor.text.rows!=pending.text.rows || descriptor.text.count!=pending.text.count ||
+               descriptor.text.selected!=pending.text.selected || !validate_text_binding(bank.source,descriptor.text,work))) { s_ret=1;break; }
+            if(pending.base_word!=*word) { s_ret=3;break; }
+            if(contract.abi!=1 || bank.header.semantic_owner!=descriptor.arena[1]) { s_ret=1;break; }
+        } while(false);
     }
-    if(!source || !provenance || *end>(storage[source->storage_slot].bytes-source->offset_bytes)/sizeof(SourceSlot) ||
-       provenance->length_bytes>storage[provenance->storage_slot].bytes-provenance->offset_bytes ||
-       masks>(storage[provenance->storage_slot].bytes-provenance->offset_bytes-provenance->length_bytes)/sizeof(TokenProvenanceRecord))return 5;
-    uint64_t intent_status=publication_validate_intents(control,ranges,bank.header.range_count,
-        bank.header.terminal==1 ? bank.header.terminal_position : (terminal_possible ? terminal_bound : UINT64_MAX),work);
-    if(intent_status)return intent_status;
-    // The inactive bank and its exclusive semantic root can be reused only after
-    // its reader count is zero. Remaining descendants are traced by the owner.
-    if(next.header.abi==1 && next.header.semantic_slot!=0 &&
-       (next.header.semantic_slot!=bank.header.semantic_slot || next.header.semantic_generation!=bank.header.semantic_generation)) {
-        const semantic_graph::ResidentHandle retired{next.header.semantic_owner,semantic_graph::kRootKind,
-            next.header.semantic_slot,next.header.semantic_generation};
-        const semantic_graph::ResidentHandle protected_root{bank.header.semantic_owner,semantic_graph::kRootKind,
-            bank.header.semantic_slot,bank.header.semantic_generation};
-        if(!publication_retire_root(descriptor,retired,protected_root,&state->execution_work))return 6;
+    __syncthreads();
+    if(s_ret)return s_ret;
+    if(publication_validate_selected_model_convergent(*s_control,*s_bank,threadIdx.x==0 ? work : nullptr))return 1;
+    if(threadIdx.x==0) {
+        auto& control=*s_control;
+        PublicationBank& bank=*s_bank;
+        PublicationBank& next=*next_ptr;
+        const auto& contract=*contract_ptr;
+        const auto& pending=*pending_ptr;
+        do {
+            if(bank.header.authority_generation!=contract.authority_generation ||
+               bank.header.model_generation>UINT32_MAX || bank.header.neural_bank>1 || bank.header.proposal>UINT32_MAX ||
+               bank.header.stream_serial>(UINT64_MAX>>8) || bank.header.family_id>255 ||
+               bank.header.cache_generation==UINT64_MAX || !publication_identity_equal(contract.task_identity,
+                   reinterpret_cast<const uint64_t*>(descriptor.task)+2,work)) { s_ret=1;break; }
+            auto* ranges=reinterpret_cast<PublicationRange*>(control.directories[index]);
+            auto* destinations=reinterpret_cast<PublicationRange*>(control.directories[index^1]);
+            if(publication_validate_source(bank,contract,end,work) || publication_source_records(control,bank,work) ||
+               publication_validate_directory(control,contract,ranges,bank.header.range_count,work) ||
+               publication_validate_directory(control,contract,destinations,bank.header.range_count,work) ||
+               publication_validate_destinations(control,ranges,destinations,bank.header.range_count,work) ||
+               (pending.transition_kind!=3 &&
+                publication_validate_continuation(control,contract,bank,pending,*end,work))) { s_ret=1;break; }
+            if(bank.header.terminal==1 && *end!=bank.header.terminal_position+1) { s_ret=1;break; }
+            const auto* source=publication_find_range(ranges,bank.header.range_count,1,0,work);
+            const auto* provenance=publication_find_range(ranges,bank.header.range_count,2,0,work);
+            const auto* storage=reinterpret_cast<const PublicationStorageEntry*>(control.storage);
+            uint64_t masks=0,terminal_bound=0;bool terminal_possible=false;
+            const auto* components=reinterpret_cast<const Component*>(descriptor.components);
+            const auto* support=reinterpret_cast<const uint8_t*>(descriptor.support);
+            const auto* terminals=reinterpret_cast<const uint64_t*>(contract.terminal_tokens);
+            for(uint32_t i=0;i<32;++i) {
+              semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
+              if(pending.transition_kind==1 && text_selected(pending.text,i)) {
+                ++masks;
+                for(uint32_t lane=0;lane<2;++lane)for(uint64_t t=0;t<contract.terminal_token_count;++t) {
+                    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
+                    if(terminals[t]<components[lane*68+i].cardinality && support[components[lane*68+i].offset+terminals[t]]) {
+                        terminal_possible=true;
+                        if(bank.source[i].logical_position>terminal_bound)terminal_bound=bank.source[i].logical_position;
+                    }
+                }
+              }
+            }
+            if(!source || !provenance || *end>(storage[source->storage_slot].bytes-source->offset_bytes)/sizeof(SourceSlot) ||
+               provenance->length_bytes>storage[provenance->storage_slot].bytes-provenance->offset_bytes ||
+               masks>(storage[provenance->storage_slot].bytes-provenance->offset_bytes-provenance->length_bytes)/sizeof(TokenProvenanceRecord)) { s_ret=5;break; }
+            uint64_t intent_status=publication_validate_intents(control,ranges,bank.header.range_count,
+                bank.header.terminal==1 ? bank.header.terminal_position : (terminal_possible ? terminal_bound : UINT64_MAX),work);
+            if(intent_status) { s_ret=intent_status;break; }
+            if(next.header.abi==1 && next.header.semantic_slot!=0 &&
+               (next.header.semantic_slot!=bank.header.semantic_slot || next.header.semantic_generation!=bank.header.semantic_generation)) {
+                const semantic_graph::ResidentHandle retired{next.header.semantic_owner,semantic_graph::kRootKind,
+                    next.header.semantic_slot,next.header.semantic_generation};
+                const semantic_graph::ResidentHandle protected_root{bank.header.semantic_owner,semantic_graph::kRootKind,
+                    bank.header.semantic_slot,bank.header.semantic_generation};
+                if(!publication_retire_root(descriptor,retired,protected_root,&state->execution_work)) { s_ret=6;break; }
+            }
+            next.header.abi=semantic_graph::written_word(0,work);*staged=true;
+        } while(false);
     }
-    next.header.abi=semantic_graph::written_word(0,work);*staged=true;
-    return 0;
+    __syncthreads();
+    return s_ret;
 }
 __device__ uint64_t publication_append_provenance(const PublicationControl& control,const PublicationBank& base,
         PublicationBank& next,const Receipt* receipts,uint64_t winner,TextBinding text,
@@ -6094,8 +6583,18 @@ __device__ uint64_t publication_publish(const Descriptor& descriptor,Publication
             // receipt suffix; no numerical payload contributes to the origin.
             publication_derive_origin(next,base.header,static_cast<PublicationOriginKind>(pending.transition_kind),work);
             semantic_graph::copy_identity(reinterpret_cast<uint64_t*>(publication_range_bytes(control,*prefix)),next.header.logical_digest,work);
-            if(publication_write_coverage(control,contract,next,drain ? nullptr : &pending,work) ||
-               publication_finalize_model_origin(control,next,false,work)) { s_ret=1;break; }
+            if(publication_write_coverage(control,contract,next,drain ? nullptr : &pending,work)) { s_ret=1;break; }
+        } while(false);
+    }
+    __syncthreads();
+    if(s_ret)return s_ret;
+    if(publication_finalize_model_origin_convergent(*s_control,*s_next,false,threadIdx.x==0 ? work : nullptr))return 1;
+    if(threadIdx.x==0) {
+        auto& control=*s_control;
+        const auto& pending=*s_pending;
+        auto& next=*s_next;
+        auto* ranges=reinterpret_cast<PublicationRange*>(control.directories[next.header.publication_word&1]);
+        do {
             attempt.flush();
             PublicationSealPrediction prediction(state->execution_work);PublicationIntentPrediction intent_prediction{};
             prediction.bytes(sizeof(ExecutionWork));

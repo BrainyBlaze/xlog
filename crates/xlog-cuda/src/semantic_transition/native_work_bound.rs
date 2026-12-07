@@ -1,6 +1,6 @@
 pub(super) use super::native_work_report::{
     add_native_work_ceiling, ceiling_product, ceiling_sum, native_work_ceiling_overflow,
-    native_work_ceiling_units, publication_hash_ceiling,
+    native_work_ceiling_units, publication_hash_ceiling, publication_model_schema_hash_ceiling,
     selected_model_origin_geometry_native_work_ceiling, selected_model_origin_native_work_ceiling,
 };
 
@@ -2968,7 +2968,6 @@ fn publication_finalization_native_work_ceiling(
         (80, 4),
         (9 * size_of::<u64>() as u64, 1),
         (25 * size_of::<u64>() as u64, 1),
-        (contract.model_contract_layout.schema_bytes, 1),
         (
             b"xlog.semantic.model-identity.v2\0".len() as u64 + 32 + 8 + 32,
             1,
@@ -2979,6 +2978,10 @@ fn publication_finalization_native_work_ceiling(
     ] {
         repeat_native_ceiling(&mut result, publication_hash_ceiling(bytes)?, count)?;
     }
+    add_native_work_ceiling(
+        &mut result,
+        publication_model_schema_hash_ceiling(contract.model_contract_layout)?,
+    )?;
     add_native_work_ceiling(
         &mut result,
         [

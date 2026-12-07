@@ -967,7 +967,10 @@ pub(super) fn actor_initialize_native_work_ceiling(
     // The original initializer derives a branch origin from compact coordinates.
     actor_work_hash(&mut ceiling, 212)?;
     native_work_bound::add_native_work_ceiling(&mut ceiling, [0, 0, 0, 0, 0, 0, 0, 0, 388])?;
-    actor_work_hash(&mut ceiling, contract.model_contract_layout.schema_bytes)?;
+    native_work_bound::add_native_work_ceiling(
+        &mut ceiling,
+        native_work_report::publication_model_schema_hash_ceiling(contract.model_contract_layout)?,
+    )?;
     let model_identity_bytes = b"xlog.semantic.model-identity.v2\0".len() as u64 + 32 + 8 + 32;
     actor_work_hash(&mut ceiling, model_identity_bytes)?;
     native_work_bound::add_native_work_ceiling(

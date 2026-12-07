@@ -103,6 +103,35 @@ pub(super) fn publication_hash_ceiling(bytes: u64) -> Result<[u64; 9], SemanticT
     Ok([0, 0, 0, 0, 0, 0, 0, blocks, 32])
 }
 
+pub(super) fn publication_model_schema_hash_ceiling(
+    layout: SemanticModelContractLayout,
+) -> Result<[u64; 9], SemanticTransitionError> {
+    match layout.schema_digest_mode {
+        0 => publication_hash_ceiling(layout.schema_bytes),
+        1 => {
+            let len = layout.schema_bytes;
+            if len == 0 || len > u64::MAX / 8 - 64 {
+                return Err(native_work_ceiling_overflow());
+            }
+            let leaf_bytes = model_contract::MODEL_SCHEMA_V3_LEAF_BYTES as u64;
+            let leaf_count = (len - 1) / leaf_bytes + 1;
+            let full_leaves = leaf_count - 1;
+            let rem = len - full_leaves * leaf_bytes;
+            let full_leaf_blocks = ceiling_sum([64, leaf_bytes, 9 + 63])? / 64;
+            let last_leaf_blocks = ceiling_sum([64, rem, 9 + 63])? / 64;
+            let root_len = ceiling_sum([64, ceiling_product(leaf_count, 32)?])?;
+            let root_blocks = publication_hash_ceiling(root_len)?[7];
+            let blocks = ceiling_sum([
+                ceiling_product(full_leaves, full_leaf_blocks)?,
+                last_leaf_blocks,
+                root_blocks,
+            ])?;
+            Ok([0, 0, 0, 0, 0, 0, 0, blocks, 32])
+        }
+        _ => Err(SemanticTransitionError::ObservationMismatch),
+    }
+}
+
 pub(super) fn selected_model_origin_native_work_ceiling(
     storage: &PublicationStorage,
     directory: &[PublicationRange],
@@ -133,7 +162,7 @@ pub(super) fn selected_model_origin_geometry_native_work_ceiling(
     ];
     add_native_work_ceiling(
         &mut result,
-        publication_hash_ceiling(contract.model_contract_layout.schema_bytes)?,
+        publication_model_schema_hash_ceiling(contract.model_contract_layout)?,
     )?;
     add_native_work_ceiling(
         &mut result,

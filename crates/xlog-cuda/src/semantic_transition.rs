@@ -3652,10 +3652,18 @@ pub struct SemanticModelContractLayout {
     pub schema_digest_offset: u64,
     pub generation_offset: u64,
     pub identity_offset: u64,
+    /// Schema digest / identity profile: `0` = linear SHA-256 (`model-identity.v2`),
+    /// `1` = parallel 32 KiB Merkle SHA-256 (`model-identity.v3`).
+    pub schema_digest_mode: u64,
 }
 
 impl SemanticModelContractLayout {
     fn validate(self, record_bytes: u64) -> Result<(), SemanticTransitionError> {
+        if self.schema_digest_mode > 1 {
+            return Err(publication_input_error(
+                "model contract schema_digest_mode must be 0 (v2) or 1 (v3)",
+            ));
+        }
         let spans = [
             (self.schema_begin, self.schema_bytes),
             (self.schema_digest_offset, 32),
@@ -7480,8 +7488,8 @@ const _: () = assert!(size_of::<PublicationHeader>() == 424);
 const _: () = assert!(size_of::<PublicationControl>() == 144);
 const _: () = assert!(size_of::<PublicationBank>() == 47152);
 const _: () = assert!(size_of::<PublicationRoleCount>() == 16);
-const _: () = assert!(size_of::<SemanticModelContractLayout>() == 40);
-const _: () = assert!(size_of::<PublicationContract>() == 416);
+const _: () = assert!(size_of::<SemanticModelContractLayout>() == 48);
+const _: () = assert!(size_of::<PublicationContract>() == 424);
 const _: () = assert!(size_of::<SemanticTextRow>() == 16);
 const _: () = assert!(size_of::<TextBinding>() == 24);
 const _: () = assert!(size_of::<ModelUpdateBinding>() == 32);
@@ -12569,6 +12577,9 @@ fn runtime_contract_bytes(
     ] {
         material_u64(&mut bytes, field);
     }
+    if model.schema_digest_mode != 0 {
+        material_u64(&mut bytes, model.schema_digest_mode);
+    }
     for identity in [
         contract.task_identity,
         contract.topology_identity,
@@ -14564,7 +14575,7 @@ impl PreparedContinuation {
                     enqueue,
                     LaunchConfig {
                         grid_dim: (1, 1, 1),
-                        block_dim: (1, 1, 1),
+                        block_dim: (256, 1, 1),
                         shared_mem_bytes: 0,
                     },
                     arguments,
@@ -30710,6 +30721,9 @@ impl SemanticTransitionSession {
             layout.identity_offset,
         ] {
             material_u64(&mut bytes, offset);
+        }
+        if layout.schema_digest_mode != 0 {
+            material_u64(&mut bytes, layout.schema_digest_mode);
         }
         for material in [&contract, &profile] {
             material_u64(&mut bytes, material.len() as u64);
@@ -51074,6 +51088,7 @@ mod text_parent_tests {
                     schema_digest_offset: 0,
                     generation_offset: 32,
                     identity_offset: 72,
+                    schema_digest_mode: 0,
                 };
                 let mut record = vec![0; 104];
                 record.extend_from_slice(&bytes);
@@ -52166,6 +52181,7 @@ mod text_parent_tests {
                     schema_digest_offset: 0,
                     generation_offset: 32,
                     identity_offset: 72,
+                    schema_digest_mode: 0,
                 },
                 ..PublicationContract::default()
             },
@@ -54006,6 +54022,7 @@ mod text_parent_tests {
             schema_digest_offset: 0,
             generation_offset: 32,
             identity_offset: 72,
+            schema_digest_mode: 0,
         };
         assert_eq!(
             model_physical_parameter_roster(&record, layout).unwrap(),

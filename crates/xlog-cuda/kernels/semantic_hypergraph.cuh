@@ -455,8 +455,10 @@ __device__ void words_to_bytes(const uint64_t *words, uint8_t *bytes, NativeWork
 
 #ifdef __CUDA_ARCH__
 #define XLOG_SEMANTIC_FORCEINLINE __forceinline__
+#define XLOG_SEMANTIC_NOINLINE __noinline__
 #else
 #define XLOG_SEMANTIC_FORCEINLINE inline
+#define XLOG_SEMANTIC_NOINLINE inline
 #endif
 
 __device__ XLOG_SEMANTIC_FORCEINLINE uint32_t rotate_right(uint32_t value, uint32_t count) {
@@ -695,6 +697,260 @@ __device__ void sha256(Bytes input, uint64_t length, uint64_t *output, NativeWor
         const uint64_t lo = static_cast<uint64_t>(sha256_bswap32(state[word * 2]));
         const uint64_t hi = static_cast<uint64_t>(sha256_bswap32(state[word * 2 + 1]));
         output[word] = lo | (hi << 32);
+    }
+}
+
+static constexpr uint64_t kModelSchemaV3LeafBytes = 32768ULL;
+
+__device__ XLOG_SEMANTIC_FORCEINLINE uint32_t sha256_pack_be32(
+    uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3
+) {
+    return (static_cast<uint32_t>(b0) << 24) | (static_cast<uint32_t>(b1) << 16) |
+           (static_cast<uint32_t>(b2) << 8) | static_cast<uint32_t>(b3);
+}
+
+__device__ inline void sha256_v3_fill_header_words(
+    const char *domain, uint32_t domain_len, uint64_t field0, uint64_t field1,
+    uint32_t header_words[16]
+) {
+    uint8_t buf[64];
+    for (uint32_t i = 0; i < 64; ++i) {
+        buf[i] = i < domain_len ? static_cast<uint8_t>(domain[i]) : 0U;
+    }
+    for (uint32_t i = 0; i < 8; ++i) {
+        buf[48 + i] = static_cast<uint8_t>(field0 >> (i * 8));
+        buf[56 + i] = static_cast<uint8_t>(field1 >> (i * 8));
+    }
+    for (uint32_t w = 0; w < 16; ++w) {
+        header_words[w] = sha256_pack_be32(
+            buf[w * 4 + 0], buf[w * 4 + 1], buf[w * 4 + 2], buf[w * 4 + 3]
+        );
+    }
+}
+
+__device__ inline void sha256_prefixed_chunk_state(
+    const uint32_t header_words[16], const uint8_t *data, uint64_t length, uint32_t out_state[8]
+) {
+    uint32_t state[8] = {0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU,
+                         0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U};
+    sha256_compress(
+        state,
+        header_words[0], header_words[1], header_words[2], header_words[3],
+        header_words[4], header_words[5], header_words[6], header_words[7],
+        header_words[8], header_words[9], header_words[10], header_words[11],
+        header_words[12], header_words[13], header_words[14], header_words[15]
+    );
+    const uint64_t full_blocks = length / 64ULL;
+    for (uint64_t block = 0; block < full_blocks; ++block) {
+        const uint64_t base = block * 64ULL;
+        sha256_compress(
+            state,
+            sha256_load_word(data, base + 0),
+            sha256_load_word(data, base + 4),
+            sha256_load_word(data, base + 8),
+            sha256_load_word(data, base + 12),
+            sha256_load_word(data, base + 16),
+            sha256_load_word(data, base + 20),
+            sha256_load_word(data, base + 24),
+            sha256_load_word(data, base + 28),
+            sha256_load_word(data, base + 32),
+            sha256_load_word(data, base + 36),
+            sha256_load_word(data, base + 40),
+            sha256_load_word(data, base + 44),
+            sha256_load_word(data, base + 48),
+            sha256_load_word(data, base + 52),
+            sha256_load_word(data, base + 56),
+            sha256_load_word(data, base + 60)
+        );
+    }
+    const uint64_t total_len = 64ULL + length;
+    const uint64_t bit_length = total_len * 8ULL;
+    const uint64_t tail_blocks = (length + 72ULL) / 64ULL;
+    const uint64_t length_offset = tail_blocks * 64ULL - 8ULL;
+    for (uint64_t block = full_blocks; block < tail_blocks; ++block) {
+        uint32_t w[16];
+        const uint64_t block_offset = block * 64ULL;
+        for (uint32_t index = 0; index < 16; ++index) {
+            uint32_t word = 0;
+            for (uint32_t byte = 0; byte < 4; ++byte) {
+                const uint64_t offset = block_offset + index * 4 + byte;
+                const uint8_t value = offset < length ? data[offset] :
+                    offset == length ? 0x80U : offset >= length_offset ?
+                    static_cast<uint8_t>(bit_length >> ((tail_blocks * 64ULL - 1ULL - offset) * 8ULL)) : 0U;
+                word = (word << 8) | value;
+            }
+            w[index] = word;
+        }
+        sha256_compress(
+            state,
+            w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7],
+            w[8], w[9], w[10], w[11], w[12], w[13], w[14], w[15]
+        );
+    }
+    for (uint32_t i = 0; i < 8; ++i) {
+        out_state[i] = state[i];
+    }
+}
+
+struct Sha256WordStream {
+    uint32_t state[8];
+    uint32_t pending[16];
+    uint32_t pending_words;
+    uint64_t total_bytes;
+
+    __device__ void init() {
+        state[0] = 0x6a09e667U; state[1] = 0xbb67ae85U;
+        state[2] = 0x3c6ef372U; state[3] = 0xa54ff53aU;
+        state[4] = 0x510e527fU; state[5] = 0x9b05688cU;
+        state[6] = 0x1f83d9abU; state[7] = 0x5be0cd19U;
+        pending_words = 0;
+        total_bytes = 0;
+    }
+
+    __device__ void push_words16(const uint32_t words[16]) {
+        // pending_words must be 0 when pushing full 16-word blocks.
+        sha256_compress(
+            state,
+            words[0], words[1], words[2], words[3],
+            words[4], words[5], words[6], words[7],
+            words[8], words[9], words[10], words[11],
+            words[12], words[13], words[14], words[15]
+        );
+        total_bytes += 64ULL;
+    }
+
+    __device__ void push_digest8(const uint32_t digest[8]) {
+        for (uint32_t i = 0; i < 8; ++i) {
+            pending[pending_words + i] = digest[i];
+        }
+        pending_words += 8;
+        total_bytes += 32ULL;
+        if (pending_words == 16) {
+            sha256_compress(
+                state,
+                pending[0], pending[1], pending[2], pending[3],
+                pending[4], pending[5], pending[6], pending[7],
+                pending[8], pending[9], pending[10], pending[11],
+                pending[12], pending[13], pending[14], pending[15]
+            );
+            pending_words = 0;
+        }
+    }
+
+    __device__ void finalize(uint64_t *output) {
+        // pending_words is always 0 or 8 (multiples of 32 bytes), so 0x80 + 8-byte
+        // big-endian length always fits in the current single final 64-byte block.
+        const uint64_t bit_length = total_bytes * 8ULL;
+        uint32_t w[16];
+        for (uint32_t i = 0; i < 16; ++i) {
+            w[i] = i < pending_words ? pending[i] : 0U;
+        }
+        w[pending_words] = 0x80000000U;
+        w[14] = static_cast<uint32_t>(bit_length >> 32);
+        w[15] = static_cast<uint32_t>(bit_length & 0xffffffffULL);
+        sha256_compress(
+            state,
+            w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7],
+            w[8], w[9], w[10], w[11], w[12], w[13], w[14], w[15]
+        );
+        for (uint32_t word = 0; word < 4; ++word) {
+            const uint64_t lo = static_cast<uint64_t>(sha256_bswap32(state[word * 2]));
+            const uint64_t hi = static_cast<uint64_t>(sha256_bswap32(state[word * 2 + 1]));
+            output[word] = lo | (hi << 32);
+        }
+    }
+};
+
+__device__ inline bool sha256_model_schema_v3_block_count(uint64_t length, uint64_t *blocks) {
+    if (!blocks || !length || length > UINT64_MAX / 8ULL - 64ULL) return false;
+    const uint64_t leaf_count = (length - 1ULL) / kModelSchemaV3LeafBytes + 1ULL;
+    const uint64_t full_leaves = leaf_count - 1ULL;
+    const uint64_t rem = length - full_leaves * kModelSchemaV3LeafBytes;
+    const uint64_t full_leaf_blocks = (64ULL + kModelSchemaV3LeafBytes + 72ULL) / 64ULL;
+    const uint64_t last_leaf_blocks = (64ULL + rem + 72ULL) / 64ULL;
+    uint64_t total = 0, leaf_bytes = 0, root_len = 0, root_blocks = 0;
+    if (!checked_mul(full_leaves, full_leaf_blocks, &total) ||
+        !checked_add(total, last_leaf_blocks, &total) ||
+        !checked_mul(leaf_count, 32ULL, &leaf_bytes) ||
+        !checked_add(64ULL, leaf_bytes, &root_len) ||
+        !sha256_block_count(root_len, &root_blocks) ||
+        !checked_add(total, root_blocks, &total)) {
+        return false;
+    }
+    *blocks = total;
+    return true;
+}
+
+// Parallel-friendly Merkle SHA-256 profile for model schemas (model-identity.v3).
+// Identical output for any thread count (1 or 256) and identical to the host Rust reference.
+__device__ XLOG_SEMANTIC_NOINLINE void sha256_model_schema_v3_convergent(
+    const uint8_t *data, uint64_t length, uint64_t *output,
+    uint32_t tid, uint32_t nthreads, NativeWorkTally *work = nullptr
+) {
+    uint64_t total_blocks = 0;
+    if (!sha256_model_schema_v3_block_count(length, &total_blocks)) {
+        if (tid == 0 && work) work->overflow = 1;
+        return;
+    }
+    if (tid == 0) {
+        charge_native(work, NativeWorkEvent::ShaBlock, total_blocks);
+        charge_native(work, NativeWorkEvent::CanonicalByte, 32);
+    }
+    const uint64_t leaf_count = (length - 1ULL) / kModelSchemaV3LeafBytes + 1ULL;
+    constexpr char kLeafDomain[] = "xlog.semantic.model-schema-leaf.v3";
+    constexpr char kRootDomain[] = "xlog.semantic.model-schema-root.v3";
+    Sha256WordStream root_stream{};
+    if (tid == 0) {
+        uint32_t root_header[16];
+        sha256_v3_fill_header_words(
+            kRootDomain, sizeof(kRootDomain), length, kModelSchemaV3LeafBytes, root_header
+        );
+        root_stream.init();
+        root_stream.push_words16(root_header);
+    }
+#ifdef __CUDA_ARCH__
+    __shared__ uint32_t s_leaves[256][8];
+    for (uint64_t wave = 0; wave < leaf_count; wave += 256ULL) {
+        const uint32_t wave_len = (leaf_count - wave < 256ULL)
+            ? static_cast<uint32_t>(leaf_count - wave) : 256U;
+        for (uint32_t local = tid; local < wave_len; local += nthreads) {
+            const uint64_t leaf_idx = wave + local;
+            const uint64_t offset = leaf_idx * kModelSchemaV3LeafBytes;
+            const uint64_t chunk_len = (length - offset < kModelSchemaV3LeafBytes)
+                ? (length - offset) : kModelSchemaV3LeafBytes;
+            uint32_t leaf_header[16];
+            sha256_v3_fill_header_words(
+                kLeafDomain, sizeof(kLeafDomain), leaf_idx, chunk_len, leaf_header
+            );
+            sha256_prefixed_chunk_state(leaf_header, data + offset, chunk_len, s_leaves[local]);
+        }
+        if (nthreads > 1U) __syncthreads();
+        if (tid == 0) {
+            for (uint32_t local = 0; local < wave_len; ++local) {
+                root_stream.push_digest8(s_leaves[local]);
+            }
+        }
+        if (nthreads > 1U) __syncthreads();
+    }
+#else
+    (void)nthreads;
+    if (tid == 0) {
+        for (uint64_t leaf_idx = 0; leaf_idx < leaf_count; ++leaf_idx) {
+            const uint64_t offset = leaf_idx * kModelSchemaV3LeafBytes;
+            const uint64_t chunk_len = (length - offset < kModelSchemaV3LeafBytes)
+                ? (length - offset) : kModelSchemaV3LeafBytes;
+            uint32_t leaf_header[16];
+            sha256_v3_fill_header_words(
+                kLeafDomain, sizeof(kLeafDomain), leaf_idx, chunk_len, leaf_header
+            );
+            uint32_t leaf_state[8];
+            sha256_prefixed_chunk_state(leaf_header, data + offset, chunk_len, leaf_state);
+            root_stream.push_digest8(leaf_state);
+        }
+    }
+#endif
+    if (tid == 0) {
+        root_stream.finalize(output);
     }
 }
 
