@@ -22,6 +22,8 @@ static __device__ __forceinline__ float q4_silu(float x) {
 }
 
 // Block reductions assume blockDim.x == 256 (8 warps) or 128 (4 warps).
+// Each helper finishes with a trailing __syncthreads() after loading warps[0] into a
+// register so back-to-back or looped calls cannot create a shared-memory WAR race.
 static __device__ float q4_block_sum_256(float value) {
     __shared__ float warps[8];
     const unsigned lane = threadIdx.x & 31U;
@@ -39,7 +41,9 @@ static __device__ float q4_block_sum_256(float value) {
         if (lane == 0) warps[0] = value;
     }
     __syncthreads();
-    return warps[0];
+    const float result = warps[0];
+    __syncthreads();
+    return result;
 }
 
 static __device__ float q4_block_max_256(float value) {
@@ -59,7 +63,9 @@ static __device__ float q4_block_max_256(float value) {
         if (lane == 0) warps[0] = value;
     }
     __syncthreads();
-    return warps[0];
+    const float result = warps[0];
+    __syncthreads();
+    return result;
 }
 
 static __device__ float q4_block_sum_128(float value) {
@@ -79,7 +85,9 @@ static __device__ float q4_block_sum_128(float value) {
         if (lane == 0) warps[0] = value;
     }
     __syncthreads();
-    return warps[0];
+    const float result = warps[0];
+    __syncthreads();
+    return result;
 }
 
 // Qwen4MoeTextRMSNorm: optional per-group normalization with (1.0 + weight) scaling.
