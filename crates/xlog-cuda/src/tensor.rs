@@ -21,6 +21,10 @@ pub use dense_grid::{
     DenseGridTarget, GRID_CELLS, GRID_COLORS, GRID_READOUT, GRID_SIDE, GRID_TOKENS,
 };
 mod functions;
+mod qwen4_moe;
+pub use qwen4_moe::{
+    Qwen4FullAttnState, Qwen4LinearAttnState, Qwen4PleState, Qwen4RouterSelection,
+};
 mod sparse_bias;
 pub use sparse_bias::{
     SparseAttentionBias, SparseAttentionBiasGrads, SparseAttentionBiasHost, SparseAttentionEdge,

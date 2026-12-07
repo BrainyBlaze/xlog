@@ -8,6 +8,10 @@ use crate::causal_snapshot::{
     CausalDecoderSnapshot, CausalSnapshotDescription, NativeAdaptation, OptimizerSnapshot,
 };
 use crate::checkpoint::CausalDecoderCheckpoint;
+use crate::qwen4_moe::loader::read_json_file as read_qwen4_json_file;
+use crate::qwen4_moe::{
+    PleStorageMode, Qwen4HybridCache, Qwen4LoopSchedule, Qwen4MoeEngine, Qwen4TextConfig,
+};
 use xlog_core::{MemoryBudget, Result, XlogError};
 use xlog_cuda::tensor::{
     LogitSelection, NativeTensor, TensorAdamState, TensorExecutor, TensorInputs, TensorLoss,
@@ -94,12 +98,36 @@ pub struct NativeCausalModel {
     device: usize,
     optimizers: BTreeMap<usize, TensorAdamState>,
     adaptation: NativeAdaptation,
+    qwen4: Option<Box<Qwen4MoeEngine>>,
+}
+
+/// One retained `[1, hidden_size]` FP32 final hidden-state row on the model CUDA device.
+pub struct NativeHiddenState {
+    executor: Arc<TensorExecutor>,
+    tensor: NativeTensor,
+    /// Hidden width of the model backbone.
+    pub hidden_size: usize,
+    /// CUDA device ordinal of the retained hidden state.
+    pub device: usize,
+}
+
+impl NativeHiddenState {
+    /// Export the native `[1, hidden_size]` FP32 tensor via DLPack with retained ownership.
+    pub fn export(&self) -> Result<DlpackManagedTensor> {
+        self.tensor.export()
+    }
+
+    /// Copy the `[1, hidden_size]` FP32 hidden state to host memory.
+    pub fn read(&self) -> Result<Vec<f32>> {
+        self.executor.read_f32_vec(&self.tensor)
+    }
 }
 
 /// One complete vocabulary row, retaining its storage and original provider.
 pub struct NativeLogits {
     executor: Arc<TensorExecutor>,
     tensor: NativeTensor,
+    last_hidden_state: Option<NativeTensor>,
     entrypoint: String,
     disabled_definition: Option<String>,
     /// Calls to the selected definition replaced in this prefix, including scan steps.
@@ -203,6 +231,49 @@ impl NativeCausalModel {
         memory_budget_bytes: u64,
         max_context: usize,
     ) -> Result<Self> {
+        Self::from_checkpoint_with_options(
+            directory,
+            device,
+            memory_budget_bytes,
+            max_context,
+            PleStorageMode::HostPinned,
+        )
+    }
+
+    /// Import a local SafeTensors checkpoint with explicit PLE storage selection for Qwen4 MoE.
+    pub fn from_checkpoint_with_options(
+        directory: &Path,
+        device: usize,
+        memory_budget_bytes: u64,
+        max_context: usize,
+        ple_storage: PleStorageMode,
+    ) -> Result<Self> {
+        let config_bytes = read_qwen4_json_file(&directory.join("config.json"))?;
+        let config_json: serde_json::Value = serde_json::from_slice(&config_bytes)
+            .map_err(|error| XlogError::Compilation(format!("decoder checkpoint JSON: {error}")))?;
+        if Qwen4TextConfig::is_qwen4_config(&config_json) {
+            let engine = Qwen4MoeEngine::from_checkpoint(
+                directory,
+                device,
+                memory_budget_bytes,
+                max_context,
+                ple_storage,
+            )?;
+            let executor = Arc::clone(engine.executor());
+            let checkpoint_identity = *engine.checkpoint_identity();
+            return Ok(Self {
+                executor,
+                parameters: Vec::new(),
+                functions: Arc::new(FunctionRegistry::new()),
+                version: Arc::new(()),
+                entrypoint: "qwen4_moe::forward".into(),
+                checkpoint_identity,
+                device,
+                optimizers: BTreeMap::new(),
+                adaptation: NativeAdaptation::default(),
+                qwen4: Some(Box::new(engine)),
+            });
+        }
         let mut checkpoint = CausalDecoderCheckpoint::open(directory, max_context)?;
         let weight_bytes =
             checkpoint
@@ -240,6 +311,7 @@ impl NativeCausalModel {
             device,
             optimizers: BTreeMap::new(),
             adaptation: NativeAdaptation::default(),
+            qwen4: None,
         })
     }
 
@@ -247,6 +319,12 @@ impl NativeCausalModel {
     /// application payload. Existing paths are never overwritten. The returned
     /// identity is SHA256 of this entire self-contained SafeTensors snapshot.
     pub fn save_snapshot(&self, path: &Path, application_state: Vec<u8>) -> Result<[u8; 32]> {
+        if self.qwen4.is_some() {
+            return Err(XlogError::Compilation(
+                "delta snapshot persistence for Qwen4 MoE checkpoints is not yet enabled on the text inference backend"
+                    .into(),
+            ));
+        }
         let optimizers = self
             .optimizers
             .iter()
@@ -331,6 +409,7 @@ impl NativeCausalModel {
                 device,
                 optimizers,
                 adaptation: description.adaptation,
+                qwen4: None,
             },
             description.application_state,
         ))
@@ -339,6 +418,12 @@ impl NativeCausalModel {
     /// Fork a candidate with one trainable MLP down projection. Frozen weights
     /// and existing optimizer versions share storage until a successful update.
     pub fn fork_trainable(&self, down_projection_layer: usize) -> Result<Self> {
+        if self.qwen4.is_some() {
+            return Err(XlogError::Compilation(
+                "trainable adaptation on Qwen4 MoE checkpoints is not yet enabled on the text inference backend"
+                    .into(),
+            ));
+        }
         let name = format!("model.layers.{down_projection_layer}.mlp.down_proj.weight");
         let parameter = self
             .program()
@@ -395,6 +480,7 @@ impl NativeCausalModel {
             device: self.device,
             optimizers: self.optimizers.clone(),
             adaptation: self.adaptation.clone(),
+            qwen4: self.qwen4.as_ref().map(|e| Box::new(e.fork_shared())),
         }
     }
 
@@ -469,6 +555,12 @@ impl NativeCausalModel {
         history_spans: Option<&[(usize, usize)]>,
         down_only: bool,
     ) -> Result<TensorTrainingResult> {
+        if self.qwen4.is_some() {
+            return Err(XlogError::Compilation(
+                "gradient fitting on Qwen4 MoE checkpoints is not yet enabled on the text inference backend"
+                    .into(),
+            ));
+        }
         if token_ids.is_empty()
             || prediction_positions.len() != token_ids.len()
             || losses.len() != token_ids.len()
@@ -619,6 +711,46 @@ impl NativeCausalModel {
         )
     }
 
+    /// Allocate a fresh hybrid cache for stateful autoregressive Qwen4 MoE decoding.
+    pub fn new_qwen4_cache(&self, max_seq_len: Option<usize>) -> Result<Qwen4HybridCache> {
+        let engine = self.qwen4.as_deref().ok_or_else(|| {
+            XlogError::Compilation(
+                "hybrid incremental decoding cache is available only for Qwen4 MoE models".into(),
+            )
+        })?;
+        let cap = max_seq_len.unwrap_or_else(|| engine.config().max_context);
+        engine.new_cache(cap)
+    }
+
+    /// Execute one prefill or decode chunk against a stateful Qwen4 MoE hybrid cache
+    /// (indexed by `(layer_idx, loop_pass)`).
+    pub fn forward_with_cache(
+        &self,
+        token_ids: &[u32],
+        prediction_position: usize,
+        cache: &mut Qwen4HybridCache,
+    ) -> Result<NativeLogits> {
+        let engine = self.qwen4.as_deref().ok_or_else(|| {
+            XlogError::Compilation(
+                "forward_with_cache is available only for Qwen4 MoE models".into(),
+            )
+        })?;
+        let schedule = Qwen4LoopSchedule::single_pass(engine.config().num_hidden_layers);
+        let output =
+            engine.forward_text_with_cache(token_ids, prediction_position, cache, &schedule)?;
+        Ok(NativeLogits {
+            executor: Arc::clone(&self.executor),
+            tensor: output.logits,
+            last_hidden_state: Some(output.last_hidden_state),
+            entrypoint: self.entrypoint.clone(),
+            disabled_definition: None,
+            disabled_calls: 0,
+            prediction_position: output.prediction_position,
+            vocabulary_size: engine.config().vocab_size,
+            device: self.device,
+        })
+    }
+
     /// Execute a prefix while optionally disabling one named numerical callee
     /// in the active model. Other calls and their physical parameters are shared.
     pub fn forward_with_intervention(
@@ -629,6 +761,31 @@ impl NativeCausalModel {
         include_acquired: bool,
         disabled_definition: Option<&str>,
     ) -> Result<NativeLogits> {
+        if let Some(engine) = self.qwen4.as_deref() {
+            if disabled_definition.is_some() {
+                return Err(XlogError::Compilation(
+                    "named definition intervention is not supported on Qwen4 MoE models".into(),
+                ));
+            }
+            if history_span.is_some() {
+                return Err(XlogError::Compilation(
+                    "history_span is not used by Qwen4 MoE text forward".into(),
+                ));
+            }
+            let _ = include_acquired;
+            let output = engine.forward_text(token_ids, prediction_position)?;
+            return Ok(NativeLogits {
+                executor: Arc::clone(&self.executor),
+                tensor: output.logits,
+                last_hidden_state: Some(output.last_hidden_state),
+                entrypoint: self.entrypoint.clone(),
+                disabled_definition: None,
+                disabled_calls: 0,
+                prediction_position: output.prediction_position,
+                vocabulary_size: engine.config().vocab_size,
+                device: self.device,
+            });
+        }
         self.validate_history_span(token_ids.len(), history_span)?;
         let (entrypoint, parameters) = if include_acquired {
             (self.entrypoint.as_str(), self.parameters.as_slice())
@@ -679,6 +836,7 @@ impl NativeCausalModel {
         Ok(NativeLogits {
             executor: Arc::clone(&self.executor),
             tensor,
+            last_hidden_state: None,
             entrypoint: entrypoint.to_owned(),
             disabled_definition: disabled_definition.map(str::to_owned),
             disabled_calls,
@@ -696,6 +854,9 @@ impl NativeCausalModel {
     /// Canonical parameter names and completed native optimizer updates.
     /// Imported models return an empty map; frozen trained versions retain their counters.
     pub fn optimizer_steps(&self) -> BTreeMap<String, u64> {
+        if self.qwen4.is_some() {
+            return BTreeMap::new();
+        }
         self.optimizers
             .iter()
             .map(|(parameter, state)| {
@@ -709,16 +870,56 @@ impl NativeCausalModel {
 
     /// Maximum accepted input length; longer input is rejected without truncation.
     pub fn max_context(&self) -> usize {
-        self.program().max_context
+        match self.qwen4.as_deref() {
+            Some(engine) => engine.config().max_context,
+            None => self.program().max_context,
+        }
     }
 
     /// Complete vocabulary width.
     pub fn vocabulary_size(&self) -> usize {
-        self.program().vocabulary
+        match self.qwen4.as_deref() {
+            Some(engine) => engine.config().vocab_size,
+            None => self.program().vocabulary,
+        }
+    }
+
+    /// Model family identifier (`"qwen4_moe"`, `"qwen4_moe_text"`, or `"qwen3"`).
+    pub fn model_type(&self) -> &str {
+        match self.qwen4.as_deref() {
+            Some(engine) => engine.config().root_model_type.as_str(),
+            None => "qwen3",
+        }
+    }
+
+    /// Backbone hidden dimension when exposed by the engine (always present for Qwen4 MoE).
+    pub fn hidden_size(&self) -> Option<usize> {
+        self.qwen4.as_deref().map(|e| e.config().hidden_size)
+    }
+
+    /// Active PLE shard placement mode for Qwen4 MoE models.
+    pub fn ple_storage(&self) -> Option<PleStorageMode> {
+        self.qwen4.as_deref().map(Qwen4MoeEngine::ple_storage)
     }
 }
 
 impl NativeLogits {
+    /// Optional `[1, hidden_size]` FP32 final hidden state produced alongside these logits.
+    pub fn last_hidden_state(&self) -> Option<NativeHiddenState> {
+        self.last_hidden_state
+            .as_ref()
+            .map(|tensor| NativeHiddenState {
+                executor: Arc::clone(&self.executor),
+                tensor: tensor.clone(),
+                hidden_size: tensor.shape().columns,
+                device: self.device,
+            })
+    }
+
+    /// Hidden state width if retained by the producing backend.
+    pub fn hidden_size(&self) -> Option<usize> {
+        self.last_hidden_state.as_ref().map(|t| t.shape().columns)
+    }
     /// Optional callee selected for this invocation, even when its call count is zero.
     pub fn disabled_definition(&self) -> Option<&str> {
         self.disabled_definition.as_deref()

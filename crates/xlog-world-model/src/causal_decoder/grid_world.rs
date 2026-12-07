@@ -615,6 +615,7 @@ impl NativeGridWorldModel {
                 trainable,
                 ..Default::default()
             },
+            qwen4: None,
         };
         Self::from_model_with_budget(model, config, memory_budget_bytes)
     }

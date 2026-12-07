@@ -1290,6 +1290,8 @@ fn pyxlog(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     #[cfg(feature = "world-model")]
     {
         m.add_class::<causal_decoder::PyNativeCausalModel>()?;
+        m.add_class::<causal_decoder::PyNativeCausalCache>()?;
+        m.add_class::<causal_decoder::PyNativeHiddenState>()?;
         m.add_class::<causal_decoder::PyNativeGridWorldModel>()?;
         m.add_class::<causal_decoder::PyGridMemory>()?;
         m.add(
