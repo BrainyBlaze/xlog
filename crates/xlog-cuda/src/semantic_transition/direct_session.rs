@@ -2779,6 +2779,14 @@ impl DirectSemanticSession {
         self.inner.publication = Some(Arc::new(storage_cloned));
         self.slab_slots[1] = Some(slot);
         self.slab_owners[1] = Some(cand_owner);
+        if self
+            .inner
+            .training_views
+            .as_ref()
+            .is_some_and(|arena| Arc::strong_count(arena) == 1)
+        {
+            self.bind_training_arena_publication()?;
+        }
         Ok(1 - self.active_slab_index)
     }
 }
@@ -5941,7 +5949,8 @@ impl DirectSemanticSession {
 
     /// Execute a learning-phase transition (`alignment -> fast -> consolidation`)
     /// directly across the 2 contiguous GPU slabs using the 4-stage `semantic_learning_fold`
-    /// kernel (`slab[active] -> slab[candidate]`), flipping the active bank and sealing
+    /// kernel (`slab[active] -> slab[candidate]`), relocating live mutable non-model bank
+    /// state onto bank 0's canonical template slots with bank 1 strictly disjoint, and sealing
     /// via `publication_command(op = 7 | 5)`!
     pub fn transition_learning_phase(
         &mut self,
@@ -5949,6 +5958,11 @@ impl DirectSemanticSession {
         assignments: &[DirectFoldAssignment],
         copy_reset_record: &[u8],
     ) -> Result<DirectPublishedState, SemanticTransitionError> {
+        if self.active_capture.is_some() {
+            return Err(publication_input_error(
+                "cannot transition learning phase during active segment capture",
+            ));
+        }
         self.ensure_candidate_slab()?;
         self.refresh_active_slab_from_gpu()?;
         let storage = Arc::clone(
@@ -5968,12 +5982,15 @@ impl DirectSemanticSession {
         // 1. Copy active slab -> candidate slab (1 single D2D copy, ~10-20 ms)
         async_dtod(&stream, dst_base, src_base, self.slab_bytes)?;
 
-        // 2. Run 4-stage `semantic_learning_fold` kernel directly on GPU if assignments given
-        let has_fold = !assignments.is_empty();
-        if has_fold {
+        // 2. Run 4-stage `semantic_learning_fold` kernel directly on GPU if assignments given.
+        // Stage 1 (`mode == 2`, FP32 master sync) consumes post-stage-0 outputs from `dst_base`
+        // whenever its source view was rewritten in stage 0 (matching `learning_phase.rs`).
+        let has_fold_ops = !assignments.is_empty();
+        if has_fold_ops {
             let status_buf =
                 allocate_zeroed_publication::<u64>(&self.inner.provider, &self.inner.stream, 1)?;
             sync_htod_slice(&stream, &[0u64], status_buf.device_ptr_value())?;
+            let stage0_targets = learning_phase_stage0_targets(assignments);
             let mut descriptors = Vec::with_capacity(assignments.len());
             for a in assignments {
                 let target_layout = *storage
@@ -5991,6 +6008,16 @@ impl DirectSemanticSession {
                     .model_memory
                     .location(a.source_role, a.source_index)
                     .unwrap_or((0, target_off));
+                let source_base = if learning_phase_source_uses_dst(
+                    a.mode,
+                    a.source_role,
+                    a.source_index,
+                    &stage0_targets,
+                ) {
+                    dst_base
+                } else {
+                    src_base
+                };
                 let (up_ptr, up_layout) = if let Some((ur, ui)) = a.up_role {
                     let (_, off) = storage.model_memory.location(ur, ui)?;
                     let l = *storage
@@ -6017,7 +6044,7 @@ impl DirectSemanticSession {
                     original: src_base + target_off as u64,
                     scratch: dst_base + target_off as u64,
                     expected: dst_base + target_off as u64,
-                    source: src_base + source_off as u64,
+                    source: source_base + source_off as u64,
                     up: up_ptr,
                     down: down_ptr,
                     count: elem_count,
@@ -6076,8 +6103,11 @@ impl DirectSemanticSession {
             }
         }
 
-        // 3. Re-initialize publication pointing all role 18..=25 entries at `dst_slot`,
-        // updating LearningCopyReset (role 50) if provided, and running `publication_command(op = 7 | 5)`.
+        // 3. Re-initialize publication on bank 0 (`word = 0`) with canonical disjoint bank-0 /
+        // bank-1 slots, pointing all role 18..=25 entries at `dst_slot`, relocating any live
+        // mutable non-model ranges from bank 1 -> bank 0 (and mirroring role 55 TensorLayouts
+        // into bank 1 so `publication_validate_directory` passes on both banks), updating
+        // LearningCopyReset (role 50) if provided, and running `publication_command(op = 7 | 5)`.
         let ctrl =
             sync_dtoh_vec::<PublicationControl>(&stream, storage.control.device_ptr_value(), 1)?[0];
         let old_bank_idx = (ctrl.word & 1) as usize;
@@ -6086,30 +6116,150 @@ impl DirectSemanticSession {
             storage.banks[old_bank_idx].device_ptr_value(),
             1,
         )?[0];
-        let mut ranges = sync_dtoh_vec::<PublicationRange>(
+        let live_ranges = sync_dtoh_vec::<PublicationRange>(
             &stream,
             storage.directories[old_bank_idx].device_ptr_value(),
             storage.bank_templates[old_bank_idx].len(),
         )?;
-        for r in &mut ranges {
-            if (18..=25).contains(&r.role) {
-                r.storage_slot = dst_slot as u64;
-                r.generation = 1;
+        let slot_generations: Vec<u64> = storage
+            .allocations
+            .iter()
+            .map(|a| a.entry().generation)
+            .collect();
+        let copy_reset_len =
+            (!copy_reset_record.is_empty()).then_some(copy_reset_record.len() as u64);
+        let mut dir_plan = plan_learning_phase_directories(
+            &live_ranges,
+            &storage.bank_templates,
+            &slot_generations,
+            dst_slot as u64,
+            copy_reset_len,
+        )?;
+
+        // Execute planned D2D relocations for live mutable non-model ranges (including role 56
+        // ReplayAppendEntries, role 57 ReplayAppendPayload, role 32 Acknowledgements, role 33
+        // AttemptReceipt, role 14 CompletionCoverage, role 15 RawFeedback, role 44 ModelContract,
+        // role 55 TensorLayouts into both banks, role 58 TaskGround, role 60 SemanticWorldState).
+        for copy in &dir_plan.copies {
+            let src_slice = storage.allocations[copy.src_slot as usize].slice()?;
+            let dst_slice = storage.allocations[copy.dst_slot as usize].slice()?;
+            let end =
+                copy.offset_bytes
+                    .checked_add(copy.length_bytes)
+                    .ok_or(SemanticTransitionError::GenerationExhausted)? as usize;
+            if end > src_slice.len() || end > dst_slice.len() {
+                return Err(publication_input_error(
+                    "phase transition range relocation exceeds storage slot capacity",
+                ));
             }
-            if r.role == SemanticStateRole::LearningCopyReset as u64
-                && !copy_reset_record.is_empty()
-            {
-                let dst = storage.allocations[r.storage_slot as usize].slice()?;
-                let n = copy_reset_record.len().min(dst.len());
-                sync_htod_slice(&stream, &copy_reset_record[..n], dst.device_ptr_value())?;
-                r.length_bytes = n as u64;
+            async_dtod(
+                &stream,
+                dst_slice.device_ptr_value() + copy.offset_bytes,
+                src_slice.device_ptr_value() + copy.offset_bytes,
+                copy.length_bytes as usize,
+            )?;
+        }
+        if !dir_plan.copies.is_empty() {
+            stream
+                .synchronize()
+                .map_err(|e| runtime_error("sync after phase transition range relocations", e))?;
+        }
+
+        // Generate fresh never-reused publication instance and update PublicationStorage owner.
+        let mut fresh_instance = [0u8; 32];
+        let new_inst = loop {
+            getrandom::fill(&mut fresh_instance)
+                .map_err(|e| runtime_error("phase transition instance entropy", e))?;
+            let candidate = Identity256::from_bytes(fresh_instance);
+            if candidate != bank.header.instance {
+                break candidate;
+            }
+        };
+        let mut storage_cloned = PublicationStorage {
+            control: storage.control.retain(),
+            banks: [storage.banks[0].retain(), storage.banks[1].retain()],
+            directories: [
+                storage.directories[0].retain(),
+                storage.directories[1].retain(),
+            ],
+            storage: storage.storage.retain(),
+            contract: storage.contract.retain(),
+            role_counts: storage.role_counts.retain(),
+            terminals: storage.terminals.retain(),
+            continuation: storage.continuation.retain(),
+            continuation_directory: storage.continuation_directory.retain(),
+            allocations: storage
+                .allocations
+                .iter()
+                .map(|a| match a {
+                    PublicationAllocation::Writable(s) => {
+                        PublicationAllocation::Writable(s.retain())
+                    }
+                    PublicationAllocation::Model { owner, entry } => PublicationAllocation::Model {
+                        owner: owner.clone(),
+                        entry: *entry,
+                    },
+                })
+                .collect(),
+            model_memory: storage.model_memory.clone(),
+            physical_parameter_roster: storage.physical_parameter_roster.clone(),
+            physical_parameter_coordinates: storage.physical_parameter_coordinates.clone(),
+            model_slots: storage.model_slots.clone(),
+            model_generations: storage.model_generations.clone(),
+            model_contract_record: Arc::clone(&storage.model_contract_record),
+            bank_templates: storage.bank_templates.clone(),
+            continuation_templates: storage.continuation_templates.clone(),
+            layouts: storage.layouts.clone(),
+            contract_value: storage.contract_value,
+            instance: new_inst,
+            material_sources: Arc::clone(&storage.material_sources),
+            geometry_reservation: storage.geometry_reservation.clone(),
+        };
+
+        // Upload LearningCopyReset (role 50) without silent truncation; grow its standalone
+        // immutable slot in-place if the caller provided a larger record than the initial placeholder.
+        if let Some((slot, offset_bytes, range_idx)) = dir_plan.copy_reset_target {
+            let cur_len = storage_cloned.allocations[slot].slice()?.len();
+            let needed = offset_bytes
+                .checked_add(copy_reset_record.len() as u64)
+                .ok_or(SemanticTransitionError::GenerationExhausted)?
+                as usize;
+            if needed <= cur_len {
+                let dst_ptr =
+                    storage_cloned.allocations[slot].slice()?.device_ptr_value() + offset_bytes;
+                sync_htod_slice(&stream, copy_reset_record, dst_ptr)?;
+            } else {
+                let grown =
+                    allocate_publication::<u8>(&self.inner.provider, copy_reset_record.len())?;
+                sync_htod_slice(&stream, copy_reset_record, grown.device_ptr_value())?;
+                storage_cloned.allocations[slot] = PublicationAllocation::Writable(grown);
+                let entries: Vec<PublicationStorageEntry> = storage_cloned
+                    .allocations
+                    .iter()
+                    .map(PublicationAllocation::entry)
+                    .collect();
+                sync_htod_slice(&stream, &entries, storage_cloned.storage.device_ptr_value())?;
+                let new_gen = storage_cloned.allocations[slot].entry().generation;
+                for dir in [&mut dir_plan.dir0, &mut dir_plan.dir1] {
+                    dir[range_idx].offset_bytes = 0;
+                    dir[range_idx].length_bytes = copy_reset_record.len() as u64;
+                    dir[range_idx].generation = new_gen;
+                }
             }
         }
-        // Reset publication header to fresh epoch with incremented model_generation
-        let mut fresh_instance = [0u8; 32];
-        getrandom::fill(&mut fresh_instance)
-            .map_err(|e| runtime_error("phase transition instance entropy", e))?;
-        let new_inst = Identity256::from_bytes(fresh_instance);
+
+        // Canonical op=7 (LearningFold) vs op=5 (LearningPhaseTransition) generation semantics
+        // (matching `state_restoration.rs` and `publication_model_cache_ready` in CUDA):
+        // effective forward-pass weight modifications (`mode == 4` absorption or writes to
+        // roles 18..=20) advance `model_generation`/`neural_generation` and require `Recompute`;
+        // pure phase/optimizer transitions (`roles 21..=25` or empty assignments) preserve
+        // `model_generation` and keep `CompletionCoverage` valid.
+        let (op, next_model_gen, next_neural_gen) = learning_phase_op_and_generations(
+            assignments,
+            bank.header.model_generation,
+            bank.header.neural_generation,
+            storage_cloned.contract_value.model_generation,
+        )?;
         bank.header.abi = 0;
         bank.header.recovered_instance = bank.header.instance;
         bank.header.instance = new_inst;
@@ -6117,30 +6267,47 @@ impl DirectSemanticSession {
         bank.header.base_word = 0;
         bank.header.publication_word = 0;
         bank.header.neural_bank = 0;
-        bank.header.model_generation = bank.header.model_generation.saturating_add(1);
+        bank.header.model_generation = next_model_gen;
+        bank.header.neural_generation = next_neural_gen;
+        bank.state.model_generation = next_model_gen as u32;
         let mut bank_inactive = bank;
         bank_inactive.header.abi = 0;
 
-        sync_htod_slice(&stream, &[bank], storage.banks[0].device_ptr_value())?;
+        sync_htod_slice(&stream, &[bank], storage_cloned.banks[0].device_ptr_value())?;
         sync_htod_slice(
             &stream,
             &[bank_inactive],
-            storage.banks[1].device_ptr_value(),
+            storage_cloned.banks[1].device_ptr_value(),
         )?;
-        sync_htod_slice(&stream, &ranges, storage.directories[0].device_ptr_value())?;
-        sync_htod_slice(&stream, &ranges, storage.directories[1].device_ptr_value())?;
+        sync_htod_slice(
+            &stream,
+            &dir_plan.dir0,
+            storage_cloned.directories[0].device_ptr_value(),
+        )?;
+        sync_htod_slice(
+            &stream,
+            &dir_plan.dir1,
+            storage_cloned.directories[1].device_ptr_value(),
+        )?;
         let mut new_ctrl = ctrl;
         new_ctrl.word = 0;
         new_ctrl.instance = new_inst;
         new_ctrl.reader_counts = [0, 0];
         new_ctrl.reader_gate = 0;
         new_ctrl.refusal = 0;
-        sync_htod_slice(&stream, &[new_ctrl], storage.control.device_ptr_value())?;
+        sync_htod_slice(
+            &stream,
+            &[new_ctrl],
+            storage_cloned.control.device_ptr_value(),
+        )?;
 
-        let op = if has_fold { 7u64 } else { 5u64 };
+        self.inner.publication = Some(Arc::new(storage_cloned));
         let refusal = self.run_pub_cmd_raw(op, 0, 0)?;
         if refusal != 0 {
             return Err(SemanticTransitionError::PublicationRefused { status: refusal });
+        }
+        if let Some(rng) = &mut self.inner.rng {
+            rng.model_generation = next_model_gen as u32;
         }
         self.active_slab_index = dst_idx;
         let _ = target_phase;
@@ -7998,4 +8165,279 @@ impl DirectSemanticSession {
     pub fn receipt_selected_active_for_test(receipt: &SemanticTransitionReceipt) -> bool {
         receipt_selected_active(receipt)
     }
+
+    #[doc(hidden)]
+    #[allow(clippy::type_complexity)]
+    pub fn learning_phase_transition_plan_for_test(
+        live_ranges: &[[u64; 8]],
+        bank_templates: &[Vec<[u64; 8]>; 2],
+        slot_generations: &[u64],
+        dst_model_slot: u64,
+        copy_reset_len: Option<u64>,
+    ) -> Result<
+        (
+            Vec<[u64; 8]>,
+            Vec<[u64; 8]>,
+            Vec<[u64; 6]>,
+            Option<(usize, u64, usize)>,
+        ),
+        SemanticTransitionError,
+    > {
+        let decode = |raw: &[u64; 8]| PublicationRange {
+            role: raw[0],
+            index: raw[1],
+            storage_slot: raw[2],
+            generation: raw[3],
+            offset_bytes: raw[4],
+            length_bytes: raw[5],
+            logical_begin: raw[6],
+            logical_end: raw[7],
+        };
+        let encode = |r: &PublicationRange| {
+            [
+                r.role,
+                r.index,
+                r.storage_slot,
+                r.generation,
+                r.offset_bytes,
+                r.length_bytes,
+                r.logical_begin,
+                r.logical_end,
+            ]
+        };
+        let live: Vec<PublicationRange> = live_ranges.iter().map(decode).collect();
+        let templates = [
+            bank_templates[0].iter().map(decode).collect::<Vec<_>>(),
+            bank_templates[1].iter().map(decode).collect::<Vec<_>>(),
+        ];
+        let plan = plan_learning_phase_directories(
+            &live,
+            &templates,
+            slot_generations,
+            dst_model_slot,
+            copy_reset_len,
+        )?;
+        Ok((
+            plan.dir0.iter().map(encode).collect(),
+            plan.dir1.iter().map(encode).collect(),
+            plan.copies
+                .iter()
+                .map(|c| {
+                    [
+                        c.role,
+                        c.index,
+                        c.src_slot,
+                        c.dst_slot,
+                        c.offset_bytes,
+                        c.length_bytes,
+                    ]
+                })
+                .collect(),
+            plan.copy_reset_target,
+        ))
+    }
+
+    #[doc(hidden)]
+    pub fn learning_phase_op_and_generations_for_test(
+        assignments: &[DirectFoldAssignment],
+        current_model_gen: u64,
+        current_neural_gen: u64,
+        contract_model_gen: u64,
+    ) -> Result<(u64, u64, u64), SemanticTransitionError> {
+        learning_phase_op_and_generations(
+            assignments,
+            current_model_gen,
+            current_neural_gen,
+            contract_model_gen,
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn learning_phase_source_uses_dst_for_test(
+        assignments: &[DirectFoldAssignment],
+        mode: u64,
+        source_role: u64,
+        source_index: u64,
+    ) -> bool {
+        let targets = learning_phase_stage0_targets(assignments);
+        learning_phase_source_uses_dst(mode, source_role, source_index, &targets)
+    }
+}
+
+struct LearningPhaseRangeCopy {
+    role: u64,
+    index: u64,
+    src_slot: u64,
+    dst_slot: u64,
+    offset_bytes: u64,
+    length_bytes: u64,
+}
+
+struct LearningPhaseDirectoryPlan {
+    dir0: Vec<PublicationRange>,
+    dir1: Vec<PublicationRange>,
+    copies: Vec<LearningPhaseRangeCopy>,
+    copy_reset_target: Option<(usize, u64, usize)>,
+}
+
+fn learning_phase_stage0_targets(
+    assignments: &[DirectFoldAssignment],
+) -> std::collections::BTreeSet<(u64, u64)> {
+    assignments
+        .iter()
+        .filter(|a| a.mode != 0 && a.mode != 2)
+        .map(|a| (a.target_role, a.target_index))
+        .collect()
+}
+
+fn learning_phase_source_uses_dst(
+    mode: u64,
+    source_role: u64,
+    source_index: u64,
+    stage0_targets: &std::collections::BTreeSet<(u64, u64)>,
+) -> bool {
+    mode == 2 && stage0_targets.contains(&(source_role, source_index))
+}
+
+fn learning_phase_op_and_generations(
+    assignments: &[DirectFoldAssignment],
+    current_model_gen: u64,
+    current_neural_gen: u64,
+    contract_model_gen: u64,
+) -> Result<(u64, u64, u64), SemanticTransitionError> {
+    if contract_model_gen == 0
+        || current_model_gen < contract_model_gen
+        || current_model_gen > u64::from(u32::MAX)
+    {
+        return Err(SemanticTransitionError::GenerationExhausted);
+    }
+    let absorbs_weights = assignments
+        .iter()
+        .any(|a| a.mode == 4 || (a.mode != 0 && (18..=20).contains(&a.target_role)));
+    if absorbs_weights {
+        let next_model_gen = current_model_gen
+            .checked_add(1)
+            .filter(|&g| g <= u64::from(u32::MAX))
+            .ok_or(SemanticTransitionError::GenerationExhausted)?;
+        let next_neural_gen = current_neural_gen
+            .checked_add(1)
+            .ok_or(SemanticTransitionError::GenerationExhausted)?;
+        Ok((7u64, next_model_gen, next_neural_gen))
+    } else {
+        Ok((5u64, current_model_gen, current_neural_gen))
+    }
+}
+
+fn plan_learning_phase_directories(
+    live_ranges: &[PublicationRange],
+    bank_templates: &[Vec<PublicationRange>; 2],
+    slot_generations: &[u64],
+    dst_model_slot: u64,
+    copy_reset_len: Option<u64>,
+) -> Result<LearningPhaseDirectoryPlan, SemanticTransitionError> {
+    if live_ranges.len() != bank_templates[0].len() || live_ranges.len() != bank_templates[1].len()
+    {
+        return Err(publication_input_error(
+            "phase transition directory length differs from bank templates",
+        ));
+    }
+    let dst_model_gen = *slot_generations
+        .get(dst_model_slot as usize)
+        .filter(|&&g| g != 0)
+        .ok_or_else(|| publication_input_error("invalid candidate model slab storage slot"))?;
+    let mut dir0 = Vec::with_capacity(live_ranges.len());
+    let mut dir1 = Vec::with_capacity(live_ranges.len());
+    let mut copies = Vec::new();
+    let mut copy_reset_target = None;
+
+    for (idx, live) in live_ranges.iter().enumerate() {
+        let tpl0 = bank_templates[0][idx];
+        let tpl1 = bank_templates[1][idx];
+        if live.role != tpl0.role
+            || live.index != tpl0.index
+            || live.role != tpl1.role
+            || live.index != tpl1.index
+        {
+            return Err(publication_input_error(
+                "phase transition directory role order differs from bank templates",
+            ));
+        }
+        if (18..=25).contains(&live.role) {
+            let mut r = *live;
+            r.storage_slot = dst_model_slot;
+            r.generation = dst_model_gen;
+            dir0.push(r);
+            dir1.push(r);
+        } else if publication_mutable_role(live.role) {
+            if tpl0.storage_slot == tpl1.storage_slot {
+                return Err(publication_input_error(
+                    "mutable non-model publication role shares bank 0 and bank 1 storage slot",
+                ));
+            }
+            let gen0 = *slot_generations
+                .get(tpl0.storage_slot as usize)
+                .filter(|&&g| g != 0)
+                .ok_or_else(|| publication_input_error("invalid bank 0 template storage slot"))?;
+            let gen1 = *slot_generations
+                .get(tpl1.storage_slot as usize)
+                .filter(|&&g| g != 0)
+                .ok_or_else(|| publication_input_error("invalid bank 1 template storage slot"))?;
+            let mut r0 = *live;
+            r0.storage_slot = tpl0.storage_slot;
+            r0.generation = gen0;
+            let mut r1 = *live;
+            r1.storage_slot = tpl1.storage_slot;
+            r1.generation = gen1;
+            if live.storage_slot != tpl0.storage_slot && live.length_bytes > 0 {
+                copies.push(LearningPhaseRangeCopy {
+                    role: live.role,
+                    index: live.index,
+                    src_slot: live.storage_slot,
+                    dst_slot: tpl0.storage_slot,
+                    offset_bytes: live.offset_bytes,
+                    length_bytes: live.length_bytes,
+                });
+            }
+            // `publication_initialize` runs `publication_validate_directory` on BOTH banks,
+            // reading role 55 (`TensorLayoutTable`) from bank 1 as well as bank 0. Mirror the
+            // live layout table into bank 1 whenever bank 1 does not already hold it.
+            if live.role == SemanticStateRole::TensorLayout as u64
+                && live.storage_slot != tpl1.storage_slot
+                && live.length_bytes > 0
+            {
+                copies.push(LearningPhaseRangeCopy {
+                    role: live.role,
+                    index: live.index,
+                    src_slot: live.storage_slot,
+                    dst_slot: tpl1.storage_slot,
+                    offset_bytes: live.offset_bytes,
+                    length_bytes: live.length_bytes,
+                });
+            }
+            dir0.push(r0);
+            dir1.push(r1);
+        } else {
+            if tpl0.storage_slot != tpl1.storage_slot || live.storage_slot != tpl0.storage_slot {
+                return Err(publication_input_error(
+                    "shared or immutable publication role drifted from canonical slot",
+                ));
+            }
+            let mut r = *live;
+            if live.role == SemanticStateRole::LearningCopyReset as u64 {
+                if let Some(new_len) = copy_reset_len {
+                    copy_reset_target = Some((live.storage_slot as usize, live.offset_bytes, idx));
+                    r.length_bytes = new_len;
+                }
+            }
+            dir0.push(r);
+            dir1.push(r);
+        }
+    }
+
+    Ok(LearningPhaseDirectoryPlan {
+        dir0,
+        dir1,
+        copies,
+        copy_reset_target,
+    })
 }
