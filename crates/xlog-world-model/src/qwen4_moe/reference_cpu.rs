@@ -12,6 +12,10 @@ use super::config::{
     Qwen4LayerKind, Qwen4TextConfig,
 };
 use super::loader::Qwen4CheckpointPlan;
+use super::vision::{
+    compute_multimodal_3d_position_ids, compute_vision_bilinear_interp,
+    compute_vision_position_ids, compute_vision_segment_bounds,
+};
 use super::Qwen4LoopSchedule;
 
 fn temp_test_dir(tag: &str) -> PathBuf {
@@ -699,4 +703,174 @@ fn cpu_deltanet_recurrent_prefill_matches_step_by_step_decode_and_mrope_interlea
     }
     // Exactly 11 T, 11 H, 10 W pairs summing to 32 (rotary_dim = 64).
     assert_eq!(counts, [11, 11, 10]);
+}
+
+#[test]
+fn vision_bilinear_interp_positions_and_segment_bounds_match_reference() {
+    let grid_thw = [[1usize, 4, 6]];
+    let pos = compute_vision_position_ids(&grid_thw, 2).unwrap();
+    assert_eq!(pos.len(), 24 * 2);
+    // Block-major order over 2x2 merge blocks: (0,0), (0,1), (1,0), (1,1), (0,2), (0,3)...
+    assert_eq!(&pos[0..12], &[0, 0, 0, 1, 1, 0, 1, 1, 0, 2, 0, 3]);
+    assert_eq!(&pos[pos.len() - 4..], &[3, 4, 3, 5]);
+
+    let (idxs, wts) = compute_vision_bilinear_interp(&grid_thw, 48, 2).unwrap();
+    assert_eq!(idxs.len(), 24 * 4);
+    assert_eq!(wts.len(), 24 * 4);
+    assert_eq!(&idxs[0..4], &[0, 1, 48, 49]);
+    assert_eq!(&idxs[4..8], &[9, 10, 57, 58]);
+    assert_eq!(&idxs[8..12], &[720, 721, 768, 769]);
+    assert_eq!(&idxs[12..16], &[729, 730, 777, 778]);
+    let approx = |a: f32, b: f32| (a - b).abs() < 1e-5;
+    assert!(approx(wts[0], 1.0) && approx(wts[1], 0.0));
+    assert!(approx(wts[4], 0.6) && approx(wts[5], 0.4));
+    assert!(approx(wts[8], 1.0 / 3.0) && approx(wts[10], 2.0 / 3.0));
+    assert!(
+        approx(wts[12], 0.2)
+            && approx(wts[13], 2.0 / 15.0)
+            && approx(wts[14], 0.4)
+            && approx(wts[15], 4.0 / 15.0)
+    );
+
+    // Multi-frame video splits attention segments per frame (merge_temporal = false).
+    let video_bounds = compute_vision_segment_bounds(&[[2, 4, 4]], 2).unwrap();
+    assert_eq!(video_bounds.len(), 32 * 2);
+    assert_eq!(&video_bounds[0..2], &[0, 16]);
+    assert_eq!(&video_bounds[15 * 2..16 * 2], &[0, 16]);
+    assert_eq!(&video_bounds[16 * 2..17 * 2], &[16, 32]);
+    assert_eq!(&video_bounds[31 * 2..32 * 2], &[16, 32]);
+}
+
+#[test]
+fn multimodal_3d_mrope_positions_auto_and_explicit_spans_match_reference() {
+    let img_tok = 248_056u32;
+    let tokens = vec![
+        10, 11, img_tok, img_tok, img_tok, img_tok, img_tok, img_tok, 12, 13,
+    ];
+    let grid = [[1usize, 4, 6]];
+
+    let (pos_auto, dst_auto, delta_auto) =
+        compute_multimodal_3d_position_ids(&tokens, Some(img_tok), None, &grid, 2).unwrap();
+    let (pos_exp, dst_exp, delta_exp) =
+        compute_multimodal_3d_position_ids(&tokens, Some(img_tok), Some(&[(2, 8)]), &grid, 2)
+            .unwrap();
+    assert_eq!(pos_auto, pos_exp);
+    assert_eq!(dst_auto, dst_exp);
+    assert_eq!(delta_auto, delta_exp);
+
+    let seq = tokens.len();
+    assert_eq!(&pos_auto[0..seq], &[0, 1, 2, 2, 2, 2, 2, 2, 5, 6]);
+    assert_eq!(&pos_auto[seq..2 * seq], &[0, 1, 2, 2, 2, 3, 3, 3, 5, 6]);
+    assert_eq!(&pos_auto[2 * seq..3 * seq], &[0, 1, 2, 3, 4, 2, 3, 4, 5, 6]);
+    assert_eq!(dst_auto, vec![2, 3, 4, 5, 6, 7]);
+    assert_eq!(delta_auto, -3);
+
+    // Mismatched span length must fail closed.
+    assert!(
+        compute_multimodal_3d_position_ids(&tokens, Some(img_tok), Some(&[(2, 7)]), &grid, 2,)
+            .is_err()
+    );
+}
+
+#[test]
+fn checkpoint_plan_validates_multimodal_vision_weights_and_vram_accounting() {
+    let dir = temp_test_dir("multimodal_vit");
+    write_synthetic_qwen4_checkpoint(&dir, true, None);
+    let base_plan = Qwen4CheckpointPlan::open(&dir, 128, PleStorageMode::HostPinned).unwrap();
+    assert!(!base_plan.load_vision);
+
+    // Augment config.json with vision_config and write all visual tensors into a 3rd shard.
+    let mut cfg: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("config.json")).unwrap()).unwrap();
+    cfg["image_token_id"] = json!(50);
+    cfg["video_token_id"] = json!(51);
+    cfg["vision_config"] = json!({
+        "depth": 2,
+        "hidden_act": "gelu_pytorch_tanh",
+        "hidden_size": 16,
+        "in_channels": 3,
+        "intermediate_size": 32,
+        "model_type": "qwen4_moe_vision",
+        "num_heads": 2,
+        "num_position_embeddings": 16,
+        "out_hidden_size": 16,
+        "patch_size": 2,
+        "spatial_merge_size": 2,
+        "temporal_patch_size": 2
+    });
+    fs::write(
+        dir.join("config.json"),
+        serde_json::to_vec_pretty(&cfg).unwrap(),
+    )
+    .unwrap();
+
+    let vh = 16usize;
+    let vi = 32usize;
+    let mh = vh * 4;
+    let mut vis_tensors: BTreeMap<String, (Dtype, Vec<usize>, Vec<u8>)> = BTreeMap::new();
+    let mut add = |name: String, shape: Vec<usize>| {
+        let data = zero_bf16(&shape);
+        vis_tensors.insert(name, (Dtype::BF16, shape, data));
+    };
+    add(
+        "model.visual.patch_embed.proj.weight".into(),
+        vec![vh, 3, 2, 2, 2],
+    );
+    add("model.visual.patch_embed.proj.bias".into(), vec![vh]);
+    add("model.visual.pos_embed.weight".into(), vec![16, vh]);
+    for b in 0..2 {
+        let bp = format!("model.visual.blocks.{b}");
+        add(format!("{bp}.norm1.weight"), vec![vh]);
+        add(format!("{bp}.norm1.bias"), vec![vh]);
+        add(format!("{bp}.attn.qkv.weight"), vec![3 * vh, vh]);
+        add(format!("{bp}.attn.qkv.bias"), vec![3 * vh]);
+        add(format!("{bp}.attn.proj.weight"), vec![vh, vh]);
+        add(format!("{bp}.attn.proj.bias"), vec![vh]);
+        add(format!("{bp}.norm2.weight"), vec![vh]);
+        add(format!("{bp}.norm2.bias"), vec![vh]);
+        add(format!("{bp}.mlp.linear_fc1.weight"), vec![vi, vh]);
+        add(format!("{bp}.mlp.linear_fc1.bias"), vec![vi]);
+        add(format!("{bp}.mlp.linear_fc2.weight"), vec![vh, vi]);
+        add(format!("{bp}.mlp.linear_fc2.bias"), vec![vh]);
+    }
+    add("model.visual.merger.norm.weight".into(), vec![vh]);
+    add("model.visual.merger.norm.bias".into(), vec![vh]);
+    add("model.visual.merger.linear_fc1.weight".into(), vec![mh, mh]);
+    add("model.visual.merger.linear_fc1.bias".into(), vec![mh]);
+    add("model.visual.merger.linear_fc2.weight".into(), vec![16, mh]);
+    add("model.visual.merger.linear_fc2.bias".into(), vec![16]);
+
+    let vis_bytes: u64 = vis_tensors.values().map(|(_, _, b)| b.len() as u64).sum();
+    let mut views = BTreeMap::new();
+    let mut idx_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("model.safetensors.index.json")).unwrap())
+            .unwrap();
+    let wm = idx_json["weight_map"].as_object_mut().unwrap();
+    for (name, (dtype, shape, bytes)) in &vis_tensors {
+        views.insert(
+            name.as_str(),
+            TensorView::new(*dtype, shape.clone(), bytes.as_slice()).unwrap(),
+        );
+        wm.insert(name.clone(), json!("model-00003-of-00003.safetensors"));
+    }
+    fs::write(
+        dir.join("model-00003-of-00003.safetensors"),
+        safetensors::tensor::serialize(&views, None).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("model.safetensors.index.json"),
+        serde_json::to_vec_pretty(&idx_json).unwrap(),
+    )
+    .unwrap();
+
+    let mm_plan = Qwen4CheckpointPlan::open(&dir, 128, PleStorageMode::HostPinned).unwrap();
+    assert!(mm_plan.load_vision);
+    assert_eq!(mm_plan.config.image_token_id, Some(50));
+    assert_eq!(
+        mm_plan.vram_weight_bytes - base_plan.vram_weight_bytes,
+        vis_bytes
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }

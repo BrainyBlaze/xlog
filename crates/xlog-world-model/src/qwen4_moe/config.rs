@@ -40,6 +40,124 @@ pub enum Qwen4LayerKind {
     FullAttention,
 }
 
+/// Validated Qwen4 vision encoder (`Qwen4MoeVisionModel`) geometry parsed from `vision_config`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Qwen4VisionConfig {
+    pub depth: usize,
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub num_heads: usize,
+    pub in_channels: usize,
+    pub patch_size: usize,
+    pub temporal_patch_size: usize,
+    pub spatial_merge_size: usize,
+    pub out_hidden_size: usize,
+    pub num_position_embeddings: usize,
+    pub num_grid_per_side: usize,
+    /// `true` -> `gelu_pytorch_tanh` (Qwen4 ViT default), `false` -> exact erf GELU.
+    pub approx_gelu_tanh: bool,
+    pub rope_theta: f32,
+}
+
+impl Qwen4VisionConfig {
+    pub fn from_json(vis: &Value, expected_out_hidden: usize) -> Result<Self> {
+        let depth = opt_usize(vis, "depth", 27)?;
+        let hidden_size = opt_usize(vis, "hidden_size", 1152)?;
+        let intermediate_size = opt_usize(vis, "intermediate_size", 4304)?;
+        let num_heads = opt_usize(vis, "num_heads", 16)?;
+        let in_channels = opt_usize(vis, "in_channels", 3)?;
+        let patch_size = opt_usize(vis, "patch_size", 16)?;
+        let temporal_patch_size = opt_usize(vis, "temporal_patch_size", 2)?;
+        let spatial_merge_size = opt_usize(vis, "spatial_merge_size", 2)?;
+        let out_hidden_size = opt_usize(vis, "out_hidden_size", expected_out_hidden)?;
+        let num_position_embeddings = opt_usize(vis, "num_position_embeddings", 2304)?;
+        let num_grid_per_side = (num_position_embeddings as f64).sqrt().round() as usize;
+        if num_grid_per_side * num_grid_per_side != num_position_embeddings {
+            return Err(invalid(
+                "vision_config num_position_embeddings must be a perfect square",
+            ));
+        }
+        if hidden_size % num_heads != 0 {
+            return Err(invalid(
+                "vision_config hidden_size must be divisible by num_heads",
+            ));
+        }
+        let head_dim = hidden_size / num_heads;
+        if head_dim == 0 || head_dim > 128 || head_dim % 4 != 0 {
+            return Err(invalid(
+                "vision_config head_dim must be a multiple of 4 in 4..=128",
+            ));
+        }
+        if out_hidden_size != expected_out_hidden {
+            return Err(invalid(format!(
+                "vision_config out_hidden_size ({out_hidden_size}) differs from text hidden_size ({expected_out_hidden})"
+            )));
+        }
+        if let Some(ds) = vis
+            .get("deepstack_visual_indexes")
+            .and_then(Value::as_array)
+        {
+            if !ds.is_empty() {
+                return Err(invalid(
+                    "non-empty deepstack_visual_indexes is not supported",
+                ));
+            }
+        }
+        let approx_gelu_tanh = match vis
+            .get("hidden_act")
+            .and_then(Value::as_str)
+            .unwrap_or("gelu_pytorch_tanh")
+        {
+            "gelu_pytorch_tanh" | "gelu_new" => true,
+            "gelu" => false,
+            other => {
+                return Err(invalid(format!(
+                    "unsupported vision_config hidden_act {other:?}"
+                )))
+            }
+        };
+        let rope_theta = vis
+            .get("rope_parameters")
+            .and_then(|rp| rp.get("rope_theta"))
+            .or_else(|| vis.get("rope_theta"))
+            .and_then(Value::as_f64)
+            .map(|v| v as f32)
+            .unwrap_or(10_000.0);
+        if !rope_theta.is_finite() || rope_theta <= 0.0 {
+            return Err(invalid("vision_config rope_theta must be finite positive"));
+        }
+        Ok(Self {
+            depth,
+            hidden_size,
+            intermediate_size,
+            num_heads,
+            in_channels,
+            patch_size,
+            temporal_patch_size,
+            spatial_merge_size,
+            out_hidden_size,
+            num_position_embeddings,
+            num_grid_per_side,
+            approx_gelu_tanh,
+            rope_theta,
+        })
+    }
+
+    pub fn head_dim(&self) -> usize {
+        self.hidden_size / self.num_heads
+    }
+
+    /// Flat patch feature dimension expected by `patch_embed.proj`: `C * T * P * P`.
+    pub fn patch_input_dim(&self) -> usize {
+        self.in_channels * self.temporal_patch_size * self.patch_size * self.patch_size
+    }
+
+    /// Post-merge hidden width entering `PatchMerger.linear_fc1`: `hidden_size * merge^2`.
+    pub fn merged_hidden_size(&self) -> usize {
+        self.hidden_size * self.spatial_merge_size * self.spatial_merge_size
+    }
+}
+
 /// Validated Qwen4 text-backbone geometry parsed from `config.json`.
 #[derive(Clone, Debug)]
 pub struct Qwen4TextConfig {
@@ -91,6 +209,12 @@ pub struct Qwen4TextConfig {
     pub tie_word_embeddings: bool,
     pub max_position_embeddings: usize,
     pub max_context: usize,
+    /// Optional 27-layer ViT + PatchMerger geometry for multimodal checkpoints.
+    pub vision: Option<Qwen4VisionConfig>,
+    pub image_token_id: Option<u32>,
+    pub video_token_id: Option<u32>,
+    pub vision_start_token_id: Option<u32>,
+    pub vision_end_token_id: Option<u32>,
 }
 
 fn invalid(msg: impl Into<String>) -> XlogError {
@@ -408,6 +532,29 @@ impl Qwen4TextConfig {
             )));
         }
 
+        let language_model_only = root
+            .get("language_model_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let vision = if !language_model_only {
+            match root.get("vision_config").filter(|v| v.is_object()) {
+                Some(vis_json) => Some(Qwen4VisionConfig::from_json(vis_json, hidden_size)?),
+                None => None,
+            }
+        } else {
+            None
+        };
+        let opt_tok = |k: &str| -> Option<u32> {
+            root.get(k)
+                .or_else(|| text.get(k))
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+        };
+        let image_token_id = opt_tok("image_token_id");
+        let video_token_id = opt_tok("video_token_id");
+        let vision_start_token_id = opt_tok("vision_start_token_id");
+        let vision_end_token_id = opt_tok("vision_end_token_id");
+
         Ok(Self {
             model_prefix,
             root_model_type: root_type.to_string(),
@@ -453,6 +600,11 @@ impl Qwen4TextConfig {
             tie_word_embeddings,
             max_position_embeddings,
             max_context,
+            vision,
+            image_token_id,
+            video_token_id,
+            vision_start_token_id,
+            vision_end_token_id,
         })
     }
 

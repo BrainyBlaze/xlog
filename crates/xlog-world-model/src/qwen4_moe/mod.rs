@@ -14,14 +14,20 @@ pub mod config;
 pub(crate) mod loader;
 #[cfg(test)]
 mod reference_cpu;
+pub mod vision;
 
 pub use config::{
     build_ple_head_tables, build_ple_layer_multipliers, compute_ple_ngram_row_ids, PleStorageMode,
-    Qwen4LayerKind, Qwen4TextConfig,
+    Qwen4LayerKind, Qwen4TextConfig, Qwen4VisionConfig,
 };
 use loader::{
     GatedResidualWeights, LayerAttnWeights, PleShardStorage, PleWeights, Qwen4CheckpointPlan,
     Qwen4ModelWeights, SparseMoeWeights,
+};
+pub use vision::{
+    compute_multimodal_3d_position_ids, compute_vision_bilinear_interp,
+    compute_vision_position_ids, compute_vision_segment_bounds, validate_grid_thw,
+    Qwen4PixelValues,
 };
 
 /// Explicit execution schedule mapping each step to `(layer_idx, loop_pass)`.
@@ -77,6 +83,9 @@ impl Qwen4LoopSchedule {
 pub struct Qwen4HybridCache {
     pub max_seq_len: usize,
     pub seen_tokens: usize,
+    /// Offset `max_3d_pos + 1 - prefill_seq_len` applied to subsequent text decode positions
+    /// after multimodal 3D M-RoPE prefills (matches `Qwen4MoeModel.rope_deltas`).
+    pub rope_delta: i32,
     pub full_attn: BTreeMap<(usize, usize), Qwen4FullAttnState>,
     pub linear_attn: BTreeMap<(usize, usize), Qwen4LinearAttnState>,
     pub ple: BTreeMap<(usize, usize), Qwen4PleState>,
@@ -88,6 +97,7 @@ impl Qwen4HybridCache {
         Self {
             max_seq_len,
             seen_tokens: 0,
+            rope_delta: 0,
             full_attn: BTreeMap::new(),
             linear_attn: BTreeMap::new(),
             ple: BTreeMap::new(),
@@ -197,6 +207,20 @@ impl Qwen4MoeEngine {
         self.vram_weight_bytes
     }
 
+    /// True when the 27-layer ViT and PatchMerger weights are loaded on this engine.
+    pub fn has_vision(&self) -> bool {
+        self.weights.vision.is_some()
+    }
+
+    /// Vision encoder configuration when loaded.
+    pub fn vision_config(&self) -> Option<&Qwen4VisionConfig> {
+        if self.has_vision() {
+            self.config.vision.as_ref()
+        } else {
+            None
+        }
+    }
+
     /// Create a fresh hybrid cache with capacity `max_seq_len` (`<= config.max_context`).
     pub fn new_cache(&self, max_seq_len: usize) -> Result<Qwen4HybridCache> {
         if max_seq_len == 0 || max_seq_len > self.config.max_context {
@@ -261,14 +285,18 @@ impl Qwen4MoeEngine {
             ));
         }
 
-        // Standard 1D text positions broadcast to [3, seq_len] (T, H, W identical for pure text).
+        // Standard 1D text positions broadcast to [3, seq_len], shifted by any multimodal rope_delta.
         let mut pos_ids_3xs = Vec::with_capacity(3 * seq_len);
         for _axis in 0..3 {
             for t in 0..seq_len {
-                pos_ids_3xs.push((past_len + t) as i32);
+                pos_ids_3xs.push((past_len + t) as i32 + cache.rope_delta);
             }
         }
-        self.forward_chunk_internal(
+        let embeds = self
+            .executor
+            .qwen4_embedding_bf16(&self.weights.embed_tokens, token_ids)?;
+        self.forward_embeds_internal(
+            embeds,
             token_ids,
             &pos_ids_3xs,
             prediction_position,
@@ -277,8 +305,129 @@ impl Qwen4MoeEngine {
         )
     }
 
-    fn forward_chunk_internal(
+    /// Stateless multimodal forward pass combining patchified image/video inputs (`pixel_values`,
+    /// `grid_thw`) and text `token_ids` with 3D M-RoPE and optional explicit `image_token_spans`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_multimodal(
         &self,
+        token_ids: &[u32],
+        pixel_values: Qwen4PixelValues<'_>,
+        grid_thw: &[[usize; 3]],
+        image_token_spans: Option<&[(usize, usize)]>,
+        prediction_position: usize,
+    ) -> Result<Qwen4ForwardOutput> {
+        if token_ids.is_empty() || token_ids.len() > self.config.max_context {
+            return Err(XlogError::Compilation(format!(
+                "token_ids length {} out of range 1..={}",
+                token_ids.len(),
+                self.config.max_context
+            )));
+        }
+        let mut cache = Qwen4HybridCache::new(token_ids.len());
+        let schedule = Qwen4LoopSchedule::single_pass(self.config.num_hidden_layers);
+        self.forward_multimodal_with_cache(
+            token_ids,
+            pixel_values,
+            grid_thw,
+            image_token_spans,
+            prediction_position,
+            &mut cache,
+            &schedule,
+        )
+    }
+
+    /// Stateful multimodal forward pass into `cache`, computing 3D M-RoPE positions and storing
+    /// `cache.rope_delta` for subsequent text-only autoregressive decode steps.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_multimodal_with_cache(
+        &self,
+        token_ids: &[u32],
+        pixel_values: Qwen4PixelValues<'_>,
+        grid_thw: &[[usize; 3]],
+        image_token_spans: Option<&[(usize, usize)]>,
+        prediction_position: usize,
+        cache: &mut Qwen4HybridCache,
+        schedule: &Qwen4LoopSchedule,
+    ) -> Result<Qwen4ForwardOutput> {
+        let (vis_cfg, vis_weights) =
+            match (self.config.vision.as_ref(), self.weights.vision.as_ref()) {
+                (Some(cfg), Some(w)) => (cfg, w),
+                _ => {
+                    return Err(XlogError::Compilation(
+                        "multimodal forward requires a checkpoint with loaded Qwen4 vision weights"
+                            .into(),
+                    ))
+                }
+            };
+        let seq_len = token_ids.len();
+        if seq_len == 0 {
+            return Err(XlogError::Compilation("token_ids must be non-empty".into()));
+        }
+        if prediction_position >= seq_len {
+            return Err(XlogError::Compilation(format!(
+                "prediction_position {prediction_position} out of range 0..{seq_len}"
+            )));
+        }
+        let past_len = cache.seen_tokens;
+        if past_len + seq_len > cache.max_seq_len || past_len + seq_len > self.config.max_context {
+            return Err(XlogError::Compilation(format!(
+                "sequence length {} exceeds cache/context bound {}",
+                past_len + seq_len,
+                cache.max_seq_len.min(self.config.max_context)
+            )));
+        }
+        if token_ids
+            .iter()
+            .any(|&id| (id as usize) >= self.config.vocab_size)
+        {
+            return Err(XlogError::Compilation(
+                "token ID exceeds Qwen4 vocabulary size".into(),
+            ));
+        }
+
+        let (mut pos_ids_3xs, dst_positions, chunk_rope_delta) =
+            compute_multimodal_3d_position_ids(
+                token_ids,
+                self.config.image_token_id,
+                image_token_spans,
+                grid_thw,
+                vis_cfg.spatial_merge_size,
+            )?;
+        // Shift 3D positions when appending a multimodal chunk after existing cached tokens.
+        let base_pos = past_len as i32 + cache.rope_delta;
+        if base_pos != 0 {
+            for p in &mut pos_ids_3xs {
+                *p += base_pos;
+            }
+        }
+        cache.rope_delta += chunk_rope_delta;
+
+        let vision_embeds = vision::run_vision_encoder(
+            &self.executor,
+            vis_cfg,
+            vis_weights,
+            pixel_values,
+            grid_thw,
+        )?;
+        let embeds = self
+            .executor
+            .qwen4_embedding_bf16(&self.weights.embed_tokens, token_ids)?;
+        self.executor
+            .qwen4_scatter_vision_embeds_bf16(&vision_embeds, &dst_positions, &embeds)?;
+
+        self.forward_embeds_internal(
+            embeds,
+            token_ids,
+            &pos_ids_3xs,
+            prediction_position,
+            cache,
+            schedule,
+        )
+    }
+
+    fn forward_embeds_internal(
+        &self,
+        embeds: NativeTensor,
         token_ids: &[u32],
         pos_ids_3xs_host: &[i32],
         prediction_position: usize,
@@ -295,7 +444,6 @@ impl Qwen4MoeEngine {
         let exec = &self.executor;
         let pos_ids_dev = exec.upload_i32_slice(pos_ids_3xs_host)?;
 
-        let embeds = exec.qwen4_embedding_bf16(&self.weights.embed_tokens, token_ids)?;
         let mut hidden = exec.qwen4_repeat_streams_bf16(&embeds, c.hc_count)?;
 
         for &(layer_idx, loop_pass) in &schedule.steps {

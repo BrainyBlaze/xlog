@@ -130,6 +130,28 @@ impl NativeTensor {
         self.shape
     }
 
+    /// Zero-copy 2D reshape preserving total element count and storage ownership.
+    pub fn reshape(&self, rows: usize, columns: usize) -> Result<Self> {
+        let new_elems = rows
+            .checked_mul(columns)
+            .ok_or_else(|| failure("tensor reshape element count overflow"))?;
+        if new_elems != self.elements() {
+            return Err(failure(format!(
+                "cannot reshape [{}, {}] tensor into [{rows}, {columns}]",
+                self.shape.rows, self.shape.columns
+            )));
+        }
+        Ok(Self {
+            storage: Arc::clone(&self.storage),
+            shape: TensorValueShape {
+                rows,
+                columns,
+                float32: self.shape.float32,
+            },
+            device: self.device,
+        })
+    }
+
     /// Export the actual retained producer allocation after its recorded writes.
     pub fn export(&self) -> Result<DlpackManagedTensor> {
         export_slice_managed_tensor(

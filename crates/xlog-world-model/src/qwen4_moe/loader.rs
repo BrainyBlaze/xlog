@@ -144,12 +144,49 @@ pub(crate) struct DecoderLayerWeights {
     pub mlp: SparseMoeWeights,
 }
 
-/// Complete validated Qwen4 text backbone weights resident on one executor.
+/// Device weights for one `Qwen4MoeVisionBlock`.
+pub(crate) struct VisionBlockWeights {
+    pub norm1_weight: NativeTensor,
+    pub norm1_bias: NativeTensor,
+    pub qkv_weight: NativeTensor,
+    pub qkv_bias: NativeTensor,
+    pub proj_weight: NativeTensor,
+    pub proj_bias: NativeTensor,
+    pub norm2_weight: NativeTensor,
+    pub norm2_bias: NativeTensor,
+    pub mlp_fc1_weight: NativeTensor,
+    pub mlp_fc1_bias: NativeTensor,
+    pub mlp_fc2_weight: NativeTensor,
+    pub mlp_fc2_bias: NativeTensor,
+}
+
+/// Device weights for `Qwen4MoeVisionPatchMerger` (`use_postshuffle_norm = false`).
+pub(crate) struct VisionMergerWeights {
+    pub norm_weight: NativeTensor,
+    pub norm_bias: NativeTensor,
+    pub fc1_weight: NativeTensor,
+    pub fc1_bias: NativeTensor,
+    pub fc2_weight: NativeTensor,
+    pub fc2_bias: NativeTensor,
+}
+
+/// Complete device weights for `Qwen4MoeVisionModel`.
+pub(crate) struct Qwen4VisionWeights {
+    /// `[vision_hidden, patch_input_dim]` BF16 flattened from Conv3d `[H, C, T, P, P]`.
+    pub patch_embed_weight: NativeTensor,
+    pub patch_embed_bias: NativeTensor,
+    pub pos_embed: NativeTensor,
+    pub blocks: Vec<VisionBlockWeights>,
+    pub merger: VisionMergerWeights,
+}
+
+/// Complete validated Qwen4 text + optional vision weights resident on one executor.
 pub(crate) struct Qwen4ModelWeights {
     pub embed_tokens: NativeTensor,
     pub lm_head: NativeTensor,
     pub layers: Vec<DecoderLayerWeights>,
     pub final_mixer: GatedResidualWeights,
+    pub vision: Option<Qwen4VisionWeights>,
 }
 
 /// Pre-allocation validated checkpoint descriptor (CPU-only metadata check before GPU allocation).
@@ -161,6 +198,8 @@ pub(crate) struct Qwen4CheckpointPlan {
     locations: BTreeMap<String, String>,
     /// PLE shard layout per `ple_layer_index`: `(tensor_keys, rows_per_shard)`.
     ple_shard_plans: Vec<(Vec<String>, u64)>,
+    /// True when `config.vision` is configured and `model.visual.*` weights are present.
+    pub load_vision: bool,
     /// Total VRAM bytes required for GPU-resident weights under `ple_storage`.
     pub vram_weight_bytes: u64,
 }
@@ -238,6 +277,7 @@ impl Qwen4CheckpointPlan {
             shards,
             locations,
             ple_shard_plans: Vec::new(),
+            load_vision: false,
             vram_weight_bytes: 0,
         };
         plan.validate_all_tensors()?;
@@ -540,6 +580,88 @@ impl Qwen4CheckpointPlan {
             }
         }
 
+        let mut load_vision = false;
+        if let Some(vis) = c.vision.as_ref() {
+            if self
+                .locations
+                .contains_key("model.visual.patch_embed.proj.weight")
+            {
+                load_vision = true;
+                let vh = vis.hidden_size;
+                let vi = vis.intermediate_size;
+                let mh = vis.merged_hidden_size();
+                vram_bytes += self.check_bf16(
+                    "model.visual.patch_embed.proj.weight",
+                    &[
+                        &[
+                            vh,
+                            vis.in_channels,
+                            vis.temporal_patch_size,
+                            vis.patch_size,
+                            vis.patch_size,
+                        ],
+                        &[vh, vis.patch_input_dim()],
+                    ],
+                    false,
+                )?;
+                vram_bytes +=
+                    self.check_bf16("model.visual.patch_embed.proj.bias", &[&[vh]], false)?;
+                vram_bytes += self.check_bf16(
+                    "model.visual.pos_embed.weight",
+                    &[&[vis.num_position_embeddings, vh]],
+                    false,
+                )?;
+                for blk in 0..vis.depth {
+                    let bp = format!("model.visual.blocks.{blk}");
+                    vram_bytes +=
+                        self.check_bf16(&format!("{bp}.norm1.weight"), &[&[vh]], false)?;
+                    vram_bytes += self.check_bf16(&format!("{bp}.norm1.bias"), &[&[vh]], false)?;
+                    vram_bytes +=
+                        self.check_bf16(&format!("{bp}.attn.qkv.weight"), &[&[3 * vh, vh]], false)?;
+                    vram_bytes +=
+                        self.check_bf16(&format!("{bp}.attn.qkv.bias"), &[&[3 * vh]], false)?;
+                    vram_bytes +=
+                        self.check_bf16(&format!("{bp}.attn.proj.weight"), &[&[vh, vh]], false)?;
+                    vram_bytes +=
+                        self.check_bf16(&format!("{bp}.attn.proj.bias"), &[&[vh]], false)?;
+                    vram_bytes +=
+                        self.check_bf16(&format!("{bp}.norm2.weight"), &[&[vh]], false)?;
+                    vram_bytes += self.check_bf16(&format!("{bp}.norm2.bias"), &[&[vh]], false)?;
+                    vram_bytes += self.check_bf16(
+                        &format!("{bp}.mlp.linear_fc1.weight"),
+                        &[&[vi, vh]],
+                        false,
+                    )?;
+                    vram_bytes +=
+                        self.check_bf16(&format!("{bp}.mlp.linear_fc1.bias"), &[&[vi]], false)?;
+                    vram_bytes += self.check_bf16(
+                        &format!("{bp}.mlp.linear_fc2.weight"),
+                        &[&[vh, vi]],
+                        false,
+                    )?;
+                    vram_bytes +=
+                        self.check_bf16(&format!("{bp}.mlp.linear_fc2.bias"), &[&[vh]], false)?;
+                }
+                vram_bytes +=
+                    self.check_bf16("model.visual.merger.norm.weight", &[&[vh]], false)?;
+                vram_bytes += self.check_bf16("model.visual.merger.norm.bias", &[&[vh]], false)?;
+                vram_bytes +=
+                    self.check_bf16("model.visual.merger.linear_fc1.weight", &[&[mh, mh]], false)?;
+                vram_bytes +=
+                    self.check_bf16("model.visual.merger.linear_fc1.bias", &[&[mh]], false)?;
+                vram_bytes += self.check_bf16(
+                    "model.visual.merger.linear_fc2.weight",
+                    &[&[vis.out_hidden_size, mh]],
+                    false,
+                )?;
+                vram_bytes += self.check_bf16(
+                    "model.visual.merger.linear_fc2.bias",
+                    &[&[vis.out_hidden_size]],
+                    false,
+                )?;
+            }
+        }
+
         // Fail closed on unexpected non-MTP, non-vision keys so no silent weight drops occur.
         let mut ignored_prefixes = BTreeSet::new();
         ignored_prefixes.insert("mtp.");
@@ -555,6 +677,7 @@ impl Qwen4CheckpointPlan {
         }
 
         self.ple_shard_plans = ple_shard_plans;
+        self.load_vision = load_vision;
         self.vram_weight_bytes = vram_bytes;
         Ok(())
     }
@@ -1084,12 +1207,187 @@ impl Qwen4CheckpointPlan {
             });
         }
 
+        let vision = if self.load_vision {
+            let vis = c
+                .vision
+                .as_ref()
+                .ok_or_else(|| invalid("internal error: load_vision set without vision_config"))?;
+            let vh = vis.hidden_size;
+            let vi = vis.intermediate_size;
+            let mh = vis.merged_hidden_size();
+            let patch_embed_weight = self.read_tensor_to_device(
+                executor,
+                "model.visual.patch_embed.proj.weight",
+                vh,
+                vis.patch_input_dim(),
+                &mut digest,
+            )?;
+            let patch_embed_bias = self.read_tensor_to_device(
+                executor,
+                "model.visual.patch_embed.proj.bias",
+                1,
+                vh,
+                &mut digest,
+            )?;
+            let pos_embed = self.read_tensor_to_device(
+                executor,
+                "model.visual.pos_embed.weight",
+                vis.num_position_embeddings,
+                vh,
+                &mut digest,
+            )?;
+            let mut blocks = Vec::with_capacity(vis.depth);
+            for blk in 0..vis.depth {
+                let bp = format!("model.visual.blocks.{blk}");
+                blocks.push(VisionBlockWeights {
+                    norm1_weight: self.read_tensor_to_device(
+                        executor,
+                        &format!("{bp}.norm1.weight"),
+                        1,
+                        vh,
+                        &mut digest,
+                    )?,
+                    norm1_bias: self.read_tensor_to_device(
+                        executor,
+                        &format!("{bp}.norm1.bias"),
+                        1,
+                        vh,
+                        &mut digest,
+                    )?,
+                    qkv_weight: self.read_tensor_to_device(
+                        executor,
+                        &format!("{bp}.attn.qkv.weight"),
+                        3 * vh,
+                        vh,
+                        &mut digest,
+                    )?,
+                    qkv_bias: self.read_tensor_to_device(
+                        executor,
+                        &format!("{bp}.attn.qkv.bias"),
+                        1,
+                        3 * vh,
+                        &mut digest,
+                    )?,
+                    proj_weight: self.read_tensor_to_device(
+                        executor,
+                        &format!("{bp}.attn.proj.weight"),
+                        vh,
+                        vh,
+                        &mut digest,
+                    )?,
+                    proj_bias: self.read_tensor_to_device(
+                        executor,
+                        &format!("{bp}.attn.proj.bias"),
+                        1,
+                        vh,
+                        &mut digest,
+                    )?,
+                    norm2_weight: self.read_tensor_to_device(
+                        executor,
+                        &format!("{bp}.norm2.weight"),
+                        1,
+                        vh,
+                        &mut digest,
+                    )?,
+                    norm2_bias: self.read_tensor_to_device(
+                        executor,
+                        &format!("{bp}.norm2.bias"),
+                        1,
+                        vh,
+                        &mut digest,
+                    )?,
+                    mlp_fc1_weight: self.read_tensor_to_device(
+                        executor,
+                        &format!("{bp}.mlp.linear_fc1.weight"),
+                        vi,
+                        vh,
+                        &mut digest,
+                    )?,
+                    mlp_fc1_bias: self.read_tensor_to_device(
+                        executor,
+                        &format!("{bp}.mlp.linear_fc1.bias"),
+                        1,
+                        vi,
+                        &mut digest,
+                    )?,
+                    mlp_fc2_weight: self.read_tensor_to_device(
+                        executor,
+                        &format!("{bp}.mlp.linear_fc2.weight"),
+                        vh,
+                        vi,
+                        &mut digest,
+                    )?,
+                    mlp_fc2_bias: self.read_tensor_to_device(
+                        executor,
+                        &format!("{bp}.mlp.linear_fc2.bias"),
+                        1,
+                        vh,
+                        &mut digest,
+                    )?,
+                });
+            }
+            let merger = VisionMergerWeights {
+                norm_weight: self.read_tensor_to_device(
+                    executor,
+                    "model.visual.merger.norm.weight",
+                    1,
+                    vh,
+                    &mut digest,
+                )?,
+                norm_bias: self.read_tensor_to_device(
+                    executor,
+                    "model.visual.merger.norm.bias",
+                    1,
+                    vh,
+                    &mut digest,
+                )?,
+                fc1_weight: self.read_tensor_to_device(
+                    executor,
+                    "model.visual.merger.linear_fc1.weight",
+                    mh,
+                    mh,
+                    &mut digest,
+                )?,
+                fc1_bias: self.read_tensor_to_device(
+                    executor,
+                    "model.visual.merger.linear_fc1.bias",
+                    1,
+                    mh,
+                    &mut digest,
+                )?,
+                fc2_weight: self.read_tensor_to_device(
+                    executor,
+                    "model.visual.merger.linear_fc2.weight",
+                    vis.out_hidden_size,
+                    mh,
+                    &mut digest,
+                )?,
+                fc2_bias: self.read_tensor_to_device(
+                    executor,
+                    "model.visual.merger.linear_fc2.bias",
+                    1,
+                    vis.out_hidden_size,
+                    &mut digest,
+                )?,
+            };
+            Some(Qwen4VisionWeights {
+                patch_embed_weight,
+                patch_embed_bias,
+                pos_embed,
+                blocks,
+                merger,
+            })
+        } else {
+            None
+        };
+
         Ok((
             Qwen4ModelWeights {
                 embed_tokens,
                 lm_head,
                 layers,
                 final_mixer,
+                vision,
             },
             digest.finalize().into(),
         ))

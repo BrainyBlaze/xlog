@@ -10,7 +10,8 @@ use crate::causal_snapshot::{
 use crate::checkpoint::CausalDecoderCheckpoint;
 use crate::qwen4_moe::loader::read_json_file as read_qwen4_json_file;
 use crate::qwen4_moe::{
-    PleStorageMode, Qwen4HybridCache, Qwen4LoopSchedule, Qwen4MoeEngine, Qwen4TextConfig,
+    PleStorageMode, Qwen4HybridCache, Qwen4LoopSchedule, Qwen4MoeEngine, Qwen4PixelValues,
+    Qwen4TextConfig,
 };
 use xlog_core::{MemoryBudget, Result, XlogError};
 use xlog_cuda::tensor::{
@@ -895,6 +896,71 @@ impl NativeCausalModel {
     /// Backbone hidden dimension when exposed by the engine (always present for Qwen4 MoE).
     pub fn hidden_size(&self) -> Option<usize> {
         self.qwen4.as_deref().map(|e| e.config().hidden_size)
+    }
+
+    /// Execute one multimodal Qwen4 MoE forward pass (stateless when `cache` is `None`, or
+    /// updating `cache` with 3D M-RoPE `rope_delta` for subsequent autoregressive decoding).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_multimodal(
+        &self,
+        token_ids: &[u32],
+        pixel_values: Qwen4PixelValues<'_>,
+        grid_thw: &[[usize; 3]],
+        image_token_spans: Option<&[(usize, usize)]>,
+        prediction_position: usize,
+        cache: Option<&mut Qwen4HybridCache>,
+    ) -> Result<NativeLogits> {
+        let engine = self.qwen4.as_deref().ok_or_else(|| {
+            XlogError::Compilation(
+                "multimodal vision forward is available only for Qwen4 MoE models".into(),
+            )
+        })?;
+        let output = match cache {
+            Some(c) => {
+                let schedule = Qwen4LoopSchedule::single_pass(engine.config().num_hidden_layers);
+                engine.forward_multimodal_with_cache(
+                    token_ids,
+                    pixel_values,
+                    grid_thw,
+                    image_token_spans,
+                    prediction_position,
+                    c,
+                    &schedule,
+                )?
+            }
+            None => engine.forward_multimodal(
+                token_ids,
+                pixel_values,
+                grid_thw,
+                image_token_spans,
+                prediction_position,
+            )?,
+        };
+        Ok(NativeLogits {
+            executor: Arc::clone(&self.executor),
+            tensor: output.logits,
+            last_hidden_state: Some(output.last_hidden_state),
+            entrypoint: self.entrypoint.clone(),
+            disabled_definition: None,
+            disabled_calls: 0,
+            prediction_position: output.prediction_position,
+            vocabulary_size: engine.config().vocab_size,
+            device: self.device,
+        })
+    }
+
+    /// True when the loaded checkpoint includes a native vision encoder.
+    pub fn has_vision(&self) -> bool {
+        self.qwen4
+            .as_deref()
+            .is_some_and(Qwen4MoeEngine::has_vision)
+    }
+
+    /// Configured image placeholder token ID for multimodal checkpoints, if present.
+    pub fn image_token_id(&self) -> Option<u32> {
+        self.qwen4
+            .as_deref()
+            .and_then(|e| e.config().image_token_id)
     }
 
     /// Active PLE shard placement mode for Qwen4 MoE models.

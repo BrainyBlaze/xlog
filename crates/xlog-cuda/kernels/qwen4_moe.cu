@@ -1049,3 +1049,227 @@ extern "C" __global__ void qwen4_zero_bf16(uint16_t* output, uint64_t elements) 
     const uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < elements) output[i] = 0;
 }
+
+// Copy BF16 buffer device-to-device.
+extern "C" __global__ void qwen4_copy_bf16(
+    const uint16_t* src,
+    uint16_t* dst,
+    uint64_t elements
+) {
+    const uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < elements) dst[i] = src[i];
+}
+
+// Cast FP32 buffer to BF16.
+extern "C" __global__ void qwen4_f32_to_bf16(
+    const float* src,
+    uint16_t* dst,
+    uint64_t elements
+) {
+    const uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < elements) dst[i] = q4_to_bf16(src[i]);
+}
+
+// Add 1D BF16 bias [width] to every row of [rows, width] BF16.
+extern "C" __global__ void qwen4_add_bias_bf16(
+    const uint16_t* input,
+    const uint16_t* bias,
+    uint16_t* output,
+    uint32_t rows,
+    uint32_t width
+) {
+    const uint64_t total = static_cast<uint64_t>(rows) * width;
+    const uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const uint32_t c = static_cast<uint32_t>(i % width);
+    output[i] = q4_to_bf16(q4_from_bf16(input[i]) + q4_from_bf16(bias[c]));
+}
+
+// Standard affine LayerNorm(width, eps) in FP32 -> BF16. Launch with grid = rows, block = 256.
+extern "C" __global__ void qwen4_layer_norm_bf16(
+    const uint16_t* input,
+    const uint16_t* weight,
+    const uint16_t* bias,
+    uint16_t* output,
+    uint32_t width,
+    float epsilon
+) {
+    const uint64_t start = static_cast<uint64_t>(blockIdx.x) * width;
+    float sum = 0.0f;
+    for (uint32_t c = threadIdx.x; c < width; c += blockDim.x) {
+        sum += q4_from_bf16(input[start + c]);
+    }
+    const float mean = q4_block_sum_256(sum) / static_cast<float>(width);
+    float var = 0.0f;
+    for (uint32_t c = threadIdx.x; c < width; c += blockDim.x) {
+        const float d = q4_from_bf16(input[start + c]) - mean;
+        var += d * d;
+    }
+    const float inv_std = rsqrtf(q4_block_sum_256(var) / static_cast<float>(width) + epsilon);
+    for (uint32_t c = threadIdx.x; c < width; c += blockDim.x) {
+        const float norm = (q4_from_bf16(input[start + c]) - mean) * inv_std;
+        const float val = norm * q4_from_bf16(weight[c]) + q4_from_bf16(bias[c]);
+        output[start + c] = q4_to_bf16(val);
+    }
+}
+
+// Elementwise GELU on BF16: approx_tanh != 0 -> gelu_pytorch_tanh; 0 -> exact erf GELU.
+extern "C" __global__ void qwen4_gelu_bf16(
+    const uint16_t* input,
+    uint16_t* output,
+    uint64_t elements,
+    uint32_t approx_tanh
+) {
+    const uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= elements) return;
+    const float x = q4_from_bf16(input[i]);
+    float y;
+    if (approx_tanh != 0U) {
+        const float inner = 0.7978845608028654f * (x + 0.044715f * x * x * x);
+        y = 0.5f * x * (1.0f + tanhf(inner));
+    } else {
+        y = 0.5f * x * (1.0f + erff(x * 0.7071067811865475f));
+    }
+    output[i] = q4_to_bf16(y);
+}
+
+// Add bilinear-interpolated 4-tap learned position embeddings to vision patch embeddings.
+extern "C" __global__ void qwen4_vision_pos_embed_add_bf16(
+    const uint16_t* hidden,
+    const uint16_t* pos_table,
+    const uint32_t* interp_indices,
+    const float* interp_weights,
+    uint16_t* output,
+    uint32_t num_patches,
+    uint32_t hidden_size
+) {
+    const uint64_t total = static_cast<uint64_t>(num_patches) * hidden_size;
+    const uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const uint64_t p = i / hidden_size;
+    const uint32_t c = static_cast<uint32_t>(i % hidden_size);
+    const uint64_t tap_base = p * 4ULL;
+    float pos_sum = 0.0f;
+    for (uint32_t k = 0; k < 4U; ++k) {
+        const uint64_t tbl_row = interp_indices[tap_base + k];
+        pos_sum += q4_from_bf16(pos_table[tbl_row * hidden_size + c]) * interp_weights[tap_base + k];
+    }
+    const float pos_bf16 = q4_from_bf16(q4_to_bf16(pos_sum));
+    output[i] = q4_to_bf16(q4_from_bf16(hidden[i]) + pos_bf16);
+}
+
+// Split vision qkv [seq_len, 3, num_heads, head_dim] into q, k, v [seq_len, num_heads * head_dim]
+// and apply 2D axial rotary embeddings in FP32 -> BF16 to q and k.
+extern "C" __global__ void qwen4_vision_qkv_rope_bf16(
+    const uint16_t* qkv,
+    const int32_t* pos_ids_2d,
+    uint16_t* q_out,
+    uint16_t* k_out,
+    uint16_t* v_out,
+    uint32_t seq_len,
+    uint32_t num_heads,
+    uint32_t head_dim,
+    float theta
+) {
+    const uint32_t width = num_heads * head_dim;
+    const uint64_t total = static_cast<uint64_t>(seq_len) * width;
+    const uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const uint64_t t = i / width;
+    const uint32_t hd = static_cast<uint32_t>(i % width);
+    const uint32_t h = hd / head_dim;
+    const uint32_t d = hd % head_dim;
+
+    const uint64_t row_base = t * (3ULL * width);
+    const uint64_t q_base = row_base + static_cast<uint64_t>(h) * head_dim;
+    const uint64_t k_base = row_base + width + static_cast<uint64_t>(h) * head_dim;
+    const uint64_t v_base = row_base + 2ULL * width + static_cast<uint64_t>(h) * head_dim;
+    v_out[i] = qkv[v_base + d];
+
+    const uint32_t half = head_dim / 2U;
+    const uint32_t quarter = head_dim / 4U;
+    const uint32_t local = (d < half) ? d : (d - half);
+    const uint32_t axis = (local < quarter) ? 0U : 1U;
+    const uint32_t freq_idx = (local < quarter) ? local : (local - quarter);
+    const float inv_freq = 1.0f / powf(theta, static_cast<float>(2U * freq_idx) / static_cast<float>(half));
+    const float pos = static_cast<float>(pos_ids_2d[t * 2ULL + axis]);
+    const float angle = pos * inv_freq;
+    const float cos_v = cosf(angle);
+    const float sin_v = sinf(angle);
+    const uint32_t partner_d = (d < half) ? (d + half) : (d - half);
+
+    const float q0 = q4_from_bf16(qkv[q_base + d]);
+    const float qp = q4_from_bf16(qkv[q_base + partner_d]);
+    q_out[i] = q4_to_bf16((d < half) ? (q0 * cos_v - qp * sin_v) : (q0 * cos_v + qp * sin_v));
+
+    const float k0 = q4_from_bf16(qkv[k_base + d]);
+    const float kp = q4_from_bf16(qkv[k_base + partner_d]);
+    k_out[i] = q4_to_bf16((d < half) ? (k0 * cos_v - kp * sin_v) : (k0 * cos_v + kp * sin_v));
+}
+
+// Packed variable-length bidirectional vision attention using O(1)-memory online softmax.
+// seg_bounds: [seq_len * 2] int32 storing (seg_start, seg_end) for each query patch.
+// Supports head_dim <= 128. Launch with grid = seq_len * num_heads, block = 128.
+extern "C" __global__ void qwen4_vision_attention_bf16(
+    const uint16_t* q,
+    const uint16_t* k,
+    const uint16_t* v,
+    const int32_t* seg_bounds,
+    uint16_t* output,
+    uint32_t seq_len,
+    uint32_t num_heads,
+    uint32_t head_dim,
+    float scale
+) {
+    const uint64_t qh = static_cast<uint64_t>(blockIdx.x);
+    const uint32_t q_idx = static_cast<uint32_t>(qh / num_heads);
+    const uint32_t head = static_cast<uint32_t>(qh % num_heads);
+    if (q_idx >= seq_len) return;
+    const uint32_t d = threadIdx.x;
+    const uint32_t width = num_heads * head_dim;
+    const uint64_t q_off = qh * head_dim + d;
+    const float q_val = (d < head_dim) ? (q4_from_bf16(q[q_off]) * scale) : 0.0f;
+
+    const int32_t seg_start = seg_bounds[q_idx * 2ULL];
+    const int32_t seg_end = seg_bounds[q_idx * 2ULL + 1ULL];
+
+    float m_i = -INFINITY;
+    float l_i = 0.0f;
+    float acc = 0.0f;
+
+    for (int32_t k_pos = seg_start; k_pos < seg_end; ++k_pos) {
+        const uint64_t kv_off =
+            static_cast<uint64_t>(k_pos) * width + static_cast<uint64_t>(head) * head_dim + d;
+        const float k_val = (d < head_dim) ? q4_from_bf16(k[kv_off]) : 0.0f;
+        const float score = q4_block_sum_128(q_val * k_val);
+        const float m_new = fmaxf(m_i, score);
+        const float alpha = isinf(m_i) ? 0.0f : expf(m_i - m_new);
+        const float p = expf(score - m_new);
+        const float v_val = (d < head_dim) ? q4_from_bf16(v[kv_off]) : 0.0f;
+        acc = acc * alpha + p * v_val;
+        l_i = l_i * alpha + p;
+        m_i = m_new;
+    }
+
+    if (d < head_dim) {
+        output[q_off] = q4_to_bf16((l_i > 0.0f) ? (acc / l_i) : 0.0f);
+    }
+}
+
+// Scatter merged vision token embeddings [num_vision_tokens, hidden_size] into text_embeds
+// at unique positions dst_positions[0..num_vision_tokens].
+extern "C" __global__ void qwen4_scatter_vision_embeds_bf16(
+    const uint16_t* vision_embeds,
+    const uint32_t* dst_positions,
+    uint16_t* text_embeds_inout,
+    uint32_t num_vision_tokens,
+    uint32_t hidden_size
+) {
+    const uint64_t total = static_cast<uint64_t>(num_vision_tokens) * hidden_size;
+    const uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const uint32_t row = static_cast<uint32_t>(i / hidden_size);
+    const uint32_t col = static_cast<uint32_t>(i % hidden_size);
+    const uint32_t dst_pos = dst_positions[row];
+    text_embeds_inout[static_cast<uint64_t>(dst_pos) * hidden_size + col] = vision_embeds[i];
+}
