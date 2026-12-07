@@ -54,7 +54,8 @@ pub enum TensorLoss<'a> {
 }
 
 impl TensorLoss<'_> {
-    fn normalization_weight(self) -> f32 {
+    /// Loss normalization weight used for mean-minibatch reduction.
+    pub fn normalization_weight(self) -> f32 {
         match self {
             Self::WeightedCategoricalRegression { class_weight, .. } => class_weight,
             _ => 1.0,
@@ -1895,6 +1896,171 @@ impl TensorExecutor {
             weight_decay,
         )?;
         Ok((updates, result, final_states, per_step_aux))
+    }
+
+    /// Evaluate a single-row FP32 token/binary loss and its exact `dL/d(logits)` cotangent
+    /// using the canonical `tensor_loss_f32` kernel.
+    pub fn evaluate_loss_and_dlogits(
+        &self,
+        logits: &NativeTensor,
+        loss: TensorLoss,
+    ) -> Result<(f32, NativeTensor)> {
+        if !logits.shape.float32 || logits.shape.rows != 1 {
+            return Err(failure(
+                "evaluate_loss_and_dlogits requires a [1, width] FP32 logits row",
+            ));
+        }
+        let width = logits.elements();
+        let (kind, target, negative, positive, regression) = loss.arguments(width)?;
+        let seed = self.float_shape(logits.shape)?;
+        let loss_buf = self.workspace_buffer::<f32>(1)?;
+        let mut recorder = self.recorder(&[logits], &seed);
+        recorder.write(&loss_buf);
+        self.launch(
+            recorder,
+            "tensor_loss_f32",
+            grid(1)?,
+            (
+                logits.pointer(),
+                seed.pointer(),
+                loss_buf.device_ptr_value(),
+                u32::try_from(width).map_err(|_| failure("supervised output width exceeds u32"))?,
+                kind,
+                target,
+                negative,
+                positive,
+                regression,
+                loss.normalization_weight(),
+            ),
+        )?;
+        let mut loss_host = [0.0f32];
+        self.provider
+            .dtoh_sync_copy_into_tracked(&loss_buf, &mut loss_host)?;
+        if !loss_host[0].is_finite() {
+            return Err(failure(
+                "nonfinite scalar loss in evaluate_loss_and_dlogits",
+            ));
+        }
+        Ok((loss_host[0], seed))
+    }
+
+    /// Apply one clipped FP32 AdamW update to a single BF16/FP32 parameter with full finiteness
+    /// verification, returning `(new_forward_tensor, next_adam_state, gradient_norm)`.
+    pub fn apply_adam_step_single(
+        &self,
+        state: &TensorAdamState,
+        gradient: &NativeTensor,
+        learning_rate: f32,
+        weight_decay: f32,
+    ) -> Result<(NativeTensor, TensorAdamState, f32)> {
+        if !gradient.shape.float32 || gradient.shape != state.master.shape {
+            return Err(failure(
+                "apply_adam_step_single gradient shape differs from optimizer master state",
+            ));
+        }
+        let partials = self.allocate_tensor(TensorValueShape {
+            rows: 1,
+            columns: gradient.elements().div_ceil(256).min(1024),
+            float32: true,
+        })?;
+        self.launch(
+            self.recorder(&[gradient], &partials),
+            "tensor_sum_squares_f32",
+            grid(partials.elements())?,
+            (
+                gradient.pointer(),
+                partials.pointer(),
+                gradient.elements() as u64,
+            ),
+        )?;
+        let sq_buf = self.workspace_buffer::<f32>(1)?;
+        let mut reduce = LaunchRecorder::new_strict(self.stream);
+        reduce.read(partials.storage.as_ref()).write(&sq_buf);
+        self.launch(
+            reduce,
+            "tensor_sum_f32",
+            grid(1)?,
+            (
+                partials.pointer(),
+                sq_buf.device_ptr_value(),
+                partials.elements() as u64,
+            ),
+        )?;
+        let mut sq_host = [0.0f32];
+        self.provider
+            .dtoh_sync_copy_into_tracked(&sq_buf, &mut sq_host)?;
+        let gradient_norm = sq_host[0].sqrt();
+        if !sq_host[0].is_finite() || sq_host[0] < 0.0 || !gradient_norm.is_finite() {
+            return Err(failure("nonfinite gradient norm in apply_adam_step_single"));
+        }
+
+        let step = state.step + 1;
+        let master = self.float_shape(state.master.shape)?;
+        let forward = if state.forward.shape.float32 {
+            master.clone()
+        } else {
+            self.allocate_tensor(state.forward.shape)?
+        };
+        let next = TensorAdamState {
+            parameter: state.parameter,
+            forward: forward.clone(),
+            master,
+            first: self.float_shape(state.first.shape)?,
+            second: self.float_shape(state.second.shape)?,
+            step,
+        };
+        let mut recorder = self.recorder(
+            &[&state.master, &state.first, &state.second, gradient],
+            &next.master,
+        );
+        recorder
+            .write(next.first.storage.as_ref())
+            .write(next.second.storage.as_ref());
+        self.launch(
+            recorder,
+            "tensor_adam_f32",
+            grid(gradient.elements().div_ceil(256))?,
+            (
+                state.master.pointer(),
+                state.first.pointer(),
+                state.second.pointer(),
+                gradient.pointer(),
+                next.master.pointer(),
+                next.first.pointer(),
+                next.second.pointer(),
+                gradient.elements() as u64,
+                learning_rate,
+                1.0f32 / gradient_norm.max(1.0),
+                1.0f32 - 0.9f32.powf(step as f32),
+                1.0f32 - 0.999f32.powf(step as f32),
+                weight_decay,
+            ),
+        )?;
+        if !forward.shape.float32 {
+            self.launch(
+                self.recorder(&[&next.master], &forward),
+                "tensor_f32_to_bf16",
+                grid(forward.elements().div_ceil(256))?,
+                (
+                    next.master.pointer(),
+                    forward.pointer(),
+                    forward.elements() as u64,
+                ),
+            )?;
+        }
+        let invalid = self.adam_error_flag()?;
+        self.check_adam_state(&next, &invalid, 0)?;
+        let mut flag = [u32::MAX];
+        self.provider
+            .dtoh_sync_copy_into_tracked(&invalid, &mut flag)?;
+        if flag[0] != u32::MAX {
+            let field =
+                ["master", "first moment", "second moment", "forward view"][flag[0] as usize % 4];
+            return Err(failure(format!(
+                "invalid Adam {field} after single-parameter update"
+            )));
+        }
+        Ok((forward, next, gradient_norm))
     }
 }
 

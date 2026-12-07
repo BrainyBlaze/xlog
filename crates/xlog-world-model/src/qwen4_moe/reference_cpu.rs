@@ -11,6 +11,10 @@ use super::config::{
     build_ple_head_tables, build_ple_layer_multipliers, compute_ple_ngram_row_ids, PleStorageMode,
     Qwen4LayerKind, Qwen4TextConfig,
 };
+use super::delta_snapshot::{
+    is_qwen4_delta_snapshot, read_verified_delta_snapshot, write_delta_snapshot,
+    Qwen4DeltaParamBytes,
+};
 use super::loader::Qwen4CheckpointPlan;
 use super::vision::{
     compute_multimodal_3d_position_ids, compute_vision_bilinear_interp,
@@ -871,6 +875,417 @@ fn checkpoint_plan_validates_multimodal_vision_weights_and_vram_accounting() {
         mm_plan.vram_weight_bytes - base_plan.vram_weight_bytes,
         vis_bytes
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn top_block_vjp_matches_f64_finite_differences_for_token_and_binary_losses() {
+    // Exact reference verification of the top-block reverse-mode chain:
+    // shared_expert.down_proj -> shared_expert_gate_add -> mlp_hc.inject_add ->
+    // final_mixer (grouped (1+w) RMSNorm -> mix_down -> silu(/S) -> mix_up -> sigmoid mean_s) ->
+    // lm_head -> CrossEntropy / Binary margin loss.
+    let h = 8usize;
+    let inter = 6usize;
+    let s_cnt = 4usize;
+    let mix_rank = 4usize;
+    let vocab = 11usize;
+    let eps = 1e-6f64;
+
+    let det = |seed: usize, scale: f64| -> f64 { ((seed as f64 * 0.7319 + 0.17).sin()) * scale };
+    let sigmoid = |x: f64| -> f64 { 1.0 / (1.0 + (-x).exp()) };
+
+    let mut w_down: Vec<f64> = (0..h * inter).map(|i| det(100 + i, 0.35)).collect();
+    let shared_mid: Vec<f64> = (0..inter).map(|i| det(200 + i, 0.8)).collect();
+    let moe_out: Vec<f64> = (0..h).map(|i| det(300 + i, 0.5)).collect();
+    let h_pre_mlp: Vec<f64> = (0..s_cnt * h).map(|i| det(400 + i, 0.7)).collect();
+    let mlp_inject_logits: Vec<f64> = (0..s_cnt).map(|i| det(500 + i, 1.1)).collect();
+    let shared_gate_logit: f64 = 0.42;
+    let hc_norm_w: Vec<f64> = (0..s_cnt * h).map(|i| det(600 + i, 0.25)).collect();
+    let mix_down_w: Vec<f64> = (0..mix_rank * s_cnt * h)
+        .map(|i| det(700 + i, 0.3))
+        .collect();
+    let mix_up_w: Vec<f64> = (0..s_cnt * h * mix_rank)
+        .map(|i| det(800 + i, 0.3))
+        .collect();
+    let lm_head_w: Vec<f64> = (0..vocab * h).map(|i| det(900 + i, 0.4)).collect();
+
+    #[derive(Clone, Copy)]
+    enum LossMode {
+        Token(usize),
+        Binary {
+            neg: usize,
+            pos: usize,
+            outcome: bool,
+        },
+    }
+
+    let forward_loss =
+        |w: &[f64], mode: LossMode| -> (f64, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+            // 1. shared_expert.down_proj + shared_expert_gate_add
+            let sh_gate = sigmoid(shared_gate_logit);
+            let mut mlp_out = vec![0.0f64; h];
+            for row in 0..h {
+                let mut dot = 0.0f64;
+                for col in 0..inter {
+                    dot += w[row * inter + col] * shared_mid[col];
+                }
+                mlp_out[row] = moe_out[row] + sh_gate * dot;
+            }
+            // 2. mlp_hc.inject_add
+            let mut h_post_mlp = vec![0.0f64; s_cnt * h];
+            for s in 0..s_cnt {
+                let inj = 2.0 * sigmoid(mlp_inject_logits[s] / s_cnt as f64);
+                for c in 0..h {
+                    h_post_mlp[s * h + c] = h_pre_mlp[s * h + c] + mlp_out[c] * inj;
+                }
+            }
+            // 3. final_mixer grouped (1 + w) RMSNorm over each stream of width h
+            let mut normed = vec![0.0f64; s_cnt * h];
+            for s in 0..s_cnt {
+                let base = s * h;
+                let sq: f64 = (0..h).map(|c| h_post_mlp[base + c].powi(2)).sum();
+                let inv_rms = 1.0 / (sq / h as f64 + eps).sqrt();
+                for c in 0..h {
+                    normed[base + c] = h_post_mlp[base + c] * inv_rms * (1.0 + hc_norm_w[base + c]);
+                }
+            }
+            // 4. mix_down -> silu(/S) -> mix_up
+            let mut down = vec![0.0f64; mix_rank];
+            for r in 0..mix_rank {
+                let mut acc = 0.0;
+                for j in 0..s_cnt * h {
+                    acc += mix_down_w[r * (s_cnt * h) + j] * normed[j];
+                }
+                down[r] = acc;
+            }
+            let act: Vec<f64> = down
+                .iter()
+                .map(|&d| {
+                    let y = d / s_cnt as f64;
+                    y * sigmoid(y)
+                })
+                .collect();
+            let mut mix_logits = vec![0.0f64; s_cnt * h];
+            for i in 0..s_cnt * h {
+                let mut acc = 0.0;
+                for r in 0..mix_rank {
+                    acc += mix_up_w[i * mix_rank + r] * act[r];
+                }
+                mix_logits[i] = acc;
+            }
+            // 5. hc_mix_streams
+            let mut last_hidden = vec![0.0f64; h];
+            for c in 0..h {
+                let mut acc = 0.0;
+                for s in 0..s_cnt {
+                    let idx = s * h + c;
+                    acc += sigmoid(mix_logits[idx]) * normed[idx];
+                }
+                last_hidden[c] = acc / s_cnt as f64;
+            }
+            // 6. lm_head
+            let mut logits = vec![0.0f64; vocab];
+            for v in 0..vocab {
+                let mut acc = 0.0;
+                for c in 0..h {
+                    acc += lm_head_w[v * h + c] * last_hidden[c];
+                }
+                logits[v] = acc;
+            }
+            // 7. Loss
+            let loss = match mode {
+                LossMode::Token(target) => {
+                    let max_l = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let sum_exp: f64 = logits.iter().map(|&x| (x - max_l).exp()).sum();
+                    max_l - logits[target] + sum_exp.ln()
+                }
+                LossMode::Binary { neg, pos, outcome } => {
+                    let a = logits[pos] - logits[neg];
+                    let e = (-a.abs()).exp();
+                    let signed_margin = if outcome { -a } else { a };
+                    signed_margin.max(0.0) + e.ln_1p()
+                }
+            };
+            (loss, logits, h_post_mlp, normed, down, mix_logits)
+        };
+
+    for mode in [
+        LossMode::Token(4),
+        LossMode::Binary {
+            neg: 2,
+            pos: 7,
+            outcome: true,
+        },
+        LossMode::Binary {
+            neg: 2,
+            pos: 7,
+            outcome: false,
+        },
+    ] {
+        let (_, logits, h_post_mlp, normed, down, mix_logits) = forward_loss(&w_down, mode);
+
+        // Exact analytic VJP matching the 5 CUDA VJP kernels + tensor_loss_f32.
+        let mut d_logits = vec![0.0f64; vocab];
+        match mode {
+            LossMode::Token(target) => {
+                let max_l = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let sum_exp: f64 = logits.iter().map(|&x| (x - max_l).exp()).sum();
+                for v in 0..vocab {
+                    d_logits[v] =
+                        (logits[v] - max_l).exp() / sum_exp - if v == target { 1.0 } else { 0.0 };
+                }
+            }
+            LossMode::Binary { neg, pos, outcome } => {
+                let a = logits[pos] - logits[neg];
+                let e = (-a.abs()).exp();
+                let small = e / (1.0 + e);
+                let large = 1.0 / (1.0 + e);
+                let deriv = if outcome {
+                    if a >= 0.0 {
+                        -small
+                    } else {
+                        -large
+                    }
+                } else if a >= 0.0 {
+                    large
+                } else {
+                    small
+                };
+                d_logits[pos] = deriv;
+                d_logits[neg] = -deriv;
+            }
+        }
+
+        // qwen4_matvec_t_bf16_f32(d_logits, lm_head)
+        let mut d_last_hidden = vec![0.0f64; h];
+        for c in 0..h {
+            for v in 0..vocab {
+                d_last_hidden[c] += d_logits[v] * lm_head_w[v * h + c];
+            }
+        }
+
+        // qwen4_hc_mix_streams_vjp_f32
+        let mut d_normed_direct = vec![0.0f64; s_cnt * h];
+        let mut d_mix_logits = vec![0.0f64; s_cnt * h];
+        for i in 0..s_cnt * h {
+            let c = i % h;
+            let g = d_last_hidden[c] / s_cnt as f64;
+            let w = sigmoid(mix_logits[i]);
+            d_normed_direct[i] = g * w;
+            d_mix_logits[i] = g * normed[i] * w * (1.0 - w);
+        }
+
+        // qwen4_matvec_t_bf16_f32(d_mix_logits, mix_up)
+        let mut d_act = vec![0.0f64; mix_rank];
+        for r in 0..mix_rank {
+            for i in 0..s_cnt * h {
+                d_act[r] += d_mix_logits[i] * mix_up_w[i * mix_rank + r];
+            }
+        }
+
+        // qwen4_hc_silu_scale_vjp_f32
+        let inv_s = 1.0 / s_cnt as f64;
+        let mut d_down = vec![0.0f64; mix_rank];
+        for r in 0..mix_rank {
+            let y = down[r] * inv_s;
+            let sig = sigmoid(y);
+            d_down[r] = d_act[r] * inv_s * sig * (1.0 + y * (1.0 - sig));
+        }
+
+        // qwen4_matvec_t_bf16_f32(d_down, mix_down) + qwen4_add_f32
+        let mut d_normed_total = d_normed_direct;
+        for j in 0..s_cnt * h {
+            for r in 0..mix_rank {
+                d_normed_total[j] += d_down[r] * mix_down_w[r * (s_cnt * h) + j];
+            }
+        }
+
+        // qwen4_rms_norm_one_plus_vjp_f32
+        let mut d_h_out = vec![0.0f64; s_cnt * h];
+        for s in 0..s_cnt {
+            let base = s * h;
+            let mut sq = 0.0;
+            let mut prod = 0.0;
+            for c in 0..h {
+                let x = h_post_mlp[base + c];
+                let w = 1.0 + hc_norm_w[base + c];
+                sq += x * x;
+                prod += x * w * d_normed_total[base + c];
+            }
+            let inv_rms = 1.0 / (sq / h as f64 + eps).sqrt();
+            let corr = prod * inv_rms.powi(3) / h as f64;
+            for c in 0..h {
+                let x = h_post_mlp[base + c];
+                let w = 1.0 + hc_norm_w[base + c];
+                d_h_out[base + c] = w * d_normed_total[base + c] * inv_rms - x * corr;
+            }
+        }
+
+        // qwen4_top_shared_down_grad_f32
+        let mut grad_analytic = vec![0.0f64; h * inter];
+        let sh_gate = sigmoid(shared_gate_logit);
+        for row in 0..h {
+            let mut d_mlp = 0.0;
+            for s in 0..s_cnt {
+                let inj = 2.0 * sigmoid(mlp_inject_logits[s] / s_cnt as f64);
+                d_mlp += d_h_out[s * h + row] * inj;
+            }
+            for col in 0..inter {
+                grad_analytic[row * inter + col] = (d_mlp * sh_gate) * shared_mid[col];
+            }
+        }
+
+        // Central finite differences on every element of w_down.
+        let fd_eps = 1e-6f64;
+        let mut max_err = 0.0f64;
+        for idx in 0..w_down.len() {
+            let orig = w_down[idx];
+            w_down[idx] = orig + fd_eps;
+            let l_plus = forward_loss(&w_down, mode).0;
+            w_down[idx] = orig - fd_eps;
+            let l_minus = forward_loss(&w_down, mode).0;
+            w_down[idx] = orig;
+            let fd = (l_plus - l_minus) / (2.0 * fd_eps);
+            let err = (grad_analytic[idx] - fd).abs();
+            max_err = max_err.max(err);
+        }
+        assert!(
+            max_err < 1e-7,
+            "analytic top-block VJP diverged from f64 central differences: max_err={max_err}"
+        );
+    }
+}
+
+#[test]
+fn delta_snapshot_roundtrip_enforces_no_overwrite_and_sha256_integrity() {
+    let dir = temp_test_dir("delta_snapshot");
+    let snap_path = dir.join("top_block_delta.safetensors");
+    let base_id = [0xABu8; 32];
+    let base_dir = dir.join("base_checkpoint");
+    let rows = 8usize;
+    let cols = 6usize;
+    let param = Qwen4DeltaParamBytes {
+        rows,
+        cols,
+        weight_bf16: (0..rows * cols * 2).map(|i| (i % 251) as u8).collect(),
+        master_f32: (0..rows * cols * 4)
+            .map(|i| ((i * 3) % 251) as u8)
+            .collect(),
+        first_f32: (0..rows * cols * 4)
+            .map(|i| ((i * 5) % 251) as u8)
+            .collect(),
+        second_f32: (0..rows * cols * 4)
+            .map(|i| ((i * 7) % 251) as u8)
+            .collect(),
+    };
+    let app_state = b"caller-state-payload-v1".to_vec();
+    let param_name =
+        "model.language_model.layers.39.mlp.shared_expert.down_proj.weight".to_string();
+
+    let digest = write_delta_snapshot(
+        &snap_path,
+        base_id,
+        &base_dir,
+        PleStorageMode::HostPinned,
+        4096,
+        7,
+        Some((39, param_name.clone(), 7)),
+        Some(&param),
+        &app_state,
+    )
+    .unwrap();
+
+    assert!(is_qwen4_delta_snapshot(&snap_path).unwrap());
+
+    // Overwriting an existing snapshot path must fail closed.
+    assert!(write_delta_snapshot(
+        &snap_path,
+        base_id,
+        &base_dir,
+        PleStorageMode::HostPinned,
+        4096,
+        7,
+        Some((39, param_name.clone(), 7)),
+        Some(&param),
+        &app_state,
+    )
+    .is_err());
+
+    // Wrong expected_identity must fail closed.
+    let mut wrong_id = digest;
+    wrong_id[0] ^= 0x01;
+    assert!(read_verified_delta_snapshot(&snap_path, wrong_id).is_err());
+
+    // Valid read restores exact metadata, parameter bytes, AdamW moments, and application_state.
+    let verified = read_verified_delta_snapshot(&snap_path, digest).unwrap();
+    assert_eq!(verified.metadata.parsed_base_identity().unwrap(), base_id);
+    assert_eq!(
+        verified.metadata.parsed_ple_storage().unwrap(),
+        PleStorageMode::HostPinned
+    );
+    assert_eq!(verified.metadata.max_context, 4096);
+    assert_eq!(verified.metadata.completed_updates, 7);
+    assert_eq!(verified.metadata.trainable_layer, Some(39));
+    assert_eq!(
+        verified.metadata.trainable_param_name.as_deref(),
+        Some(param_name.as_str())
+    );
+    assert_eq!(verified.metadata.trainable_shape, Some([rows, cols]));
+    assert_eq!(verified.metadata.optimizer_step, 7);
+    assert_eq!(verified.application_state, app_state);
+    let restored = verified.param.expect("adapted parameter payload");
+    assert_eq!(restored.rows, rows);
+    assert_eq!(restored.cols, cols);
+    assert_eq!(restored.weight_bf16, param.weight_bf16);
+    assert_eq!(restored.master_f32, param.master_f32);
+    assert_eq!(restored.first_f32, param.first_f32);
+    assert_eq!(restored.second_f32, param.second_f32);
+
+    // 1-bit tamper in serialized file must be rejected against the recorded digest.
+    let tampered_path = dir.join("tampered_delta.safetensors");
+    let mut raw = fs::read(&snap_path).unwrap();
+    let last = raw.len() - 1;
+    raw[last] ^= 0x80;
+    fs::write(&tampered_path, &raw).unwrap();
+    assert!(read_verified_delta_snapshot(&tampered_path, digest).is_err());
+
+    // Frozen (non-trainable) Qwen4 delta snapshot also round-trips cleanly.
+    let frozen_path = dir.join("frozen_delta.safetensors");
+    let frozen_digest = write_delta_snapshot(
+        &frozen_path,
+        base_id,
+        &base_dir,
+        PleStorageMode::Device,
+        2048,
+        0,
+        None,
+        None,
+        b"frozen-state",
+    )
+    .unwrap();
+    let frozen = read_verified_delta_snapshot(&frozen_path, frozen_digest).unwrap();
+    assert!(frozen.param.is_none());
+    assert_eq!(
+        frozen.metadata.parsed_ple_storage().unwrap(),
+        PleStorageMode::Device
+    );
+    assert_eq!(frozen.application_state, b"frozen-state");
+
+    // Non-delta SafeTensors file returns false from is_qwen4_delta_snapshot.
+    let plain_path = dir.join("plain.safetensors");
+    let zeros = zero_bf16(&[2, 2]);
+    let mut views = BTreeMap::new();
+    views.insert(
+        "w",
+        TensorView::new(Dtype::BF16, vec![2, 2], &zeros).unwrap(),
+    );
+    fs::write(
+        &plain_path,
+        safetensors::tensor::serialize(&views, None).unwrap(),
+    )
+    .unwrap();
+    assert!(!is_qwen4_delta_snapshot(&plain_path).unwrap());
 
     let _ = fs::remove_dir_all(&dir);
 }

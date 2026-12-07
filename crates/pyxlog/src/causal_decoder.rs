@@ -162,20 +162,29 @@ impl PyNativeCausalModel {
     }
 
     /// Restore a self-contained state and its application bytes after digest validation.
+    /// For Qwen4 MoE delta snapshots, `base_checkpoint_dir` optionally overrides the stored
+    /// base checkpoint path (whose SHA-256 `base_checkpoint_identity` is always verified).
     #[cfg(feature = "host-io")]
     #[staticmethod]
-    #[pyo3(signature = (path, *, snapshot_identity, device, memory_budget_bytes))]
+    #[pyo3(signature = (path, *, snapshot_identity, device, memory_budget_bytes, base_checkpoint_dir=None))]
     fn from_snapshot(
         py: Python<'_>,
         path: PathBuf,
         snapshot_identity: &str,
         device: usize,
         memory_budget_bytes: u64,
+        base_checkpoint_dir: Option<PathBuf>,
     ) -> PyResult<(Self, Py<PyBytes>)> {
         let identity = parse_snapshot_identity(snapshot_identity)?;
         let (inner, application_state) = py
             .detach(|| {
-                NativeCausalModel::from_snapshot(&path, identity, device, memory_budget_bytes)
+                NativeCausalModel::from_snapshot_with_base(
+                    &path,
+                    identity,
+                    device,
+                    memory_budget_bytes,
+                    base_checkpoint_dir.as_deref(),
+                )
             })
             .map_err(xlog_err)?;
         Ok((

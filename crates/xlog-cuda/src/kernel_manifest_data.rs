@@ -181,6 +181,11 @@ pub const KERNEL_MODULES: &[KernelModuleSpec] = &[
             "qwen4_vision_qkv_rope_bf16",
             "qwen4_vision_attention_bf16",
             "qwen4_scatter_vision_embeds_bf16",
+            "qwen4_matvec_t_bf16_f32",
+            "qwen4_hc_mix_streams_vjp_f32",
+            "qwen4_hc_silu_scale_vjp_f32",
+            "qwen4_rms_norm_one_plus_vjp_f32",
+            "qwen4_top_shared_down_grad_f32",
         ],
     },
     KernelModuleSpec {

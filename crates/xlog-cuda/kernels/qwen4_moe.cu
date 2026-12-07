@@ -1273,3 +1273,126 @@ extern "C" __global__ void qwen4_scatter_vision_embeds_bf16(
     const uint32_t dst_pos = dst_positions[row];
     text_embeds_inout[static_cast<uint64_t>(dst_pos) * hidden_size + col] = vision_embeds[i];
 }
+
+// Single-row transposed BF16-weight matrix-vector product in FP32:
+// d_in[c] = sum_{r=0..out_rows-1} d_out[r] * from_bf16(weight[r, c]).
+// Launch with grid = in_cols, block = 256.
+extern "C" __global__ void qwen4_matvec_t_bf16_f32(
+    const float* d_out,
+    const uint16_t* weight_bf16,
+    float* d_in,
+    uint32_t out_rows,
+    uint32_t in_cols
+) {
+    const uint32_t col = blockIdx.x;
+    if (col >= in_cols) return;
+    float sum = 0.0f;
+    for (uint32_t r = threadIdx.x; r < out_rows; r += blockDim.x) {
+        sum += d_out[r] * q4_from_bf16(weight_bf16[static_cast<uint64_t>(r) * in_cols + col]);
+    }
+    sum = q4_block_sum_256(sum);
+    if (threadIdx.x == 0U) {
+        d_in[col] = sum;
+    }
+}
+
+// Reverse-mode VJP through single-row hyper-connection stream mixing:
+// mixed[c] = mean_s(sigmoid(mix_logits[s, c]) * normed[s, c]).
+extern "C" __global__ void qwen4_hc_mix_streams_vjp_f32(
+    const uint16_t* normed_bf16,
+    const uint16_t* mix_logits_bf16,
+    const float* d_mixed,
+    float* d_normed_out,
+    float* d_mix_logits_out,
+    uint32_t hidden_size,
+    uint32_t hc_count
+) {
+    const uint64_t total = static_cast<uint64_t>(hc_count) * hidden_size;
+    const uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const uint32_t c = static_cast<uint32_t>(i % hidden_size);
+    const float g = d_mixed[c] / static_cast<float>(hc_count);
+    const float w = q4_sigmoid(q4_from_bf16(mix_logits_bf16[i]));
+    d_normed_out[i] = g * w;
+    d_mix_logits_out[i] = g * q4_from_bf16(normed_bf16[i]) * w * (1.0f - w);
+}
+
+// Reverse-mode VJP through silu(down * inv_hc_count).
+extern "C" __global__ void qwen4_hc_silu_scale_vjp_f32(
+    const uint16_t* down_bf16,
+    const float* d_act,
+    float* d_down_out,
+    uint64_t elements,
+    float inv_hc_count
+) {
+    const uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= elements) return;
+    const float y = q4_from_bf16(down_bf16[i]) * inv_hc_count;
+    const float s = q4_sigmoid(y);
+    d_down_out[i] = d_act[i] * inv_hc_count * s * (1.0f + y * (1.0f - s));
+}
+
+// Reverse-mode VJP through single-row grouped (1 + weight) RMSNorm in FP32.
+// Launch with grid = width / group_size, block = 256.
+extern "C" __global__ void qwen4_rms_norm_one_plus_vjp_f32(
+    const uint16_t* input_bf16,
+    const uint16_t* weight_bf16,
+    const float* d_out,
+    float* d_input_out,
+    uint32_t width,
+    uint32_t group_size,
+    float epsilon
+) {
+    const uint32_t gsize = (group_size == 0U || group_size > width) ? width : group_size;
+    const uint32_t num_groups = width / gsize;
+    const uint32_t group = blockIdx.x;
+    if (group >= num_groups) return;
+    const uint32_t base = group * gsize;
+
+    float sq = 0.0f;
+    float prod = 0.0f;
+    for (uint32_t c = threadIdx.x; c < gsize; c += blockDim.x) {
+        const float x = q4_from_bf16(input_bf16[base + c]);
+        const float w = 1.0f + q4_from_bf16(weight_bf16[base + c]);
+        sq += x * x;
+        prod += x * w * d_out[base + c];
+    }
+    const float inv_rms = rsqrtf(q4_block_sum_256(sq) / static_cast<float>(gsize) + epsilon);
+    const float corr =
+        q4_block_sum_256(prod) * inv_rms * inv_rms * inv_rms / static_cast<float>(gsize);
+    for (uint32_t c = threadIdx.x; c < gsize; c += blockDim.x) {
+        const float x = q4_from_bf16(input_bf16[base + c]);
+        const float w = 1.0f + q4_from_bf16(weight_bf16[base + c]);
+        d_input_out[base + c] = w * d_out[base + c] * inv_rms - x * corr;
+    }
+}
+
+// Fused top-layer gradient accumulation for `layers.{L-1}.mlp.shared_expert.down_proj.weight`
+// through `mlp_hc.inject_add` and `shared_expert_gate_add` (0.0 MoE router drift across all layers).
+extern "C" __global__ void qwen4_top_shared_down_grad_f32(
+    const float* d_h_out,
+    const uint16_t* mlp_inject_logits_bf16,
+    const uint16_t* shared_gate_logit_bf16,
+    const uint16_t* shared_mid_bf16,
+    float* grad_down_accum,
+    uint32_t hidden_size,
+    uint32_t intermediate_size,
+    uint32_t hc_count,
+    float scale
+) {
+    const uint64_t total = static_cast<uint64_t>(hidden_size) * intermediate_size;
+    const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const uint32_t h = static_cast<uint32_t>(idx / intermediate_size);
+    const uint32_t col = static_cast<uint32_t>(idx % intermediate_size);
+
+    float d_mlp = 0.0f;
+    for (uint32_t s = 0; s < hc_count; ++s) {
+        const float raw = q4_from_bf16(mlp_inject_logits_bf16[s]) / static_cast<float>(hc_count);
+        const float inj = 2.0f * q4_sigmoid(raw);
+        d_mlp += d_h_out[static_cast<uint64_t>(s) * hidden_size + h] * inj;
+    }
+    const float sh_gate = q4_sigmoid(q4_from_bf16(shared_gate_logit_bf16[0]));
+    const float mid = q4_from_bf16(shared_mid_bf16[col]);
+    grad_down_accum[idx] += scale * (d_mlp * sh_gate) * mid;
+}
