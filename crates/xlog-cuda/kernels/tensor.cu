@@ -294,6 +294,66 @@ extern "C" __global__ void tensor_attention_softmax_bf16(
     }
 }
 
+extern "C" __global__ void tensor_attention_softmax_coo_bf16(
+    const uint16_t* scores,
+    uint16_t* probabilities,
+    const uint32_t* csr_row_ptr,
+    const uint32_t* csr_col_idx,
+    const uint32_t* csr_rule_slot,
+    const float* csr_edge_val,
+    const float* head_rule_weights,
+    uint32_t sequence,
+    uint32_t num_rules,
+    float scale,
+    uint32_t bidirectional
+) {
+    extern __shared__ float smem_bias[];
+    const uint32_t head = blockIdx.x / sequence;
+    const uint32_t q_row = blockIdx.x % sequence;
+    const uint32_t visible = bidirectional ? sequence : q_row + 1;
+    const uint64_t start = static_cast<uint64_t>(blockIdx.x) * sequence;
+
+    for (uint32_t key = threadIdx.x; key < sequence; key += blockDim.x) {
+        smem_bias[key] = 0.0f;
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        const uint32_t e_begin = csr_row_ptr[q_row];
+        const uint32_t e_end = csr_row_ptr[q_row + 1];
+        const float* w_head = head_rule_weights + static_cast<uint64_t>(head) * num_rules;
+        for (uint32_t e = e_begin; e < e_end; ++e) {
+            const uint32_t k_col = csr_col_idx[e];
+            const uint32_t r = csr_rule_slot[e];
+            if (k_col < sequence && r < num_rules) {
+                smem_bias[k_col] += w_head[r] * csr_edge_val[e];
+            }
+        }
+    }
+    __syncthreads();
+
+    float maximum = -INFINITY;
+    for (uint32_t key = threadIdx.x; key < visible; key += blockDim.x) {
+        const float score = from_bf16(to_bf16(from_bf16(scores[start + key]) * scale)) + smem_bias[key];
+        maximum = fmaxf(maximum, score);
+    }
+    maximum = block_max(maximum);
+    float denominator = 0.0f;
+    for (uint32_t key = threadIdx.x; key < visible; key += blockDim.x) {
+        const float score = from_bf16(to_bf16(from_bf16(scores[start + key]) * scale)) + smem_bias[key];
+        denominator += expf(score - maximum);
+    }
+    denominator = block_sum(denominator);
+    for (uint32_t key = threadIdx.x; key < sequence; key += blockDim.x) {
+        float probability = 0.0f;
+        if (key < visible) {
+            const float score = from_bf16(to_bf16(from_bf16(scores[start + key]) * scale)) + smem_bias[key];
+            probability = expf(score - maximum) / denominator;
+        }
+        probabilities[start + key] = to_bf16(probability);
+    }
+}
+
 extern "C" __global__ void tensor_prediction_row_bf16(
     const uint16_t* input, uint16_t* output, uint32_t width, uint32_t position
 ) {
@@ -654,6 +714,147 @@ extern "C" __global__ void tensor_attention_softmax_vjp_f32(
             ? expf(from_bf16(to_bf16(from_bf16(scores[start + key]) * scale)) - maximum) / denominator
             : 0.0f;
         output[start + key] = key < visible ? scale * p * (cotangent[start + key] - product) : 0.0f;
+    }
+}
+
+extern "C" __global__ void tensor_attention_softmax_coo_vjp_f32(
+    const uint16_t* scores,
+    const float* cotangent,
+    float* output,
+    const uint32_t* csr_row_ptr,
+    const uint32_t* csr_col_idx,
+    const uint32_t* csr_rule_slot,
+    const float* csr_edge_val,
+    const float* head_rule_weights,
+    float* edge_d_bias,
+    uint32_t sequence,
+    uint32_t num_rules,
+    uint32_t num_edges,
+    float scale,
+    uint32_t bidirectional
+) {
+    extern __shared__ float smem_bias[];
+    const uint32_t head = blockIdx.x / sequence;
+    const uint32_t q_row = blockIdx.x % sequence;
+    const uint32_t visible = bidirectional ? sequence : q_row + 1;
+    const uint64_t start = static_cast<uint64_t>(blockIdx.x) * sequence;
+
+    for (uint32_t key = threadIdx.x; key < sequence; key += blockDim.x) {
+        smem_bias[key] = 0.0f;
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        const uint32_t e_begin = csr_row_ptr[q_row];
+        const uint32_t e_end = csr_row_ptr[q_row + 1];
+        const float* w_head = head_rule_weights + static_cast<uint64_t>(head) * num_rules;
+        for (uint32_t e = e_begin; e < e_end; ++e) {
+            const uint32_t k_col = csr_col_idx[e];
+            const uint32_t r = csr_rule_slot[e];
+            if (k_col < sequence && r < num_rules) {
+                smem_bias[k_col] += w_head[r] * csr_edge_val[e];
+            }
+        }
+    }
+    __syncthreads();
+
+    float maximum = -INFINITY;
+    for (uint32_t key = threadIdx.x; key < visible; key += blockDim.x) {
+        const float score = from_bf16(to_bf16(from_bf16(scores[start + key]) * scale)) + smem_bias[key];
+        maximum = fmaxf(maximum, score);
+    }
+    maximum = block_max(maximum);
+    float denominator = 0.0f;
+    for (uint32_t key = threadIdx.x; key < visible; key += blockDim.x) {
+        const float score = from_bf16(to_bf16(from_bf16(scores[start + key]) * scale)) + smem_bias[key];
+        denominator += expf(score - maximum);
+    }
+    denominator = block_sum(denominator);
+    __syncthreads();
+    float product = 0.0f;
+    for (uint32_t key = threadIdx.x; key < visible; key += blockDim.x) {
+        const float score = from_bf16(to_bf16(from_bf16(scores[start + key]) * scale)) + smem_bias[key];
+        const float p = expf(score - maximum) / denominator;
+        product += p * cotangent[start + key];
+    }
+    product = block_sum(product);
+    for (uint32_t key = threadIdx.x; key < sequence; key += blockDim.x) {
+        float grad_s = 0.0f;
+        if (key < visible) {
+            const float score = from_bf16(to_bf16(from_bf16(scores[start + key]) * scale)) + smem_bias[key];
+            const float p = expf(score - maximum) / denominator;
+            grad_s = scale * p * (cotangent[start + key] - product);
+        }
+        output[start + key] = grad_s;
+    }
+
+    // Record exact unscaled dL/d(bias) for each CSR edge in this (head, q_row) with zero races.
+    if (edge_d_bias != nullptr && threadIdx.x == 0) {
+        const uint32_t e_begin = csr_row_ptr[q_row];
+        const uint32_t e_end = csr_row_ptr[q_row + 1];
+        const uint64_t head_base = static_cast<uint64_t>(head) * num_edges;
+        for (uint32_t e = e_begin; e < e_end; ++e) {
+            const uint32_t k_col = csr_col_idx[e];
+            float db = 0.0f;
+            if (k_col < visible) {
+                const float score = from_bf16(to_bf16(from_bf16(scores[start + k_col]) * scale)) + smem_bias[k_col];
+                const float p = expf(score - maximum) / denominator;
+                db = p * (cotangent[start + k_col] - product);
+            }
+            edge_d_bias[head_base + e] = db;
+        }
+    }
+}
+
+extern "C" __global__ void tensor_attention_coo_reduce_edge_grads_f32(
+    const float* edge_d_bias,
+    const uint32_t* csr_rule_slot,
+    const uint32_t* orig_edge_idx,
+    const float* head_rule_weights,
+    float* grad_edge_val,
+    uint32_t heads,
+    uint32_t num_rules,
+    uint32_t num_edges
+) {
+    const uint32_t e = blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= num_edges) return;
+    const uint32_t r = csr_rule_slot[e];
+    if (r >= num_rules) return;
+    float sum = 0.0f;
+    for (uint32_t h = 0; h < heads; ++h) {
+        const float w = head_rule_weights[static_cast<uint64_t>(h) * num_rules + r];
+        sum += edge_d_bias[static_cast<uint64_t>(h) * num_edges + e] * w;
+    }
+    const uint32_t dst = orig_edge_idx[e];
+    if (dst < num_edges) {
+        grad_edge_val[dst] += sum;
+    }
+}
+
+extern "C" __global__ void tensor_attention_coo_reduce_rule_grads_f32(
+    const float* edge_d_bias,
+    const uint32_t* csr_rule_slot,
+    const float* csr_edge_val,
+    float* grad_head_rule_weights,
+    uint32_t heads,
+    uint32_t num_rules,
+    uint32_t num_edges
+) {
+    const uint32_t idx = blockIdx.x;
+    const uint32_t total = heads * num_rules;
+    if (idx >= total) return;
+    const uint32_t h = idx / num_rules;
+    const uint32_t r = idx % num_rules;
+    const uint64_t head_base = static_cast<uint64_t>(h) * num_edges;
+    float acc = 0.0f;
+    for (uint32_t e = threadIdx.x; e < num_edges; e += blockDim.x) {
+        if (csr_rule_slot[e] == r) {
+            acc += edge_d_bias[head_base + e] * csr_edge_val[e];
+        }
+    }
+    acc = block_sum(acc);
+    if (threadIdx.x == 0) {
+        grad_head_rule_weights[idx] += acc;
     }
 }
 

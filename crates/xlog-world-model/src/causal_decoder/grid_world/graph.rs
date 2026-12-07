@@ -26,6 +26,7 @@ const SPATIAL_ROPE_THETA: f32 = 100.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct GridGraphOptions {
     pub symbolic_attention_modulation: bool,
+    pub relational_attention_bias: bool,
     pub insertion_depth: usize,
     pub spatial_rope_2d: bool,
     pub episode_state_slots: usize,
@@ -37,6 +38,7 @@ impl Default for GridGraphOptions {
     fn default() -> Self {
         Self {
             symbolic_attention_modulation: false,
+            relational_attention_bias: false,
             insertion_depth: DEPTHS,
             spatial_rope_2d: false,
             episode_state_slots: 0,
@@ -422,6 +424,7 @@ impl Block {
         condition: Option<(usize, usize)>,
         role_input: Option<usize>,
         spatial_rope_2d: bool,
+        relational_bias: bool,
     ) -> usize {
         let effective_condition = match (&self.symbolic, role_input) {
             (Some(sym), Some(roles)) => {
@@ -495,6 +498,7 @@ impl Block {
                 key,
                 value,
                 bidirectional: true,
+                relational_bias,
                 heads: self.heads,
                 kv_heads: self.heads,
                 head_dim: HEAD_DIM,
@@ -664,7 +668,14 @@ pub(super) fn definitions_with_options(
     }
     for layer in 0..encoding.history_blocks() {
         let block = Block::new(&mut encoder, &format!("grid.encoder.{layer}"), width, None);
-        state = block.apply(&mut encoder, state, None, None, options.spatial_rope_2d);
+        state = block.apply(
+            &mut encoder,
+            state,
+            None,
+            None,
+            options.spatial_rope_2d,
+            false,
+        );
     }
     encoder.output = state;
 
@@ -812,6 +823,7 @@ pub(super) fn definitions_with_options(
                 condition,
                 role_width.map(|_| role_input),
                 options.spatial_rope_2d,
+                options.relational_attention_bias,
             );
             step_idx += 1;
             if step_idx == options.insertion_depth && !insertions.is_empty() {
@@ -1131,6 +1143,7 @@ mod tests {
         let width = encoding.width();
         let options = GridGraphOptions {
             symbolic_attention_modulation: true,
+            relational_attention_bias: false,
             insertion_depth: 2,
             spatial_rope_2d: true,
             episode_state_slots: 1,
@@ -1281,6 +1294,7 @@ mod tests {
         let width = encoding.width();
         let options = GridGraphOptions {
             symbolic_attention_modulation: true,
+            relational_attention_bias: false,
             insertion_depth: 2,
             spatial_rope_2d: true,
             episode_state_slots: MAX_EPISODE_STATE_SLOTS,
@@ -1459,5 +1473,83 @@ mod tests {
                 .columns,
             (DEPTHS + 1) * GRID_READOUT + 2
         );
+    }
+
+    #[test]
+    fn relational_attention_bias_targets_only_decoder_attention_layers_and_preserves_legacy_json() {
+        let legacy = definitions_with_options(
+            1,
+            GridEncoding::SharedCellHead,
+            None,
+            &[],
+            &[],
+            GridGraphOptions::default(),
+        )
+        .unwrap();
+        let legacy_json = serde_json::to_string(legacy.numerical(REFINE).unwrap()).unwrap();
+        assert!(
+            !legacy_json.contains("relational_bias"),
+            "default graph JSON must omit relational_bias for snapshot compatibility"
+        );
+
+        let enabled = definitions_with_options(
+            1,
+            GridEncoding::SharedCellHead,
+            None,
+            &[],
+            &[],
+            GridGraphOptions {
+                relational_attention_bias: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let enc = enabled
+            .compile_numerical(ENCODE, GRID_TOKENS, 0, None)
+            .unwrap();
+        let dec = enabled
+            .compile_numerical(REFINE, GRID_TOKENS, 0, None)
+            .unwrap();
+        let world = enabled
+            .compile_numerical(WORLD, GRID_TOKENS, 0, None)
+            .unwrap();
+
+        let enc_flags: Vec<bool> = enc
+            .operations
+            .iter()
+            .filter_map(|op| match *op {
+                Op::Attention {
+                    relational_bias, ..
+                } => Some(relational_bias),
+                _ => None,
+            })
+            .collect();
+        let dec_flags: Vec<bool> = dec
+            .operations
+            .iter()
+            .filter_map(|op| match *op {
+                Op::Attention {
+                    relational_bias, ..
+                } => Some(relational_bias),
+                _ => None,
+            })
+            .collect();
+        let world_flags: Vec<bool> = world
+            .operations
+            .iter()
+            .filter_map(|op| match *op {
+                Op::Attention {
+                    relational_bias, ..
+                } => Some(relational_bias),
+                _ => None,
+            })
+            .collect();
+
+        assert!(!enc_flags.is_empty());
+        assert!(enc_flags.iter().all(|&b| !b));
+        assert_eq!(dec_flags, vec![true; DEPTHS]);
+        let mut expected_world = enc_flags;
+        expected_world.extend(dec_flags);
+        assert_eq!(world_flags, expected_world);
     }
 }

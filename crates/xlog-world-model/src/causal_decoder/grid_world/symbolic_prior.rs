@@ -1,54 +1,89 @@
-//! Deterministic two-stage symbolic transition synthesizer and calibrated `P_sym` prior builder.
+//! Universal smooth differentiable relational prior (`P_sym`) and CSR attention-bias builder.
 //!
-//! Converts derived [`DerivedRelationalEffect`] tuples + per-cell object IDs (`4096 x u16` LE)
-//! into a deterministic next board frame and per-cell calibrated log-probability prior compatible
-//! with `NativeGridWorldModel`'s additive `calibrated = add(residual, prior)` readout path.
-
-use std::collections::BTreeMap;
+//! Maps sparse COO state-routing edges `A_r(dst, src)` and discrete value assignments
+//! `V_r(dst, c)` — produced either by GPU Datalog (`relational_route` / `relational_value`)
+//! or supplied directly via tensors — into:
+//! 1. Calibrated per-cell distributions `P_sym(c | dst)` smoothly mixed with the model's
+//!    baseline transition prior `P_base(c | cur[dst])` (`S == 0` is bit-identical to `P_base`).
+//! 2. Exact analytic reverse-mode gradients `∂L/∂w_r`, `∂L/∂edge_val`, `∂L/∂val_weight`
+//!    through the factorized prior readout, continuously differentiable up to `w_r = 0`.
+//! 3. Deterministic CSR patch-token edges for GPU shared-memory structural attention bias.
 
 use xlog_core::Result;
-use xlog_cuda::tensor::{GRID_CELLS, GRID_COLORS, GRID_READOUT, GRID_SIDE, GRID_TOKENS};
+use xlog_cuda::tensor::{
+    SparseAttentionBiasHost, SparseAttentionEdge, GRID_CELLS, GRID_COLORS, GRID_READOUT,
+    GRID_TOKENS,
+};
 
-use super::encoding::{self, patch_coordinate};
-use super::relational::{decode_encoded_offset, DerivedRelationalEffect, GRID_PATCHES};
+use super::encoding::patch_coordinate;
+use super::relational::{
+    DerivedRelationalEffect, RelationalDefinition, GRID_PATCHES, MAX_CONFIDENCE_BP,
+};
 use super::{invalid, GridWorldFrame};
-
-/// Sentinel `u16` in `cell_object_ids` indicating a background cell with no object.
-pub const NO_OBJECT_ID: u16 = u16::MAX;
-/// Exact byte length of one `cell_object_ids` buffer (`4096 x u16` little-endian).
-pub const CELL_OBJECT_IDS_BYTES: usize = GRID_CELLS * size_of::<u16>();
 
 const MIN_SYMBOLIC_PROB: f64 = 0.0;
 const MAX_SYMBOLIC_PROB: f64 = 0.98;
 const BP_DENOM: f64 = 10_000.0;
+const ZERO_MASS_EPS: f64 = 1.0e-12;
 
-/// Deterministic priority key: higher `priority_bp * confidence_bp` wins, breaking ties by
-/// higher `confidence_bp` and then later-registered `rule_idx`.
-type EffectScore = (u128, u32, usize);
-
-#[derive(Clone, Copy, Debug)]
-enum ObjectMotion {
-    Translate {
-        dx: i64,
-        dy: i64,
-        confidence_bp: u32,
-    },
-    Despawn {
-        bg_color: u64,
-        confidence_bp: u32,
-    },
+/// One sparse COO cell-routing edge `(rule_slot, dst_cell, src_cell, edge_val)` on `0..4096`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RelationalRouteEdge {
+    /// Zero-based rule slot indexing `rule_weights`.
+    pub rule_slot: usize,
+    /// Destination grid cell index in `0..4096`.
+    pub dst_cell: u32,
+    /// Source grid cell index in `0..4096` whose current state is routed to `dst_cell`.
+    pub src_cell: u32,
+    /// Finite nonnegative edge strength (typically in `[0.0, 1.0]`).
+    pub edge_val: f32,
 }
 
-/// Output of applying derived `Effect` tuples to one current board frame.
+/// One sparse COO discrete value assignment `(rule_slot, dst_cell, value, edge_val)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RelationalValueEdge {
+    /// Zero-based rule slot indexing `rule_weights`.
+    pub rule_slot: usize,
+    /// Destination grid cell index in `0..4096`.
+    pub dst_cell: u32,
+    /// Target discrete palette value in `0..16`.
+    pub value: u8,
+    /// Finite nonnegative assignment strength (typically in `[0.0, 1.0]`).
+    pub edge_val: f32,
+}
+
+/// Caller-supplied direct COO relational inputs (alternative or complement to Datalog rules).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DirectRelationalInputs {
+    pub route_edges: Vec<RelationalRouteEdge>,
+    pub value_edges: Vec<RelationalValueEdge>,
+    pub rule_weights: Option<Vec<f32>>,
+    pub attention_rule_weights: Option<Vec<f32>>,
+}
+
+/// Analytic reverse-mode gradients of the dense grid loss with respect to relational inputs.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RelationalPriorGrads {
+    /// `∂L/∂w_r` for each rule slot `0..R`.
+    pub grad_rule_weights: Vec<f32>,
+    /// `∂L/∂edge_val[e]` for each routing edge `0..E` in caller order.
+    pub grad_edge_weights: Vec<f32>,
+    /// `∂L/∂edge_val[v]` for each value assignment `0..V` in caller order.
+    pub grad_value_weights: Vec<f32>,
+}
+
+/// Resolved smooth relational prior synthesis for one board frame.
 #[derive(Clone, Debug)]
-pub(super) struct SymbolicTransitionSynthesis {
-    /// Deterministic symbolic next board frame (pad cells `16` are never altered).
+pub(super) struct RelationalPriorSynthesis {
+    /// Deterministic symbolic argmax next board frame (pad cells `16` are never altered).
     pub next_frame: GridWorldFrame,
-    /// Per-cell `(target_color, confidence_bp)` override when touched by at least one `Effect`.
-    pub cell_overrides: Vec<Option<(u8, u32)>>,
-    /// Number of visible cells touched by active `Effect` rules (including stationary locks).
+    /// `[GRID_TOKENS, GRID_READOUT]` factorized prior rows compatible with `NativeGridWorldModel`.
+    pub prior_readout_rows: Vec<f32>,
+    /// Per-cell normalized probabilities (`[0.0; 16]` on pad cells).
+    pub cell_probs: Vec<[f64; GRID_COLORS]>,
+    /// Number of visible cells receiving positive symbolic routing/value mass.
     pub applied_cells: usize,
-    /// Number of visible cells whose symbolic next color differs from `current_frame`.
+    /// Number of visible cells whose symbolic argmax differs from `current_frame`.
     pub changed_cells: usize,
     /// Length-1024 patch mask marking 2-by-2 patches containing at least one applied cell.
     pub applied_patch_mask: Vec<bool>,
@@ -59,82 +94,192 @@ pub fn confidence_bp_to_probability(confidence_bp: u32) -> f64 {
     (f64::from(confidence_bp) / BP_DENOM).clamp(MIN_SYMBOLIC_PROB, MAX_SYMBOLIC_PROB)
 }
 
-/// Validate a raw `cell_object_ids` byte buffer (`4096 x u16` little-endian).
-pub(super) fn parse_cell_object_ids(bytes: &[u8]) -> Result<Vec<u16>> {
-    if bytes.len() != CELL_OBJECT_IDS_BYTES {
-        return Err(invalid(format!(
-            "cell_object_ids requires {GRID_CELLS} little-endian u16 values ({CELL_OBJECT_IDS_BYTES} bytes), got {}",
-            bytes.len()
-        )));
-    }
-    Ok(bytes
-        .chunks_exact(2)
-        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
-        .collect())
-}
-
-/// Validate an optional explicit background fill color (`0..16`).
-pub(super) fn validate_bg_color(bg_color: Option<u8>) -> Result<()> {
-    if let Some(color) = bg_color {
-        if usize::from(color) >= GRID_COLORS {
+/// Validate a sparse COO relational input bundle against `0..4096` cells, `0..16` values, and finite floats.
+pub(super) fn validate_relational_coo(
+    route_edges: &[RelationalRouteEdge],
+    value_edges: &[RelationalValueEdge],
+    rule_weights: &[f32],
+) -> Result<()> {
+    for (idx, &w) in rule_weights.iter().enumerate() {
+        if !w.is_finite() {
             return Err(invalid(format!(
-                "bg_color must be in 0..{GRID_COLORS}, got {color}"
+                "rule_weights[{idx}] must be finite, got {w}"
+            )));
+        }
+    }
+    let num_rules = rule_weights.len();
+    for (idx, edge) in route_edges.iter().enumerate() {
+        if edge.dst_cell as usize >= GRID_CELLS || edge.src_cell as usize >= GRID_CELLS {
+            return Err(invalid(format!(
+                "relational_edges[{idx}] cell indices ({}, {}) out of range 0..{GRID_CELLS}",
+                edge.dst_cell, edge.src_cell
+            )));
+        }
+        if edge.rule_slot >= num_rules {
+            return Err(invalid(format!(
+                "relational_edges[{idx}] rule_slot {} out of range 0..{num_rules}",
+                edge.rule_slot
+            )));
+        }
+        if !edge.edge_val.is_finite() {
+            return Err(invalid(format!(
+                "relational_edges[{idx}] edge_val must be finite, got {}",
+                edge.edge_val
+            )));
+        }
+    }
+    for (idx, edge) in value_edges.iter().enumerate() {
+        if edge.dst_cell as usize >= GRID_CELLS {
+            return Err(invalid(format!(
+                "relational_values[{idx}] dst_cell {} out of range 0..{GRID_CELLS}",
+                edge.dst_cell
+            )));
+        }
+        if usize::from(edge.value) >= GRID_COLORS {
+            return Err(invalid(format!(
+                "relational_values[{idx}] value {} out of range 0..{GRID_COLORS}",
+                edge.value
+            )));
+        }
+        if edge.rule_slot >= num_rules {
+            return Err(invalid(format!(
+                "relational_values[{idx}] rule_slot {} out of range 0..{num_rules}",
+                edge.rule_slot
+            )));
+        }
+        if !edge.edge_val.is_finite() {
+            return Err(invalid(format!(
+                "relational_values[{idx}] edge_val must be finite, got {}",
+                edge.edge_val
             )));
         }
     }
     Ok(())
 }
 
-fn mode_visible_color(colors: impl Iterator<Item = u8>) -> Option<u8> {
-    let mut counts = [0u32; GRID_COLORS];
-    let mut total = 0u32;
-    for c in colors {
-        if usize::from(c) < GRID_COLORS {
-            counts[usize::from(c)] += 1;
-            total += 1;
+/// Convert derived GPU Datalog `Effect` tuples into sparse COO edges + per-definition weights.
+pub(super) fn coo_from_derived_effects(
+    definitions: &[RelationalDefinition],
+    effects: &[(usize, DerivedRelationalEffect)],
+) -> Result<(Vec<RelationalRouteEdge>, Vec<RelationalValueEdge>, Vec<f32>)> {
+    let rule_weights: Vec<f32> = definitions
+        .iter()
+        .map(|d| (f64::from(d.confidence_bp) / BP_DENOM) as f32)
+        .collect();
+    let mut route_edges = Vec::new();
+    let mut value_edges = Vec::new();
+    for &(rule_idx, ref effect) in effects {
+        if rule_idx >= definitions.len() {
+            return Err(invalid(format!(
+                "derived effect rule index {rule_idx} out of range 0..{}",
+                definitions.len()
+            )));
+        }
+        match *effect {
+            DerivedRelationalEffect::RelationalRoute {
+                dst_cell,
+                src_cell,
+                weight_bp,
+                ..
+            } => {
+                if dst_cell >= GRID_CELLS as u64 || src_cell >= GRID_CELLS as u64 {
+                    return Err(invalid(format!(
+                        "relational_route cell indices ({dst_cell}, {src_cell}) out of range 0..{GRID_CELLS}"
+                    )));
+                }
+                if weight_bp > u64::from(MAX_CONFIDENCE_BP) {
+                    return Err(invalid(format!(
+                        "relational_route weight_bp {weight_bp} exceeds {MAX_CONFIDENCE_BP}"
+                    )));
+                }
+                route_edges.push(RelationalRouteEdge {
+                    rule_slot: rule_idx,
+                    dst_cell: dst_cell as u32,
+                    src_cell: src_cell as u32,
+                    edge_val: (weight_bp as f64 / BP_DENOM) as f32,
+                });
+            }
+            DerivedRelationalEffect::RelationalValue {
+                dst_cell,
+                value,
+                weight_bp,
+                ..
+            } => {
+                if dst_cell >= GRID_CELLS as u64 {
+                    return Err(invalid(format!(
+                        "relational_value dst_cell {dst_cell} out of range 0..{GRID_CELLS}"
+                    )));
+                }
+                if value >= GRID_COLORS as u64 {
+                    return Err(invalid(format!(
+                        "relational_value value {value} out of range 0..{GRID_COLORS}"
+                    )));
+                }
+                if weight_bp > u64::from(MAX_CONFIDENCE_BP) {
+                    return Err(invalid(format!(
+                        "relational_value weight_bp {weight_bp} exceeds {MAX_CONFIDENCE_BP}"
+                    )));
+                }
+                value_edges.push(RelationalValueEdge {
+                    rule_slot: rule_idx,
+                    dst_cell: dst_cell as u32,
+                    value: value as u8,
+                    edge_val: (weight_bp as f64 / BP_DENOM) as f32,
+                });
+            }
         }
     }
-    if total == 0 {
-        return None;
-    }
-    let mut best_color = 0u8;
-    let mut best_count = 0u32;
-    for (color, &count) in counts.iter().enumerate() {
-        if count > best_count {
-            best_count = count;
-            best_color = color as u8;
+    Ok((route_edges, value_edges, rule_weights))
+}
+
+/// Resolve the active COO routing edges, value edges, and rule weights for a single step,
+/// supporting either direct caller-supplied COO inputs, GPU Datalog derived effects, or both.
+pub(super) fn resolve_step_relational_coo(
+    definitions: &[RelationalDefinition],
+    derived_effects: Option<&[(usize, DerivedRelationalEffect)]>,
+    direct_edges: Option<&[RelationalRouteEdge]>,
+    direct_values: Option<&[RelationalValueEdge]>,
+    direct_weights: Option<&[f32]>,
+) -> Result<(Vec<RelationalRouteEdge>, Vec<RelationalValueEdge>, Vec<f32>)> {
+    let has_direct = direct_edges.is_some() || direct_values.is_some() || direct_weights.is_some();
+    if has_direct {
+        let mut routes = direct_edges.map(<[_]>::to_vec).unwrap_or_default();
+        let mut values = direct_values.map(<[_]>::to_vec).unwrap_or_default();
+        let mut weights = if let Some(w) = direct_weights {
+            w.to_vec()
+        } else {
+            let max_slot = routes
+                .iter()
+                .map(|e| e.rule_slot + 1)
+                .chain(values.iter().map(|e| e.rule_slot + 1))
+                .max()
+                .unwrap_or(0);
+            vec![1.0f32; max_slot]
+        };
+        if let Some(effects) = derived_effects.filter(|e| !e.is_empty()) {
+            let base_slot = weights.len();
+            let (d_routes, d_values, d_weights) = coo_from_derived_effects(definitions, effects)?;
+            weights.extend(d_weights);
+            routes.extend(d_routes.into_iter().map(|mut e| {
+                e.rule_slot += base_slot;
+                e
+            }));
+            values.extend(d_values.into_iter().map(|mut e| {
+                e.rule_slot += base_slot;
+                e
+            }));
         }
+        validate_relational_coo(&routes, &values, &weights)?;
+        return Ok((routes, values, weights));
     }
-    Some(best_color)
-}
 
-fn resolve_bg_color(
-    frame: &GridWorldFrame,
-    obj_ids: &[u16],
-    explicit_bg: Option<u8>,
-) -> Result<u8> {
-    validate_bg_color(explicit_bg)?;
-    if let Some(color) = explicit_bg {
-        return Ok(color);
+    if let Some(effects) = derived_effects.filter(|e| !e.is_empty()) {
+        let (routes, values, weights) = coo_from_derived_effects(definitions, effects)?;
+        validate_relational_coo(&routes, &values, &weights)?;
+        return Ok((routes, values, weights));
     }
-    // Prefer mode over visible non-object cells (id == 65535), falling back to all visible cells.
-    if let Some(bg) = mode_visible_color(
-        frame
-            .iter()
-            .zip(obj_ids.iter())
-            .filter_map(|(&c, &id)| (id == NO_OBJECT_ID).then_some(c)),
-    ) {
-        return Ok(bg);
-    }
-    Ok(mode_visible_color(frame.iter().copied()).unwrap_or(0))
-}
 
-fn effect_score(priority_bp: u64, confidence_bp: u32, rule_idx: usize) -> EffectScore {
-    (
-        u128::from(priority_bp) * u128::from(confidence_bp),
-        confidence_bp,
-        rule_idx,
-    )
+    Ok((Vec::new(), Vec::new(), Vec::new()))
 }
 
 fn factorized_prior_to_log_probs_f64(
@@ -174,8 +319,9 @@ fn factorized_prior_to_log_probs_f64(
     })
 }
 
-/// Exact inverse of [`encoding::factorized_prior`]: recover 16 normalized log probabilities
+/// Exact inverse of `encoding::factorized_prior`: recover 16 normalized log probabilities
 /// from one calibrated `[change_logit, alt_log_prob_0..15]` baseline prior row.
+#[cfg(test)]
 pub(super) fn factorized_prior_to_log_probs(
     factorized: &[f32; GRID_COLORS + 1],
     before: usize,
@@ -183,438 +329,479 @@ pub(super) fn factorized_prior_to_log_probs(
     factorized_prior_to_log_probs_f64(factorized, before).map(|v| v as f32)
 }
 
-/// Calibrated 16-color log-probability vector for one symbolically predicted cell using a
-/// convex mixture with the model's calibrated baseline prior:
-/// `P_sym(c | cell) = p * I[c == target_color] + (1 - p) * P_base_prior(c | before)`
-/// with `p = clamp(confidence_bp / 10000, 0.0, 0.98)`.
-pub(super) fn calibrated_cell_log_probs(
-    base_prior_row: &[f32; GRID_COLORS + 1],
-    before: usize,
-    target_color: u8,
-    confidence_bp: u32,
-) -> [f32; GRID_COLORS] {
-    let base_logs = factorized_prior_to_log_probs_f64(base_prior_row, before);
-    let p = confidence_bp_to_probability(confidence_bp);
-    if p == 0.0 {
-        return base_logs.map(|v| v as f32);
+fn probs_to_factorized_row(probs: &[f64; GRID_COLORS], before: usize) -> [f32; GRID_COLORS + 1] {
+    let p_keep = probs[before].max(1.0e-38);
+    let mut p_change = 0.0f64;
+    for (c, &p) in probs.iter().enumerate() {
+        if c != before {
+            p_change += p;
+        }
     }
-    let one_minus_p = 1.0 - p;
-    let target = usize::from(target_color);
-    let mut probs = [0.0f64; GRID_COLORS];
-    let mut sum = 0.0f64;
-    for c in 0..GRID_COLORS {
-        let mix = one_minus_p * base_logs[c].exp() + if c == target { p } else { 0.0 };
-        probs[c] = mix;
-        sum += mix;
+    let p_change = p_change.max(1.0e-38);
+    let log_change = p_change.ln();
+    let log_keep = p_keep.ln();
+    let mut row = [0.0f32; GRID_COLORS + 1];
+    row[0] = (log_change - log_keep) as f32;
+    for (c, &p) in probs.iter().enumerate() {
+        row[1 + c] = (p.max(1.0e-38).ln() - log_change) as f32;
     }
-    let log_sum = sum.ln();
-    std::array::from_fn(|c| (probs[c].ln() - log_sum) as f32)
+    row
 }
 
-/// Synthesize a deterministic next frame and per-cell symbolic prior overrides from derived effects.
-///
-/// Uses a two-stage resolution order:
-/// 1. **Per-object**: pick the single highest-scoring `translate` or `despawn` per object (so
-///    higher-priority blocking or despawn exceptions cleanly suppress lower-priority moves without
-///    phantom copies), and independently pick the highest-scoring `recolor_from`/`recolor_color`
-///    per object so motion and recoloring compose cleanly at destination cells.
-/// 2. **Per-cell**: foreground writes (`translate` destination, `recolor_*`, `spawn_copy`) take
-///    precedence over vacates (`translate` vacated source, `despawn`), breaking ties by
-///    `(priority_bp * confidence_bp, confidence_bp, rule_idx)`. Out-of-bounds targets and pad
-///    cells (`16`) are clipped cleanly without error.
-pub(super) fn synthesize_symbolic_transition(
-    current_frame: &GridWorldFrame,
-    cell_object_ids_bytes: &[u8],
-    bg_color: Option<u8>,
-    effects: &[(usize, DerivedRelationalEffect)],
-) -> Result<SymbolicTransitionSynthesis> {
-    let obj_ids = parse_cell_object_ids(cell_object_ids_bytes)?;
-    let resolved_bg = resolve_bg_color(current_frame, &obj_ids, bg_color)?;
+#[derive(Clone, Copy)]
+enum CellContribSource {
+    Route(usize),
+    Value(usize),
+}
 
-    if effects.is_empty() {
-        return Ok(SymbolicTransitionSynthesis {
-            next_frame: *current_frame,
-            cell_overrides: vec![None; GRID_CELLS],
-            applied_cells: 0,
-            changed_cells: 0,
-            applied_patch_mask: vec![false; GRID_PATCHES],
+#[derive(Clone, Copy)]
+struct CellContrib {
+    source: CellContribSource,
+    rule_slot: usize,
+    color: usize,
+    edge_val: f64,
+    rule_weight: f64,
+    raw: f64,
+    mass: f64,
+}
+
+fn collect_cell_contribs(
+    current_frame: &GridWorldFrame,
+    route_edges: &[RelationalRouteEdge],
+    value_edges: &[RelationalValueEdge],
+    rule_weights: &[f32],
+) -> Vec<Vec<CellContrib>> {
+    let mut by_dst: Vec<Vec<CellContrib>> = vec![Vec::new(); GRID_CELLS];
+    for (idx, edge) in route_edges.iter().enumerate() {
+        let dst = edge.dst_cell as usize;
+        let src = edge.src_cell as usize;
+        let src_color = usize::from(current_frame[src]);
+        if usize::from(current_frame[dst]) >= GRID_COLORS || src_color >= GRID_COLORS {
+            continue;
+        }
+        let w = f64::from(rule_weights[edge.rule_slot]);
+        let v = f64::from(edge.edge_val);
+        let raw = w * v;
+        let mass = raw.clamp(0.0, 1.0);
+        by_dst[dst].push(CellContrib {
+            source: CellContribSource::Route(idx),
+            rule_slot: edge.rule_slot,
+            color: src_color,
+            edge_val: v,
+            rule_weight: w,
+            raw,
+            mass,
         });
     }
-
-    let mut object_cells: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
-    for (cell, (&color, &obj_id)) in current_frame.iter().zip(obj_ids.iter()).enumerate() {
-        if usize::from(color) < GRID_COLORS && obj_id != NO_OBJECT_ID {
-            object_cells
-                .entry(u64::from(obj_id))
-                .or_default()
-                .push(cell);
-        }
-    }
-
-    // Stage 1: per-object motion/despawn and recolor winner selection.
-    let mut motion_winners: BTreeMap<u64, (EffectScore, ObjectMotion)> = BTreeMap::new();
-    let mut recolor_winners: BTreeMap<u64, (EffectScore, u8, u32)> = BTreeMap::new();
-    let mut spawn_copies: Vec<(EffectScore, u64, i64, i64, u32)> = Vec::new();
-
-    for &(rule_idx, ref effect) in effects {
-        match effect {
-            DerivedRelationalEffect::Translate {
-                object_id,
-                dx_enc,
-                dy_enc,
-                priority_bp,
-                confidence_bp,
-                ..
-            } => {
-                let dx = decode_encoded_offset(*dx_enc)?;
-                let dy = decode_encoded_offset(*dy_enc)?;
-                let score = effect_score(*priority_bp, *confidence_bp, rule_idx);
-                let replace = motion_winners
-                    .get(object_id)
-                    .is_none_or(|(prev, _)| score > *prev);
-                if replace {
-                    motion_winners.insert(
-                        *object_id,
-                        (
-                            score,
-                            ObjectMotion::Translate {
-                                dx,
-                                dy,
-                                confidence_bp: *confidence_bp,
-                            },
-                        ),
-                    );
-                }
-            }
-            DerivedRelationalEffect::Despawn {
-                object_id,
-                bg_color: despawn_bg,
-                priority_bp,
-                confidence_bp,
-                ..
-            } => {
-                let score = effect_score(*priority_bp, *confidence_bp, rule_idx);
-                let replace = motion_winners
-                    .get(object_id)
-                    .is_none_or(|(prev, _)| score > *prev);
-                if replace {
-                    motion_winners.insert(
-                        *object_id,
-                        (
-                            score,
-                            ObjectMotion::Despawn {
-                                bg_color: *despawn_bg,
-                                confidence_bp: *confidence_bp,
-                            },
-                        ),
-                    );
-                }
-            }
-            DerivedRelationalEffect::RecolorFrom {
-                object_id,
-                source_object_id,
-                priority_bp,
-                confidence_bp,
-                ..
-            } => {
-                let Some(src_cells) = object_cells.get(source_object_id) else {
-                    continue;
-                };
-                let Some(src_color) =
-                    mode_visible_color(src_cells.iter().map(|&c| current_frame[c]))
-                else {
-                    continue;
-                };
-                let score = effect_score(*priority_bp, *confidence_bp, rule_idx);
-                let replace = recolor_winners
-                    .get(object_id)
-                    .is_none_or(|(prev, _, _)| score > *prev);
-                if replace {
-                    recolor_winners.insert(*object_id, (score, src_color, *confidence_bp));
-                }
-            }
-            DerivedRelationalEffect::RecolorColor {
-                object_id,
-                target_color,
-                priority_bp,
-                confidence_bp,
-                ..
-            } => {
-                if *target_color >= GRID_COLORS as u64 {
-                    continue;
-                }
-                let score = effect_score(*priority_bp, *confidence_bp, rule_idx);
-                let replace = recolor_winners
-                    .get(object_id)
-                    .is_none_or(|(prev, _, _)| score > *prev);
-                if replace {
-                    recolor_winners
-                        .insert(*object_id, (score, *target_color as u8, *confidence_bp));
-                }
-            }
-            DerivedRelationalEffect::SpawnCopy {
-                source_object_id,
-                dx_enc,
-                dy_enc,
-                priority_bp,
-                confidence_bp,
-                ..
-            } => {
-                let dx = decode_encoded_offset(*dx_enc)?;
-                let dy = decode_encoded_offset(*dy_enc)?;
-                let score = effect_score(*priority_bp, *confidence_bp, rule_idx);
-                spawn_copies.push((score, *source_object_id, dx, dy, *confidence_bp));
-            }
-        }
-    }
-
-    // Stage 2: per-cell layered resolution (foreground writes beat vacates).
-    let mut writes: Vec<Option<(EffectScore, u8, u32)>> = vec![None; GRID_CELLS];
-    let mut vacates: Vec<Option<(EffectScore, u8, u32)>> = vec![None; GRID_CELLS];
-
-    let record = |layer: &mut [Option<(EffectScore, u8, u32)>],
-                  cell: usize,
-                  score: EffectScore,
-                  color: u8,
-                  conf: u32| {
-        if layer[cell].is_none_or(|(prev, _, _)| score > prev) {
-            layer[cell] = Some((score, color, conf));
-        }
-    };
-
-    // Collect every object targeted by motion and/or recolor in deterministic sorted order.
-    let mut touched_objects: Vec<u64> = motion_winners
-        .keys()
-        .chain(recolor_winners.keys())
-        .copied()
-        .collect();
-    touched_objects.sort_unstable();
-    touched_objects.dedup();
-
-    for obj_id in touched_objects {
-        let Some(cells) = object_cells.get(&obj_id) else {
+    for (idx, edge) in value_edges.iter().enumerate() {
+        let dst = edge.dst_cell as usize;
+        let color = usize::from(edge.value);
+        if usize::from(current_frame[dst]) >= GRID_COLORS || color >= GRID_COLORS {
             continue;
-        };
-        let motion = motion_winners.get(&obj_id).copied();
-        let recolor = recolor_winners.get(&obj_id).copied();
-        match motion {
-            Some((
-                m_score,
-                ObjectMotion::Translate {
-                    dx,
-                    dy,
-                    confidence_bp: m_conf,
-                },
-            )) => {
-                if dx != 0 || dy != 0 {
-                    for &cell in cells {
-                        record(&mut vacates, cell, m_score, resolved_bg, m_conf);
-                    }
-                }
-                let (eff_score, eff_conf, override_color) = match recolor {
-                    Some((r_score, r_color, r_conf)) => {
-                        (m_score.max(r_score), m_conf.min(r_conf), Some(r_color))
-                    }
-                    None => (m_score, m_conf, None),
-                };
-                for &cell in cells {
-                    let x = (cell % GRID_SIDE) as i64;
-                    let y = (cell / GRID_SIDE) as i64;
-                    let Some(nx) = x.checked_add(dx) else {
-                        continue;
-                    };
-                    let Some(ny) = y.checked_add(dy) else {
-                        continue;
-                    };
-                    if !(0..GRID_SIDE as i64).contains(&nx) || !(0..GRID_SIDE as i64).contains(&ny)
-                    {
-                        continue;
-                    }
-                    let dst = (ny as usize) * GRID_SIDE + (nx as usize);
-                    if usize::from(current_frame[dst]) >= GRID_COLORS {
-                        continue;
-                    }
-                    let dst_color = override_color.unwrap_or(current_frame[cell]);
-                    record(&mut writes, dst, eff_score, dst_color, eff_conf);
-                }
-            }
-            Some((
-                m_score,
-                ObjectMotion::Despawn {
-                    bg_color: despawn_bg,
-                    confidence_bp: m_conf,
-                },
-            )) => {
-                let fill = if despawn_bg < GRID_COLORS as u64 {
-                    despawn_bg as u8
-                } else {
-                    resolved_bg
-                };
-                for &cell in cells {
-                    record(&mut vacates, cell, m_score, fill, m_conf);
-                }
-            }
-            None => {
-                if let Some((r_score, r_color, r_conf)) = recolor {
-                    for &cell in cells {
-                        record(&mut writes, cell, r_score, r_color, r_conf);
-                    }
-                }
+        }
+        let w = f64::from(rule_weights[edge.rule_slot]);
+        let v = f64::from(edge.edge_val);
+        let raw = w * v;
+        let mass = raw.clamp(0.0, 1.0);
+        by_dst[dst].push(CellContrib {
+            source: CellContribSource::Value(idx),
+            rule_slot: edge.rule_slot,
+            color,
+            edge_val: v,
+            rule_weight: w,
+            raw,
+            mass,
+        });
+    }
+    by_dst
+}
+
+/// Evaluate smooth calibrated `P_sym(c | dst)` from sparse COO routing & value edges:
+///
+/// - `m_e = clamp(w_r * edge_val, 0.0, 1.0)`
+/// - `s(dst, c) = sum_{e -> (dst, c)} m_e`, `S(dst) = sum_c s(dst, c)`
+/// - If `S(dst) == 0.0`: `P_sym = P_base` bit-for-bit.
+/// - Otherwise: `alpha = 0.98 * (1 - prod_e (1 - m_e))` and
+///   `P_sym(c | dst) = alpha * (s(dst, c) / S(dst)) + (1 - alpha) * P_base(c | cur[dst])`.
+pub(super) fn synthesize_relational_prior(
+    base_prior: &[[f32; GRID_COLORS + 1]; GRID_COLORS],
+    current_frame: &GridWorldFrame,
+    route_edges: &[RelationalRouteEdge],
+    value_edges: &[RelationalValueEdge],
+    rule_weights: &[f32],
+) -> Result<RelationalPriorSynthesis> {
+    validate_relational_coo(route_edges, value_edges, rule_weights)?;
+
+    let base_probs_table: [[f64; GRID_COLORS]; GRID_COLORS] = std::array::from_fn(|before| {
+        let logs = factorized_prior_to_log_probs_f64(&base_prior[before], before);
+        let mut probs = logs.map(f64::exp);
+        let sum: f64 = probs.iter().sum();
+        if sum > 0.0 {
+            for p in &mut probs {
+                *p /= sum;
             }
         }
-    }
+        probs
+    });
 
-    for (s_score, src_obj, dx, dy, s_conf) in spawn_copies {
-        let Some(cells) = object_cells.get(&src_obj) else {
-            continue;
-        };
-        for &cell in cells {
-            let x = (cell % GRID_SIDE) as i64;
-            let y = (cell / GRID_SIDE) as i64;
-            let Some(nx) = x.checked_add(dx) else {
-                continue;
-            };
-            let Some(ny) = y.checked_add(dy) else {
-                continue;
-            };
-            if !(0..GRID_SIDE as i64).contains(&nx) || !(0..GRID_SIDE as i64).contains(&ny) {
-                continue;
-            }
-            let dst = (ny as usize) * GRID_SIDE + (nx as usize);
-            if usize::from(current_frame[dst]) >= GRID_COLORS {
-                continue;
-            }
-            record(&mut writes, dst, s_score, current_frame[cell], s_conf);
-        }
-    }
+    let by_dst = collect_cell_contribs(current_frame, route_edges, value_edges, rule_weights);
 
-    // Stage 3: merge foreground writes over vacates, preserving untouched cells & pad cells.
     let mut next_frame = *current_frame;
-    let mut cell_overrides = vec![None; GRID_CELLS];
+    let mut prior_readout_rows = vec![0.0f32; GRID_TOKENS * GRID_READOUT];
+    let mut cell_probs = vec![[0.0f64; GRID_COLORS]; GRID_CELLS];
     let mut applied_cells = 0usize;
     let mut changed_cells = 0usize;
     let mut applied_patch_mask = vec![false; GRID_PATCHES];
 
-    for cell in 0..GRID_CELLS {
-        if usize::from(current_frame[cell]) >= GRID_COLORS {
+    for (cell, &colour) in current_frame.iter().enumerate() {
+        let before = usize::from(colour);
+        if before >= GRID_COLORS {
             continue;
         }
-        if let Some((_, color, conf)) = writes[cell].or(vacates[cell]) {
-            next_frame[cell] = color;
-            cell_overrides[cell] = Some((color, conf));
-            applied_cells += 1;
-            if color != current_frame[cell] {
-                changed_cells += 1;
-            }
-            let (patch_token, _) = patch_coordinate(cell);
-            applied_patch_mask[patch_token - 1] = true;
+        let (patch, sub) = patch_coordinate(cell);
+        let start = patch * GRID_READOUT + sub * (GRID_COLORS + 1);
+        let dst_row = &mut prior_readout_rows[start..start + GRID_COLORS + 1];
+        let contribs = &by_dst[cell];
+
+        let mut s = [0.0f64; GRID_COLORS];
+        let mut total_mass = 0.0f64;
+        let mut complement_prod = 1.0f64;
+        for c in contribs {
+            s[c.color] += c.mass;
+            total_mass += c.mass;
+            complement_prod *= 1.0 - c.mass;
         }
+
+        if total_mass == 0.0 {
+            dst_row.copy_from_slice(&base_prior[before]);
+            cell_probs[cell] = base_probs_table[before];
+            continue;
+        }
+
+        let alpha = MAX_SYMBOLIC_PROB * (1.0 - complement_prod);
+        let one_minus_alpha = 1.0 - alpha;
+        let base_p = &base_probs_table[before];
+        let mut probs = [0.0f64; GRID_COLORS];
+        let mut prob_sum = 0.0f64;
+        for c in 0..GRID_COLORS {
+            let p = alpha * (s[c] / total_mass) + one_minus_alpha * base_p[c];
+            probs[c] = p;
+            prob_sum += p;
+        }
+        if prob_sum > 0.0 {
+            for p in &mut probs {
+                *p /= prob_sum;
+            }
+        }
+        cell_probs[cell] = probs;
+        let factorized = probs_to_factorized_row(&probs, before);
+        dst_row.copy_from_slice(&factorized);
+
+        let mut best_color = 0usize;
+        let mut best_prob = f64::NEG_INFINITY;
+        for (c, &p) in probs.iter().enumerate() {
+            if p > best_prob {
+                best_prob = p;
+                best_color = c;
+            }
+        }
+        next_frame[cell] = best_color as u8;
+        applied_cells += 1;
+        if best_color != before {
+            changed_cells += 1;
+        }
+        applied_patch_mask[patch - 1] = true;
     }
 
-    Ok(SymbolicTransitionSynthesis {
+    Ok(RelationalPriorSynthesis {
         next_frame,
-        cell_overrides,
+        prior_readout_rows,
+        cell_probs,
         applied_cells,
         changed_cells,
         applied_patch_mask,
     })
 }
 
-/// Build `[GRID_TOKENS, GRID_READOUT]` factorized prior rows combining baseline `base_prior`
-/// on untouched cells with calibrated symbolic log-probabilities on affected cells.
-pub(super) fn build_prior_readout_rows(
+/// Exact analytic VJP of the factorized prior readout `[GRID_TOKENS, GRID_READOUT]`
+/// with respect to `rule_weights`, `route_edges[e].edge_val`, and `value_edges[v].edge_val`.
+///
+/// Uses the exact analytic limit at `S -> 0+` so gradients wrt `rule_weights` are smooth
+/// and nonzero even at step 0 when `rule_weights == 0.0`.
+pub(super) fn relational_prior_vjp(
     base_prior: &[[f32; GRID_COLORS + 1]; GRID_COLORS],
     current_frame: &GridWorldFrame,
-    synthesis: &SymbolicTransitionSynthesis,
-) -> Result<Vec<f32>> {
-    let mut rows = vec![0.0f32; GRID_TOKENS * GRID_READOUT];
-    for (cell, &colour) in current_frame.iter().enumerate() {
-        let Some(prior_row) = base_prior.get(usize::from(colour)) else {
+    route_edges: &[RelationalRouteEdge],
+    value_edges: &[RelationalValueEdge],
+    rule_weights: &[f32],
+    d_prior_readout: &[f32],
+) -> Result<RelationalPriorGrads> {
+    validate_relational_coo(route_edges, value_edges, rule_weights)?;
+    let expected_len = GRID_TOKENS * GRID_READOUT;
+    if d_prior_readout.len() != expected_len {
+        return Err(invalid(format!(
+            "prior cotangent length {} differs from expected {expected_len}",
+            d_prior_readout.len()
+        )));
+    }
+
+    let mut grad_rule_weights = vec![0.0f64; rule_weights.len()];
+    let mut grad_edge_weights = vec![0.0f64; route_edges.len()];
+    let mut grad_value_weights = vec![0.0f64; value_edges.len()];
+
+    if route_edges.is_empty() && value_edges.is_empty() {
+        return Ok(RelationalPriorGrads {
+            grad_rule_weights: vec![0.0f32; rule_weights.len()],
+            grad_edge_weights: Vec::new(),
+            grad_value_weights: Vec::new(),
+        });
+    }
+
+    let base_probs_table: [[f64; GRID_COLORS]; GRID_COLORS] = std::array::from_fn(|before| {
+        let logs = factorized_prior_to_log_probs_f64(&base_prior[before], before);
+        let mut probs = logs.map(f64::exp);
+        let sum: f64 = probs.iter().sum();
+        if sum > 0.0 {
+            for p in &mut probs {
+                *p /= sum;
+            }
+        }
+        probs
+    });
+
+    let by_dst = collect_cell_contribs(current_frame, route_edges, value_edges, rule_weights);
+
+    for (cell, contribs) in by_dst.iter().enumerate() {
+        if contribs.is_empty() {
             continue;
-        };
+        }
+        let before = usize::from(current_frame[cell]);
+        if before >= GRID_COLORS {
+            continue;
+        }
+
         let (patch, sub) = patch_coordinate(cell);
         let start = patch * GRID_READOUT + sub * (GRID_COLORS + 1);
-        let dst = &mut rows[start..start + prior_row.len()];
-        if let Some((target_color, confidence_bp)) = synthesis.cell_overrides[cell] {
-            if confidence_bp == 0 {
-                dst.copy_from_slice(prior_row);
+        let g = &d_prior_readout[start..start + GRID_COLORS + 1];
+        if g.iter().all(|&v| v == 0.0) {
+            continue;
+        }
+
+        let base_p = &base_probs_table[before];
+        let mut s = [0.0f64; GRID_COLORS];
+        let mut total_mass = 0.0f64;
+        let mut complement_prod = 1.0f64;
+        for c in contribs {
+            s[c.color] += c.mass;
+            total_mass += c.mass;
+            complement_prod *= 1.0 - c.mass;
+        }
+
+        let alpha = MAX_SYMBOLIC_PROB * (1.0 - complement_prod);
+        let probs: [f64; GRID_COLORS] = if total_mass < ZERO_MASS_EPS {
+            *base_p
+        } else {
+            let one_minus_alpha = 1.0 - alpha;
+            std::array::from_fn(|c| alpha * (s[c] / total_mass) + one_minus_alpha * base_p[c])
+        };
+
+        // Exact VJP from factorized prior [change_logit, alt_log_prob_0..15] to P_sym[0..16].
+        let p_keep = probs[before].max(1.0e-38);
+        let mut p_change = 0.0f64;
+        let mut g_alt_sum = 0.0f64;
+        for c in 0..GRID_COLORS {
+            if c != before {
+                p_change += probs[c];
+            }
+            g_alt_sum += f64::from(g[1 + c]);
+        }
+        let p_change = p_change.max(1.0e-38);
+        let g0 = f64::from(g[0]);
+        let mut dp = [0.0f64; GRID_COLORS];
+        for c in 0..GRID_COLORS {
+            if c == before {
+                dp[c] = (f64::from(g[1 + c]) - g0) / p_keep;
             } else {
-                let logs = calibrated_cell_log_probs(
-                    prior_row,
-                    usize::from(colour),
-                    target_color,
-                    confidence_bp,
-                );
-                let mut bytes = [0u8; GRID_COLORS * size_of::<f32>()];
-                for (i, &lp) in logs.iter().enumerate() {
-                    bytes[i * 4..(i + 1) * 4].copy_from_slice(&lp.to_le_bytes());
+                dp[c] = f64::from(g[1 + c]) / probs[c].max(1.0e-38) + (g0 - g_alt_sum) / p_change;
+            }
+        }
+
+        let b_dot: f64 = (0..GRID_COLORS).map(|c| dp[c] * base_p[c]).sum();
+
+        if total_mass < ZERO_MASS_EPS {
+            // Exact C^1 limit at S -> 0+: dP_sym(c)/dm_e = MAX_SYMBOLIC_PROB * (I[c == c_e] - P_base(c)).
+            for c in contribs {
+                if c.raw < 0.0 || c.raw > 1.0 {
+                    continue;
                 }
-                dst.copy_from_slice(&encoding::factorized_prior(&bytes, usize::from(colour))?);
+                let dm = MAX_SYMBOLIC_PROB * (dp[c.color] - b_dot);
+                grad_rule_weights[c.rule_slot] += dm * c.edge_val;
+                match c.source {
+                    CellContribSource::Route(idx) => {
+                        grad_edge_weights[idx] += dm * c.rule_weight;
+                    }
+                    CellContribSource::Value(idx) => {
+                        grad_value_weights[idx] += dm * c.rule_weight;
+                    }
+                }
             }
         } else {
-            dst.copy_from_slice(prior_row);
+            // Stable prefix/suffix products avoid 0/0 when any m_j == 1.0.
+            let n = contribs.len();
+            let mut prefix = vec![1.0f64; n];
+            let mut suffix = vec![1.0f64; n];
+            for i in 1..n {
+                prefix[i] = prefix[i - 1] * (1.0 - contribs[i - 1].mass);
+            }
+            for i in (0..n.saturating_sub(1)).rev() {
+                suffix[i] = suffix[i + 1] * (1.0 - contribs[i + 1].mass);
+            }
+            let p_norm_dot: f64 = (0..GRID_COLORS).map(|c| dp[c] * (s[c] / total_mass)).sum();
+            let d_alpha = p_norm_dot - b_dot;
+            let alpha_over_s = alpha / total_mass;
+
+            for (i, c) in contribs.iter().enumerate() {
+                if c.raw < 0.0 || c.raw > 1.0 {
+                    continue;
+                }
+                let d_alpha_dm = MAX_SYMBOLIC_PROB * prefix[i] * suffix[i];
+                let dm = d_alpha * d_alpha_dm + alpha_over_s * (dp[c.color] - p_norm_dot);
+                grad_rule_weights[c.rule_slot] += dm * c.edge_val;
+                match c.source {
+                    CellContribSource::Route(idx) => {
+                        grad_edge_weights[idx] += dm * c.rule_weight;
+                    }
+                    CellContribSource::Value(idx) => {
+                        grad_value_weights[idx] += dm * c.rule_weight;
+                    }
+                }
+            }
         }
     }
-    Ok(rows)
+
+    Ok(RelationalPriorGrads {
+        grad_rule_weights: grad_rule_weights.into_iter().map(|v| v as f32).collect(),
+        grad_edge_weights: grad_edge_weights.into_iter().map(|v| v as f32).collect(),
+        grad_value_weights: grad_value_weights.into_iter().map(|v| v as f32).collect(),
+    })
 }
 
-/// Build `[4096, 16]` little-endian FP32 normalized log-probability bytes matching
-/// [`build_prior_readout_rows`] bit-equivalently on every visible cell (zeros on pad cells).
+/// Build `[4096, 16]` little-endian FP32 normalized log-probability bytes from a synthesis.
 pub(super) fn build_prior_log_probs_bytes(
-    base_prior: &[[f32; GRID_COLORS + 1]; GRID_COLORS],
     current_frame: &GridWorldFrame,
-    synthesis: &SymbolicTransitionSynthesis,
+    synthesis: &RelationalPriorSynthesis,
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(GRID_CELLS * GRID_COLORS * size_of::<f32>());
     for (cell, &colour) in current_frame.iter().enumerate() {
-        let logs = if let Some(prior_row) = base_prior.get(usize::from(colour)) {
-            if let Some((target_color, confidence_bp)) = synthesis.cell_overrides[cell] {
-                calibrated_cell_log_probs(
-                    prior_row,
-                    usize::from(colour),
-                    target_color,
-                    confidence_bp,
-                )
-            } else {
-                factorized_prior_to_log_probs(prior_row, usize::from(colour))
+        if usize::from(colour) < GRID_COLORS {
+            for &p in &synthesis.cell_probs[cell] {
+                let lp = p.max(1.0e-38).ln() as f32;
+                out.extend_from_slice(&lp.to_le_bytes());
             }
         } else {
-            [0.0f32; GRID_COLORS]
-        };
-        for lp in logs {
-            out.extend_from_slice(&lp.to_le_bytes());
+            for _ in 0..GRID_COLORS {
+                out.extend_from_slice(&0.0f32.to_le_bytes());
+            }
         }
     }
     out
 }
 
-/// Patch diff mask comparing two symbolic syntheses (true on patches where next color or
-/// applied confidence override differs).
+/// Patch diff mask comparing two relational prior syntheses (true on patches where any cell
+/// factorized prior differs).
 pub(super) fn synthesis_patch_diff_mask(
-    lhs: &SymbolicTransitionSynthesis,
-    rhs: &SymbolicTransitionSynthesis,
+    lhs: &RelationalPriorSynthesis,
+    rhs: &RelationalPriorSynthesis,
 ) -> Vec<bool> {
     let mut mask = vec![false; GRID_PATCHES];
-    for cell in 0..GRID_CELLS {
-        if lhs.cell_overrides[cell] != rhs.cell_overrides[cell] {
-            let (patch_token, _) = patch_coordinate(cell);
-            mask[patch_token - 1] = true;
+    for patch in 0..GRID_PATCHES {
+        let start = (patch + 1) * GRID_READOUT;
+        let end = start + GRID_READOUT;
+        if lhs.prior_readout_rows[start..end] != rhs.prior_readout_rows[start..end] {
+            mask[patch] = true;
         }
     }
     mask
 }
 
+/// Pack cell-level COO routing edges (`0..4096`) into deterministic patch-level CSR
+/// (`1..=1024`, `sequence = 1025`) with per-pass, per-head weights `w_{head,r}^{(t)}`.
+///
+/// When `attention_rule_weights` is `Some`:
+/// - length `pass_count * heads * R` supplies distinct per-pass per-head weights `[pass_count, heads, R]`,
+/// - length `heads * R` supplies tied per-head weights `[1, heads, R]`,
+/// - length `R` broadcasts uniformly across `[pass_count, heads, R]`.
+/// When `attention_rule_weights` is `None`, `rule_weights` (`[R]`) is broadcast across `[pass_count, heads, R]`.
+pub(super) fn build_patch_csr_from_route_edges(
+    route_edges: &[RelationalRouteEdge],
+    rule_weights: &[f32],
+    attention_rule_weights: Option<&[f32]>,
+    pass_count: usize,
+    heads: usize,
+) -> Result<SparseAttentionBiasHost> {
+    validate_relational_coo(route_edges, &[], rule_weights)?;
+    let num_rules = rule_weights.len();
+    let mut patch_edges = Vec::with_capacity(route_edges.len());
+    for edge in route_edges {
+        let (q_tok, _) = patch_coordinate(edge.dst_cell as usize);
+        let (k_tok, _) = patch_coordinate(edge.src_cell as usize);
+        patch_edges.push(SparseAttentionEdge {
+            rule_slot: u32::try_from(edge.rule_slot)
+                .map_err(|_| invalid("rule_slot exceeds u32"))?,
+            q_row: q_tok as u32,
+            k_col: k_tok as u32,
+            edge_val: edge.edge_val,
+        });
+    }
+    if let Some(attn_w) = attention_rule_weights {
+        let per_pass_len = pass_count
+            .checked_mul(heads)
+            .and_then(|v| v.checked_mul(num_rules))
+            .ok_or_else(|| invalid("attention_rule_weights extent overflow"))?;
+        let tied_len = heads
+            .checked_mul(num_rules)
+            .ok_or_else(|| invalid("attention_rule_weights extent overflow"))?;
+        if attn_w.len() == per_pass_len {
+            return SparseAttentionBiasHost::from_coo_per_pass(
+                GRID_TOKENS,
+                pass_count,
+                heads,
+                num_rules,
+                &patch_edges,
+                attn_w,
+            );
+        }
+        if attn_w.len() == tied_len {
+            return SparseAttentionBiasHost::from_coo_per_pass(
+                GRID_TOKENS,
+                1,
+                heads,
+                num_rules,
+                &patch_edges,
+                attn_w,
+            );
+        }
+        if attn_w.len() == num_rules {
+            return SparseAttentionBiasHost::from_coo(
+                GRID_TOKENS,
+                pass_count,
+                heads,
+                &patch_edges,
+                attn_w,
+            );
+        }
+        return Err(invalid(format!(
+            "attention_rule_weights length {} must be pass_count*heads*R ({per_pass_len}), heads*R ({tied_len}), or R ({num_rules})",
+            attn_w.len()
+        )));
+    }
+    SparseAttentionBiasHost::from_coo(GRID_TOKENS, pass_count, heads, &patch_edges, rule_weights)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn pack_obj_ids(ids: &[u16; GRID_CELLS]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(CELL_OBJECT_IDS_BYTES);
-        for &id in ids {
-            out.extend_from_slice(&id.to_le_bytes());
-        }
-        out
-    }
+    use xlog_cuda::tensor::GRID_SIDE;
 
     fn default_base_prior() -> [[f32; GRID_COLORS + 1]; GRID_COLORS] {
         std::array::from_fn(|before| {
@@ -641,308 +828,341 @@ mod tests {
         })
     }
 
-    #[test]
-    fn default_move_overridden_by_wall_block_produces_no_phantom_and_counts_applied() {
-        let mut frame = [0u8; GRID_CELLS];
-        let mut ids = [NO_OBJECT_ID; GRID_CELLS];
-        let c = 5 * GRID_SIDE + 5;
-        frame[c] = 3;
-        ids[c] = 10;
-        let id_bytes = pack_obj_ids(&ids);
-
-        let effects = vec![
-            (
-                0,
-                DerivedRelationalEffect::Translate {
-                    rule_id: "move_right".into(),
-                    object_id: 10,
-                    dx_enc: 65,
-                    dy_enc: 64,
-                    priority_bp: 5000,
-                    confidence_bp: 8000,
-                },
-            ),
-            (
-                1,
-                DerivedRelationalEffect::Translate {
-                    rule_id: "wall_block".into(),
-                    object_id: 10,
-                    dx_enc: 64,
-                    dy_enc: 64,
-                    priority_bp: 9000,
-                    confidence_bp: 9500,
-                },
-            ),
-        ];
-
-        let syn = synthesize_symbolic_transition(&frame, &id_bytes, Some(0), &effects).unwrap();
-        assert_eq!(syn.next_frame[c], 3);
-        assert_eq!(syn.next_frame[c + 1], 0, "no phantom copy at destination");
-        assert_eq!(
-            syn.applied_cells, 1,
-            "stationary block must count in applied_cells"
-        );
-        assert_eq!(syn.changed_cells, 0);
-        assert_eq!(syn.cell_overrides[c], Some((3, 9500)));
-        assert_eq!(syn.cell_overrides[c + 1], None);
-    }
-
-    #[test]
-    fn sokoban_push_and_recolor_compose_cleanly_with_writes_over_vacates() {
-        let mut frame = [0u8; GRID_CELLS];
-        let mut ids = [NO_OBJECT_ID; GRID_CELLS];
-        let p_cell = 4 * GRID_SIDE + 4;
-        let b_cell = 4 * GRID_SIDE + 5;
-        let paint_cell = 2 * GRID_SIDE + 2;
-        frame[p_cell] = 2;
-        ids[p_cell] = 1;
-        frame[b_cell] = 4;
-        ids[b_cell] = 2;
-        frame[paint_cell] = 7;
-        ids[paint_cell] = 3;
-        let id_bytes = pack_obj_ids(&ids);
-
-        // Player (1) moves into Box (2)'s old cell while Box (2) moves right AND recolors from Paint (3).
-        let effects = vec![
-            (
-                0,
-                DerivedRelationalEffect::Translate {
-                    rule_id: "move_player".into(),
-                    object_id: 1,
-                    dx_enc: 65,
-                    dy_enc: 64,
-                    priority_bp: 5000,
-                    confidence_bp: 8000,
-                },
-            ),
-            (
-                1,
-                DerivedRelationalEffect::Translate {
-                    rule_id: "push_box".into(),
-                    object_id: 2,
-                    dx_enc: 65,
-                    dy_enc: 64,
-                    priority_bp: 9000,
-                    confidence_bp: 9000,
-                },
-            ),
-            (
-                2,
-                DerivedRelationalEffect::RecolorFrom {
-                    rule_id: "paint_box".into(),
-                    object_id: 2,
-                    source_object_id: 3,
-                    priority_bp: 8000,
-                    confidence_bp: 8500,
-                },
-            ),
-        ];
-
-        let syn = synthesize_symbolic_transition(&frame, &id_bytes, None, &effects).unwrap();
-        // Player's old cell vacated to mode bg color 0.
-        assert_eq!(syn.next_frame[p_cell], 0);
-        // Box's old cell overwritten by Player (foreground write beats Box's higher-prio vacate!).
-        assert_eq!(syn.next_frame[b_cell], 2);
-        // Box arrives at (6, 4) with Paint's color (7) and composed min confidence (8500).
-        assert_eq!(syn.next_frame[b_cell + 1], 7);
-        assert_eq!(syn.cell_overrides[b_cell + 1], Some((7, 8500)));
-        assert_eq!(syn.applied_cells, 3);
-        assert_eq!(syn.changed_cells, 3);
-    }
-
-    #[test]
-    fn despawn_spawn_copy_and_oob_pad_clipping_behave_deterministically() {
-        let mut frame = [0u8; GRID_CELLS];
-        let mut ids = [NO_OBJECT_ID; GRID_CELLS];
-        // Pad cell at (63, 0).
-        frame[63] = 16;
-        // Object 1 at (62, 0) translates +1 onto pad cell -> clipped, source vacated.
-        frame[62] = 5;
-        ids[62] = 1;
-        // Object 2 at (10, 10) spawns copy at (12, 10) and stays in place.
-        let s = 10 * GRID_SIDE + 10;
-        frame[s] = 9;
-        ids[s] = 2;
-        // Object 3 at (20, 20) despawns with explicit bg color 1.
-        let d = 20 * GRID_SIDE + 20;
-        frame[d] = 6;
-        ids[d] = 3;
-        let id_bytes = pack_obj_ids(&ids);
-
-        let effects = vec![
-            (
-                0,
-                DerivedRelationalEffect::Translate {
-                    rule_id: "clip_pad".into(),
-                    object_id: 1,
-                    dx_enc: 65,
-                    dy_enc: 64,
-                    priority_bp: 8000,
-                    confidence_bp: 9000,
-                },
-            ),
-            (
-                1,
-                DerivedRelationalEffect::SpawnCopy {
-                    rule_id: "clone_obj".into(),
-                    source_object_id: 2,
-                    dx_enc: 66,
-                    dy_enc: 64,
-                    priority_bp: 8000,
-                    confidence_bp: 8000,
-                },
-            ),
-            (
-                2,
-                DerivedRelationalEffect::Despawn {
-                    rule_id: "erase_obj".into(),
-                    object_id: 3,
-                    bg_color: 1,
-                    priority_bp: 7000,
-                    confidence_bp: 9000,
-                },
-            ),
-        ];
-
-        let syn = synthesize_symbolic_transition(&frame, &id_bytes, Some(0), &effects).unwrap();
-        assert_eq!(syn.next_frame[63], 16, "pad cell must remain unchanged");
-        assert_eq!(
-            syn.next_frame[62], 0,
-            "clipped translate still vacates source"
-        );
-        assert_eq!(syn.next_frame[s], 9, "spawn_copy does not vacate source");
-        assert_eq!(syn.next_frame[s + 2], 9, "spawn_copy writes copy at offset");
-        assert_eq!(syn.next_frame[d], 1, "despawn fills explicit bg_color");
-        assert_eq!(syn.applied_cells, 3);
-    }
-
-    #[test]
-    fn prior_log_probs_round_trip_matches_readout_rows_and_preserves_untouched_baseline() {
-        let base_prior = default_base_prior();
-        let mut frame = [0u8; GRID_CELLS];
-        let mut ids = [NO_OBJECT_ID; GRID_CELLS];
-        frame[0] = 3;
-        ids[0] = 1;
-        frame[1] = 5;
-        let id_bytes = pack_obj_ids(&ids);
-
-        let effects = vec![(
-            0,
-            DerivedRelationalEffect::RecolorColor {
-                rule_id: "recolor_one".into(),
-                object_id: 1,
-                target_color: 7,
-                priority_bp: 8000,
-                confidence_bp: 9200,
-            },
-        )];
-        let syn = synthesize_symbolic_transition(&frame, &id_bytes, Some(0), &effects).unwrap();
-        let direct_rows = build_prior_readout_rows(&base_prior, &frame, &syn).unwrap();
-        let log_bytes = build_prior_log_probs_bytes(&base_prior, &frame, &syn);
-        assert_eq!(log_bytes.len(), GRID_CELLS * GRID_COLORS * 4);
-
-        // Verify feeding log_bytes through encoding::factorized_prior matches direct_rows on all cells.
-        for cell in [0usize, 1, 100, 4095] {
-            let offset = cell * GRID_COLORS * 4;
-            let rebuilt = encoding::factorized_prior(
-                &log_bytes[offset..offset + GRID_COLORS * 4],
-                usize::from(frame[cell]),
-            )
-            .expect("synthesized log_probs must pass strict factorized_prior normalization");
+    /// Smooth scalar loss on a factorized prior readout for exact finite-difference verification.
+    fn eval_factorized_nll_loss(
+        base_prior: &[[f32; GRID_COLORS + 1]; GRID_COLORS],
+        current: &GridWorldFrame,
+        target: &GridWorldFrame,
+        routes: &[RelationalRouteEdge],
+        values: &[RelationalValueEdge],
+        weights: &[f32],
+    ) -> (f64, Vec<f32>) {
+        let syn =
+            synthesize_relational_prior(base_prior, current, routes, values, weights).unwrap();
+        let mut loss = 0.0f64;
+        let mut d_prior = vec![0.0f32; GRID_TOKENS * GRID_READOUT];
+        for cell in 0..GRID_CELLS {
+            let before = usize::from(current[cell]);
+            let after = usize::from(target[cell]);
+            if before >= GRID_COLORS || after >= GRID_COLORS {
+                continue;
+            }
             let (patch, sub) = patch_coordinate(cell);
             let start = patch * GRID_READOUT + sub * (GRID_COLORS + 1);
-            let expected = &direct_rows[start..start + GRID_COLORS + 1];
-            for (k, (&a, &b)) in rebuilt.iter().zip(expected.iter()).enumerate() {
-                assert!(
-                    (a - b).abs() < 1e-4,
-                    "cell {cell} col {k} mismatch: rebuilt={a} expected={b}"
-                );
+            let row = &syn.prior_readout_rows[start..start + GRID_COLORS + 1];
+            let r0 = f64::from(row[0]);
+            let p_change = 1.0 / (1.0 + (-r0).exp());
+            let log_keep = if r0 > 0.0 {
+                -(r0 + (-r0).exp().ln_1p())
+            } else {
+                -(r0.exp().ln_1p())
+            };
+            let log_change = r0 + log_keep;
+
+            if after == before {
+                loss += -log_keep;
+                d_prior[start] = p_change as f32;
+            } else {
+                let mut max_alt = f64::NEG_INFINITY;
+                for c in 0..GRID_COLORS {
+                    if c != before {
+                        max_alt = max_alt.max(f64::from(row[1 + c]));
+                    }
+                }
+                let mut exp_alt = [0.0f64; GRID_COLORS];
+                let mut sum_alt = 0.0f64;
+                for c in 0..GRID_COLORS {
+                    if c != before {
+                        exp_alt[c] = (f64::from(row[1 + c]) - max_alt).exp();
+                        sum_alt += exp_alt[c];
+                    }
+                }
+                let log_alt = f64::from(row[1 + after]) - (max_alt + sum_alt.ln());
+                loss += -(log_change + log_alt);
+                d_prior[start] = (p_change - 1.0) as f32;
+                for c in 0..GRID_COLORS {
+                    if c != before {
+                        let q_c = exp_alt[c] / sum_alt;
+                        d_prior[start + 1 + c] = (q_c - if c == after { 1.0 } else { 0.0 }) as f32;
+                    }
+                }
             }
         }
-        // Empty effects must yield bit-exact base_prior on every cell.
-        let empty_syn = synthesize_symbolic_transition(&frame, &id_bytes, Some(0), &[]).unwrap();
-        let empty_rows = build_prior_readout_rows(&base_prior, &frame, &empty_syn).unwrap();
-        for cell in [0usize, 1, 100] {
-            let (patch, sub) = patch_coordinate(cell);
-            let start = patch * GRID_READOUT + sub * (GRID_COLORS + 1);
-            assert_eq!(
-                &empty_rows[start..start + GRID_COLORS + 1],
-                &base_prior[usize::from(frame[cell])]
+        (loss, d_prior)
+    }
+
+    #[test]
+    fn zero_weight_and_empty_edges_are_bit_identical_to_base_prior() {
+        let base = default_base_prior();
+        let mut frame = [0u8; GRID_CELLS];
+        frame[10] = 4;
+        frame[11] = 7;
+        frame[63] = 16; // pad
+
+        let empty = synthesize_relational_prior(&base, &frame, &[], &[], &[]).unwrap();
+        assert_eq!(empty.applied_cells, 0);
+        assert_eq!(empty.changed_cells, 0);
+        assert_eq!(empty.next_frame, frame);
+
+        let routes = vec![RelationalRouteEdge {
+            rule_slot: 0,
+            dst_cell: 11,
+            src_cell: 10,
+            edge_val: 1.0,
+        }];
+        let values = vec![RelationalValueEdge {
+            rule_slot: 1,
+            dst_cell: 10,
+            value: 2,
+            edge_val: 1.0,
+        }];
+        let zero_w =
+            synthesize_relational_prior(&base, &frame, &routes, &values, &[0.0, 0.0]).unwrap();
+        assert_eq!(zero_w.applied_cells, 0);
+        assert_eq!(
+            zero_w.prior_readout_rows, empty.prior_readout_rows,
+            "w_r == 0 must be bit-identical to base prior"
+        );
+    }
+
+    #[test]
+    fn relational_route_and_value_synthesize_arbitrary_coordinate_transform() {
+        let base = default_base_prior();
+        let mut frame = [0u8; GRID_CELLS];
+        // Rotate a 2-cell pattern 90 degrees around (10, 10) via pure COO routing + value clear.
+        let src_a = 10 * GRID_SIDE + 12; // (12, 10) -> (10, 12)
+        let dst_a = 12 * GRID_SIDE + 10;
+        let src_b = 10 * GRID_SIDE + 13; // (13, 10) -> (10, 13)
+        let dst_b = 13 * GRID_SIDE + 10;
+        frame[src_a] = 5;
+        frame[src_b] = 9;
+
+        let routes = vec![
+            RelationalRouteEdge {
+                rule_slot: 0,
+                dst_cell: dst_a as u32,
+                src_cell: src_a as u32,
+                edge_val: 1.0,
+            },
+            RelationalRouteEdge {
+                rule_slot: 0,
+                dst_cell: dst_b as u32,
+                src_cell: src_b as u32,
+                edge_val: 1.0,
+            },
+        ];
+        let values = vec![
+            RelationalValueEdge {
+                rule_slot: 1,
+                dst_cell: src_a as u32,
+                value: 0,
+                edge_val: 1.0,
+            },
+            RelationalValueEdge {
+                rule_slot: 1,
+                dst_cell: src_b as u32,
+                value: 0,
+                edge_val: 1.0,
+            },
+        ];
+        let syn =
+            synthesize_relational_prior(&base, &frame, &routes, &values, &[0.9, 0.9]).unwrap();
+        assert_eq!(syn.next_frame[dst_a], 5);
+        assert_eq!(syn.next_frame[dst_b], 9);
+        assert_eq!(syn.next_frame[src_a], 0);
+        assert_eq!(syn.next_frame[src_b], 0);
+        assert_eq!(syn.applied_cells, 4);
+        assert_eq!(syn.changed_cells, 4);
+    }
+
+    #[test]
+    fn relational_prior_vjp_matches_finite_differences_interior_competing_and_zero_boundary() {
+        let base = default_base_prior();
+        let mut current = [0u8; GRID_CELLS];
+        let mut target = [0u8; GRID_CELLS];
+        current[5] = 3;
+        current[6] = 7;
+        current[7] = 1;
+        // Cell 7 receives two competing routes (from cell 5 color 3, and from cell 6 color 7)
+        // plus one value assignment (color 11); target is color 3.
+        target[7] = 3;
+        // Cell 8 receives a single value assignment (color 4); target is color 4.
+        current[8] = 0;
+        target[8] = 4;
+
+        let routes = vec![
+            RelationalRouteEdge {
+                rule_slot: 0,
+                dst_cell: 7,
+                src_cell: 5,
+                edge_val: 0.7,
+            },
+            RelationalRouteEdge {
+                rule_slot: 1,
+                dst_cell: 7,
+                src_cell: 6,
+                edge_val: 0.4,
+            },
+        ];
+        let values = vec![
+            RelationalValueEdge {
+                rule_slot: 2,
+                dst_cell: 7,
+                value: 11,
+                edge_val: 0.5,
+            },
+            RelationalValueEdge {
+                rule_slot: 0,
+                dst_cell: 8,
+                value: 4,
+                edge_val: 0.85,
+            },
+        ];
+        let weights = vec![0.6f32, 0.35f32, 0.25f32];
+
+        let (_loss, d_prior) =
+            eval_factorized_nll_loss(&base, &current, &target, &routes, &values, &weights);
+        let grads =
+            relational_prior_vjp(&base, &current, &routes, &values, &weights, &d_prior).unwrap();
+
+        let eps = 1e-4f32;
+        for r in 0..weights.len() {
+            let mut w_p = weights.clone();
+            let mut w_m = weights.clone();
+            w_p[r] += eps;
+            w_m[r] -= eps;
+            let (lp, _) =
+                eval_factorized_nll_loss(&base, &current, &target, &routes, &values, &w_p);
+            let (lm, _) =
+                eval_factorized_nll_loss(&base, &current, &target, &routes, &values, &w_m);
+            let fd = (lp - lm) / (2.0 * f64::from(eps));
+            assert!(
+                (f64::from(grads.grad_rule_weights[r]) - fd).abs() < 5e-3,
+                "rule weight {r} grad mismatch: analytic={} fd={fd}",
+                grads.grad_rule_weights[r]
+            );
+        }
+        for e in 0..routes.len() {
+            let mut r_p = routes.clone();
+            let mut r_m = routes.clone();
+            r_p[e].edge_val += eps;
+            r_m[e].edge_val -= eps;
+            let (lp, _) =
+                eval_factorized_nll_loss(&base, &current, &target, &r_p, &values, &weights);
+            let (lm, _) =
+                eval_factorized_nll_loss(&base, &current, &target, &r_m, &values, &weights);
+            let fd = (lp - lm) / (2.0 * f64::from(eps));
+            assert!(
+                (f64::from(grads.grad_edge_weights[e]) - fd).abs() < 5e-3,
+                "route edge {e} grad mismatch: analytic={} fd={fd}",
+                grads.grad_edge_weights[e]
+            );
+        }
+        for v in 0..values.len() {
+            let mut v_p = values.clone();
+            let mut v_m = values.clone();
+            v_p[v].edge_val += eps;
+            v_m[v].edge_val -= eps;
+            let (lp, _) =
+                eval_factorized_nll_loss(&base, &current, &target, &routes, &v_p, &weights);
+            let (lm, _) =
+                eval_factorized_nll_loss(&base, &current, &target, &routes, &v_m, &weights);
+            let fd = (lp - lm) / (2.0 * f64::from(eps));
+            assert!(
+                (f64::from(grads.grad_value_weights[v]) - fd).abs() < 5e-3,
+                "value edge {v} grad mismatch: analytic={} fd={fd}",
+                grads.grad_value_weights[v]
             );
         }
 
-        // Convex mixture properties:
-        // (1) confidence_bp = 0 converges bit-for-bit to base_prior.
-        let zero_conf = vec![(
-            0,
-            DerivedRelationalEffect::RecolorColor {
-                rule_id: "zero_conf".into(),
-                object_id: 1,
-                target_color: 7,
-                priority_bp: 8000,
-                confidence_bp: 0,
-            },
-        )];
-        let zero_syn =
-            synthesize_symbolic_transition(&frame, &id_bytes, Some(0), &zero_conf).unwrap();
-        let zero_rows = build_prior_readout_rows(&base_prior, &frame, &zero_syn).unwrap();
-        let (p0, s0) = patch_coordinate(0);
-        let st0 = p0 * GRID_READOUT + s0 * (GRID_COLORS + 1);
-        assert_eq!(
-            &zero_rows[st0..st0 + GRID_COLORS + 1],
-            &base_prior[usize::from(frame[0])],
-            "confidence_bp=0 must match self.prior bit-for-bit"
-        );
-
-        // (2) False-positive rule (c_sym=7 != c_cur=3) retains strong residual mass on c_cur=3.
-        let mix_logs = calibrated_cell_log_probs(&base_prior[3], 3, 7, 8000);
-        let p_cur = f64::from(mix_logs[3]).exp();
-        let p_sym = f64::from(mix_logs[7]).exp();
-        let p_other = f64::from(mix_logs[1]).exp();
+        // Step-0 boundary test: w_r = 0.0 must still yield exact nonzero one-sided derivative!
+        let zero_weights = vec![0.0f32; 3];
+        let (_, d_prior0) =
+            eval_factorized_nll_loss(&base, &current, &target, &routes, &values, &zero_weights);
+        let grads0 =
+            relational_prior_vjp(&base, &current, &routes, &values, &zero_weights, &d_prior0)
+                .unwrap();
         assert!(
-            (p_sym - 0.80).abs() < 0.01,
-            "expected ~0.80 on c_sym, got {p_sym}"
+            grads0.grad_rule_weights[0] < -1.0,
+            "correct rule must receive strong negative loss gradient even at w_r = 0, got {}",
+            grads0.grad_rule_weights[0]
         );
-        assert!(
-            p_cur > 0.19 && p_cur < 0.21,
-            "convex mixture must retain ~0.20*0.99 mass on c_cur, got {p_cur}"
-        );
-        assert!(p_other > 0.0, "no zero probability on any color");
+        // Evaluate exact f64 NLL directly from cell_probs to avoid f32 readout quantization at eps=1e-6.
+        let eval_exact_nll_f64 = |w: &[f32]| -> f64 {
+            let syn = synthesize_relational_prior(&base, &current, &routes, &values, w).unwrap();
+            let mut nll = 0.0f64;
+            for cell in 0..GRID_CELLS {
+                let before = usize::from(current[cell]);
+                let after = usize::from(target[cell]);
+                if before < GRID_COLORS && after < GRID_COLORS {
+                    nll -= syn.cell_probs[cell][after].ln();
+                }
+            }
+            nll
+        };
+        let l0_exact = eval_exact_nll_f64(&zero_weights);
+        let eps0 = 1e-6f32;
+        for r in 0..zero_weights.len() {
+            let mut w_p = zero_weights.clone();
+            w_p[r] = eps0;
+            let lp = eval_exact_nll_f64(&w_p);
+            let fd = (lp - l0_exact) / f64::from(eps0);
+            let rel_err = (f64::from(grads0.grad_rule_weights[r]) - fd).abs() / fd.abs().max(1.0);
+            assert!(
+                rel_err < 1e-3,
+                "step-0 boundary rule {r} grad mismatch: analytic={} fd={fd} rel_err={rel_err}",
+                grads0.grad_rule_weights[r]
+            );
+        }
     }
 
     #[test]
-    fn rejects_invalid_cell_object_ids_bg_color_and_out_of_range_encoded_offsets() {
-        let frame = [0u8; GRID_CELLS];
-        assert!(synthesize_symbolic_transition(&frame, &[0u8; 10], None, &[]).is_err());
-        let valid_ids = vec![0xFFu8; CELL_OBJECT_IDS_BYTES];
-        assert!(synthesize_symbolic_transition(&frame, &valid_ids, Some(16), &[]).is_err());
+    fn patch_csr_maps_cells_to_patch_tokens_deterministically_per_pass_and_tied() {
+        let routes = vec![
+            RelationalRouteEdge {
+                rule_slot: 0,
+                dst_cell: (2 * GRID_SIDE + 4) as u32, // patch (2, 1) -> token 1 + 32 + 2 = 35
+                src_cell: (0 * GRID_SIDE + 2) as u32, // patch (1, 0) -> token 1 + 1 = 2
+                edge_val: 0.8,
+            },
+            RelationalRouteEdge {
+                rule_slot: 1,
+                dst_cell: (0 * GRID_SIDE + 1) as u32, // patch (0, 0) -> token 1
+                src_cell: (63 * GRID_SIDE + 63) as u32, // patch (31, 31) -> token 1024
+                edge_val: 0.5,
+            },
+        ];
+        // Per-pass untied weights [DEPTHS=4, heads=2, R=2] -> 16 weights.
+        let per_pass_w: Vec<f32> = (0..16).map(|i| 0.1 * (i as f32 + 1.0)).collect();
+        let csr = build_patch_csr_from_route_edges(&routes, &[0.6, 0.9], Some(&per_pass_w), 4, 2)
+            .unwrap();
+        assert_eq!(csr.sequence, GRID_TOKENS);
+        assert_eq!(csr.pass_count, 4);
+        assert_eq!(csr.heads, 2);
+        assert_eq!(csr.num_rules, 2);
+        assert_eq!(csr.num_edges(), 2);
+        assert_eq!(csr.rule_weights, per_pass_w);
+        // Row 1 has edge orig=1 (k=1024); Row 35 has edge orig=0 (k=2).
+        assert_eq!(csr.row_ptr[1], 0);
+        assert_eq!(csr.row_ptr[2], 1);
+        assert_eq!(csr.row_ptr[35], 1);
+        assert_eq!(csr.row_ptr[36], 2);
+        assert_eq!(csr.col_idx, vec![1024, 2]);
+        assert_eq!(csr.orig_edge_idx, vec![1, 0]);
 
-        // Encoded offset > 128 must fail closed.
-        let bad_translate = vec![(
-            0,
-            DerivedRelationalEffect::Translate {
-                rule_id: "bad_dx".into(),
-                object_id: 1,
-                dx_enc: 129,
-                dy_enc: 64,
-                priority_bp: 5000,
-                confidence_bp: 8000,
-            },
-        )];
-        assert!(
-            synthesize_symbolic_transition(&frame, &valid_ids, Some(0), &bad_translate).is_err()
-        );
-        let bad_spawn = vec![(
-            0,
-            DerivedRelationalEffect::SpawnCopy {
-                rule_id: "bad_dy".into(),
-                source_object_id: 1,
-                dx_enc: 64,
-                dy_enc: 200,
-                priority_bp: 5000,
-                confidence_bp: 8000,
-            },
-        )];
-        assert!(synthesize_symbolic_transition(&frame, &valid_ids, Some(0), &bad_spawn).is_err());
+        // Tied ablation weights [heads=2, R=2] -> pass_count=1.
+        let tied_w = vec![0.2, 0.4, 0.6, 0.8];
+        let csr_tied =
+            build_patch_csr_from_route_edges(&routes, &[0.6, 0.9], Some(&tied_w), 4, 2).unwrap();
+        assert_eq!(csr_tied.pass_count, 1);
+        assert_eq!(csr_tied.heads, 2);
+        assert_eq!(csr_tied.rule_weights, tied_w);
+
+        // Broadcast from 1D rule_weights when attention_rule_weights is None.
+        let csr_bcast = build_patch_csr_from_route_edges(&routes, &[0.6, 0.9], None, 4, 2).unwrap();
+        assert_eq!(csr_bcast.pass_count, 4);
+        assert_eq!(csr_bcast.rule_weights.len(), 16);
+        assert_eq!(&csr_bcast.rule_weights[0..2], &[0.6, 0.9]);
+        assert_eq!(&csr_bcast.rule_weights[14..16], &[0.6, 0.9]);
     }
 }

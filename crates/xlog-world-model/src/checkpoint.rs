@@ -303,6 +303,7 @@ fn lower(config: &Value, max_context: usize) -> Result<TensorProgram> {
             &mut program,
             Op::Attention {
                 bidirectional: false,
+                relational_bias: false,
                 query,
                 key,
                 value,

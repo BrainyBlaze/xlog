@@ -839,7 +839,7 @@ pub(crate) fn fit_soft_rule_ensemble_py<'py>(
     )
 }
 
-enum LazyProvider<'a> {
+pub(crate) enum LazyProvider<'a> {
     Borrowed(&'a CudaKernelProvider),
     Owned(Option<CudaKernelProvider>, usize),
 }
@@ -866,7 +866,7 @@ fn is_scalar_py_number(obj: &Bound<'_, PyAny>) -> bool {
         || obj.is_instance_of::<PyBool>()
 }
 
-fn extract_u64_column(
+pub(crate) fn extract_u64_column(
     obj: &Bound<'_, PyAny>,
     provider: &mut LazyProvider<'_>,
     label: &str,
@@ -954,7 +954,7 @@ fn extract_u64_column(
     Ok(out)
 }
 
-fn extract_f64_column(
+pub(crate) fn extract_f64_column(
     obj: &Bound<'_, PyAny>,
     provider: &mut LazyProvider<'_>,
     label: &str,

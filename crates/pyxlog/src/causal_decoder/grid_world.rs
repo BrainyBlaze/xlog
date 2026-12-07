@@ -2,17 +2,19 @@
 
 use super::grid::{action as parse_action, Action};
 use super::*;
-use pyo3::types::{PyByteArray, PyBytes, PyList, PyString};
+use crate::ilp_exact::{extract_f64_column, extract_u64_column, LazyProvider};
+use pyo3::types::{PyBool, PyBytes, PyFloat, PyInt, PyList, PyString};
 use std::collections::BTreeMap;
 use xlog_world_model::causal_decoder::grid_world::{
-    decode_encoded_offset, DerivedRelationalEffect, DerivedRelationalHazard,
-    DerivedRelationalSubgoal, DisabledScope, GridPriorCounts, GridWorldActionInputs,
+    DerivedRelationalEffect, DerivedRelationalHazard, DerivedRelationalSubgoal,
+    DirectRelationalInputs, DisabledScope, GridPriorCounts, GridWorldActionInputs,
     GridWorldAttentionKl, GridWorldCellLoss, GridWorldExample, GridWorldFit, GridWorldFrame,
     GridWorldPrediction, GridWorldPrior, GridWorldReadout, GridWorldRollout, GridWorldSequenceFit,
     LanguageConstraint, NativeGridWorldModel, RelationalAcquisitionEvaluation,
-    RelationalActivationReport, RelationalDefinitionKind, RelationalRuleProvenance,
-    RelationalWeightReport, SceneFacts, SceneRelationData, SpatialEdit, SpatialEditScore,
-    SpatialPreferenceFit, SymbolicGridPrediction, DEFAULT_CONFIDENCE_BP,
+    RelationalActivationReport, RelationalDefinitionKind, RelationalRouteEdge,
+    RelationalRuleProvenance, RelationalValueEdge, RelationalVjpResult, RelationalWeightReport,
+    SceneFacts, SceneRelationData, SpatialEdit, SpatialEditScore, SpatialPreferenceFit,
+    SymbolicGridPrediction, DEFAULT_CONFIDENCE_BP,
 };
 
 type FitMetrics = (f32, Option<f64>, Option<f64>, f32, u64);
@@ -104,86 +106,32 @@ fn derived_effects_list<'py>(
     for effect in items {
         let entry = PyDict::new(py);
         match effect {
-            DerivedRelationalEffect::Translate {
+            DerivedRelationalEffect::RelationalRoute {
                 rule_id,
-                object_id,
-                dx_enc,
-                dy_enc,
-                priority_bp,
+                dst_cell,
+                src_cell,
+                weight_bp,
                 confidence_bp,
             } => {
-                let dx = decode_encoded_offset(dx_enc).map_err(xlog_err)?;
-                let dy = decode_encoded_offset(dy_enc).map_err(xlog_err)?;
-                entry.set_item("effect_type", "translate")?;
+                entry.set_item("effect_type", "relational_route")?;
                 entry.set_item("rule_id", rule_id)?;
-                entry.set_item("object_id", object_id)?;
-                entry.set_item("dx", dx)?;
-                entry.set_item("dy", dy)?;
-                entry.set_item("dx_enc", dx_enc)?;
-                entry.set_item("dy_enc", dy_enc)?;
-                entry.set_item("priority_bp", priority_bp)?;
+                entry.set_item("dst_cell", dst_cell)?;
+                entry.set_item("src_cell", src_cell)?;
+                entry.set_item("weight_bp", weight_bp)?;
                 entry.set_item("confidence_bp", confidence_bp)?;
             }
-            DerivedRelationalEffect::RecolorFrom {
+            DerivedRelationalEffect::RelationalValue {
                 rule_id,
-                object_id,
-                source_object_id,
-                priority_bp,
+                dst_cell,
+                value,
+                weight_bp,
                 confidence_bp,
             } => {
-                entry.set_item("effect_type", "recolor_from")?;
+                entry.set_item("effect_type", "relational_value")?;
                 entry.set_item("rule_id", rule_id)?;
-                entry.set_item("object_id", object_id)?;
-                entry.set_item("source_object_id", source_object_id)?;
-                entry.set_item("priority_bp", priority_bp)?;
-                entry.set_item("confidence_bp", confidence_bp)?;
-            }
-            DerivedRelationalEffect::RecolorColor {
-                rule_id,
-                object_id,
-                target_color,
-                priority_bp,
-                confidence_bp,
-            } => {
-                entry.set_item("effect_type", "recolor_color")?;
-                entry.set_item("rule_id", rule_id)?;
-                entry.set_item("object_id", object_id)?;
-                entry.set_item("target_color", target_color)?;
-                entry.set_item("priority_bp", priority_bp)?;
-                entry.set_item("confidence_bp", confidence_bp)?;
-            }
-            DerivedRelationalEffect::Despawn {
-                rule_id,
-                object_id,
-                bg_color,
-                priority_bp,
-                confidence_bp,
-            } => {
-                entry.set_item("effect_type", "despawn")?;
-                entry.set_item("rule_id", rule_id)?;
-                entry.set_item("object_id", object_id)?;
-                entry.set_item("bg_color", bg_color)?;
-                entry.set_item("priority_bp", priority_bp)?;
-                entry.set_item("confidence_bp", confidence_bp)?;
-            }
-            DerivedRelationalEffect::SpawnCopy {
-                rule_id,
-                source_object_id,
-                dx_enc,
-                dy_enc,
-                priority_bp,
-                confidence_bp,
-            } => {
-                let dx = decode_encoded_offset(dx_enc).map_err(xlog_err)?;
-                let dy = decode_encoded_offset(dy_enc).map_err(xlog_err)?;
-                entry.set_item("effect_type", "spawn_copy")?;
-                entry.set_item("rule_id", rule_id)?;
-                entry.set_item("source_object_id", source_object_id)?;
-                entry.set_item("dx", dx)?;
-                entry.set_item("dy", dy)?;
-                entry.set_item("dx_enc", dx_enc)?;
-                entry.set_item("dy_enc", dy_enc)?;
-                entry.set_item("priority_bp", priority_bp)?;
+                entry.set_item("dst_cell", dst_cell)?;
+                entry.set_item("value", value)?;
+                entry.set_item("weight_bp", weight_bp)?;
                 entry.set_item("confidence_bp", confidence_bp)?;
             }
         }
@@ -235,45 +183,516 @@ fn weight_report_dict(
     Ok(result)
 }
 
-fn parse_batch_optional_bytes(
-    obj: Option<&Bound<'_, PyAny>>,
-    count: usize,
-) -> PyResult<(Option<Vec<u8>>, Vec<Option<Vec<u8>>>)> {
-    let Some(obj) = obj else {
-        return Ok((None, vec![None; count]));
-    };
-    if obj.is_instance_of::<PyBytes>() || obj.is_instance_of::<PyByteArray>() {
-        let bytes: Vec<u8> = obj.extract()?;
-        return Ok((Some(bytes), vec![None; count]));
-    }
-    if obj.is_instance_of::<PyString>() {
+fn is_scalar_py(obj: &Bound<'_, PyAny>) -> bool {
+    obj.is_instance_of::<PyInt>()
+        || obj.is_instance_of::<PyFloat>()
+        || obj.is_instance_of::<PyBool>()
+}
+
+fn parse_relational_edges(
+    obj: &Bound<'_, PyAny>,
+    provider: &mut LazyProvider<'_>,
+) -> PyResult<Vec<RelationalRouteEdge>> {
+    if obj.is_instance_of::<PyString>() || obj.is_instance_of::<PyBytes>() {
         return Err(PyValueError::new_err(
-            "cell_object_ids must be bytes or a sequence of per-action bytes/None",
+            "relational_edges must be a columnar dict or sequence of (rule_slot, dst_cell, src_cell, edge_val) tuples",
         ));
+    }
+    if let Ok(dict) = obj.cast::<PyDict>() {
+        let dst_obj = dict
+            .get_item("dst_cell")?
+            .ok_or_else(|| PyValueError::new_err("relational_edges dict requires 'dst_cell'"))?;
+        let src_obj = dict
+            .get_item("src_cell")?
+            .ok_or_else(|| PyValueError::new_err("relational_edges dict requires 'src_cell'"))?;
+        let dst = extract_u64_column(&dst_obj, provider, "relational_edges.dst_cell")?;
+        let src = extract_u64_column(&src_obj, provider, "relational_edges.src_cell")?;
+        let n = dst.len();
+        if src.len() != n {
+            return Err(PyValueError::new_err(format!(
+                "relational_edges column length mismatch: dst_cell={n}, src_cell={}",
+                src.len()
+            )));
+        }
+        let slots = if let Some(slot_obj) = dict.get_item("rule_slot")? {
+            let s = extract_u64_column(&slot_obj, provider, "relational_edges.rule_slot")?;
+            if s.len() != n {
+                return Err(PyValueError::new_err(format!(
+                    "relational_edges.rule_slot length {} differs from dst_cell length {n}",
+                    s.len()
+                )));
+            }
+            s
+        } else {
+            vec![0u64; n]
+        };
+        let vals = if let Some(val_obj) = dict.get_item("edge_val")? {
+            let v = extract_f64_column(&val_obj, provider, "relational_edges.edge_val")?;
+            if v.len() != n {
+                return Err(PyValueError::new_err(format!(
+                    "relational_edges.edge_val length {} differs from dst_cell length {n}",
+                    v.len()
+                )));
+            }
+            v
+        } else {
+            vec![1.0f64; n]
+        };
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let rule_slot = usize::try_from(slots[i]).map_err(|_| {
+                PyValueError::new_err(format!("relational_edges.rule_slot[{i}] overflows usize"))
+            })?;
+            let dst_cell = u32::try_from(dst[i]).map_err(|_| {
+                PyValueError::new_err(format!("relational_edges.dst_cell[{i}] overflows u32"))
+            })?;
+            let src_cell = u32::try_from(src[i]).map_err(|_| {
+                PyValueError::new_err(format!("relational_edges.src_cell[{i}] overflows u32"))
+            })?;
+            out.push(RelationalRouteEdge {
+                rule_slot,
+                dst_cell,
+                src_cell,
+                edge_val: vals[i] as f32,
+            });
+        }
+        return Ok(out);
+    }
+
+    let iter = obj.try_iter().map_err(|_| {
+        PyValueError::new_err(
+            "relational_edges must be a columnar dict or sequence of (rule_slot, dst_cell, src_cell, edge_val) tuples",
+        )
+    })?;
+    let mut out = Vec::new();
+    for (idx, row_res) in iter.enumerate() {
+        let row = row_res?;
+        let items: Vec<Bound<'_, PyAny>> = row
+            .try_iter()
+            .map_err(|_| {
+                PyValueError::new_err(format!("relational_edges[{idx}] must be a 3- or 4-tuple"))
+            })?
+            .collect::<PyResult<Vec<_>>>()?;
+        let (rule_slot, dst_cell, src_cell, edge_val): (usize, u32, u32, f32) = match items.len() {
+            3 => (
+                0,
+                items[0].extract()?,
+                items[1].extract()?,
+                items[2].extract::<f64>()? as f32,
+            ),
+            4 => (
+                items[0].extract()?,
+                items[1].extract()?,
+                items[2].extract()?,
+                items[3].extract::<f64>()? as f32,
+            ),
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "relational_edges[{idx}] must have 3 or 4 fields, got {other}"
+                )));
+            }
+        };
+        out.push(RelationalRouteEdge {
+            rule_slot,
+            dst_cell,
+            src_cell,
+            edge_val,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_relational_values(
+    obj: &Bound<'_, PyAny>,
+    provider: &mut LazyProvider<'_>,
+) -> PyResult<Vec<RelationalValueEdge>> {
+    if obj.is_instance_of::<PyString>() || obj.is_instance_of::<PyBytes>() {
+        return Err(PyValueError::new_err(
+            "relational_values must be a columnar dict or sequence of (rule_slot, dst_cell, value, edge_val) tuples",
+        ));
+    }
+    if let Ok(dict) = obj.cast::<PyDict>() {
+        let dst_obj = dict
+            .get_item("dst_cell")?
+            .ok_or_else(|| PyValueError::new_err("relational_values dict requires 'dst_cell'"))?;
+        let val_col_obj = dict
+            .get_item("value")?
+            .ok_or_else(|| PyValueError::new_err("relational_values dict requires 'value'"))?;
+        let dst = extract_u64_column(&dst_obj, provider, "relational_values.dst_cell")?;
+        let values = extract_u64_column(&val_col_obj, provider, "relational_values.value")?;
+        let n = dst.len();
+        if values.len() != n {
+            return Err(PyValueError::new_err(format!(
+                "relational_values column length mismatch: dst_cell={n}, value={}",
+                values.len()
+            )));
+        }
+        let slots = if let Some(slot_obj) = dict.get_item("rule_slot")? {
+            let s = extract_u64_column(&slot_obj, provider, "relational_values.rule_slot")?;
+            if s.len() != n {
+                return Err(PyValueError::new_err(format!(
+                    "relational_values.rule_slot length {} differs from dst_cell length {n}",
+                    s.len()
+                )));
+            }
+            s
+        } else {
+            vec![0u64; n]
+        };
+        let weights = if let Some(w_obj) = dict.get_item("edge_val")? {
+            let w = extract_f64_column(&w_obj, provider, "relational_values.edge_val")?;
+            if w.len() != n {
+                return Err(PyValueError::new_err(format!(
+                    "relational_values.edge_val length {} differs from dst_cell length {n}",
+                    w.len()
+                )));
+            }
+            w
+        } else {
+            vec![1.0f64; n]
+        };
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let rule_slot = usize::try_from(slots[i]).map_err(|_| {
+                PyValueError::new_err(format!("relational_values.rule_slot[{i}] overflows usize"))
+            })?;
+            let dst_cell = u32::try_from(dst[i]).map_err(|_| {
+                PyValueError::new_err(format!("relational_values.dst_cell[{i}] overflows u32"))
+            })?;
+            let value = u8::try_from(values[i]).map_err(|_| {
+                PyValueError::new_err(format!("relational_values.value[{i}] overflows u8"))
+            })?;
+            out.push(RelationalValueEdge {
+                rule_slot,
+                dst_cell,
+                value,
+                edge_val: weights[i] as f32,
+            });
+        }
+        return Ok(out);
+    }
+
+    let iter = obj.try_iter().map_err(|_| {
+        PyValueError::new_err(
+            "relational_values must be a columnar dict or sequence of (rule_slot, dst_cell, value, edge_val) tuples",
+        )
+    })?;
+    let mut out = Vec::new();
+    for (idx, row_res) in iter.enumerate() {
+        let row = row_res?;
+        let items: Vec<Bound<'_, PyAny>> = row
+            .try_iter()
+            .map_err(|_| {
+                PyValueError::new_err(format!("relational_values[{idx}] must be a 3- or 4-tuple"))
+            })?
+            .collect::<PyResult<Vec<_>>>()?;
+        let (rule_slot, dst_cell, value, edge_val): (usize, u32, u8, f32) = match items.len() {
+            3 => (
+                0,
+                items[0].extract()?,
+                items[1].extract()?,
+                items[2].extract::<f64>()? as f32,
+            ),
+            4 => (
+                items[0].extract()?,
+                items[1].extract()?,
+                items[2].extract()?,
+                items[3].extract::<f64>()? as f32,
+            ),
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "relational_values[{idx}] must have 3 or 4 fields, got {other}"
+                )));
+            }
+        };
+        out.push(RelationalValueEdge {
+            rule_slot,
+            dst_cell,
+            value,
+            edge_val,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_rule_weights(
+    obj: &Bound<'_, PyAny>,
+    provider: &mut LazyProvider<'_>,
+) -> PyResult<Vec<f32>> {
+    let vals = extract_f64_column(obj, provider, "rule_weights")?;
+    Ok(vals.into_iter().map(|v| v as f32).collect())
+}
+
+fn flatten_nested_f32(obj: &Bound<'_, PyAny>, out: &mut Vec<f32>) -> PyResult<()> {
+    if obj.is_instance_of::<PyBool>()
+        || obj.is_instance_of::<PyString>()
+        || obj.is_instance_of::<PyBytes>()
+    {
+        return Err(PyValueError::new_err(
+            "attention_rule_weights elements must be finite floating-point numbers",
+        ));
+    }
+    if obj.is_instance_of::<PyInt>() || obj.is_instance_of::<PyFloat>() {
+        let v: f64 = obj.extract()?;
+        out.push(v as f32);
+        return Ok(());
     }
     let iter = obj.try_iter().map_err(|_| {
         PyValueError::new_err(
-            "cell_object_ids must be bytes or a sequence of per-action bytes/None",
+            "attention_rule_weights must be a 1D/2D/3D float tensor or nested sequence",
         )
     })?;
+    for item in iter {
+        flatten_nested_f32(&item?, out)?;
+    }
+    Ok(())
+}
+
+fn parse_attention_rule_weights(
+    obj: &Bound<'_, PyAny>,
+    provider: &mut LazyProvider<'_>,
+) -> PyResult<Vec<f32>> {
+    if obj.hasattr("__dlpack__")? {
+        let flat_obj = if obj.hasattr("ndim")? {
+            let ndim: usize = obj.getattr("ndim")?.extract()?;
+            if ndim > 1 && obj.hasattr("reshape")? {
+                obj.call_method1("reshape", (-1i64,))?
+            } else {
+                obj.clone()
+            }
+        } else {
+            obj.clone()
+        };
+        let vals = extract_f64_column(&flat_obj, provider, "attention_rule_weights")?;
+        return Ok(vals.into_iter().map(|v| v as f32).collect());
+    }
+    let mut out = Vec::new();
+    flatten_nested_f32(obj, &mut out)?;
+    Ok(out)
+}
+
+fn is_single_coo_tuple_list(items: &[Bound<'_, PyAny>]) -> PyResult<bool> {
+    let Some(first) = items.first() else {
+        return Ok(true);
+    };
+    if first.is_none() || first.is_instance_of::<PyDict>() {
+        return Ok(false);
+    }
+    if let Ok(mut sub) = first.try_iter() {
+        if let Some(first_cell) = sub.next() {
+            return Ok(is_scalar_py(&first_cell?));
+        }
+    }
+    Ok(false)
+}
+
+fn parse_batch_relational_edges(
+    obj: Option<&Bound<'_, PyAny>>,
+    count: usize,
+    provider: &mut LazyProvider<'_>,
+) -> PyResult<(
+    Option<Vec<RelationalRouteEdge>>,
+    Vec<Option<Vec<RelationalRouteEdge>>>,
+)> {
+    let Some(obj) = obj else {
+        return Ok((None, vec![None; count]));
+    };
+    if obj.is_instance_of::<PyDict>() {
+        return Ok((
+            Some(parse_relational_edges(obj, provider)?),
+            vec![None; count],
+        ));
+    }
+    let items: Vec<Bound<'_, PyAny>> = obj
+        .try_iter()
+        .map_err(|_| {
+            PyValueError::new_err(
+                "relational_edges must be a dict, sequence of edge tuples, or per-action sequence",
+            )
+        })?
+        .collect::<PyResult<Vec<_>>>()?;
+    if items.is_empty() {
+        return Ok((Some(Vec::new()), vec![None; count]));
+    }
+    if is_single_coo_tuple_list(&items)? {
+        return Ok((
+            Some(parse_relational_edges(obj, provider)?),
+            vec![None; count],
+        ));
+    }
+    if items.len() != count {
+        return Err(PyValueError::new_err(
+            "supply either shared relational_edges or one entry per action in menu order",
+        ));
+    }
     let mut per_action = Vec::with_capacity(count);
-    for item_res in iter {
-        let item = item_res?;
+    for item in items {
         if item.is_none() {
             per_action.push(None);
         } else {
-            let bytes: Vec<u8> = item.extract().map_err(|_| {
-                PyValueError::new_err("each per-action cell_object_ids entry must be bytes or None")
-            })?;
-            per_action.push(Some(bytes));
+            per_action.push(Some(parse_relational_edges(&item, provider)?));
         }
     }
-    if per_action.len() != count {
-        return Err(PyValueError::new_err(
-            "supply either one shared cell_object_ids buffer or one entry per action in menu order",
+    Ok((None, per_action))
+}
+
+fn parse_batch_relational_values(
+    obj: Option<&Bound<'_, PyAny>>,
+    count: usize,
+    provider: &mut LazyProvider<'_>,
+) -> PyResult<(
+    Option<Vec<RelationalValueEdge>>,
+    Vec<Option<Vec<RelationalValueEdge>>>,
+)> {
+    let Some(obj) = obj else {
+        return Ok((None, vec![None; count]));
+    };
+    if obj.is_instance_of::<PyDict>() {
+        return Ok((
+            Some(parse_relational_values(obj, provider)?),
+            vec![None; count],
         ));
     }
+    let items: Vec<Bound<'_, PyAny>> = obj
+        .try_iter()
+        .map_err(|_| {
+            PyValueError::new_err(
+                "relational_values must be a dict, sequence of value tuples, or per-action sequence",
+            )
+        })?
+        .collect::<PyResult<Vec<_>>>()?;
+    if items.is_empty() {
+        return Ok((Some(Vec::new()), vec![None; count]));
+    }
+    if is_single_coo_tuple_list(&items)? {
+        return Ok((
+            Some(parse_relational_values(obj, provider)?),
+            vec![None; count],
+        ));
+    }
+    if items.len() != count {
+        return Err(PyValueError::new_err(
+            "supply either shared relational_values or one entry per action in menu order",
+        ));
+    }
+    let mut per_action = Vec::with_capacity(count);
+    for item in items {
+        if item.is_none() {
+            per_action.push(None);
+        } else {
+            per_action.push(Some(parse_relational_values(&item, provider)?));
+        }
+    }
     Ok((None, per_action))
+}
+
+fn parse_batch_rule_weights(
+    obj: Option<&Bound<'_, PyAny>>,
+    count: usize,
+    provider: &mut LazyProvider<'_>,
+) -> PyResult<(Option<Vec<f32>>, Vec<Option<Vec<f32>>>)> {
+    let Some(obj) = obj else {
+        return Ok((None, vec![None; count]));
+    };
+    if obj.hasattr("__dlpack__")? {
+        return Ok((Some(parse_rule_weights(obj, provider)?), vec![None; count]));
+    }
+    let items: Vec<Bound<'_, PyAny>> = obj
+        .try_iter()
+        .map_err(|_| {
+            PyValueError::new_err(
+                "rule_weights must be a 1D float sequence/DLPack tensor or per-action sequence",
+            )
+        })?
+        .collect::<PyResult<Vec<_>>>()?;
+    if items.is_empty() {
+        return Ok((Some(Vec::new()), vec![None; count]));
+    }
+    if is_scalar_py(&items[0]) {
+        return Ok((Some(parse_rule_weights(obj, provider)?), vec![None; count]));
+    }
+    if items.len() != count {
+        return Err(PyValueError::new_err(
+            "supply either shared rule_weights or one entry per action in menu order",
+        ));
+    }
+    let mut per_action = Vec::with_capacity(count);
+    for item in items {
+        if item.is_none() {
+            per_action.push(None);
+        } else {
+            per_action.push(Some(parse_rule_weights(&item, provider)?));
+        }
+    }
+    Ok((None, per_action))
+}
+
+fn export_f32_grad_field(
+    py: Python<'_>,
+    model: &NativeGridWorldModel,
+    values: Vec<f32>,
+    return_dlpack: bool,
+) -> PyResult<Py<PyAny>> {
+    if return_dlpack && !values.is_empty() {
+        let managed = model.export_f32_row_dlpack(&values).map_err(xlog_err)?;
+        let capsule = crate::dlpack_capsule_from_tensor(py, managed)?;
+        return Ok(capsule.into_any());
+    }
+    Ok(values.into_pyobject(py)?.into_any().unbind())
+}
+
+fn relational_vjp_dict<'py>(
+    py: Python<'py>,
+    model: &NativeGridWorldModel,
+    res: RelationalVjpResult,
+    return_dlpack_grads: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item("loss", res.loss)?;
+    out.set_item(
+        "grad_rule_weights",
+        export_f32_grad_field(py, model, res.grad_rule_weights, return_dlpack_grads)?,
+    )?;
+    out.set_item(
+        "grad_edge_weights",
+        export_f32_grad_field(py, model, res.grad_edge_weights, return_dlpack_grads)?,
+    )?;
+    out.set_item(
+        "grad_value_weights",
+        export_f32_grad_field(py, model, res.grad_value_weights, return_dlpack_grads)?,
+    )?;
+    out.set_item(
+        "psym_grad_rule_weights",
+        export_f32_grad_field(py, model, res.psym_grad_rule_weights, return_dlpack_grads)?,
+    )?;
+    out.set_item(
+        "attn_grad_rule_weights",
+        export_f32_grad_field(py, model, res.attn_grad_rule_weights, return_dlpack_grads)?,
+    )?;
+    let [p_dim, h_dim, r_dim] = res.attention_rule_weights_shape;
+    let attn_per_pass_field =
+        if return_dlpack_grads && !res.grad_attention_rule_weights.is_empty() && r_dim > 0 {
+            let managed = model
+                .export_f32_matrix_dlpack(p_dim * h_dim, r_dim, &res.grad_attention_rule_weights)
+                .map_err(xlog_err)?;
+            crate::dlpack_capsule_from_tensor(py, managed)?.into_any()
+        } else {
+            res.grad_attention_rule_weights
+                .into_pyobject(py)?
+                .into_any()
+                .unbind()
+        };
+    out.set_item("grad_attention_rule_weights", attn_per_pass_field)?;
+    out.set_item("attention_rule_weights_shape", [p_dim, h_dim, r_dim])?;
+    out.set_item(
+        "psym_grad_edge_weights",
+        export_f32_grad_field(py, model, res.psym_grad_edge_weights, return_dlpack_grads)?,
+    )?;
+    out.set_item(
+        "attn_grad_edge_weights",
+        export_f32_grad_field(py, model, res.attn_grad_edge_weights, return_dlpack_grads)?,
+    )?;
+    Ok(out)
 }
 
 fn acquisition_eval_dict(
@@ -564,9 +983,13 @@ struct Example {
     #[pyo3(default)]
     scene_facts: Option<Py<PyAny>>,
     #[pyo3(default)]
-    cell_object_ids: Option<Vec<u8>>,
+    relational_edges: Option<Py<PyAny>>,
     #[pyo3(default)]
-    bg_color: Option<u8>,
+    relational_values: Option<Py<PyAny>>,
+    #[pyo3(default)]
+    rule_weights: Option<Py<PyAny>>,
+    #[pyo3(default)]
+    attention_rule_weights: Option<Py<PyAny>>,
 }
 
 impl Example {
@@ -574,11 +997,33 @@ impl Example {
         self,
         py: Python<'_>,
         enable_role_features: bool,
+        device: usize,
     ) -> PyResult<GridWorldExample> {
+        let mut provider = LazyProvider::Owned(None, device);
         let scene_facts = self
             .scene_facts
             .as_ref()
             .map(|obj| parse_scene_facts(obj.bind(py)))
+            .transpose()?;
+        let relational_edges = self
+            .relational_edges
+            .as_ref()
+            .map(|obj| parse_relational_edges(obj.bind(py), &mut provider))
+            .transpose()?;
+        let relational_values = self
+            .relational_values
+            .as_ref()
+            .map(|obj| parse_relational_values(obj.bind(py), &mut provider))
+            .transpose()?;
+        let rule_weights = self
+            .rule_weights
+            .as_ref()
+            .map(|obj| parse_rule_weights(obj.bind(py), &mut provider))
+            .transpose()?;
+        let attention_rule_weights = self
+            .attention_rule_weights
+            .as_ref()
+            .map(|obj| parse_attention_rule_weights(obj.bind(py), &mut provider))
             .transpose()?;
         Ok(GridWorldExample {
             frames: history(self.frames)?,
@@ -594,8 +1039,10 @@ impl Example {
                 action_role_features: self.action_role_features,
                 disable_role_features: !enable_role_features,
                 scene_facts,
-                cell_object_ids: self.cell_object_ids,
-                bg_color: self.bg_color,
+                relational_edges,
+                relational_values,
+                rule_weights,
+                attention_rule_weights,
             },
         })
     }
@@ -612,7 +1059,7 @@ impl PyNativeGridWorldModel {
     /// Initialize four independent or tied refinements, optionally with a local cell readout.
     #[staticmethod]
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (*, device, seed, loops, prior_counts=None, symmetric_prior=false, local_residual=false, neighbor_copy=false, supervised_local=false, shared_cell_head=false, action_role_width=0, symbolic_attention_modulation=false, insertion_depth=None, spatial_rope_2d=false, episode_state_slots=0, spatial_episode_state=false, signed_value_head=false, memory_budget_bytes=8_589_934_592))]
+    #[pyo3(signature = (*, device, seed, loops, prior_counts=None, symmetric_prior=false, local_residual=false, neighbor_copy=false, supervised_local=false, shared_cell_head=false, action_role_width=0, symbolic_attention_modulation=false, relational_attention_bias=false, tie_relational_attention_weights=false, zero_init_residual_head=true, insertion_depth=None, spatial_rope_2d=false, episode_state_slots=0, spatial_episode_state=false, signed_value_head=false, memory_budget_bytes=8_589_934_592))]
     fn create(
         py: Python<'_>,
         device: usize,
@@ -626,6 +1073,9 @@ impl PyNativeGridWorldModel {
         shared_cell_head: bool,
         action_role_width: usize,
         symbolic_attention_modulation: bool,
+        relational_attention_bias: bool,
+        tie_relational_attention_weights: bool,
+        zero_init_residual_head: bool,
         insertion_depth: Option<usize>,
         spatial_rope_2d: bool,
         episode_state_slots: usize,
@@ -649,6 +1099,9 @@ impl PyNativeGridWorldModel {
                     shared_cell_head,
                     action_role_width,
                     symbolic_attention_modulation,
+                    relational_attention_bias,
+                    tie_relational_attention_weights,
+                    zero_init_residual_head,
                     insertion_depth,
                     spatial_rope_2d,
                     episode_state_slots,
@@ -662,9 +1115,21 @@ impl PyNativeGridWorldModel {
         .map_err(xlog_err)
     }
 
+    /// Number of attention heads per refinement pass (`width / 64`).
+    #[getter]
+    fn attention_heads(&self) -> usize {
+        self.inner.attention_heads()
+    }
+
+    /// Number of refinement attention passes (`DEPTHS = 4`).
+    #[getter]
+    fn refinement_depths(&self) -> usize {
+        self.inner.refinement_depths()
+    }
+
     /// Predict all cells for each action in menu order after one shared history encoding.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (frames, available_actions, actions, *, role_features=None, prior_log_probs=None, action_role_features=None, scene_facts=None, cell_object_ids=None, bg_color=None, enable_role_features=true, episode_state=None, disabled_definition=None, disabled_scope="all"))]
+    #[pyo3(signature = (frames, available_actions, actions, *, role_features=None, prior_log_probs=None, action_role_features=None, scene_facts=None, relational_edges=None, relational_values=None, rule_weights=None, attention_rule_weights=None, enable_role_features=true, episode_state=None, disabled_definition=None, disabled_scope="all"))]
     fn predict_batch<'py>(
         &self,
         py: Python<'py>,
@@ -675,8 +1140,10 @@ impl PyNativeGridWorldModel {
         prior_log_probs: Option<ActionBuffers>,
         action_role_features: Option<ActionBuffers>,
         scene_facts: Option<&Bound<'_, PyAny>>,
-        cell_object_ids: Option<&Bound<'_, PyAny>>,
-        bg_color: Option<u8>,
+        relational_edges: Option<&Bound<'_, PyAny>>,
+        relational_values: Option<&Bound<'_, PyAny>>,
+        rule_weights: Option<&Bound<'_, PyAny>>,
+        attention_rule_weights: Option<&Bound<'_, PyAny>>,
         enable_role_features: bool,
         episode_state: Option<Vec<u8>>,
         disabled_definition: Option<String>,
@@ -690,22 +1157,37 @@ impl PyNativeGridWorldModel {
             .collect::<PyResult<Vec<_>>>()?;
         let (shared_scene_facts, per_action_scene_facts) =
             parse_batch_scene_facts(scene_facts, actions.len())?;
-        let (shared_cell_ids, per_action_cell_ids) =
-            parse_batch_optional_bytes(cell_object_ids, actions.len())?;
+        let mut provider = LazyProvider::Owned(None, self.inner.device());
+        let (shared_edges, per_action_edges) =
+            parse_batch_relational_edges(relational_edges, actions.len(), &mut provider)?;
+        let (shared_values, per_action_values) =
+            parse_batch_relational_values(relational_values, actions.len(), &mut provider)?;
+        let (shared_weights, per_action_weights) =
+            parse_batch_rule_weights(rule_weights, actions.len(), &mut provider)?;
+        let shared_attn_weights = attention_rule_weights
+            .map(|obj| parse_attention_rule_weights(obj, &mut provider))
+            .transpose()?;
         let inputs = menu_buffers(prior_log_probs, actions.len())?
             .into_iter()
             .zip(menu_buffers(action_role_features, actions.len())?)
             .zip(per_action_scene_facts)
-            .zip(per_action_cell_ids)
+            .zip(per_action_edges)
+            .zip(per_action_values)
+            .zip(per_action_weights)
             .map(
-                |(((prior_log_probs, action_role_features), scene_facts), cell_ids)| {
+                |(
+                    ((((prior_log_probs, action_role_features), scene_facts), edges), values),
+                    weights,
+                )| {
                     GridWorldActionInputs {
                         prior_log_probs,
                         action_role_features,
                         disable_role_features: !enable_role_features,
                         scene_facts,
-                        cell_object_ids: cell_ids.or_else(|| shared_cell_ids.clone()),
-                        bg_color,
+                        relational_edges: edges.or_else(|| shared_edges.clone()),
+                        relational_values: values.or_else(|| shared_values.clone()),
+                        rule_weights: weights.or_else(|| shared_weights.clone()),
+                        attention_rule_weights: shared_attn_weights.clone(),
                     }
                 },
             )
@@ -733,7 +1215,7 @@ impl PyNativeGridWorldModel {
 
     /// Predict one complete frame for a proposed legal action.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (frames, available_actions, action, *, role_features=None, prior_log_probs=None, action_role_features=None, scene_facts=None, cell_object_ids=None, bg_color=None, enable_role_features=true, episode_state=None, disabled_definition=None, disabled_scope="all"))]
+    #[pyo3(signature = (frames, available_actions, action, *, role_features=None, prior_log_probs=None, action_role_features=None, scene_facts=None, relational_edges=None, relational_values=None, rule_weights=None, attention_rule_weights=None, enable_role_features=true, episode_state=None, disabled_definition=None, disabled_scope="all"))]
     fn predict<'py>(
         &self,
         py: Python<'py>,
@@ -744,8 +1226,10 @@ impl PyNativeGridWorldModel {
         prior_log_probs: Option<Vec<u8>>,
         action_role_features: Option<Vec<u8>>,
         scene_facts: Option<&Bound<'_, PyAny>>,
-        cell_object_ids: Option<Vec<u8>>,
-        bg_color: Option<u8>,
+        relational_edges: Option<&Bound<'_, PyAny>>,
+        relational_values: Option<&Bound<'_, PyAny>>,
+        rule_weights: Option<&Bound<'_, PyAny>>,
+        attention_rule_weights: Option<&Bound<'_, PyAny>>,
         enable_role_features: bool,
         episode_state: Option<Vec<u8>>,
         disabled_definition: Option<String>,
@@ -762,13 +1246,28 @@ impl PyNativeGridWorldModel {
         let frames = history(frames)?;
         let action = parse_action(action)?;
         let shared_scene_facts = scene_facts.map(parse_scene_facts).transpose()?;
+        let mut provider = LazyProvider::Owned(None, self.inner.device());
+        let parsed_edges = relational_edges
+            .map(|obj| parse_relational_edges(obj, &mut provider))
+            .transpose()?;
+        let parsed_values = relational_values
+            .map(|obj| parse_relational_values(obj, &mut provider))
+            .transpose()?;
+        let parsed_weights = rule_weights
+            .map(|obj| parse_rule_weights(obj, &mut provider))
+            .transpose()?;
+        let parsed_attn_weights = attention_rule_weights
+            .map(|obj| parse_attention_rule_weights(obj, &mut provider))
+            .transpose()?;
         let inputs = vec![GridWorldActionInputs {
             prior_log_probs,
             action_role_features,
             disable_role_features: !enable_role_features,
             scene_facts: None,
-            cell_object_ids,
-            bg_color,
+            relational_edges: parsed_edges,
+            relational_values: parsed_values,
+            rule_weights: parsed_weights,
+            attention_rule_weights: parsed_attn_weights,
         }];
         let mut results = py
             .detach(|| {
@@ -793,10 +1292,10 @@ impl PyNativeGridWorldModel {
         )
     }
 
-    /// Execute only GPU Datalog/DRed + deterministic symbolic prior synthesis across a menu
+    /// Execute only GPU Datalog/DRed + smooth relational prior synthesis across a menu
     /// of candidate actions from one state, skipping the neural transformer pass.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (frames, available_actions, actions, *, scene_facts=None, cell_object_ids=None, bg_color=None, disabled_definition=None, return_log_probs=false, collect_provenance=false))]
+    #[pyo3(signature = (frames, available_actions, actions, *, scene_facts=None, relational_edges=None, relational_values=None, rule_weights=None, disabled_definition=None, return_log_probs=false, collect_provenance=false))]
     fn predict_symbolic_batch<'py>(
         &self,
         py: Python<'py>,
@@ -804,8 +1303,9 @@ impl PyNativeGridWorldModel {
         available_actions: Vec<usize>,
         actions: Vec<Action>,
         scene_facts: Option<&Bound<'_, PyAny>>,
-        cell_object_ids: Option<&Bound<'_, PyAny>>,
-        bg_color: Option<u8>,
+        relational_edges: Option<&Bound<'_, PyAny>>,
+        relational_values: Option<&Bound<'_, PyAny>>,
+        rule_weights: Option<&Bound<'_, PyAny>>,
         disabled_definition: Option<String>,
         return_log_probs: bool,
         collect_provenance: bool,
@@ -817,10 +1317,35 @@ impl PyNativeGridWorldModel {
             .collect::<PyResult<Vec<_>>>()?;
         let (shared_scene_facts, per_action_scene_facts) =
             parse_batch_scene_facts(scene_facts, actions.len())?;
-        let (shared_cell_ids, per_action_cell_ids) =
-            parse_batch_optional_bytes(cell_object_ids, actions.len())?;
+        let mut provider = LazyProvider::Owned(None, self.inner.device());
+        let (shared_edges, per_action_edges) =
+            parse_batch_relational_edges(relational_edges, actions.len(), &mut provider)?;
+        let (shared_values, per_action_values) =
+            parse_batch_relational_values(relational_values, actions.len(), &mut provider)?;
+        let (shared_weights, per_action_weights) =
+            parse_batch_rule_weights(rule_weights, actions.len(), &mut provider)?;
+        let per_action_direct: Vec<Option<DirectRelationalInputs>> = per_action_edges
+            .into_iter()
+            .zip(per_action_values)
+            .zip(per_action_weights)
+            .map(|((edges, values), weights)| {
+                let r = edges.or_else(|| shared_edges.clone());
+                let v = values.or_else(|| shared_values.clone());
+                let w = weights.or_else(|| shared_weights.clone());
+                if r.is_some() || v.is_some() || w.is_some() {
+                    Some(DirectRelationalInputs {
+                        route_edges: r.unwrap_or_default(),
+                        value_edges: v.unwrap_or_default(),
+                        rule_weights: w,
+                        attention_rule_weights: None,
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect();
         let has_per_action_scene = per_action_scene_facts.iter().any(Option::is_some);
-        let has_per_action_cells = per_action_cell_ids.iter().any(Option::is_some);
+        let has_per_action_direct = per_action_direct.iter().any(Option::is_some);
         let results = py
             .detach(|| {
                 self.inner.predict_symbolic_batch(
@@ -829,9 +1354,7 @@ impl PyNativeGridWorldModel {
                     &actions,
                     shared_scene_facts.as_ref(),
                     has_per_action_scene.then_some(per_action_scene_facts.as_slice()),
-                    shared_cell_ids.as_deref(),
-                    has_per_action_cells.then_some(per_action_cell_ids.as_slice()),
-                    bg_color,
+                    has_per_action_direct.then_some(per_action_direct.as_slice()),
                     disabled_definition.as_deref(),
                     return_log_probs,
                     collect_provenance,
@@ -844,9 +1367,72 @@ impl PyNativeGridWorldModel {
             .collect()
     }
 
+    /// Evaluate exact non-mutating reverse-mode gradients (`∂L/∂w_r`, `∂L/∂w_{head,r}^{(t)}`,
+    /// `∂L/∂edge_val`, `∂L/∂val_weight`) across `P_sym` and CSR structural attention bias on one transition.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (frames, available_actions, action, next_frame, progress=None, *, value_target=None, q_target=None, role_features=None, changed_weight=None, change_loss_scale=1.0, value_loss_scale=1.0, prior_log_probs=None, action_role_features=None, scene_facts=None, relational_edges=None, relational_values=None, rule_weights=None, attention_rule_weights=None, enable_role_features=true, episode_state=None, return_dlpack_grads=false))]
+    fn relational_vjp<'py>(
+        &self,
+        py: Python<'py>,
+        frames: Frames,
+        available_actions: Vec<usize>,
+        action: Action,
+        next_frame: Vec<u8>,
+        progress: Option<f32>,
+        value_target: Option<f32>,
+        q_target: Option<f32>,
+        role_features: Option<Vec<Vec<f32>>>,
+        changed_weight: Option<f32>,
+        change_loss_scale: f32,
+        value_loss_scale: f32,
+        prior_log_probs: Option<Vec<u8>>,
+        action_role_features: Option<Vec<u8>>,
+        scene_facts: Option<Py<PyAny>>,
+        relational_edges: Option<Py<PyAny>>,
+        relational_values: Option<Py<PyAny>>,
+        rule_weights: Option<Py<PyAny>>,
+        attention_rule_weights: Option<Py<PyAny>>,
+        enable_role_features: bool,
+        episode_state: Option<Vec<u8>>,
+        return_dlpack_grads: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let example = Example {
+            frames,
+            available_actions,
+            action,
+            next_frame,
+            progress,
+            value_target,
+            q_target,
+            role_features,
+            prior_log_probs,
+            action_role_features,
+            scene_facts,
+            relational_edges,
+            relational_values,
+            rule_weights,
+            attention_rule_weights,
+        }
+        .into_example(py, enable_role_features, self.inner.device())?;
+        let res = py
+            .detach(|| {
+                self.inner.relational_vjp(
+                    &example,
+                    GridWorldCellLoss {
+                        changed_weight,
+                        change_loss_scale,
+                        value_loss_scale,
+                    },
+                    episode_state.as_deref(),
+                )
+            })
+            .map_err(xlog_err)?;
+        relational_vjp_dict(py, &self.inner, res, return_dlpack_grads)
+    }
+
     /// Fit played transitions with one AdamW update. NLL is absent for unobserved cell groups.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (examples, *, learning_rate, changed_weight=None, change_loss_scale=1.0, value_loss_scale=1.0, weight_decay=0.01, enable_role_features=true, trainable_only=false))]
+    #[pyo3(signature = (examples, *, learning_rate, changed_weight=None, change_loss_scale=1.0, value_loss_scale=1.0, weight_decay=0.01, enable_role_features=true, trainable_only=false, return_relational_grads=false, return_dlpack_grads=false))]
     fn fit_batch(
         &mut self,
         py: Python<'_>,
@@ -858,26 +1444,57 @@ impl PyNativeGridWorldModel {
         weight_decay: f32,
         enable_role_features: bool,
         trainable_only: bool,
-    ) -> PyResult<FitMetrics> {
+        return_relational_grads: bool,
+        return_dlpack_grads: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let device = self.inner.device();
         let examples = examples
             .into_iter()
-            .map(|example| example.into_example(py, enable_role_features))
+            .map(|example| example.into_example(py, enable_role_features, device))
             .collect::<PyResult<Vec<_>>>()?;
-        py.detach(|| {
-            self.inner.fit_batch_with_scope(
-                &examples,
-                learning_rate,
-                GridWorldCellLoss {
-                    changed_weight,
-                    change_loss_scale,
-                    value_loss_scale,
-                },
-                weight_decay,
-                trainable_only,
-            )
-        })
-        .map(fit_metrics)
-        .map_err(xlog_err)
+        let loss_cfg = GridWorldCellLoss {
+            changed_weight,
+            change_loss_scale,
+            value_loss_scale,
+        };
+        if !return_relational_grads {
+            let fit = py
+                .detach(|| {
+                    self.inner.fit_batch_with_scope(
+                        &examples,
+                        learning_rate,
+                        loss_cfg,
+                        weight_decay,
+                        trainable_only,
+                    )
+                })
+                .map_err(xlog_err)?;
+            return Ok(fit_metrics(fit).into_pyobject(py)?.into_any().unbind());
+        }
+        let (fit, grads) = py
+            .detach(|| {
+                self.inner.fit_batch_with_relational_grads(
+                    &examples,
+                    learning_rate,
+                    loss_cfg,
+                    weight_decay,
+                    trainable_only,
+                )
+            })
+            .map_err(xlog_err)?;
+        let grad_list = PyList::empty(py);
+        for g in grads {
+            grad_list.append(relational_vjp_dict(
+                py,
+                &self.inner,
+                g,
+                return_dlpack_grads,
+            )?)?;
+        }
+        Ok((fit_metrics(fit), grad_list)
+            .into_pyobject(py)?
+            .into_any()
+            .unbind())
     }
 
     /// Fit sequential episode chunks (1..=16 steps each) with exact checkpointed truncated-BPTT
@@ -960,7 +1577,7 @@ impl PyNativeGridWorldModel {
 
     /// Fit one played action through the same whole-frame minibatch objective.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (frames, available_actions, action, next_frame, progress, *, learning_rate, value_target=None, q_target=None, role_features=None, changed_weight=None, change_loss_scale=1.0, value_loss_scale=1.0, weight_decay=0.01, prior_log_probs=None, action_role_features=None, scene_facts=None, cell_object_ids=None, bg_color=None, enable_role_features=true, trainable_only=false))]
+    #[pyo3(signature = (frames, available_actions, action, next_frame, progress, *, learning_rate, value_target=None, q_target=None, role_features=None, changed_weight=None, change_loss_scale=1.0, value_loss_scale=1.0, weight_decay=0.01, prior_log_probs=None, action_role_features=None, scene_facts=None, relational_edges=None, relational_values=None, rule_weights=None, attention_rule_weights=None, enable_role_features=true, trainable_only=false, return_relational_grads=false, return_dlpack_grads=false))]
     fn fit(
         &mut self,
         py: Python<'_>,
@@ -980,11 +1597,15 @@ impl PyNativeGridWorldModel {
         prior_log_probs: Option<Vec<u8>>,
         action_role_features: Option<Vec<u8>>,
         scene_facts: Option<Py<PyAny>>,
-        cell_object_ids: Option<Vec<u8>>,
-        bg_color: Option<u8>,
+        relational_edges: Option<Py<PyAny>>,
+        relational_values: Option<Py<PyAny>>,
+        rule_weights: Option<Py<PyAny>>,
+        attention_rule_weights: Option<Py<PyAny>>,
         enable_role_features: bool,
         trainable_only: bool,
-    ) -> PyResult<FitMetrics> {
+        return_relational_grads: bool,
+        return_dlpack_grads: bool,
+    ) -> PyResult<Py<PyAny>> {
         let example = Example {
             frames,
             available_actions,
@@ -997,10 +1618,12 @@ impl PyNativeGridWorldModel {
             prior_log_probs,
             action_role_features,
             scene_facts,
-            cell_object_ids,
-            bg_color,
+            relational_edges,
+            relational_values,
+            rule_weights,
+            attention_rule_weights,
         };
-        self.fit_batch(
+        let out = self.fit_batch(
             py,
             vec![example],
             learning_rate,
@@ -1010,7 +1633,15 @@ impl PyNativeGridWorldModel {
             weight_decay,
             enable_role_features,
             trainable_only,
-        )
+            return_relational_grads,
+            return_dlpack_grads,
+        )?;
+        if return_relational_grads {
+            let (metrics, grads): (FitMetrics, Bound<'_, PyList>) = out.extract(py)?;
+            let first = grads.get_item(0)?;
+            return Ok((metrics, first).into_pyobject(py)?.into_any().unbind());
+        }
+        Ok(out)
     }
 
     /// Structural SHA-256 identity of the active function registry and language version.
@@ -1358,10 +1989,11 @@ impl PyNativeGridWorldModel {
     }
 
     /// Measure per-layer refinement attention KL divergence between enabled action role
-    /// features (or native GPU Datalog/DRed scene facts) and either disabled roles, an explicit
-    /// baseline buffer, or a retracted relational `disabled_definition`.
+    /// features / sparse relational inputs (or native GPU Datalog/DRed scene facts) and
+    /// either disabled roles, an explicit baseline buffer, or a retracted relational
+    /// `disabled_definition`.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (frames, available_actions, action, *, fired_patch_mask=None, target_patch_mask=None, role_features=None, prior_log_probs=None, action_role_features=None, baseline_action_role_features=None, scene_facts=None, cell_object_ids=None, bg_color=None, episode_state=None, disabled_definition=None, disabled_scope="all"))]
+    #[pyo3(signature = (frames, available_actions, action, *, fired_patch_mask=None, target_patch_mask=None, role_features=None, prior_log_probs=None, action_role_features=None, baseline_action_role_features=None, scene_facts=None, relational_edges=None, relational_values=None, rule_weights=None, attention_rule_weights=None, episode_state=None, disabled_definition=None, disabled_scope="all"))]
     fn attention_kl<'py>(
         &self,
         py: Python<'py>,
@@ -1375,8 +2007,10 @@ impl PyNativeGridWorldModel {
         action_role_features: Option<Vec<u8>>,
         baseline_action_role_features: Option<Vec<u8>>,
         scene_facts: Option<&Bound<'_, PyAny>>,
-        cell_object_ids: Option<Vec<u8>>,
-        bg_color: Option<u8>,
+        relational_edges: Option<&Bound<'_, PyAny>>,
+        relational_values: Option<&Bound<'_, PyAny>>,
+        rule_weights: Option<&Bound<'_, PyAny>>,
+        attention_rule_weights: Option<&Bound<'_, PyAny>>,
         episode_state: Option<Vec<u8>>,
         disabled_definition: Option<String>,
         disabled_scope: &str,
@@ -1385,13 +2019,28 @@ impl PyNativeGridWorldModel {
         let frames = history(frames)?;
         let action = parse_action(action)?;
         let parsed_scene_facts = scene_facts.map(parse_scene_facts).transpose()?;
+        let mut provider = LazyProvider::Owned(None, self.inner.device());
+        let parsed_edges = relational_edges
+            .map(|obj| parse_relational_edges(obj, &mut provider))
+            .transpose()?;
+        let parsed_values = relational_values
+            .map(|obj| parse_relational_values(obj, &mut provider))
+            .transpose()?;
+        let parsed_weights = rule_weights
+            .map(|obj| parse_rule_weights(obj, &mut provider))
+            .transpose()?;
+        let parsed_attn_weights = attention_rule_weights
+            .map(|obj| parse_attention_rule_weights(obj, &mut provider))
+            .transpose()?;
         let action_inputs = GridWorldActionInputs {
             prior_log_probs,
             action_role_features,
             disable_role_features: false,
             scene_facts: parsed_scene_facts,
-            cell_object_ids,
-            bg_color,
+            relational_edges: parsed_edges,
+            relational_values: parsed_values,
+            rule_weights: parsed_weights,
+            attention_rule_weights: parsed_attn_weights,
         };
         let result = py
             .detach(|| {
@@ -1470,12 +2119,13 @@ impl PyNativeGridWorldModel {
         return_final_states: bool,
         rollout: Option<GridWorldRollout>,
     ) -> PyResult<Py<PyAny>> {
+        let device = self.inner.device();
         let parsed: Vec<Vec<GridWorldExample>> = chunks
             .into_iter()
             .map(|chunk| {
                 chunk
                     .into_iter()
-                    .map(|example| example.into_example(py, enable_role_features))
+                    .map(|example| example.into_example(py, enable_role_features, device))
                     .collect::<PyResult<Vec<_>>>()
             })
             .collect::<PyResult<Vec<_>>>()?;

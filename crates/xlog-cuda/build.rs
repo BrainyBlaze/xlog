@@ -101,8 +101,8 @@ fn parse_nvcc_release_version(stdout: &str) -> Option<(u32, u32)> {
 }
 
 /// Choose default native cubin targets based on the detected NVCC release:
-/// Ampere (`sm_80`), Ada (`sm_89`), Hopper (`sm_90`), plus Blackwell (`sm_120`)
-/// when the toolkit supports CUDA 12.8+.
+/// Ampere (`sm_80`), Ada (`sm_89`), Hopper (`sm_90`), plus Blackwell
+/// datacenter (`sm_100`) and consumer (`sm_120`) when the toolkit supports CUDA 12.8+.
 fn default_cubin_archs_for_version(version: Option<(u32, u32)>) -> Vec<String> {
     let mut archs = vec![
         "sm_80".to_string(),
@@ -110,6 +110,7 @@ fn default_cubin_archs_for_version(version: Option<(u32, u32)>) -> Vec<String> {
         "sm_90".to_string(),
     ];
     if matches!(version, Some((major, minor)) if major > 12 || (major == 12 && minor >= 8)) {
+        archs.push("sm_100".to_string());
         archs.push("sm_120".to_string());
     }
     archs
@@ -1363,11 +1364,11 @@ mod semantic_policy_build_tests {
         );
         assert_eq!(
             default_cubin_archs_for_version(Some((12, 8))),
-            vec!["sm_80", "sm_89", "sm_90", "sm_120"]
+            vec!["sm_80", "sm_89", "sm_90", "sm_100", "sm_120"]
         );
         assert_eq!(
             default_cubin_archs_for_version(Some((13, 0))),
-            vec!["sm_80", "sm_89", "sm_90", "sm_120"]
+            vec!["sm_80", "sm_89", "sm_90", "sm_100", "sm_120"]
         );
         assert_eq!(
             default_cubin_archs_for_version(None),
