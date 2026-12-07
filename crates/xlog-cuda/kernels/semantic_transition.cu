@@ -52,7 +52,15 @@ extern "C" __global__ void semantic_transition_execute(Descriptor descriptor) {
     if(descriptor.policy.z)uniform_admissible=policy_uniform_admissible(descriptor.policy,&sampler_work);
 #endif
     execution_work_merge_parallel(state->execution_work,sampler_work);
+    __shared__ uint32_t s_need_block_model_check,s_begin_mode,s_trap;
+    __shared__ PublicationControl* s_block_control;
+    __shared__ const PublicationBank* s_block_selected;
+    PublicationAttemptWork admission_work(threadIdx.x==0 ? &state->execution_work : nullptr);
+    uint8_t adm_numerical=1,adm_late_numerical=1,adm_original_numerical=1;
+    bool adm_active=false;
     if(threadIdx.x==0) {
+        s_need_block_model_check=0;s_begin_mode=0;s_trap=0;
+        s_block_control=nullptr;s_block_selected=nullptr;
         base={books[14],semantic_graph::kRootKind,books[15],books[16]};
         acquired_bank=nullptr;publication_held=publication_staged=false;acquired_word=structural_end=0;
         numerical_refused=input_bank_admitted=false;
@@ -96,174 +104,228 @@ extern "C" __global__ void semantic_transition_execute(Descriptor descriptor) {
         execution_work_merge_native(state->execution_work,sampler_work);
         sampler_work=semantic_graph::NativeWorkTally{};
         if(!failed && descriptor.publication.control) {
-            PublicationAttemptWork admission_work(state->execution_work);
+            adm_active=true;
             auto& control=*reinterpret_cast<PublicationControl*>(descriptor.publication.control);
-            if(!control.continuation) { semantic_content_integrity_trap();return; }
+            if(!control.continuation) { s_trap=1; }
+            else {
+                const auto& pending=*reinterpret_cast<const PendingContinuation*>(control.continuation);
+                transition_kind=pending.transition_kind;
+                if(fixed_score && (transition_kind!=1 || demonstration->abi!=1 || demonstration->status ||
+                   demonstration->role!=1 || demonstration->demonstrated_lane<1 || demonstration->demonstrated_lane>2 ||
+                   demonstration->child_control!=descriptor.publication.control)) {
+                    s_trap=1;
+                } else {
+                    uint8_t numerical=1;
+                    if(transition_kind==3) {
+                        if(pending.numerical_admissibility || pending.training_selection ||
+                            pending.model_update_bindings || pending.model_update_binding_count ||
+                            pending.model_update_admissibility || pending.model_update_refusal ||
+                            pending.model_update_canary_results || pending.model_update_canaries || pending.capacity_refusal) {
+                            s_trap=1;
+                        }
+                    } else {
+                        if(!pending.numerical_admissibility || pending.numerical_admissibility==UINT64_MAX) {
+                            s_trap=1;
+                        } else {
+                            numerical=*reinterpret_cast<const uint8_t*>(pending.numerical_admissibility);
+                            if(numerical>1) { s_trap=1; }
+                            else consume_model_work(descriptor.model_work,state->execution_work);
+                        }
+                    }
+                    if(!s_trap) {
+                        adm_late_numerical=numerical;
+                        if(transition_kind==4) {
+                            numerical &= publication_merge_actor_refresh_work(descriptor,state->execution_work);
+                        } else if(descriptor.publication.native_work) {
+                            s_trap=1;
+                        }
+                    }
+                    if(!s_trap) {
+                        if(transition_kind!=3)
+                            numerical &= publication_merge_policy_work(descriptor,state->execution_work);
+                        else if(descriptor.policy_work) { s_trap=1; }
+                    }
+                    if(!s_trap) {
+                        adm_original_numerical=numerical;
+                        if(transition_kind==1)numerical &= critic_admissible && uniform_admissible;
+                        adm_numerical=numerical;
+                        if(pending.numerical_blocks && (transition_kind==1 || transition_kind==4)) {
+                            uint64_t bound_bytes=0;
+                            if(!descriptor.publication.lease || !control.contract ||
+                               !pending.physical_blocks ||
+                               !semantic_graph::checked_mul(pending.physical_blocks,6*sizeof(double),&bound_bytes) ||
+                               !publication_pointer_span(pending.numerical_blocks,bound_bytes,alignof(double))) {
+                                s_trap=1;
+                            } else {
+                                const auto& lease=*reinterpret_cast<const PublicationLease*>(descriptor.publication.lease);
+                                const auto* selected=publication_acquired_bank(control,lease,&admission_work.actual);
+                                if(!selected) { s_trap=1; }
+                                else {
+                                    s_block_control=&control;
+                                    s_block_selected=selected;
+                                    s_need_block_model_check=1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if(!s_trap && !failed && !descriptor.publication.control && (!critic_admissible || !uniform_admissible)) {
+            failed=1;state->status=5;
+        }
+    }
+    __syncthreads();
+    if(s_trap) { if(threadIdx.x==0)semantic_content_integrity_trap(); return; }
+    if(s_need_block_model_check) {
+        if(publication_validate_selected_model_convergent(
+                *s_block_control,*s_block_selected,threadIdx.x==0 ? &admission_work.actual : nullptr)) {
+            if(threadIdx.x==0)semantic_content_integrity_trap();
+            return;
+        }
+    }
+    if(threadIdx.x==0) {
+        if(adm_active) {
+            auto& control=*reinterpret_cast<PublicationControl*>(descriptor.publication.control);
             const auto& pending=*reinterpret_cast<const PendingContinuation*>(control.continuation);
-            transition_kind=pending.transition_kind;
-            if(fixed_score && (transition_kind!=1 || demonstration->abi!=1 || demonstration->status ||
-               demonstration->role!=1 || demonstration->demonstrated_lane<1 || demonstration->demonstrated_lane>2 ||
-               demonstration->child_control!=descriptor.publication.control)) {
-                semantic_content_integrity_trap();return;
-            }
-            uint8_t numerical=1;
-            if(transition_kind==3) {
-                if(pending.numerical_admissibility || pending.training_selection ||
-                    pending.model_update_bindings || pending.model_update_binding_count ||
-                    pending.model_update_admissibility || pending.model_update_refusal ||
-                    pending.model_update_canary_results || pending.model_update_canaries || pending.capacity_refusal) {
-                    semantic_content_integrity_trap();return;
-                }
-            } else {
-                if(!pending.numerical_admissibility || pending.numerical_admissibility==UINT64_MAX) {
-                    semantic_content_integrity_trap();return;
-                }
-                numerical=*reinterpret_cast<const uint8_t*>(pending.numerical_admissibility);
-                if(numerical>1) { semantic_content_integrity_trap();return; }
-                consume_model_work(descriptor.model_work,state->execution_work);
-            }
-            const uint8_t late_numerical=numerical;
-            if(transition_kind==4) {
-                numerical &= publication_merge_actor_refresh_work(descriptor,state->execution_work);
-            } else if(descriptor.publication.native_work) {
-                semantic_content_integrity_trap();return;
-            }
-            // Every non-Drain model branch owns its scratch producer component;
-            // Update additionally owns derivative, critic and actor components.
-            if(transition_kind!=3)
-                numerical &= publication_merge_policy_work(descriptor,state->execution_work);
-            else if(descriptor.policy_work) { semantic_content_integrity_trap();return; }
+            uint8_t numerical=adm_numerical;
+            const uint8_t late_numerical=adm_late_numerical;
+            const uint8_t original_numerical=adm_original_numerical;
             uint64_t training_status=0;
-            uint8_t original_numerical=numerical;
-            if(transition_kind==1)numerical &= critic_admissible && uniform_admissible;
             if(pending.numerical_blocks && (transition_kind==1 || transition_kind==4)) {
-                uint64_t bound_bytes=0;
-                if(!descriptor.publication.lease || !control.contract ||
-                   !pending.physical_blocks ||
-                   !semantic_graph::checked_mul(pending.physical_blocks,6*sizeof(double),&bound_bytes) ||
-                   !publication_pointer_span(pending.numerical_blocks,bound_bytes,alignof(double))) {
-                    semantic_content_integrity_trap();return;
-                }
-                const auto& lease=*reinterpret_cast<const PublicationLease*>(descriptor.publication.lease);
-                const auto* selected=publication_acquired_bank(control,lease,&admission_work.actual);
+                const auto* selected=s_block_selected;
                 const auto& contract=*reinterpret_cast<const PublicationContract*>(control.contract);
-                if(!selected || publication_validate_selected_model(control,*selected,&admission_work.actual) ||
-                   !publication_model_block_identity(control,*selected,contract,
+                if(!publication_model_block_identity(control,*selected,contract,
                        pending.model_schema_digest,pending.model_identity,&admission_work.actual) ||
                    selected->header.model_generation!=pending.model_generation) {
-                    semantic_content_integrity_trap();return;
+                    s_trap=1;
+                } else {
+                    const auto* blocks=reinterpret_cast<const double*>(pending.numerical_blocks);
+                    for(uint64_t block=0;block<pending.physical_blocks;++block)
+                        for(uint32_t area=0;area<2;++area) {
+                            const uint64_t offset=(block*2+area)*3;
+                            const double budget=blocks[offset];
+                            const double ordinary=blocks[offset+1];
+                            const double underflow=blocks[offset+2];
+                            if(!isfinite(budget) || !isfinite(ordinary) || !isfinite(underflow) ||
+                               budget<0.0 || ordinary<0.0 || underflow<0.0 ||
+                               (budget==0.0 ? ordinary!=0.0 : __dmul_ru(100.0,ordinary)>budget))
+                                numerical=0;
+                        }
                 }
-                const auto* blocks=reinterpret_cast<const double*>(pending.numerical_blocks);
-                for(uint64_t block=0;block<pending.physical_blocks;++block)
-                    for(uint32_t area=0;area<2;++area) {
-                        const uint64_t offset=(block*2+area)*3;
-                        const double budget=blocks[offset];
-                        const double ordinary=blocks[offset+1];
-                        const double underflow=blocks[offset+2];
-                        if(!isfinite(budget) || !isfinite(ordinary) || !isfinite(underflow) ||
-                           budget<0.0 || ordinary<0.0 || underflow<0.0 ||
-                           (budget==0.0 ? ordinary!=0.0 : __dmul_ru(100.0,ordinary)>budget))
-                            numerical=0;
-                    }
             } else if(pending.numerical_blocks || pending.physical_blocks ||
                       pending.model_schema_digest[0] || pending.model_schema_digest[1] ||
                       pending.model_schema_digest[2] || pending.model_schema_digest[3] ||
                       pending.model_identity[0] || pending.model_identity[1] ||
                       pending.model_identity[2] || pending.model_identity[3]) {
-                semantic_content_integrity_trap();return;
+                s_trap=1;
             }
             const SemanticTrainingCanaryRefusalRecord* update_refusal=nullptr;
             bool capacity_refused=false;
-            if(publication_pending_model(pending.transition_kind)) {
-                if(!pending.training_selection || pending.training_selection%alignof(uint64_t) ||
-                    pending.training_selection>UINT64_MAX-sizeof(uint64_t) ||
-                    !pending.model_update_bindings || !pending.model_update_binding_count ||
-                    !pending.model_update_admissibility ||
-                    pending.model_update_admissibility==UINT64_MAX ||
-                    !pending.model_update_refusal ||
-                    pending.model_update_refusal%alignof(SemanticTrainingCanaryRefusalRecord) ||
-                    pending.model_update_refusal>UINT64_MAX-sizeof(SemanticTrainingCanaryRefusalRecord) ||
-                    !publication_pointer_span(pending.model_update_canaries,5*sizeof(SemanticTrainingCanaryRecord),alignof(SemanticTrainingCanaryRecord)) ||
-                    !publication_pointer_span(pending.model_update_canary_results,5*sizeof(SemanticTrainingCanaryResultRecord),alignof(SemanticTrainingCanaryResultRecord))) {
-                    semantic_content_integrity_trap();return;
-                }
-                training_status=*reinterpret_cast<const uint64_t*>(pending.training_selection);
-                if(training_status>3) { semantic_content_integrity_trap();return; }
-                if(pending.capacity_refusal) {
-                    if(!publication_pointer_span(pending.capacity_refusal,sizeof(SemanticCapacityRefusalRecord),
-                            alignof(SemanticCapacityRefusalRecord))) {
-                        semantic_content_integrity_trap();return;
+            if(!s_trap) {
+                if(publication_pending_model(pending.transition_kind)) {
+                    if(!pending.training_selection || pending.training_selection%alignof(uint64_t) ||
+                        pending.training_selection>UINT64_MAX-sizeof(uint64_t) ||
+                        !pending.model_update_bindings || !pending.model_update_binding_count ||
+                        !pending.model_update_admissibility ||
+                        pending.model_update_admissibility==UINT64_MAX ||
+                        !pending.model_update_refusal ||
+                        pending.model_update_refusal%alignof(SemanticTrainingCanaryRefusalRecord) ||
+                        pending.model_update_refusal>UINT64_MAX-sizeof(SemanticTrainingCanaryRefusalRecord) ||
+                        !publication_pointer_span(pending.model_update_canaries,5*sizeof(SemanticTrainingCanaryRecord),alignof(SemanticTrainingCanaryRecord)) ||
+                        !publication_pointer_span(pending.model_update_canary_results,5*sizeof(SemanticTrainingCanaryResultRecord),alignof(SemanticTrainingCanaryResultRecord))) {
+                        s_trap=1;
+                    } else {
+                        training_status=*reinterpret_cast<const uint64_t*>(pending.training_selection);
+                        if(training_status>3) { s_trap=1; }
+                        if(!s_trap && pending.capacity_refusal) {
+                            if(!publication_pointer_span(pending.capacity_refusal,sizeof(SemanticCapacityRefusalRecord),
+                                    alignof(SemanticCapacityRefusalRecord))) {
+                                s_trap=1;
+                            } else {
+                                const auto& refusal=*reinterpret_cast<const SemanticCapacityRefusalRecord*>(pending.capacity_refusal);
+                                if(!publication_capacity_refusal_valid(refusal,&admission_work.actual) ||
+                                   (refusal.reason && late_numerical!=0)) {
+                                    s_trap=1;
+                                } else {
+                                    capacity_refused=refusal.reason==1;
+                                }
+                            }
+                        }
+                        if(!s_trap) {
+                            const uint8_t update_admissibility=
+                                *reinterpret_cast<const uint8_t*>(pending.model_update_admissibility);
+                            if(update_admissibility>1) { s_trap=1; }
+                            else {
+                                update_refusal=reinterpret_cast<const SemanticTrainingCanaryRefusalRecord*>(
+                                    pending.model_update_refusal);
+                                if(!semantic_training_canary_refusal_valid(*update_refusal,
+                                       reinterpret_cast<const SemanticTrainingCanaryResultRecord*>(
+                                           pending.model_update_canary_results),&admission_work.actual) ||
+                                   (update_admissibility && update_refusal->reason)) {
+                                    s_trap=1;
+                                } else {
+                                    numerical &= update_admissibility==1;
+                                }
+                            }
+                        }
                     }
-                    const auto& refusal=*reinterpret_cast<const SemanticCapacityRefusalRecord*>(pending.capacity_refusal);
-                    if(!publication_capacity_refusal_valid(refusal,&admission_work.actual) ||
-                       (refusal.reason && late_numerical!=0)) {
-                        semantic_content_integrity_trap();return;
+                } else if(pending.training_selection || pending.model_update_bindings ||
+                          pending.model_update_binding_count || pending.model_update_admissibility ||
+                          pending.model_update_refusal || pending.model_update_canary_results || pending.model_update_canaries ||
+                          pending.capacity_refusal) {
+                    s_trap=1;
+                }
+            }
+            if(!s_trap) {
+                admission_work.flush();
+                if(training_status || !numerical || state->execution_work.overflow) {
+                    if(!descriptor.publication.lease || !control.contract) {
+                        s_trap=1;
+                    } else {
+                        const auto& lease=*reinterpret_cast<const PublicationLease*>(descriptor.publication.lease);
+                        acquired_bank=publication_acquired_bank(control,lease,&admission_work.actual);
+                        const auto& contract=*reinterpret_cast<const PublicationContract*>(control.contract);
+                        if(!acquired_bank || publication_load(control.word)!=lease.word ||
+                           (lease.transition_kind && pending.transition_kind!=lease.transition_kind) ||
+                           pending.abi!=1 || pending.base_word!=lease.word ||
+                           !publication_identity_equal(pending.instance,lease.instance) || contract.abi!=1 ||
+                           !publication_identity_equal(pending.topology_identity,contract.topology_identity) ||
+                           !publication_identity_equal(pending.table_identity,contract.table_identity) ||
+                            !task || task[0]!=13 || task[1]!=descriptor.arena[1] ||
+                           !publication_identity_equal(contract.task_identity,task+2)) {
+                            s_trap=1;
+                        } else {
+                            const auto& header=acquired_bank->header;
+                            if(header.semantic_owner!=descriptor.arena[1] || publication_validate_selected_model(control,*acquired_bank,&admission_work.actual) ||
+                               header.authority_generation!=contract.authority_generation ||
+                               pending.model_generation!=header.model_generation || pending.authority_generation!=header.authority_generation ||
+                               pending.transition_kind<1 || pending.transition_kind>5 ||
+                               header.model_generation>UINT32_MAX || header.proposal>UINT32_MAX ||
+                               header.stream_serial>(UINT64_MAX>>8) || header.family_id>255) {
+                                s_trap=1;
+                            } else {
+                                base={header.semantic_owner,semantic_graph::kRootKind,header.semantic_slot,header.semantic_generation};
+                                state->model_generation=uint32_t(header.model_generation);state->family_id=uint32_t(header.family_id);
+                                state->stream_serial=header.stream_serial;state->proposal=state->next_proposal=header.proposal;
+                                if(!fixed_score)publication_refusal_snapshot(descriptor,base,acquired_bank,state);
+                                numerical_refused=true;failed=1;
+                                state->status=state->execution_work.overflow ? 11 :
+                                    training_status ? 11+training_status :
+                                    capacity_refused ? 16 :
+                                    !original_numerical ? 5 :
+                                    (update_refusal && update_refusal->reason) ? 15 : 5;
+                            }
+                        }
                     }
-                    capacity_refused=refusal.reason==1;
                 }
-                const uint8_t update_admissibility=
-                    *reinterpret_cast<const uint8_t*>(pending.model_update_admissibility);
-                if(update_admissibility>1) { semantic_content_integrity_trap();return; }
-                update_refusal=reinterpret_cast<const SemanticTrainingCanaryRefusalRecord*>(
-                    pending.model_update_refusal);
-                if(!semantic_training_canary_refusal_valid(*update_refusal,
-                       reinterpret_cast<const SemanticTrainingCanaryResultRecord*>(
-                           pending.model_update_canary_results),&admission_work.actual) ||
-                   (update_admissibility && update_refusal->reason)) {
-                    semantic_content_integrity_trap();return;
-                }
-                numerical &= update_admissibility==1;
-            } else if(pending.training_selection || pending.model_update_bindings ||
-                      pending.model_update_binding_count || pending.model_update_admissibility ||
-                      pending.model_update_refusal || pending.model_update_canary_results || pending.model_update_canaries ||
-                      pending.capacity_refusal) {
-                semantic_content_integrity_trap();return;
             }
             admission_work.flush();
-            if(training_status || !numerical || state->execution_work.overflow) {
-                if(!descriptor.publication.lease || !control.contract) {
-                    semantic_content_integrity_trap();return;
-                }
-                const auto& lease=*reinterpret_cast<const PublicationLease*>(descriptor.publication.lease);
-                acquired_bank=publication_acquired_bank(control,lease,&admission_work.actual);
-                const auto& contract=*reinterpret_cast<const PublicationContract*>(control.contract);
-                if(!acquired_bank || publication_load(control.word)!=lease.word ||
-                   (lease.transition_kind && pending.transition_kind!=lease.transition_kind) ||
-                   pending.abi!=1 || pending.base_word!=lease.word ||
-                   !publication_identity_equal(pending.instance,lease.instance) || contract.abi!=1 ||
-                   !publication_identity_equal(pending.topology_identity,contract.topology_identity) ||
-                   !publication_identity_equal(pending.table_identity,contract.table_identity) ||
-                    !task || task[0]!=13 || task[1]!=descriptor.arena[1] ||
-                   !publication_identity_equal(contract.task_identity,task+2)) {
-                    semantic_content_integrity_trap();return;
-                }
-                const auto& header=acquired_bank->header;
-                if(header.semantic_owner!=descriptor.arena[1] || publication_validate_selected_model(control,*acquired_bank,&admission_work.actual) ||
-                   header.authority_generation!=contract.authority_generation ||
-                   pending.model_generation!=header.model_generation || pending.authority_generation!=header.authority_generation ||
-                   pending.transition_kind<1 || pending.transition_kind>5 ||
-                   header.model_generation>UINT32_MAX || header.proposal>UINT32_MAX ||
-                   header.stream_serial>(UINT64_MAX>>8) || header.family_id>255) {
-                    semantic_content_integrity_trap();return;
-                }
-                base={header.semantic_owner,semantic_graph::kRootKind,header.semantic_slot,header.semantic_generation};
-                state->model_generation=uint32_t(header.model_generation);state->family_id=uint32_t(header.family_id);
-                state->stream_serial=header.stream_serial;state->proposal=state->next_proposal=header.proposal;
-                if(!fixed_score)publication_refusal_snapshot(descriptor,base,acquired_bank,state);
-                numerical_refused=true;failed=1;
-                state->status=state->execution_work.overflow ? 11 :
-                    training_status ? 11+training_status :
-                    capacity_refused ? 16 :
-                    !original_numerical ? 5 :
-                    (update_refusal && update_refusal->reason) ? 15 : 5;
-            }
         }
-        if(!failed && !descriptor.publication.control && (!critic_admissible || !uniform_admissible)) {
-            failed=1;state->status=5;
-        }
-        input_bank_admitted=!failed && transition_kind==1;
+        input_bank_admitted=!s_trap && !failed && transition_kind==1;
     }
     __syncthreads();
+    if(s_trap) { if(threadIdx.x==0)semantic_content_integrity_trap(); return; }
     if(numerical_refused) {
         if(threadIdx.x==0 && publication_pending_model(transition_kind)) {
             const auto& control=*reinterpret_cast<const PublicationControl*>(descriptor.publication.control);
@@ -305,27 +367,56 @@ extern "C" __global__ void semantic_transition_execute(Descriptor descriptor) {
     }
     execution_work_merge_parallel(state->execution_work,sampler_work);
     if(invalid) { semantic_content_integrity_trap();return; }
-    if(threadIdx.x==0) {
-        if(!failed && descriptor.publication.control) {
-            auto& control=*reinterpret_cast<PublicationControl*>(descriptor.publication.control);
-            if(fixed_score) {
-                PublicationAttemptWork admission_work(state->execution_work);
-                const auto& lease=*reinterpret_cast<const PublicationLease*>(descriptor.publication.lease);
-                acquired_bank=publication_acquired_bank(control,lease,&admission_work.actual);
-                acquired_word=lease.word;
-                if(!acquired_bank || publication_load(control.word)!=lease.word || lease.transition_kind!=1 ||
-                   publication_validate_selected_model(control,*acquired_bank,&admission_work.actual) ||
-                   !publication_model_cache_ready(control,*acquired_bank,&admission_work.actual) ||
+    {
+        PublicationAttemptWork fixed_work(threadIdx.x==0 ? &state->execution_work : nullptr);
+        if(threadIdx.x==0) {
+            s_begin_mode=0;s_trap=0;s_block_control=nullptr;
+            if(!failed && descriptor.publication.control) {
+                auto& control=*reinterpret_cast<PublicationControl*>(descriptor.publication.control);
+                s_block_control=&control;
+                if(fixed_score) {
+                    const auto& lease=*reinterpret_cast<const PublicationLease*>(descriptor.publication.lease);
+                    acquired_bank=publication_acquired_bank(control,lease,&fixed_work.actual);
+                    acquired_word=lease.word;
+                    if(!acquired_bank || publication_load(control.word)!=lease.word || lease.transition_kind!=1) {
+                        s_trap=1;
+                    } else {
+                        s_begin_mode=1;
+                    }
+                } else {
+                    s_begin_mode=2;
+                }
+            }
+        }
+        __syncthreads();
+        if(s_trap) { if(threadIdx.x==0)semantic_content_integrity_trap(); return; }
+        if(s_begin_mode==1) {
+            if(publication_validate_selected_model_convergent(
+                    *s_block_control,*acquired_bank,threadIdx.x==0 ? &fixed_work.actual : nullptr)) {
+                if(threadIdx.x==0)semantic_content_integrity_trap();
+                return;
+            }
+        } else if(s_begin_mode==2) {
+            const uint64_t r=publication_begin(descriptor,state,&acquired_bank,&acquired_word,&structural_end,&publication_held,&publication_staged);
+            if(threadIdx.x==0) {
+                s_block_control->refusal=r;
+                if(r){failed=1;state->status=10;}
+            }
+        }
+        __syncthreads();
+        if(threadIdx.x==0) {
+            if(s_begin_mode==1) {
+                auto& control=*s_block_control;
+                if(!publication_model_cache_ready(control,*acquired_bank,&fixed_work.actual) ||
                    acquired_bank->header.model_generation!=demonstration->acquired_generation ||
                    !publication_identity_equal(acquired_bank->header.model_geometry_digest,
-                       demonstration->model_geometry_digest,&admission_work.actual)) {
-                    semantic_content_integrity_trap();return;
+                       demonstration->model_geometry_digest,&fixed_work.actual)) {
+                    s_trap=1;
                 }
-            } else {
-                control.refusal=publication_begin(descriptor,state,&acquired_bank,&acquired_word,&structural_end,&publication_held,&publication_staged);
-                if(control.refusal){failed=1;state->status=10;}
+                fixed_work.flush();
             }
-            if(!failed) {
+            if(!s_trap && !failed && descriptor.publication.control) {
+                auto& control=*s_block_control;
                 base={acquired_bank->header.semantic_owner,semantic_graph::kRootKind,
                     acquired_bank->header.semantic_slot,acquired_bank->header.semantic_generation};
                 state->model_generation=uint32_t(acquired_bank->header.model_generation);
@@ -334,23 +425,24 @@ extern "C" __global__ void semantic_transition_execute(Descriptor descriptor) {
                 state->proposal=state->next_proposal=acquired_bank->header.proposal;
                 transition_kind=reinterpret_cast<const PendingContinuation*>(control.continuation)->transition_kind;
             }
+            if(!s_trap && !failed && task && (task[0]!=13 || task[1]!=descriptor.arena[1])) {
+                failed=1;state->status=7;
+            }
+            if(!s_trap && !failed && task && !fixed_score)state->actor_eligible=program_bank.task.actor_eligible;
+            if(!s_trap && !failed && task && !task_ground_acquire(descriptor,acquired_bank,program_bank.task,base,fixed_score ? 1 : transition_kind,state)) {
+                failed=1;state->status=9;
+            }
+            if(!s_trap && !failed && program_bank.editable) {
+                semantic_task_ground::Plane plane{};
+                if(!semantic_task_ground::decode_plane(descriptor.task_ground,descriptor.task_ground_bytes,
+                        program_bank.task,&plane)) { failed=1;state->status=9; }
+                else program_bank.selected_rule_count=uint32_t(plane.header[6]);
+            }
+            input_bank_admitted=!s_trap && !failed && transition_kind==1;
         }
-        if(!failed && task && (task[0]!=13 || task[1]!=descriptor.arena[1])) {
-            failed=1;state->status=7;
-        }
-        if(!failed && task && !fixed_score)state->actor_eligible=program_bank.task.actor_eligible;
-        if(!failed && task && !task_ground_acquire(descriptor,acquired_bank,program_bank.task,base,fixed_score ? 1 : transition_kind,state)) {
-            failed=1;state->status=9;
-        }
-        if(!failed && program_bank.editable) {
-            semantic_task_ground::Plane plane{};
-            if(!semantic_task_ground::decode_plane(descriptor.task_ground,descriptor.task_ground_bytes,
-                    program_bank.task,&plane)) { failed=1;state->status=9; }
-            else program_bank.selected_rule_count=uint32_t(plane.header[6]);
-        }
-        input_bank_admitted=!failed && transition_kind==1;
+        __syncthreads();
+        if(s_trap) { if(threadIdx.x==0)semantic_content_integrity_trap(); return; }
     }
-    __syncthreads();
     if(acquired_bank && transition_kind==5 && !failed) {
         if(threadIdx.x==0) {
             auto& control=*reinterpret_cast<PublicationControl*>(descriptor.publication.control);
@@ -442,32 +534,45 @@ extern "C" __global__ void semantic_transition_execute(Descriptor descriptor) {
     // numerical producer has evaluated the actual selected prefix.
     if(threadIdx.x==0)invalid=0;
     __syncthreads();
-    for(uint32_t ordinal=0;ordinal<COMPONENT_COUNT;++ordinal) {
-        const Component c=components[ordinal];
-        if(!input_bank_admitted)continue;
-        const bool active_text=c.kind==COMPONENT_KIND_TEXT &&
-            (!descriptor.policy.z || text_selected(descriptor.text,c.field));
-        const uint64_t offset=descriptor.policy.z && active_text
-            ? text_row_index(descriptor.text,c.field)*TEXT_CARDINALITY : c.offset;
-        for(uint32_t i=threadIdx.x;i<c.cardinality;i+=blockDim.x) {
-            semantic_graph::charge_native(&sampler_work,semantic_graph::NativeWorkEvent::Category,1);
-            uint8_t value=support[c.offset+i];
-            if(value && active_text && !isfinite(logits[offset+i]))atomicOr(&invalid,2U);
-#ifdef XLOG_SEMANTIC_POLICY
-            if(value && active_text && descriptor.policy.z && !policy_domain_covers(
-                    logits[offset+i],{0.0,0.0},
-                    reinterpret_cast<const model_policy::DomainValue*>(descriptor.policy.numerical.text_domains)[offset+i]))
-                atomicOr(&invalid,2U);
-#endif
-        }
-        if(threadIdx.x==0 && active_text) {
-            bool present=false;
-            for(uint32_t i=0;i<c.cardinality;++i) {
-                semantic_graph::charge_native(&sampler_work,semantic_graph::NativeWorkEvent::Category,1);
-                present |= support[c.offset+i]!=0;
+    {
+        __shared__ uint32_t s_present;
+        uint64_t local_checked=0;
+        for(uint32_t ordinal=0;ordinal<COMPONENT_COUNT;++ordinal) {
+            const Component c=components[ordinal];
+            if(!input_bank_admitted)continue;
+            const bool active_text=c.kind==COMPONENT_KIND_TEXT &&
+                (!descriptor.policy.z || text_selected(descriptor.text,c.field));
+            const uint64_t offset=descriptor.policy.z && active_text
+                ? text_row_index(descriptor.text,c.field)*TEXT_CARDINALITY : c.offset;
+            if(active_text) {
+                if(threadIdx.x==0)s_present=0;
+                __syncthreads();
             }
-            if(!present)atomicOr(&invalid,1U);
+            uint32_t thread_present=0;
+            for(uint32_t i=threadIdx.x;i<c.cardinality;i+=blockDim.x) {
+                ++local_checked;
+                const uint8_t value=support[c.offset+i];
+                if(value) {
+                    thread_present=1;
+                    if(active_text && !isfinite(logits[offset+i]))atomicOr(&invalid,2U);
+#ifdef XLOG_SEMANTIC_POLICY
+                    if(active_text && descriptor.policy.z && !policy_domain_covers(
+                            logits[offset+i],{0.0,0.0},
+                            reinterpret_cast<const model_policy::DomainValue*>(descriptor.policy.numerical.text_domains)[offset+i]))
+                        atomicOr(&invalid,2U);
+#endif
+                }
+            }
+            if(active_text) {
+                if(thread_present)atomicOr(&s_present,1U);
+                __syncthreads();
+                if(threadIdx.x==0) {
+                    local_checked+=c.cardinality;
+                    if(!s_present)atomicOr(&invalid,1U);
+                }
+            }
         }
+        semantic_graph::charge_native(&sampler_work,semantic_graph::NativeWorkEvent::Category,local_checked);
     }
 #ifdef XLOG_SEMANTIC_POLICY
     if(descriptor.policy.z) {
@@ -480,8 +585,9 @@ extern "C" __global__ void semantic_transition_execute(Descriptor descriptor) {
         const auto* text_domains=reinterpret_cast<const model_policy::DomainValue*>(n.text_domains);
         auto* parameter_envelopes=reinterpret_cast<model_policy::PrimalEnvelope*>(n.parameter_envelopes);
         auto* baseline_envelopes=reinterpret_cast<model_policy::PrimalEnvelope*>(n.baseline_envelopes);
+        uint64_t policy_checked=0;
         for(uint64_t i=threadIdx.x;i<n.parameter_cells;i+=blockDim.x) {
-            semantic_graph::charge_native(&sampler_work,semantic_graph::NativeWorkEvent::Category,1);
+            ++policy_checked;
             if(!policy_domain_covers(reinterpret_cast<const float*>(p.z)[i],parameter_errors[i],parameter_domains[i]))
                 atomicOr(&invalid,2U);
             // Pointwise E and independently derived ideal I have different
@@ -489,7 +595,7 @@ extern "C" __global__ void semantic_transition_execute(Descriptor descriptor) {
             parameter_envelopes[i]={parameter_errors[i],parameter_domains[i].ideal_magnitude};
         }
         for(uint32_t i=threadIdx.x;i<COMPONENT_COUNT;i+=blockDim.x) {
-            semantic_graph::charge_native(&sampler_work,semantic_graph::NativeWorkEvent::Category,1);
+            ++policy_checked;
             if(!policy_domain_covers(reinterpret_cast<const float*>(p.component_baselines)[i],
                     baseline_errors[i],baseline_domains[i]))atomicOr(&invalid,2U);
             baseline_envelopes[i]={baseline_errors[i],baseline_domains[i].ideal_magnitude};
@@ -498,9 +604,10 @@ extern "C" __global__ void semantic_transition_execute(Descriptor descriptor) {
         // rows. Active score coverage was checked with the original mapping
         // above; its canonical FP32 score anchor has no neural input error.
         for(uint64_t i=threadIdx.x;i<32ULL*TEXT_CARDINALITY;i+=blockDim.x) {
-            semantic_graph::charge_native(&sampler_work,semantic_graph::NativeWorkEvent::Category,1);
+            ++policy_checked;
             if(!model_policy::finite_domain(text_domains[i]))atomicOr(&invalid,2U);
         }
+        semantic_graph::charge_native(&sampler_work,semantic_graph::NativeWorkEvent::Category,policy_checked);
         for(uint32_t i=threadIdx.x;i<4*128;i+=blockDim.x)
             if(!isfinite(reinterpret_cast<const float*>(p.z)[i]))atomicOr(&invalid,2U);
         for(uint32_t i=threadIdx.x;i<128*128;i+=blockDim.x)
@@ -572,6 +679,22 @@ extern "C" __global__ void semantic_transition_execute(Descriptor descriptor) {
         __syncthreads();
     }
     execution_work_merge_parallel(state->execution_work,sampler_work);
+    __shared__ union {
+        uint32_t radix[4][256];
+        uint32_t small_sort[512];
+        U192 chunk_sum[256];
+    } s_pol;
+    __shared__ uint32_t s_red_cnt[256];
+    __shared__ float s_red_max[256];
+    __shared__ uint32_t s_red_cat[256];
+    __shared__ uint32_t s_eq_cnt[256];
+    __shared__ uint32_t s_near_off[256];
+    __shared__ uint32_t s_bucket_base[4];
+    __shared__ uint8_t s_chunk_extra[256];
+    __shared__ float s_maximum;
+    __shared__ uint32_t s_eq_total,s_near_total,s_single_cat;
+    __shared__ U192 s_g,s_active_sum;
+    __shared__ Receipt s_receipt;
     for(uint32_t ordinal=0;ordinal<COMPONENT_COUNT;++ordinal) {
         if(failed)continue;
         const Component component=components[ordinal];
@@ -652,6 +775,266 @@ extern "C" __global__ void semantic_transition_execute(Descriptor descriptor) {
         }
 #endif
         const uint8_t* mask=support+component.offset;
+        if(component.kind==COMPONENT_KIND_TEXT) {
+            uint32_t l_cnt=0,l_cat=0,l_work=0;
+            float l_max=-INFINITY;
+            for(uint32_t i=threadIdx.x;i<component.cardinality;i+=blockDim.x) {
+                ++l_work;
+                const bool admitted=mask[i]!=0;
+                if(final_masks) {
+                    final_masks[i]=uint8_t(admitted);
+                    active_sets[i]=0;
+                }
+                if(admitted) {
+                    const float z=row[i];
+                    if(!isfinite(z))atomicExch(&invalid,1U);
+                    ++l_cnt;
+                    l_cat=i;
+                    if(z>l_max)l_max=z;
+                }
+            }
+            semantic_graph::charge_native(&sampler_work,semantic_graph::NativeWorkEvent::Category,l_work);
+            s_red_cnt[threadIdx.x]=l_cnt;
+            s_red_max[threadIdx.x]=l_max;
+            s_red_cat[threadIdx.x]=l_cat;
+            __syncthreads();
+            if(threadIdx.x==0) {
+                uint32_t total_cnt=0,single_cat=0;
+                float best_max=-INFINITY;
+                for(uint32_t t=0;t<blockDim.x;++t) {
+                    if(s_red_cnt[t]) {
+                        if(total_cnt==0 || s_red_max[t]>best_max)best_max=s_red_max[t];
+                        total_cnt+=s_red_cnt[t];
+                        single_cat=s_red_cat[t];
+                    }
+                }
+                count=total_cnt;
+                s_maximum=best_max;
+                s_single_cat=single_cat;
+                if(!count || invalid) { failed=1;state->status=invalid ? 5 : 2; }
+            }
+            __syncthreads();
+            execution_work_merge_parallel(state->execution_work,sampler_work);
+            if(failed)continue;
+            if(count==1) {
+                if(threadIdx.x==0) {
+                    Receipt result=component_receipt(component,*state,&sampler_work,!fixed_score);
+                    if(!fixed_score)++state->blocks;
+                    result.legal_count=1;
+                    result.choice=s_single_cat;
+                    result.p.w[0]=result.q.w[0]=result.factor_denominator.w[0]=1;
+                    result.active_count=1;
+                    result.cdf_end=result.mass=uint64_t(1)<<63;
+                    if(active_sets)active_sets[s_single_cat]=1;
+                    if(fixed_score && uint32_t(demonstration->demonstrated_choices[ordinal])!=s_single_cat) {
+                        failed=1;state->status=2;
+                    }
+                    retain_policy_cell(descriptor.policy,component,result,row[s_single_cat],U192{},U192{},true);
+                    receipts[ordinal]=result;
+                    semantic_graph::charge_native(&sampler_work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(Receipt));
+                }
+                execution_work_merge_parallel(state->execution_work,sampler_work);
+                continue;
+            }
+            const bool full_legal=(count==component.cardinality);
+            const U192 g_local=sub(shifted(1,149),shifted(count,118));
+            const float max_local=s_maximum;
+            const uint32_t nchunks_card=blockDim.x<component.cardinality ? blockDim.x : component.cardinality;
+            uint32_t my_eq=0,my_near=0;
+            if(threadIdx.x<nchunks_card) {
+                const uint32_t cb=uint32_t((uint64_t(threadIdx.x)*component.cardinality)/nchunks_card);
+                const uint32_t ce=uint32_t((uint64_t(threadIdx.x+1)*component.cardinality)/nchunks_card);
+                for(uint32_t i=cb;i<ce;++i) {
+                    if(!full_legal && !mask[i])continue;
+                    const float z=row[i];
+                    if(z==max_local) {
+                        ++my_eq;
+                        if(active_sets)active_sets[i]=1;
+                    } else if(double(max_local)-double(z)<2.0 &&
+                              compare(distance_scaled(max_local,z),g_local)<0) {
+                        ++my_near;
+                    }
+                }
+            }
+            s_eq_cnt[threadIdx.x]=my_eq;
+            s_near_off[threadIdx.x]=my_near;
+            __syncthreads();
+            if(threadIdx.x==0) {
+                uint32_t eq_tot=0,near_tot=0;
+                for(uint32_t t=0;t<blockDim.x;++t) {
+                    eq_tot+=s_eq_cnt[t];
+                    const uint32_t n=s_near_off[t];
+                    s_near_off[t]=near_tot;
+                    near_tot+=n;
+                }
+                s_eq_total=eq_tot;
+                s_near_total=near_tot;
+            }
+            __syncthreads();
+            if(s_near_total>0) {
+                if(my_near>0 && threadIdx.x<nchunks_card) {
+                    const uint32_t cb=uint32_t((uint64_t(threadIdx.x)*component.cardinality)/nchunks_card);
+                    const uint32_t ce=uint32_t((uint64_t(threadIdx.x+1)*component.cardinality)/nchunks_card);
+                    uint32_t pos=s_near_off[threadIdx.x];
+                    for(uint32_t i=cb;i<ce;++i) {
+                        if(!full_legal && !mask[i])continue;
+                        const float z=row[i];
+                        if(z<max_local && double(max_local)-double(z)<2.0 &&
+                           compare(distance_scaled(max_local,z),g_local)<0) {
+                            sorted[pos++]=i;
+                        }
+                    }
+                }
+                __syncthreads();
+                if(s_near_total<=512U) {
+                    uint32_t w=1U;
+                    while(w<s_near_total)w<<=1;
+                    for(uint32_t i=threadIdx.x;i<w;i+=blockDim.x) {
+                        s_pol.small_sort[i]=i<s_near_total ? sorted[i] : 0xffffffffU;
+                    }
+                    __syncthreads();
+                    uint64_t local_cmp=0;
+                    for(uint32_t k=2U;k<=w;k<<=1)for(uint32_t j=k>>1;j;j>>=1) {
+                        for(uint32_t i=threadIdx.x;i<w;i+=blockDim.x) {
+                            const uint32_t other=i^j;
+                            if(other>i) {
+                                ++local_cmp;
+                                const uint32_t a=s_pol.small_sort[i],b=s_pol.small_sort[other];
+                                const bool swap=(i&k) ? before(a,b,row) : before(b,a,row);
+                                if(swap){s_pol.small_sort[i]=b;s_pol.small_sort[other]=a;}
+                            }
+                        }
+                        __syncthreads();
+                    }
+                    semantic_graph::charge_native(&sampler_work,semantic_graph::NativeWorkEvent::SortComparison,local_cmp);
+                    for(uint32_t i=threadIdx.x;i<s_near_total;i+=blockDim.x)sorted[i]=s_pol.small_sort[i];
+                    __syncthreads();
+                } else {
+                    const uint32_t n=s_near_total;
+                    const uint32_t nchunks_rad=blockDim.x<n ? blockDim.x : n;
+                    const uint32_t rcb=threadIdx.x<nchunks_rad ? uint32_t((uint64_t(threadIdx.x)*n)/nchunks_rad) : n;
+                    const uint32_t rce=threadIdx.x<nchunks_rad ? uint32_t((uint64_t(threadIdx.x+1)*n)/nchunks_rad) : n;
+                    for(uint32_t pass=0;pass<16U;++pass) {
+                        const uint32_t shift=pass*2U;
+                        const uint32_t* in=(pass&1U) ? legal : sorted;
+                        uint32_t* out=(pass&1U) ? sorted : legal;
+                        uint32_t loc[4]={0U,0U,0U,0U};
+                        for(uint32_t i=rcb;i<rce;++i) {
+                            const uint32_t digit=(semantic_conditional_policy::float_to_desc_u32(row[in[i]])>>shift)&3U;
+                            ++loc[digit];
+                        }
+                        for(uint32_t d=0;d<4U;++d)s_pol.radix[d][threadIdx.x]=loc[d];
+                        __syncthreads();
+                        for(uint32_t d=threadIdx.x;d<4U;d+=blockDim.x) {
+                            uint32_t acc=0U;
+                            for(uint32_t t=0;t<blockDim.x;++t) {
+                                const uint32_t v=s_pol.radix[d][t];
+                                s_pol.radix[d][t]=acc;
+                                acc+=v;
+                            }
+                            s_bucket_base[d]=acc;
+                        }
+                        __syncthreads();
+                        if(threadIdx.x==0) {
+                            uint32_t acc=0U;
+                            for(uint32_t d=0;d<4U;++d) {
+                                const uint32_t v=s_bucket_base[d];
+                                s_bucket_base[d]=acc;
+                                acc+=v;
+                            }
+                        }
+                        __syncthreads();
+                        uint32_t off[4];
+                        for(uint32_t d=0;d<4U;++d)off[d]=s_bucket_base[d]+s_pol.radix[d][threadIdx.x];
+                        for(uint32_t i=rcb;i<rce;++i) {
+                            const uint32_t id=in[i];
+                            const uint32_t digit=(semantic_conditional_policy::float_to_desc_u32(row[id])>>shift)&3U;
+                            out[off[digit]++]=id;
+                        }
+                        __syncthreads();
+                    }
+                    semantic_graph::charge_native(&sampler_work,semantic_graph::NativeWorkEvent::SortComparison,
+                        uint64_t(rce-rcb)*16ULL);
+                }
+            }
+            if(threadIdx.x==0) {
+                Receipt result=component_receipt(component,*state,&sampler_work,!fixed_score);
+                if(!fixed_score)++state->blocks;
+                U192 g_out{},active_sum_out{};
+                semantic_conditional_policy::prepare_conditional_cell_separated(
+                    row,count,max_local,s_eq_total,sorted,s_near_total,active_sets,
+                    result,g_out,active_sum_out,&sampler_work);
+                s_receipt=result;
+                s_g=g_out;
+                s_active_sum=active_sum_out;
+            }
+            __syncthreads();
+            if(!full_legal) {
+                uint32_t my_leg=0;
+                if(threadIdx.x<nchunks_card) {
+                    const uint32_t cb=uint32_t((uint64_t(threadIdx.x)*component.cardinality)/nchunks_card);
+                    const uint32_t ce=uint32_t((uint64_t(threadIdx.x+1)*component.cardinality)/nchunks_card);
+                    for(uint32_t i=cb;i<ce;++i)if(mask[i])++my_leg;
+                }
+                s_near_off[threadIdx.x]=my_leg;
+                __syncthreads();
+                if(threadIdx.x==0) {
+                    uint32_t acc=0U;
+                    for(uint32_t t=0;t<blockDim.x;++t) {
+                        const uint32_t v=s_near_off[t];
+                        s_near_off[t]=acc;
+                        acc+=v;
+                    }
+                }
+                __syncthreads();
+                if(my_leg>0 && threadIdx.x<nchunks_card) {
+                    const uint32_t cb=uint32_t((uint64_t(threadIdx.x)*component.cardinality)/nchunks_card);
+                    const uint32_t ce=uint32_t((uint64_t(threadIdx.x+1)*component.cardinality)/nchunks_card);
+                    uint32_t pos=s_near_off[threadIdx.x];
+                    for(uint32_t i=cb;i<ce;++i)if(mask[i])legal[pos++]=i;
+                }
+                __syncthreads();
+            }
+            const uint32_t nchunks_cdf=blockDim.x<count ? blockDim.x : count;
+            if(threadIdx.x<nchunks_cdf) {
+                const uint32_t h=s_receipt.active_count;
+                const U192 floor=shifted(h,118);
+                const U192 base_u=add(s_active_sum,s_g);
+                const uint32_t cb=uint32_t((uint64_t(threadIdx.x)*count)/nchunks_cdf);
+                const uint32_t ce=uint32_t((uint64_t(threadIdx.x+1)*count)/nchunks_cdf);
+                uint64_t floor_cnt=0;
+                U192 extra_sum{};
+                uint8_t has_extra=0;
+                for(uint32_t idx=cb;idx<ce;++idx) {
+                    const uint32_t cat=full_legal ? idx : legal[idx];
+                    const float z=row[cat];
+                    ++floor_cnt;
+                    if(double(max_local)-double(z)<2.0) {
+                        const U192 hd=multiply(distance_scaled(max_local,z),h);
+                        if(compare(base_u,hd)>0) {
+                            extra_sum=add(extra_sum,sub(base_u,hd));
+                            has_extra=1;
+                        }
+                    }
+                }
+                s_pol.chunk_sum[threadIdx.x]=add(multiply(floor,floor_cnt),extra_sum);
+                s_chunk_extra[threadIdx.x]=has_extra;
+            }
+            __syncthreads();
+            if(threadIdx.x==0) {
+                Receipt result=s_receipt;
+                const bool supported=semantic_conditional_policy::retain_selected_probability_from_chunks(
+                    row,legal,full_legal,count,nchunks_cdf,s_pol.chunk_sum,s_chunk_extra,
+                    fixed_score,fixed_score ? uint32_t(demonstration->demonstrated_choices[ordinal]) : 0,
+                    result,max_local,s_g,s_active_sum,&sampler_work);
+                if(!supported) { failed=1;state->status=fixed_score ? 2 : 3; }
+                retain_policy_cell(descriptor.policy,component,result,max_local,s_g,s_active_sum,false);
+                receipts[ordinal]=result;
+                semantic_graph::charge_native(&sampler_work,semantic_graph::NativeWorkEvent::CanonicalByte,sizeof(Receipt));
+            }
+            execution_work_merge_parallel(state->execution_work,sampler_work);
+            continue;
+        }
         for(uint32_t i=threadIdx.x;i<component.cardinality;i+=blockDim.x) {
             bool admitted=(mask[i]!=0 ||
                 (semantic_graph::charge_native(&sampler_work,semantic_graph::NativeWorkEvent::Category,1),false)) &&
