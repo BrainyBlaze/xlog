@@ -150,27 +150,74 @@ extern "C" __global__ void semantic_model_forward_stream_block_leaves(ModelForwa
 }
 
 extern "C" __global__ void semantic_model_forward_stream_block(ModelForwardStreamInputs inputs) {
-    if(blockIdx.x || threadIdx.x)return;
+    if(blockIdx.x)return;
+    __shared__ uint64_t s_bytes,s_leaf_count;
+    __shared__ uint32_t s_valid;
+    __shared__ uint64_t s_events[256][9];
+    __shared__ uint32_t s_flags[256]; // bit 0 = overflow, bit 1 = nonfinite
     auto& state=*reinterpret_cast<ModelForwardStreamState*>(inputs.state);
-    auto* work=&state.work;
-    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::Command,1);
-    uint64_t bytes=0;
-    if(state.abi!=1 || state.phase!=1 || inputs.row!=state.row ||
-       inputs.position_begin!=state.position || state.row>=state.row_count ||
-       !semantic_stream_block_geometry(state.capacity,state.vocabulary,state.scalar_type,
-           state.block_positions,inputs.position_begin,inputs.count,inputs.logits,
-           inputs.position_stride_bytes,&bytes)) { semantic_content_integrity_trap();return; }
-    const uint64_t leaf_count=(bytes+MODEL_STREAM_LEAF_BYTES-1)/MODEL_STREAM_LEAF_BYTES;
-    if(!inputs.leaf_scratch || leaf_count>inputs.leaf_capacity) { semantic_content_integrity_trap();return; }
-    const auto* leaves=reinterpret_cast<const ModelStreamLeaf*>(inputs.leaf_scratch);
-    // Integer finite flags and work counts combine exactly. All scalar values,
-    // including PAD and unselected rows, were inspected by the parallel leaves.
-    for(uint64_t leaf=0;leaf<leaf_count;++leaf) {
-        semantic_stream_merge_native(work,leaves[leaf].work);
-        if(!leaves[leaf].finite)state.finite=0;
-        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
+    if(threadIdx.x==0) {
+        s_valid=0;s_bytes=0;s_leaf_count=0;
+        semantic_graph::charge_native(&state.work,semantic_graph::NativeWorkEvent::Command,1);
+        uint64_t bytes=0;
+        if(state.abi!=1 || state.phase!=1 || inputs.row!=state.row ||
+           inputs.position_begin!=state.position || state.row>=state.row_count ||
+           !semantic_stream_block_geometry(state.capacity,state.vocabulary,state.scalar_type,
+               state.block_positions,inputs.position_begin,inputs.count,inputs.logits,
+               inputs.position_stride_bytes,&bytes)) {
+            semantic_content_integrity_trap();
+        } else {
+            const uint64_t leaf_count=(bytes+MODEL_STREAM_LEAF_BYTES-1)/MODEL_STREAM_LEAF_BYTES;
+            if(!inputs.leaf_scratch || leaf_count>inputs.leaf_capacity) {
+                semantic_content_integrity_trap();
+            } else {
+                s_bytes=bytes;s_leaf_count=leaf_count;s_valid=1;
+            }
+        }
     }
-    semantic_stream_fold_block(leaves,leaf_count,bytes,state.row,inputs.position_begin,
+    __syncthreads();
+    if(!s_valid)return;
+    const uint64_t leaf_count=s_leaf_count;
+    const auto* leaves=reinterpret_cast<const ModelStreamLeaf*>(inputs.leaf_scratch);
+    uint64_t local_events[9]={};
+    uint32_t local_flags=0;
+    for(uint64_t leaf=threadIdx.x;leaf<leaf_count;leaf+=blockDim.x) {
+        const auto& src=leaves[leaf].work;
+        uint64_t sum=0;
+        bool bad=src.overflow!=0;
+        for(uint32_t ev=0;ev<9;++ev) {
+            if(src.events[ev]>UINT64_MAX-sum)bad=true;
+            else sum+=src.events[ev];
+        }
+        if(bad || sum!=src.units) {
+            local_flags|=1u;
+        } else {
+            for(uint32_t ev=0;ev<9;++ev) {
+                if(src.events[ev]>UINT64_MAX-local_events[ev])local_flags|=1u;
+                else local_events[ev]+=src.events[ev];
+            }
+        }
+        if(!leaves[leaf].finite)local_flags|=2u;
+    }
+    if(threadIdx.x<256) {
+        for(uint32_t ev=0;ev<9;++ev)s_events[threadIdx.x][ev]=local_events[ev];
+        s_flags[threadIdx.x]=local_flags;
+    }
+    __syncthreads();
+    if(threadIdx.x!=0)return;
+    auto* work=&state.work;
+    const uint32_t threads=blockDim.x<256 ? blockDim.x : 256;
+    uint32_t total_flags=0;
+    for(uint32_t t=0;t<threads;++t) {
+        total_flags|=s_flags[t];
+        for(uint32_t ev=0;ev<9;++ev) {
+            semantic_graph::charge_native(work,static_cast<semantic_graph::NativeWorkEvent>(ev),s_events[t][ev]);
+        }
+    }
+    if(total_flags&1u)work->overflow=1;
+    if(total_flags&2u)state.finite=0;
+    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,19ULL*leaf_count);
+    semantic_stream_fold_block(leaves,leaf_count,s_bytes,state.row,inputs.position_begin,
         inputs.count,state.row_digest,work);
     state.position+=inputs.count;++state.blocks;
     if(state.position==state.capacity) {
@@ -453,22 +500,69 @@ extern "C" __global__ void semantic_model_canary_stream_block_positions(ModelCan
 }
 
 extern "C" __global__ void semantic_model_canary_stream_block(ModelCanaryStreamInputs inputs) {
-    if(blockIdx.x || threadIdx.x)return;
+    if(blockIdx.x)return;
+    __shared__ uint64_t s_bytes,s_candidate_bytes,s_leaf_count;
+    __shared__ uint32_t s_valid;
+    __shared__ uint64_t s_events[256][9];
+    __shared__ uint32_t s_overflow[256];
     auto& state=*reinterpret_cast<ModelCanaryStreamState*>(inputs.state);
+    if(threadIdx.x==0) {
+        s_valid=0;s_bytes=0;s_candidate_bytes=0;s_leaf_count=0;
+        semantic_graph::charge_native(&state.work,semantic_graph::NativeWorkEvent::Command,1);
+        uint64_t bytes=0,candidate_bytes=0;
+        if(state.abi!=1 || state.phase!=1 || state.canary_index>=5 ||
+           inputs.canary_index!=state.canary_index || inputs.position_begin!=state.position ||
+           !semantic_stream_block_geometry(state.capacity,state.vocabulary,state.scalar_type,
+               state.block_positions,inputs.position_begin,inputs.count,inputs.baseline_logits,
+               inputs.position_stride_bytes,&bytes) ||
+           !semantic_stream_block_geometry(state.capacity,state.vocabulary,state.scalar_type,
+               state.block_positions,inputs.position_begin,inputs.count,inputs.candidate_logits,
+               inputs.position_stride_bytes,&candidate_bytes)) {
+            semantic_content_integrity_trap();
+        } else {
+            const uint64_t leaf_count=(bytes+MODEL_STREAM_LEAF_BYTES-1)/MODEL_STREAM_LEAF_BYTES;
+            if(!inputs.baseline_leaf_scratch || !inputs.candidate_leaf_scratch || !inputs.position_scratch ||
+               leaf_count>inputs.leaf_capacity) {
+                semantic_content_integrity_trap();
+            } else {
+                s_bytes=bytes;s_candidate_bytes=candidate_bytes;s_leaf_count=leaf_count;s_valid=1;
+            }
+        }
+    }
+    __syncthreads();
+    if(!s_valid)return;
+    const uint64_t leaf_count=s_leaf_count;
+    const auto* baseline_leaves=reinterpret_cast<const ModelStreamLeaf*>(inputs.baseline_leaf_scratch);
+    const auto* candidate_leaves=reinterpret_cast<const ModelStreamLeaf*>(inputs.candidate_leaf_scratch);
+    uint64_t local_events[9]={};
+    uint32_t local_ovf=0;
+    auto accum_tally=[&](const semantic_graph::NativeWorkTally& src) {
+        uint64_t sum=0;
+        bool bad=src.overflow!=0;
+        for(uint32_t ev=0;ev<9;++ev) {
+            if(src.events[ev]>UINT64_MAX-sum)bad=true;
+            else sum+=src.events[ev];
+        }
+        if(bad || sum!=src.units) {
+            local_ovf=1u;
+        } else {
+            for(uint32_t ev=0;ev<9;++ev) {
+                if(src.events[ev]>UINT64_MAX-local_events[ev])local_ovf=1u;
+                else local_events[ev]+=src.events[ev];
+            }
+        }
+    };
+    for(uint64_t leaf=threadIdx.x;leaf<leaf_count;leaf+=blockDim.x) {
+        accum_tally(baseline_leaves[leaf].work);
+        accum_tally(candidate_leaves[leaf].work);
+    }
+    if(threadIdx.x<256) {
+        for(uint32_t ev=0;ev<9;++ev)s_events[threadIdx.x][ev]=local_events[ev];
+        s_overflow[threadIdx.x]=local_ovf;
+    }
+    __syncthreads();
+    if(threadIdx.x!=0)return;
     auto* work=&state.work;
-    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::Command,1);
-    uint64_t bytes=0,candidate_bytes=0;
-    if(state.abi!=1 || state.phase!=1 || state.canary_index>=5 ||
-       inputs.canary_index!=state.canary_index || inputs.position_begin!=state.position ||
-       !semantic_stream_block_geometry(state.capacity,state.vocabulary,state.scalar_type,
-           state.block_positions,inputs.position_begin,inputs.count,inputs.baseline_logits,
-           inputs.position_stride_bytes,&bytes) ||
-       !semantic_stream_block_geometry(state.capacity,state.vocabulary,state.scalar_type,
-           state.block_positions,inputs.position_begin,inputs.count,inputs.candidate_logits,
-           inputs.position_stride_bytes,&candidate_bytes)) { semantic_content_integrity_trap();return; }
-    const uint64_t leaf_count=(bytes+MODEL_STREAM_LEAF_BYTES-1)/MODEL_STREAM_LEAF_BYTES;
-    if(!inputs.baseline_leaf_scratch || !inputs.candidate_leaf_scratch || !inputs.position_scratch ||
-       leaf_count>inputs.leaf_capacity) { semantic_content_integrity_trap();return; }
     auto& output=state.rows[state.canary_index];
     const auto* positions=reinterpret_cast<const ModelCanaryStreamPosition*>(inputs.position_scratch);
     for(uint64_t local=0;local<inputs.count;++local) {
@@ -486,16 +580,17 @@ extern "C" __global__ void semantic_model_canary_stream_block(ModelCanaryStreamI
         if(__longlong_as_double((long long)partial.metrics.maximum_bits)>
            __longlong_as_double((long long)output.maximum_bits))output.maximum_bits=partial.metrics.maximum_bits;
     }
-    const auto* baseline_leaves=reinterpret_cast<const ModelStreamLeaf*>(inputs.baseline_leaf_scratch);
-    const auto* candidate_leaves=reinterpret_cast<const ModelStreamLeaf*>(inputs.candidate_leaf_scratch);
-    for(uint64_t leaf=0;leaf<leaf_count;++leaf) {
-        semantic_stream_merge_native(work,baseline_leaves[leaf].work);
-        semantic_stream_merge_native(work,candidate_leaves[leaf].work);
-        semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,2);
+    const uint32_t threads=blockDim.x<256 ? blockDim.x : 256;
+    for(uint32_t t=0;t<threads;++t) {
+        if(s_overflow[t])work->overflow=1;
+        for(uint32_t ev=0;ev<9;++ev) {
+            semantic_graph::charge_native(work,static_cast<semantic_graph::NativeWorkEvent>(ev),s_events[t][ev]);
+        }
     }
-    semantic_stream_fold_block(baseline_leaves,leaf_count,bytes,output.row_ordinal,
+    semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,38ULL*leaf_count);
+    semantic_stream_fold_block(baseline_leaves,leaf_count,s_bytes,output.row_ordinal,
         inputs.position_begin,inputs.count,output.baseline_digest,work);
-    semantic_stream_fold_block(candidate_leaves,leaf_count,candidate_bytes,output.row_ordinal,
+    semantic_stream_fold_block(candidate_leaves,leaf_count,s_candidate_bytes,output.row_ordinal,
         inputs.position_begin,inputs.count,output.candidate_digest,work);
     state.position+=inputs.count;
     if(state.position==state.capacity) {

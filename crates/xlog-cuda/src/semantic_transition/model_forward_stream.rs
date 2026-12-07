@@ -6,7 +6,7 @@
 
 use super::*;
 
-pub(super) const MODEL_STREAM_LEAF_BYTES: u64 = 4096;
+pub(super) const MODEL_STREAM_LEAF_BYTES: u64 = 65536;
 
 /// Independent original counters, merged exactly once by the existing Update
 /// canary gate. These are checked execution ceilings, never observed work.
@@ -2137,7 +2137,7 @@ impl SemanticTransitionSession {
                     enqueue,
                     LaunchConfig {
                         grid_dim: (1, 1, 1),
-                        block_dim: (1, 1, 1),
+                        block_dim: (if operation == 1 { 256 } else { 1 }, 1, 1),
                         shared_mem_bytes: 0,
                     },
                     (inputs,),
@@ -2242,7 +2242,7 @@ impl SemanticTransitionSession {
                     enqueue,
                     LaunchConfig {
                         grid_dim: (1, 1, 1),
-                        block_dim: (1, 1, 1),
+                        block_dim: (if operation == 1 { 256 } else { 1 }, 1, 1),
                         shared_mem_bytes: 0,
                     },
                     (inputs,),

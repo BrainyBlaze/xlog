@@ -816,4 +816,116 @@ extern "C" __global__ void semantic_policy_uniform_domains(PolicyDescriptor p,Po
         reinterpret_cast<PolicyUniformDescriptor*>(p.numerical.uniform)->transferred=1;
     }
 }
+
+extern "C" __global__ void semantic_policy_uniform_domains_core(PolicyDescriptor p,PolicyUniformDescriptor u,
+        uint64_t components_pointer,uint64_t support_pointer,uint64_t snapshot_bytes,uint32_t family) {
+    if(blockIdx.x)return;
+    if(family==0u) {
+        semantic_policy_uniform_domains_body<false,true>(p,u,components_pointer,support_pointer,snapshot_bytes,
+            {policy_uniform::ReferenceKind::ProspectiveFamily,0,0,UINT32_MAX});
+        if(threadIdx.x==0 && u.transfer_target) {
+            reinterpret_cast<PolicyUniformDescriptor*>(p.numerical.uniform)->transferred=1ULL;
+        }
+        return;
+    }
+    if(!u.group.kind)return;
+    if(family==1u) {
+        auto group=u;
+        for(uint32_t root=0;root<3;++root) {
+            group.outputs[root]=u.group.outputs[root];group.roots[root]=u.group.roots[root];
+        }
+        group.status=u.group.status;
+        semantic_policy_uniform_domains_body<true,true>(p,group,components_pointer,support_pointer,0,
+            {u.group.kind==1 ? policy_uniform::ReferenceKind::CurrentActor
+                            : policy_uniform::ReferenceKind::FixedDemonstration,
+             u.group.actor_rows,u.group.edit_rows,uint32_t(u.group.demonstrated_lane)});
+        return;
+    }
+    if(family==2u && *reinterpret_cast<const uint64_t*>(u.group.status)) {
+        const uint64_t cells[3]={p.numerical.parameter_cells,32ULL*TEXT_CARDINALITY,COMPONENT_COUNT};
+        semantic_graph::NativeWorkTally work{};
+        for(uint32_t root=0;root<3;++root) {
+            if(root==1)continue;
+            auto* output=reinterpret_cast<model_policy::DomainValue*>(u.group.outputs[root]);
+            uint64_t inv_checked=0;
+            for(uint64_t i=threadIdx.x;i<2*cells[root];i+=blockDim.x) {
+                output[i]=model_policy::invalid_domain();++inv_checked;
+            }
+            if(inv_checked)policy_uniform::charge(work,inv_checked);
+        }
+        policy_uniform::merge_work(u.work,work);
+        if(u.transfer_target)policy_uniform::merge_work(u.transfer_target,work);
+    }
+}
+
+extern "C" __global__ void semantic_policy_uniform_domains_text(PolicyDescriptor p,PolicyUniformDescriptor u,
+        uint64_t components_pointer,uint64_t support_pointer,uint32_t family) {
+    if(family<=1u) {
+        semantic_policy_uniform_domains_text_body(p,u,components_pointer,support_pointer,family);
+        return;
+    }
+    if(family==2u && u.group.kind && *reinterpret_cast<const uint64_t*>(u.group.status)) {
+        auto* output=reinterpret_cast<model_policy::DomainValue*>(u.group.outputs[1]);
+        const uint64_t total=2ULL*32ULL*TEXT_CARDINALITY;
+        const uint64_t tid=uint64_t(blockIdx.x)*blockDim.x+threadIdx.x;
+        const uint64_t stride=uint64_t(gridDim.x)*blockDim.x;
+        uint64_t local_cat=0;
+        for(uint64_t i=tid;i<total;i+=stride) {
+            output[i]=model_policy::invalid_domain();++local_cat;
+        }
+        __shared__ uint64_t s_cat[256];
+        s_cat[threadIdx.x]=local_cat;
+        __syncthreads();
+        if(threadIdx.x==0) {
+            uint64_t block_cat=0;
+            for(uint32_t t=0;t<blockDim.x;++t)block_cat+=s_cat[t];
+            if(block_cat) {
+                semantic_graph::NativeWorkTally block_work{};
+                policy_uniform::charge(block_work,block_cat);
+                policy_uniform::merge_work(u.work,block_work);
+                if(u.transfer_target)policy_uniform::merge_work(u.transfer_target,block_work);
+            }
+        }
+    }
+}
+
+extern "C" __global__ void semantic_policy_uniform_admissible_text(PolicyDescriptor p) {
+    if(!p.numerical.uniform || gridDim.x!=policy_uniform::kTextParallelBlocks) {
+        semantic_content_integrity_trap();return;
+    }
+    auto& u_mut=*reinterpret_cast<PolicyUniformDescriptor*>(p.numerical.uniform);
+    const auto& u=u_mut;
+    const uint64_t tid=uint64_t(blockIdx.x)*blockDim.x+threadIdx.x;
+    const uint64_t stride=uint64_t(gridDim.x)*blockDim.x;
+    const uint64_t text_cells=32ULL*TEXT_CARDINALITY;
+    for(uint32_t family=0;family<(u.group.kind ? 2u : 1u);++family) {
+        if(family && *reinterpret_cast<const uint64_t*>(u.group.status))continue;
+        const auto* labels=reinterpret_cast<const model_policy::CoherentCotangent*>(
+            family ? u.group.roots[1] : u.roots[1]);
+        const auto* output=reinterpret_cast<const model_policy::DomainValue*>(
+            family ? u.group.outputs[1] : u.outputs[1]);
+        for(uint64_t category=tid;category<TEXT_CARDINALITY;category+=stride) {
+            const auto value=labels[category];
+            const auto* actor_words=reinterpret_cast<const uint64_t*>(&value.actor);
+            const auto* full_words=reinterpret_cast<const uint64_t*>(&value.full);
+            for(uint64_t row=0;row<32ULL;++row) {
+                const uint64_t idx=row*TEXT_CARDINALITY+category;
+                const auto* out_actor=reinterpret_cast<const uint64_t*>(output+idx);
+                const auto* out_full=reinterpret_cast<const uint64_t*>(output+text_cells+idx);
+                for(uint32_t word=0;word<4;++word) {
+                    if(out_actor[word]!=actor_words[word] || out_full[word]!=full_words[word]) {
+                        semantic_content_integrity_trap();return;
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+#ifdef __CUDA_ARCH__
+    __threadfence();
+#endif
+    if(threadIdx.x==0) {
+        atomicAdd(reinterpret_cast<unsigned long long*>(&u_mut.transferred),1ULL<<32);
+    }
+}
 #endif

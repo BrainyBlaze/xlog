@@ -872,7 +872,9 @@ struct DirectKernelCache {
     update_admissibility: CudaFunction,
     model_work_reset: CudaFunction,
     model_invocation: CudaFunction,
-    policy_uniform_domains: CudaFunction,
+    policy_uniform_domains_core: CudaFunction,
+    policy_uniform_domains_text: CudaFunction,
+    policy_uniform_admissible_text: CudaFunction,
     group_critic_reduce: CudaFunction,
     learning_fold: CudaFunction,
     forward_stream: [CudaFunction; 4],
@@ -911,7 +913,9 @@ impl DirectKernelCache {
             update_admissibility: get("semantic_publication_prepare_model_update_admissibility")?,
             model_work_reset: get("semantic_model_work_reset")?,
             model_invocation: get("semantic_model_invocation")?,
-            policy_uniform_domains: get("semantic_policy_uniform_domains")?,
+            policy_uniform_domains_core: get("semantic_policy_uniform_domains_core")?,
+            policy_uniform_domains_text: get("semantic_policy_uniform_domains_text")?,
+            policy_uniform_admissible_text: get("semantic_policy_uniform_admissible_text")?,
             group_critic_reduce: get("semantic_group_critic_reduce")?,
             learning_fold: get("semantic_learning_fold")?,
             forward_stream: [
@@ -3896,24 +3900,46 @@ impl DirectSemanticSession {
         recorder.read_write(&self.native_work_sink);
         let components_ptr = self.inner.device_components.device_ptr_value();
         let support_ptr = branch.support.device_ptr_value();
-        let kernel = self.kernels.policy_uniform_domains.clone();
+        let k_core = self.kernels.policy_uniform_domains_core.clone();
+        let k_text = self.kernels.policy_uniform_domains_text.clone();
+        let has_group = uniform.group.kind != 0;
         enqueue_recorded(
             &self.inner.domain,
             &mut self.inner.poisoned,
             recorder,
             |enqueue| {
-                unsafe {
-                    kernel.launch_in(
-                        enqueue,
-                        LaunchConfig {
-                            grid_dim: (1, 1, 1),
-                            block_dim: (256, 1, 1),
-                            shared_mem_bytes: 0,
-                        },
-                        (pol_desc, uniform, components_ptr, support_ptr, 0u64),
-                    )
+                let launch_pair = |family: u32| -> Result<(), XlogError> {
+                    unsafe {
+                        k_core.clone().launch_in(
+                            enqueue,
+                            LaunchConfig {
+                                grid_dim: (1, 1, 1),
+                                block_dim: (256, 1, 1),
+                                shared_mem_bytes: 0,
+                            },
+                            (pol_desc, uniform, components_ptr, support_ptr, 0u64, family),
+                        )
+                    }
+                    .map_err(|e| XlogError::Kernel(e.to_string()))?;
+                    unsafe {
+                        k_text.clone().launch_in(
+                            enqueue,
+                            LaunchConfig {
+                                grid_dim: (256, 1, 1),
+                                block_dim: (256, 1, 1),
+                                shared_mem_bytes: 0,
+                            },
+                            (pol_desc, uniform, components_ptr, support_ptr, family),
+                        )
+                    }
+                    .map_err(|e| XlogError::Kernel(e.to_string()))
+                };
+                launch_pair(0)?;
+                if has_group {
+                    launch_pair(1)?;
+                    launch_pair(2)?;
                 }
-                .map_err(|e| XlogError::Kernel(e.to_string()))
+                Ok::<(), XlogError>(())
             },
         )?;
 
@@ -4287,7 +4313,7 @@ impl DirectSemanticSession {
                         enqueue,
                         LaunchConfig {
                             grid_dim: (1, 1, 1),
-                            block_dim: (1, 1, 1),
+                            block_dim: (if phase == 1 { 256 } else { 1 }, 1, 1),
                             shared_mem_bytes: 0,
                         },
                         (inputs,),
@@ -4541,7 +4567,7 @@ impl DirectSemanticSession {
                         enqueue,
                         LaunchConfig {
                             grid_dim: (1, 1, 1),
-                            block_dim: (1, 1, 1),
+                            block_dim: (if phase == 1 { 256 } else { 1 }, 1, 1),
                             shared_mem_bytes: 0,
                         },
                         (inputs,),
@@ -5144,11 +5170,27 @@ impl DirectSemanticSession {
             exec_rec.read(&update.canary_results);
         }
         let execute = self.inner.execute.clone();
+        let admissible_text = self.kernels.policy_uniform_admissible_text.clone();
+        let has_policy = descriptor.policy.z != 0;
         enqueue_recorded(
             &self.inner.domain,
             &mut self.inner.poisoned,
             exec_rec,
             |enqueue| {
+                if has_policy {
+                    unsafe {
+                        admissible_text.launch_in(
+                            enqueue,
+                            LaunchConfig {
+                                grid_dim: (256, 1, 1),
+                                block_dim: (256, 1, 1),
+                                shared_mem_bytes: 0,
+                            },
+                            (descriptor.policy,),
+                        )
+                    }
+                    .map_err(|e| XlogError::Kernel(e.to_string()))?;
+                }
                 unsafe {
                     execute.launch_in(
                         enqueue,
@@ -7560,24 +7602,46 @@ impl DirectSemanticSession {
             recorder.read_write(&self.native_work_sink);
             let components_ptr = self.inner.device_components.device_ptr_value();
             let support_ptr = work.support.device_ptr_value();
-            let kernel = self.kernels.policy_uniform_domains.clone();
+            let k_core = self.kernels.policy_uniform_domains_core.clone();
+            let k_text = self.kernels.policy_uniform_domains_text.clone();
+            let has_group = uniform.group.kind != 0;
             enqueue_recorded(
                 &self.inner.domain,
                 &mut self.inner.poisoned,
                 recorder,
                 |enqueue| {
-                    unsafe {
-                        kernel.launch_in(
-                            enqueue,
-                            LaunchConfig {
-                                grid_dim: (1, 1, 1),
-                                block_dim: (256, 1, 1),
-                                shared_mem_bytes: 0,
-                            },
-                            (pol_desc, uniform, components_ptr, support_ptr, 0u64),
-                        )
+                    let launch_pair = |family: u32| -> Result<(), XlogError> {
+                        unsafe {
+                            k_core.clone().launch_in(
+                                enqueue,
+                                LaunchConfig {
+                                    grid_dim: (1, 1, 1),
+                                    block_dim: (256, 1, 1),
+                                    shared_mem_bytes: 0,
+                                },
+                                (pol_desc, uniform, components_ptr, support_ptr, 0u64, family),
+                            )
+                        }
+                        .map_err(|e| XlogError::Kernel(e.to_string()))?;
+                        unsafe {
+                            k_text.clone().launch_in(
+                                enqueue,
+                                LaunchConfig {
+                                    grid_dim: (256, 1, 1),
+                                    block_dim: (256, 1, 1),
+                                    shared_mem_bytes: 0,
+                                },
+                                (pol_desc, uniform, components_ptr, support_ptr, family),
+                            )
+                        }
+                        .map_err(|e| XlogError::Kernel(e.to_string()))
+                    };
+                    launch_pair(0)?;
+                    if has_group {
+                        launch_pair(1)?;
+                        launch_pair(2)?;
                     }
-                    .map_err(|e| XlogError::Kernel(e.to_string()))
+                    Ok::<(), XlogError>(())
                 },
             )?;
         }
@@ -7666,11 +7730,24 @@ impl DirectSemanticSession {
             }
             self.inner.graph.record_transition(&mut exec_rec);
             let execute_k = self.inner.execute.clone();
+            let admissible_text_k = self.kernels.policy_uniform_admissible_text.clone();
             enqueue_recorded(
                 &self.inner.domain,
                 &mut self.inner.poisoned,
                 exec_rec,
                 |enqueue| {
+                    unsafe {
+                        admissible_text_k.launch_in(
+                            enqueue,
+                            LaunchConfig {
+                                grid_dim: (256, 1, 1),
+                                block_dim: (256, 1, 1),
+                                shared_mem_bytes: 0,
+                            },
+                            (descriptor.policy,),
+                        )
+                    }
+                    .map_err(|e| XlogError::Kernel(e.to_string()))?;
                     unsafe {
                         execute_k.launch_in(
                             enqueue,

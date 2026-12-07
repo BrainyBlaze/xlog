@@ -277,12 +277,31 @@ extern "C" __global__ void semantic_transition_execute(Descriptor descriptor) {
     // proposal support bank binary before either semantic effect can occur.
     if(threadIdx.x==0)invalid=0;
     __syncthreads();
-    if(input_bank_admitted)for(uint32_t ordinal=0;ordinal<COMPONENT_COUNT;++ordinal) {
-        const Component component=components[ordinal];
-        for(uint32_t i=threadIdx.x;i<component.cardinality;i+=blockDim.x) {
-            semantic_graph::charge_native(&sampler_work,semantic_graph::NativeWorkEvent::Category,1);
-            if(support[component.offset+i]>1)atomicExch(&invalid,1U);
+    if(input_bank_admitted) {
+        uint64_t checked=0;
+        for(uint32_t ordinal=0;ordinal<COMPONENT_COUNT;++ordinal) {
+            const Component component=components[ordinal];
+            const uint8_t* ptr=support+component.offset;
+            const uint32_t len=component.cardinality;
+            const uint32_t words=len>>3;
+            if((reinterpret_cast<uintptr_t>(ptr)&7ULL)==0ULL) {
+                const auto* wptr=reinterpret_cast<const uint64_t*>(ptr);
+                for(uint32_t w=threadIdx.x;w<words;w+=blockDim.x) {
+                    checked+=8;
+                    if(wptr[w]&0xfefefefefefefefeULL)atomicExch(&invalid,1U);
+                }
+                for(uint32_t i=(words<<3)+threadIdx.x;i<len;i+=blockDim.x) {
+                    ++checked;
+                    if(ptr[i]>1)atomicExch(&invalid,1U);
+                }
+            } else {
+                for(uint32_t i=threadIdx.x;i<len;i+=blockDim.x) {
+                    ++checked;
+                    if(ptr[i]>1)atomicExch(&invalid,1U);
+                }
+            }
         }
+        semantic_graph::charge_native(&sampler_work,semantic_graph::NativeWorkEvent::Category,checked);
     }
     execution_work_merge_parallel(state->execution_work,sampler_work);
     if(invalid) { semantic_content_integrity_trap();return; }

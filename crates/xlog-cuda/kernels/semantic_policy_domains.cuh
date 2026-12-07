@@ -33,6 +33,7 @@ constexpr uint32_t general64=model_policy::exact_rounding | model_policy::normal
     model_policy::inexact_tiny_rounding;
 constexpr uint32_t normal64=model_policy::exact_rounding | model_policy::normal_rounding;
 constexpr double unit64=0x1p-53;
+constexpr uint32_t kTextParallelBlocks=256u;
 
 __device__ DomainValue exact(double magnitude) { return {magnitude,{0.0,0.0},magnitude}; }
 __device__ DomainValue join(DomainValue a,DomainValue b) { return model_policy::domain_join(a,b); }
@@ -198,7 +199,7 @@ __device__ void merge_work(uint64_t pointer,const semantic_graph::NativeWorkTall
 }
 }
 
-template<bool GroupMean>
+template<bool GroupMean,bool SplitText=false>
 __device__ void semantic_policy_uniform_domains_body(PolicyDescriptor p,PolicyUniformDescriptor u,
         uint64_t components_pointer,uint64_t support_pointer,uint64_t snapshot_bytes,
         policy_uniform::Reference reference) {
@@ -218,6 +219,7 @@ __device__ void semantic_policy_uniform_domains_body(PolicyDescriptor p,PolicyUn
     __shared__ CoherentCotangent embedding_delta[128];
     __shared__ DomainValue weight;
     __shared__ uint32_t legal_count,has_null;
+    __shared__ uint32_t scan_counts[256];
     semantic_graph::NativeWorkTally work{};
     if(threadIdx.x==0) {
         if constexpr(!GroupMean) {
@@ -251,15 +253,21 @@ __device__ void semantic_policy_uniform_domains_body(PolicyDescriptor p,PolicyUn
     for(uint32_t i=threadIdx.x;i<2*37*128;i+=blockDim.x) {
         recurrent[i]=exact(0.0);recurrent_cotangents[i]=model_policy::zero_cotangent();charge(work);
     }
+    // Check baseline domains and scan small components (<1024) in parallel across threads.
     for(uint32_t i=threadIdx.x;i<COMPONENT_COUNT;i+=blockDim.x) {
         const auto baseline=reinterpret_cast<const DomainValue*>(p.numerical.baseline_domains)[i];
         const auto error=reinterpret_cast<const model_policy::ErrorEnvelope*>(p.numerical.baseline_errors)[i];
         if(!policy_domain_covers(reinterpret_cast<const float*>(p.component_baselines)[i],error,baseline))invalid(u.status);
-        const auto component=components[i];uint32_t count=0;
-        if(component.offset!=UINT64_MAX)for(uint32_t c=0;c<component.cardinality;++c) {
-            const uint8_t present=support[component.offset+c];
-            if(present>1)invalid(u.status);
-            count+=present!=0;charge(work);
+        const auto component=components[i];
+        if(component.offset!=UINT64_MAX && component.cardinality>=1024u)continue;
+        uint32_t count=0;
+        if(component.offset!=UINT64_MAX) {
+            for(uint32_t c=0;c<component.cardinality;++c) {
+                const uint8_t present=support[component.offset+c];
+                if(present>1)invalid(u.status);
+                count+=present!=0;
+            }
+            charge(work,component.cardinality);
         }
         // Singleton and inactive TEXT have EXACT zero score/critic roots.
         // No prospective training domain means no admissible native training
@@ -273,6 +281,58 @@ __device__ void semantic_policy_uniform_domains_body(PolicyDescriptor p,PolicyUn
             ? critic(u,baseline,reference) : model_policy::zero_cotangent();charge(work);
     }
     __syncthreads();
+    // Coalesced vectorized 8-byte scan for large components (TEXT_CARDINALITY).
+    for(uint32_t i=0;i<COMPONENT_COUNT;++i) {
+        const auto component=components[i];
+        if(component.offset==UINT64_MAX || component.cardinality<1024u)continue;
+        const uint8_t* ptr=support+component.offset;
+        const uint32_t len=component.cardinality;
+        uint32_t local_count=0;
+        uint64_t local_checked=0;
+        if((reinterpret_cast<uintptr_t>(ptr)&7ULL)==0ULL) {
+            const uint32_t words=len>>3;
+            const auto* wptr=reinterpret_cast<const uint64_t*>(ptr);
+            for(uint32_t w=threadIdx.x;w<words;w+=blockDim.x) {
+                const uint64_t val=wptr[w];
+                if(val&0xfefefefefefefefeULL)invalid(u.status);
+#ifdef __CUDA_ARCH__
+                local_count+=static_cast<uint32_t>(__popcll(val));
+#else
+                local_count+=static_cast<uint32_t>(__builtin_popcountll(val));
+#endif
+                local_checked+=8;
+            }
+            for(uint32_t c=(words<<3)+threadIdx.x;c<len;c+=blockDim.x) {
+                const uint8_t present=ptr[c];
+                if(present>1)invalid(u.status);
+                local_count+=present!=0;
+                ++local_checked;
+            }
+        } else {
+            for(uint32_t c=threadIdx.x;c<len;c+=blockDim.x) {
+                const uint8_t present=ptr[c];
+                if(present>1)invalid(u.status);
+                local_count+=present!=0;
+                ++local_checked;
+            }
+        }
+        if(local_checked)charge(work,local_checked);
+        scan_counts[threadIdx.x]=local_count;
+        __syncthreads();
+        if(threadIdx.x==0) {
+            uint32_t total_count=0;
+            for(uint32_t t=0;t<blockDim.x;++t)total_count+=scan_counts[t];
+            const auto baseline=reinterpret_cast<const DomainValue*>(p.numerical.baseline_domains)[i];
+            const bool training=GroupMean || u.training_rows;
+            const bool edit_component=reference.kind!=ReferenceKind::FixedDemonstration ||
+                (i>=reference.demonstrated_lane*68+32 && i<reference.demonstrated_lane*68+68);
+            score_roots[i]=total_count>1 && training && edit_component
+                ? score(coefficient(u,p,i,weight,reference)) : model_policy::zero_cotangent();
+            baselines[i]=total_count>1 && training && reference.kind!=ReferenceKind::FixedDemonstration
+                ? critic(u,baseline,reference) : model_policy::zero_cotangent();charge(work);
+        }
+        __syncthreads();
+    }
     // Abstract recurrent prefixes preserve lane/slot order and original
     // primitive ordering. Support is an over-approximation of semantic legal
     // masks; no observed choice, clamp cell or receipt narrows this domain.
@@ -320,29 +380,33 @@ __device__ void semantic_policy_uniform_domains_body(PolicyDescriptor p,PolicyUn
         }
         __syncthreads();
     }
-    // The unknown text mapping is injective within each lane. A physical row
-    // receives at most one text component per lane; join component alternatives
-    // first, then add the two lane contributions in original reverse order.
-    for(uint32_t category=threadIdx.x;category<TEXT_CARDINALITY;category+=blockDim.x) {
-        auto result=model_policy::zero_cotangent();
-        for(int lane=1;lane>=0;--lane) {
-            auto alternatives=model_policy::zero_cotangent();
-            for(uint32_t slot=0;slot<32;++slot) {
-                const auto c=components[lane*68+slot];
-                if(c.offset!=UINT64_MAX && support[c.offset+category])
-                    alternatives=join(alternatives,score_roots[lane*68+slot]);
-                charge(work);
+    if constexpr(!SplitText) {
+        // The unknown text mapping is injective within each lane. A physical row
+        // receives at most one text component per lane; join component alternatives
+        // first, then add the two lane contributions in original reverse order.
+        for(uint32_t category=threadIdx.x;category<TEXT_CARDINALITY;category+=blockDim.x) {
+            auto result=model_policy::zero_cotangent();
+            for(int lane=1;lane>=0;--lane) {
+                auto alternatives=model_policy::zero_cotangent();
+                for(uint32_t slot=0;slot<32;++slot) {
+                    const auto c=components[lane*68+slot];
+                    if(c.offset!=UINT64_MAX && support[c.offset+category])
+                        alternatives=join(alternatives,score_roots[lane*68+slot]);
+                }
+                result=model_policy::domain_cotangent_add(result,alternatives);
             }
-            result=model_policy::domain_cotangent_add(result,alternatives);
+            charge(work,64);
+            text[category]=result;
         }
-        text[category]=result;
+        __syncthreads();
+        uint64_t td_checked=0;
+        for(uint64_t i=threadIdx.x;i<32ULL*TEXT_CARDINALITY;i+=blockDim.x) {
+            if(!model_policy::finite_domain(reinterpret_cast<const DomainValue*>(p.numerical.text_domains)[i]))invalid(u.status);
+            ++td_checked;
+        }
+        if(td_checked)charge(work,td_checked);
+        __syncthreads();
     }
-    __syncthreads();
-    for(uint64_t i=threadIdx.x;i<32ULL*TEXT_CARDINALITY;i+=blockDim.x) {
-        if(!model_policy::finite_domain(reinterpret_cast<const DomainValue*>(p.numerical.text_domains)[i]))invalid(u.status);
-        charge(work);
-    }
-    __syncthreads();
     // Same reverse primitive order and shared-parameter accumulation as the
     // sole original backward. Alternatives are joined, NEVER summed as if all
     // mutually exclusive embedding selections had actually occurred.
@@ -384,49 +448,145 @@ __device__ void semantic_policy_uniform_domains_body(PolicyDescriptor p,PolicyUn
     }
     const uint64_t cells[3]={p.numerical.parameter_cells,32ULL*TEXT_CARDINALITY,COMPONENT_COUNT};
     for(uint32_t root=0;root<3;++root) {
+        if constexpr(SplitText) { if(root==1)continue; }
         const auto* labels=reinterpret_cast<const CoherentCotangent*>(u.roots[root]);
         auto* output=reinterpret_cast<DomainValue*>(u.outputs[root]);
+        uint64_t root_checked=0;
         for(uint64_t i=threadIdx.x;i<cells[root];i+=blockDim.x) {
             // The unknown injective text mapping gives every physical row
             // the same category domain. Retain that domain ONCE, not 32 dense
             // duplicate private rows; only the public wire format is expanded.
-            const auto value=labels[root==1 ? i%TEXT_CARDINALITY : i];charge(work);
+            const auto value=labels[root==1 ? i%TEXT_CARDINALITY : i];++root_checked;
             output[i]=value.actor;output[cells[root]+i]=value.full;
             if(!policy_cotangent_finite(value))invalid(u.status);
         }
+        if(root_checked)charge(work,root_checked);
     }
-    if constexpr(GroupMean) {
+    if constexpr(GroupMean && !SplitText) {
         __syncthreads();
         if(*reinterpret_cast<const uint64_t*>(u.status)) {
             for(uint32_t root=0;root<3;++root) {
                 auto* output=reinterpret_cast<DomainValue*>(u.outputs[root]);
+                uint64_t inv_checked=0;
                 for(uint64_t i=threadIdx.x;i<2*cells[root];i+=blockDim.x) {
-                    output[i]=model_policy::invalid_domain();charge(work);
+                    output[i]=model_policy::invalid_domain();++inv_checked;
                 }
+                if(inv_checked)charge(work,inv_checked);
             }
         }
     }
     merge_work(u.work,work);
+    if constexpr(SplitText) {
+        if(u.transfer_target)merge_work(u.transfer_target,work);
+    }
     __syncthreads();
 }
 
+// Multi-block text-domain phase corresponding to the SplitText=true core pass.
+// Runs on grid=(kTextParallelBlocks,1,1), block=(256,1,1) across all SMs.
+__device__ void semantic_policy_uniform_domains_text_body(PolicyDescriptor p,PolicyUniformDescriptor u,
+        uint64_t components_pointer,uint64_t support_pointer,uint32_t family) {
+    using namespace policy_uniform;
+    if(family==1) {
+        if(!u.group.kind)return;
+        u.outputs[1]=u.group.outputs[1];
+        u.roots[1]=u.group.roots[1];
+        u.status=u.group.status;
+    }
+    const auto* components=reinterpret_cast<const Component*>(components_pointer);
+    const auto* support=reinterpret_cast<const uint8_t*>(support_pointer);
+    const auto* score_roots=reinterpret_cast<const CoherentCotangent*>(u.score_roots);
+    auto* text=reinterpret_cast<CoherentCotangent*>(u.roots[1]);
+    auto* output=reinterpret_cast<DomainValue*>(u.outputs[1]);
+    const auto* text_domains=reinterpret_cast<const DomainValue*>(p.numerical.text_domains);
+
+    __shared__ uint64_t s_comp_offset[64];
+    __shared__ CoherentCotangent s_score_roots[64];
+    __shared__ uint64_t s_cat[256];
+    if(threadIdx.x<64u) {
+        const uint32_t lane=threadIdx.x>>5;
+        const uint32_t slot=threadIdx.x&31u;
+        const uint32_t ord=lane*68u+slot;
+        s_comp_offset[threadIdx.x]=components[ord].offset;
+        s_score_roots[threadIdx.x]=score_roots[ord];
+    }
+    __syncthreads();
+
+    const uint64_t tid=uint64_t(blockIdx.x)*blockDim.x+threadIdx.x;
+    const uint64_t stride=uint64_t(gridDim.x)*blockDim.x;
+    const uint64_t text_cells=32ULL*TEXT_CARDINALITY;
+    uint64_t local_categories=0;
+
+    // Fused category join + 32-row coalesced output expansion from registers.
+    for(uint64_t category=tid;category<TEXT_CARDINALITY;category+=stride) {
+        auto result=model_policy::zero_cotangent();
+        for(int lane=1;lane>=0;--lane) {
+            auto alternatives=model_policy::zero_cotangent();
+            const uint32_t base=static_cast<uint32_t>(lane)*32u;
+            for(uint32_t slot=0;slot<32u;++slot) {
+                const uint64_t off=s_comp_offset[base+slot];
+                if(off!=UINT64_MAX && support[off+category]) {
+                    alternatives=join(alternatives,s_score_roots[base+slot]);
+                }
+            }
+            result=model_policy::domain_cotangent_add(result,alternatives);
+        }
+        text[category]=result;
+        if(!policy_cotangent_finite(result))invalid(u.status);
+        for(uint64_t row=0;row<32ULL;++row) {
+            const uint64_t idx=row*TEXT_CARDINALITY+category;
+            output[idx]=result.actor;
+            output[text_cells+idx]=result.full;
+        }
+        local_categories+=96ULL; // 64 join charges + 32 output expansion charges
+    }
+    for(uint64_t i=tid;i<text_cells;i+=stride) {
+        if(!model_policy::finite_domain(text_domains[i]))invalid(u.status);
+        ++local_categories;
+    }
+
+    s_cat[threadIdx.x]=local_categories;
+    __syncthreads();
+    if(threadIdx.x==0) {
+        uint64_t block_cat=0;
+        for(uint32_t t=0;t<blockDim.x;++t)block_cat+=s_cat[t];
+        if(block_cat) {
+            semantic_graph::NativeWorkTally block_work{};
+            charge(block_work,block_cat);
+            merge_work(u.work,block_work);
+            if(u.transfer_target)merge_work(u.transfer_target,block_work);
+        }
+    }
+}
 
 // Export aliases never become authoritative. Compare their exact bits with
 // the retained producer labels before draw; invalid bounds are a numerical
 // refusal, whereas a changed alias is content corruption, not a new budget.
 __device__ bool policy_uniform_admissible(const PolicyDescriptor& p,semantic_graph::NativeWorkTally* work) {
     if(!p.numerical.uniform)return false;
-    const auto& u=*reinterpret_cast<const PolicyUniformDescriptor*>(p.numerical.uniform);
+    auto& u_mut=*reinterpret_cast<PolicyUniformDescriptor*>(p.numerical.uniform);
+    const uint64_t transferred_word=u_mut.transferred;
+    const bool text_preverified=(transferred_word>>32)==policy_uniform::kTextParallelBlocks;
+    __syncthreads();
+    if(threadIdx.x==0 && text_preverified) {
+        u_mut.transferred=transferred_word&0xffffffffULL;
+    }
+    const auto& u=u_mut;
     const uint64_t cells[3]={p.numerical.parameter_cells,32ULL*TEXT_CARDINALITY,COMPONENT_COUNT};
+    uint64_t local_checked=0;
     for(uint32_t family=0;family<(u.group.kind ? 2u : 1u);++family) {
         if(family && *reinterpret_cast<const uint64_t*>(u.group.status))continue;
         for(uint32_t root=0;root<3;++root) {
+            if(root==1 && text_preverified) {
+                if(threadIdx.x==0)local_checked+=cells[1];
+                continue;
+            }
             const auto* labels=reinterpret_cast<const model_policy::CoherentCotangent*>(
                 family ? u.group.roots[root] : u.roots[root]);
             const auto* output=reinterpret_cast<const model_policy::DomainValue*>(
                 family ? u.group.outputs[root] : u.outputs[root]);
             for(uint64_t i=threadIdx.x;i<cells[root];i+=blockDim.x) {
-                policy_uniform::charge(*work);
+                ++local_checked;
                 const auto& value=labels[root==1 ? i%TEXT_CARDINALITY : i];
                 for(uint32_t word=0;word<4;++word)
                     if(reinterpret_cast<const uint64_t*>(output+i)[word]!=reinterpret_cast<const uint64_t*>(&value.actor)[word] ||
@@ -436,7 +596,8 @@ __device__ bool policy_uniform_admissible(const PolicyDescriptor& p,semantic_gra
             }
         }
     }
-    if(threadIdx.x==0 && !u.transferred) {
+    if(local_checked)policy_uniform::charge(*work,local_checked);
+    if(threadIdx.x==0 && !(transferred_word&1ULL)) {
         const auto& produced=*reinterpret_cast<const semantic_graph::NativeWorkTally*>(u.work);
         for(uint32_t event=0;event<9;++event)
             semantic_graph::charge_native(work,static_cast<semantic_graph::NativeWorkEvent>(event),produced.events[event]);

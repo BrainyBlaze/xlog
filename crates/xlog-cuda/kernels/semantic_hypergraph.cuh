@@ -453,8 +453,180 @@ __device__ void words_to_bytes(const uint64_t *words, uint8_t *bytes, NativeWork
     }
 }
 
-__device__ uint32_t rotate_right(uint32_t value, uint32_t count) {
+#ifdef __CUDA_ARCH__
+#define XLOG_SEMANTIC_FORCEINLINE __forceinline__
+#else
+#define XLOG_SEMANTIC_FORCEINLINE inline
+#endif
+
+__device__ XLOG_SEMANTIC_FORCEINLINE uint32_t rotate_right(uint32_t value, uint32_t count) {
+#ifdef __CUDA_ARCH__
+    return __funnelshift_r(value, value, count);
+#else
     return (value >> count) | (value << (32 - count));
+#endif
+}
+
+__device__ XLOG_SEMANTIC_FORCEINLINE uint32_t sha256_bswap32(uint32_t v) {
+#ifdef __CUDA_ARCH__
+    return __byte_perm(v, 0U, 0x0123U);
+#else
+    return ((v & 0x000000ffU) << 24) | ((v & 0x0000ff00U) << 8) |
+           ((v & 0x00ff0000U) >> 8) | ((v & 0xff000000U) >> 24);
+#endif
+}
+
+template<class Bytes>
+__device__ XLOG_SEMANTIC_FORCEINLINE uint32_t sha256_load_word(const Bytes &input, uint64_t offset) {
+    return (static_cast<uint32_t>(input[offset]) << 24) |
+           (static_cast<uint32_t>(input[offset + 1]) << 16) |
+           (static_cast<uint32_t>(input[offset + 2]) << 8) |
+           static_cast<uint32_t>(input[offset + 3]);
+}
+
+__device__ XLOG_SEMANTIC_FORCEINLINE uint32_t sha256_load_word(const uint8_t *input, uint64_t offset) {
+    const uint8_t *p = input + offset;
+    if ((reinterpret_cast<uintptr_t>(p) & 3U) == 0U) {
+        return sha256_bswap32(*reinterpret_cast<const uint32_t *>(p));
+    }
+    return (static_cast<uint32_t>(p[0]) << 24) |
+           (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) |
+           static_cast<uint32_t>(p[3]);
+}
+
+__device__ XLOG_SEMANTIC_FORCEINLINE uint32_t sha256_load_word(uint8_t *input, uint64_t offset) {
+    return sha256_load_word(static_cast<const uint8_t *>(input), offset);
+}
+
+__device__ XLOG_SEMANTIC_FORCEINLINE uint32_t sha256_ch(uint32_t x, uint32_t y, uint32_t z) {
+    return (x & y) ^ ((~x) & z);
+}
+
+__device__ XLOG_SEMANTIC_FORCEINLINE uint32_t sha256_maj(uint32_t x, uint32_t y, uint32_t z) {
+    return (x & y) ^ (x & z) ^ (y & z);
+}
+
+__device__ XLOG_SEMANTIC_FORCEINLINE uint32_t sha256_ep0(uint32_t x) {
+    return rotate_right(x, 2) ^ rotate_right(x, 13) ^ rotate_right(x, 22);
+}
+
+__device__ XLOG_SEMANTIC_FORCEINLINE uint32_t sha256_ep1(uint32_t x) {
+    return rotate_right(x, 6) ^ rotate_right(x, 11) ^ rotate_right(x, 25);
+}
+
+__device__ XLOG_SEMANTIC_FORCEINLINE uint32_t sha256_sig0(uint32_t x) {
+    return rotate_right(x, 7) ^ rotate_right(x, 18) ^ (x >> 3);
+}
+
+__device__ XLOG_SEMANTIC_FORCEINLINE uint32_t sha256_sig1(uint32_t x) {
+    return rotate_right(x, 17) ^ rotate_right(x, 19) ^ (x >> 10);
+}
+
+// Fully register-resident 64-round SHA-256 block compression (16 scalar message
+// words, zero local-memory schedule spill, bit-identical to FIPS 180-4).
+__device__ void sha256_compress(
+    uint32_t state[8],
+    uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3,
+    uint32_t w4, uint32_t w5, uint32_t w6, uint32_t w7,
+    uint32_t w8, uint32_t w9, uint32_t w10, uint32_t w11,
+    uint32_t w12, uint32_t w13, uint32_t w14, uint32_t w15
+) {
+    uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+    uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
+
+#define XLOG_SHA256_R(A, B, C, D, E, F, G, H, W, K)                                               \
+    do {                                                                                           \
+        const uint32_t t1 = (H) + sha256_ep1(E) + sha256_ch((E), (F), (G)) + (K) + (W);            \
+        (D) += t1;                                                                                 \
+        (H) = t1 + sha256_ep0(A) + sha256_maj((A), (B), (C));                                      \
+    } while (0)
+
+#define XLOG_SHA256_EX(WD, W1, W9, W14) ((WD) += sha256_sig1(W14) + (W9) + sha256_sig0(W1))
+
+    // Rounds 0..15
+    XLOG_SHA256_R(a, b, c, d, e, f, g, h, w0,  0x428a2f98U);
+    XLOG_SHA256_R(h, a, b, c, d, e, f, g, w1,  0x71374491U);
+    XLOG_SHA256_R(g, h, a, b, c, d, e, f, w2,  0xb5c0fbcfU);
+    XLOG_SHA256_R(f, g, h, a, b, c, d, e, w3,  0xe9b5dba5U);
+    XLOG_SHA256_R(e, f, g, h, a, b, c, d, w4,  0x3956c25bU);
+    XLOG_SHA256_R(d, e, f, g, h, a, b, c, w5,  0x59f111f1U);
+    XLOG_SHA256_R(c, d, e, f, g, h, a, b, w6,  0x923f82a4U);
+    XLOG_SHA256_R(b, c, d, e, f, g, h, a, w7,  0xab1c5ed5U);
+    XLOG_SHA256_R(a, b, c, d, e, f, g, h, w8,  0xd807aa98U);
+    XLOG_SHA256_R(h, a, b, c, d, e, f, g, w9,  0x12835b01U);
+    XLOG_SHA256_R(g, h, a, b, c, d, e, f, w10, 0x243185beU);
+    XLOG_SHA256_R(f, g, h, a, b, c, d, e, w11, 0x550c7dc3U);
+    XLOG_SHA256_R(e, f, g, h, a, b, c, d, w12, 0x72be5d74U);
+    XLOG_SHA256_R(d, e, f, g, h, a, b, c, w13, 0x80deb1feU);
+    XLOG_SHA256_R(c, d, e, f, g, h, a, b, w14, 0x9bdc06a7U);
+    XLOG_SHA256_R(b, c, d, e, f, g, h, a, w15, 0xc19bf174U);
+
+    // Rounds 16..31
+    XLOG_SHA256_R(a, b, c, d, e, f, g, h, XLOG_SHA256_EX(w0,  w1,  w9,  w14), 0xe49b69c1U);
+    XLOG_SHA256_R(h, a, b, c, d, e, f, g, XLOG_SHA256_EX(w1,  w2,  w10, w15), 0xefbe4786U);
+    XLOG_SHA256_R(g, h, a, b, c, d, e, f, XLOG_SHA256_EX(w2,  w3,  w11, w0),  0x0fc19dc6U);
+    XLOG_SHA256_R(f, g, h, a, b, c, d, e, XLOG_SHA256_EX(w3,  w4,  w12, w1),  0x240ca1ccU);
+    XLOG_SHA256_R(e, f, g, h, a, b, c, d, XLOG_SHA256_EX(w4,  w5,  w13, w2),  0x2de92c6fU);
+    XLOG_SHA256_R(d, e, f, g, h, a, b, c, XLOG_SHA256_EX(w5,  w6,  w14, w3),  0x4a7484aaU);
+    XLOG_SHA256_R(c, d, e, f, g, h, a, b, XLOG_SHA256_EX(w6,  w7,  w15, w4),  0x5cb0a9dcU);
+    XLOG_SHA256_R(b, c, d, e, f, g, h, a, XLOG_SHA256_EX(w7,  w8,  w0,  w5),  0x76f988daU);
+    XLOG_SHA256_R(a, b, c, d, e, f, g, h, XLOG_SHA256_EX(w8,  w9,  w1,  w6),  0x983e5152U);
+    XLOG_SHA256_R(h, a, b, c, d, e, f, g, XLOG_SHA256_EX(w9,  w10, w2,  w7),  0xa831c66dU);
+    XLOG_SHA256_R(g, h, a, b, c, d, e, f, XLOG_SHA256_EX(w10, w11, w3,  w8),  0xb00327c8U);
+    XLOG_SHA256_R(f, g, h, a, b, c, d, e, XLOG_SHA256_EX(w11, w12, w4,  w9),  0xbf597fc7U);
+    XLOG_SHA256_R(e, f, g, h, a, b, c, d, XLOG_SHA256_EX(w12, w13, w5,  w10), 0xc6e00bf3U);
+    XLOG_SHA256_R(d, e, f, g, h, a, b, c, XLOG_SHA256_EX(w13, w14, w6,  w11), 0xd5a79147U);
+    XLOG_SHA256_R(c, d, e, f, g, h, a, b, XLOG_SHA256_EX(w14, w15, w7,  w12), 0x06ca6351U);
+    XLOG_SHA256_R(b, c, d, e, f, g, h, a, XLOG_SHA256_EX(w15, w0,  w8,  w13), 0x14292967U);
+
+    // Rounds 32..47
+    XLOG_SHA256_R(a, b, c, d, e, f, g, h, XLOG_SHA256_EX(w0,  w1,  w9,  w14), 0x27b70a85U);
+    XLOG_SHA256_R(h, a, b, c, d, e, f, g, XLOG_SHA256_EX(w1,  w2,  w10, w15), 0x2e1b2138U);
+    XLOG_SHA256_R(g, h, a, b, c, d, e, f, XLOG_SHA256_EX(w2,  w3,  w11, w0),  0x4d2c6dfcU);
+    XLOG_SHA256_R(f, g, h, a, b, c, d, e, XLOG_SHA256_EX(w3,  w4,  w12, w1),  0x53380d13U);
+    XLOG_SHA256_R(e, f, g, h, a, b, c, d, XLOG_SHA256_EX(w4,  w5,  w13, w2),  0x650a7354U);
+    XLOG_SHA256_R(d, e, f, g, h, a, b, c, XLOG_SHA256_EX(w5,  w6,  w14, w3),  0x766a0abbU);
+    XLOG_SHA256_R(c, d, e, f, g, h, a, b, XLOG_SHA256_EX(w6,  w7,  w15, w4),  0x81c2c92eU);
+    XLOG_SHA256_R(b, c, d, e, f, g, h, a, XLOG_SHA256_EX(w7,  w8,  w0,  w5),  0x92722c85U);
+    XLOG_SHA256_R(a, b, c, d, e, f, g, h, XLOG_SHA256_EX(w8,  w9,  w1,  w6),  0xa2bfe8a1U);
+    XLOG_SHA256_R(h, a, b, c, d, e, f, g, XLOG_SHA256_EX(w9,  w10, w2,  w7),  0xa81a664bU);
+    XLOG_SHA256_R(g, h, a, b, c, d, e, f, XLOG_SHA256_EX(w10, w11, w3,  w8),  0xc24b8b70U);
+    XLOG_SHA256_R(f, g, h, a, b, c, d, e, XLOG_SHA256_EX(w11, w12, w4,  w9),  0xc76c51a3U);
+    XLOG_SHA256_R(e, f, g, h, a, b, c, d, XLOG_SHA256_EX(w12, w13, w5,  w10), 0xd192e819U);
+    XLOG_SHA256_R(d, e, f, g, h, a, b, c, XLOG_SHA256_EX(w13, w14, w6,  w11), 0xd6990624U);
+    XLOG_SHA256_R(c, d, e, f, g, h, a, b, XLOG_SHA256_EX(w14, w15, w7,  w12), 0xf40e3585U);
+    XLOG_SHA256_R(b, c, d, e, f, g, h, a, XLOG_SHA256_EX(w15, w0,  w8,  w13), 0x106aa070U);
+
+    // Rounds 48..63
+    XLOG_SHA256_R(a, b, c, d, e, f, g, h, XLOG_SHA256_EX(w0,  w1,  w9,  w14), 0x19a4c116U);
+    XLOG_SHA256_R(h, a, b, c, d, e, f, g, XLOG_SHA256_EX(w1,  w2,  w10, w15), 0x1e376c08U);
+    XLOG_SHA256_R(g, h, a, b, c, d, e, f, XLOG_SHA256_EX(w2,  w3,  w11, w0),  0x2748774cU);
+    XLOG_SHA256_R(f, g, h, a, b, c, d, e, XLOG_SHA256_EX(w3,  w4,  w12, w1),  0x34b0bcb5U);
+    XLOG_SHA256_R(e, f, g, h, a, b, c, d, XLOG_SHA256_EX(w4,  w5,  w13, w2),  0x391c0cb3U);
+    XLOG_SHA256_R(d, e, f, g, h, a, b, c, XLOG_SHA256_EX(w5,  w6,  w14, w3),  0x4ed8aa4aU);
+    XLOG_SHA256_R(c, d, e, f, g, h, a, b, XLOG_SHA256_EX(w6,  w7,  w15, w4),  0x5b9cca4fU);
+    XLOG_SHA256_R(b, c, d, e, f, g, h, a, XLOG_SHA256_EX(w7,  w8,  w0,  w5),  0x682e6ff3U);
+    XLOG_SHA256_R(a, b, c, d, e, f, g, h, XLOG_SHA256_EX(w8,  w9,  w1,  w6),  0x748f82eeU);
+    XLOG_SHA256_R(h, a, b, c, d, e, f, g, XLOG_SHA256_EX(w9,  w10, w2,  w7),  0x78a5636fU);
+    XLOG_SHA256_R(g, h, a, b, c, d, e, f, XLOG_SHA256_EX(w10, w11, w3,  w8),  0x84c87814U);
+    XLOG_SHA256_R(f, g, h, a, b, c, d, e, XLOG_SHA256_EX(w11, w12, w4,  w9),  0x8cc70208U);
+    XLOG_SHA256_R(e, f, g, h, a, b, c, d, XLOG_SHA256_EX(w12, w13, w5,  w10), 0x90befffaU);
+    XLOG_SHA256_R(d, e, f, g, h, a, b, c, XLOG_SHA256_EX(w13, w14, w6,  w11), 0xa4506cebU);
+    XLOG_SHA256_R(c, d, e, f, g, h, a, b, XLOG_SHA256_EX(w14, w15, w7,  w12), 0xbef9a3f7U);
+    XLOG_SHA256_R(b, c, d, e, f, g, h, a, XLOG_SHA256_EX(w15, w0,  w8,  w13), 0xc67178f2U);
+
+#undef XLOG_SHA256_EX
+#undef XLOG_SHA256_R
+
+    state[0] += a;
+    state[1] += b;
+    state[2] += c;
+    state[3] += d;
+    state[4] += e;
+    state[5] += f;
+    state[6] += g;
+    state[7] += h;
 }
 
 __device__ bool sha256_block_count(uint64_t length,uint64_t* blocks) {
@@ -465,106 +637,64 @@ __device__ bool sha256_block_count(uint64_t length,uint64_t* blocks) {
 
 template<class Bytes>
 __device__ void sha256(Bytes input, uint64_t length, uint64_t *output, NativeWorkTally *work = nullptr) {
-    constexpr uint32_t constants[64] = {
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
-        0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
-        0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
-        0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
-        0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
-        0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
-        0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
-        0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-    };
-    uint64_t block_count=0;
-    if(!sha256_block_count(length,&block_count)) {
-        if(work)work->overflow=1;
+    uint64_t block_count = 0;
+    if (!sha256_block_count(length, &block_count)) {
+        if (work) work->overflow = 1;
         return;
     }
+    charge_native(work, NativeWorkEvent::ShaBlock, block_count);
     const uint64_t bit_length = static_cast<uint64_t>(length) * 8;
     const uint64_t length_offset = block_count * 64 - 8;
-    uint32_t state[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-                         0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
-    for (uint64_t block = 0; block < block_count; ++block) {
-        charge_native(work, NativeWorkEvent::ShaBlock, 1);
-        uint32_t schedule[64];
+    uint32_t state[8] = {0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU,
+                         0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U};
+    const uint64_t full_blocks = length / 64;
+    for (uint64_t block = 0; block < full_blocks; ++block) {
+        const uint64_t base = block * 64;
+        sha256_compress(
+            state,
+            sha256_load_word(input, base + 0),
+            sha256_load_word(input, base + 4),
+            sha256_load_word(input, base + 8),
+            sha256_load_word(input, base + 12),
+            sha256_load_word(input, base + 16),
+            sha256_load_word(input, base + 20),
+            sha256_load_word(input, base + 24),
+            sha256_load_word(input, base + 28),
+            sha256_load_word(input, base + 32),
+            sha256_load_word(input, base + 36),
+            sha256_load_word(input, base + 40),
+            sha256_load_word(input, base + 44),
+            sha256_load_word(input, base + 48),
+            sha256_load_word(input, base + 52),
+            sha256_load_word(input, base + 56),
+            sha256_load_word(input, base + 60)
+        );
+    }
+    for (uint64_t block = full_blocks; block < block_count; ++block) {
+        uint32_t w[16];
         const uint64_t block_offset = block * 64;
-        if (block_offset <= length && length - block_offset >= 64) {
-            for (uint32_t index = 0; index < 16; ++index) {
-                const uint64_t offset = block_offset + index * 4;
-                schedule[index] = uint32_t(input[offset]) << 24 |
-                    uint32_t(input[offset + 1]) << 16 |
-                    uint32_t(input[offset + 2]) << 8 | uint32_t(input[offset + 3]);
+        for (uint32_t index = 0; index < 16; ++index) {
+            uint32_t word = 0;
+            for (uint32_t byte = 0; byte < 4; ++byte) {
+                const uint64_t offset = block_offset + index * 4 + byte;
+                const uint8_t value = offset < length ? input[offset] :
+                    offset == length ? 0x80 : offset >= length_offset ?
+                    uint8_t(bit_length >> ((block_count * 64 - 1 - offset) * 8)) : 0;
+                word = (word << 8) | value;
             }
-        } else {
-            for (uint32_t index = 0; index < 16; ++index) {
-                uint32_t word = 0;
-                for (uint32_t byte = 0; byte < 4; ++byte) {
-                    const uint64_t offset = block_offset + index * 4 + byte;
-                    const uint8_t value = offset < length ? input[offset] :
-                        offset == length ? 0x80 : offset >= length_offset ?
-                        uint8_t(bit_length >> ((block_count * 64 - 1 - offset) * 8)) : 0;
-                    word = (word << 8) | value;
-                }
-                schedule[index] = word;
-            }
+            w[index] = word;
         }
-        for (uint32_t index = 16; index < 64; ++index) {
-            const uint32_t a = schedule[index - 15];
-            const uint32_t b = schedule[index - 2];
-            const uint32_t s0 = rotate_right(a, 7) ^ rotate_right(a, 18) ^ (a >> 3);
-            const uint32_t s1 = rotate_right(b, 17) ^ rotate_right(b, 19) ^ (b >> 10);
-            schedule[index] = schedule[index - 16] + s0 + schedule[index - 7] + s1;
-        }
-        uint32_t a = state[0];
-        uint32_t b = state[1];
-        uint32_t c = state[2];
-        uint32_t d = state[3];
-        uint32_t e = state[4];
-        uint32_t f = state[5];
-        uint32_t g = state[6];
-        uint32_t h = state[7];
-        for (uint32_t index = 0; index < 64; ++index) {
-            const uint32_t sum1 = rotate_right(e, 6) ^ rotate_right(e, 11) ^ rotate_right(e, 25);
-            const uint32_t choice = (e & f) ^ ((~e) & g);
-            const uint32_t temp1 = h + sum1 + choice + constants[index] + schedule[index];
-            const uint32_t sum0 = rotate_right(a, 2) ^ rotate_right(a, 13) ^ rotate_right(a, 22);
-            const uint32_t majority = (a & b) ^ (a & c) ^ (b & c);
-            const uint32_t temp2 = sum0 + majority;
-            h = g;
-            g = f;
-            f = e;
-            e = d + temp1;
-            d = c;
-            c = b;
-            b = a;
-            a = temp1 + temp2;
-        }
-        state[0] += a;
-        state[1] += b;
-        state[2] += c;
-        state[3] += d;
-        state[4] += e;
-        state[5] += f;
-        state[6] += g;
-        state[7] += h;
+        sha256_compress(
+            state,
+            w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7],
+            w[8], w[9], w[10], w[11], w[12], w[13], w[14], w[15]
+        );
     }
     charge_native(work, NativeWorkEvent::CanonicalByte, 32);
-    uint8_t digest[32];
-    for (uint32_t index = 0; index < 8; ++index) {
-        digest[index * 4] = static_cast<uint8_t>(state[index] >> 24);
-        digest[index * 4 + 1] = static_cast<uint8_t>(state[index] >> 16);
-        digest[index * 4 + 2] = static_cast<uint8_t>(state[index] >> 8);
-        digest[index * 4 + 3] = static_cast<uint8_t>(state[index]);
-    }
     for (uint32_t word = 0; word < 4; ++word) {
-        uint64_t value = 0;
-        for (uint32_t byte = 0; byte < 8; ++byte) {
-            value |= static_cast<uint64_t>(digest[word * 8 + byte]) << (byte * 8);
-        }
-        output[word] = value;
+        const uint64_t lo = static_cast<uint64_t>(sha256_bswap32(state[word * 2]));
+        const uint64_t hi = static_cast<uint64_t>(sha256_bswap32(state[word * 2 + 1]));
+        output[word] = lo | (hi << 32);
     }
 }
 
