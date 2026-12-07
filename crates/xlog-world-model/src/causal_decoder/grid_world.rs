@@ -6,8 +6,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::Mutex;
 use xlog_cuda::tensor::{
-    DenseGridTarget, GRID_CELLS, GRID_COLORS, GRID_READOUT, GRID_SIDE, GRID_TOKENS,
+    DenseGridTarget, SparseAttentionBias, GRID_CELLS, GRID_COLORS, GRID_READOUT, GRID_SIDE,
+    GRID_TOKENS,
 };
+use xlog_cuda::DlpackManagedTensor;
 
 mod edits;
 mod encoding;
@@ -26,14 +28,43 @@ pub use meta_datalog::{
     BUILTIN_INITIAL_ACQUISITION_RULE,
 };
 pub use relational::{
-    decode_encoded_offset, encode_signed_offset, DerivedRelationalEffect, DerivedRelationalHazard,
-    DerivedRelationalSubgoal, DisabledScope, RelationalActivationReport, RelationalDefinition,
-    RelationalDefinitionKind, RelationalProofTrace, RelationalRuleProvenance,
-    RelationalWeightReport, SceneFacts, SceneRelationData, DEFAULT_CONFIDENCE_BP, GRID_PATCHES,
-    MAX_CONFIDENCE_BP, MAX_ENCODED_OFFSET, OFFSET_ENCODING_BIAS,
+    DerivedRelationalEffect, DerivedRelationalHazard, DerivedRelationalSubgoal, DisabledScope,
+    RelationalActivationReport, RelationalDefinition, RelationalDefinitionKind,
+    RelationalProofTrace, RelationalRuleProvenance, RelationalWeightReport, SceneFacts,
+    SceneRelationData, DEFAULT_CONFIDENCE_BP, GRID_PATCHES, MAX_CONFIDENCE_BP,
 };
-pub use symbolic_prior::{confidence_bp_to_probability, CELL_OBJECT_IDS_BYTES, NO_OBJECT_ID};
+pub use symbolic_prior::{
+    confidence_bp_to_probability, DirectRelationalInputs, RelationalPriorGrads,
+    RelationalRouteEdge, RelationalValueEdge,
+};
 use xlog_ir::tensor::TensorParameter;
+
+/// Combined exact reverse-mode gradients with respect to sparse COO relational inputs
+/// (`P_sym` factorized prior path + CSR structural attention bias path).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RelationalVjpResult {
+    /// Exact scalar dense-grid loss for this transition (`0.0` when returned from batch training).
+    pub loss: f32,
+    /// Combined `∂L/∂w_r` (`psym_grad_rule_weights + attn_grad_rule_weights`).
+    pub grad_rule_weights: Vec<f32>,
+    /// Combined `∂L/∂edge_val[e]` (`psym_grad_edge_weights + attn_grad_edge_weights`).
+    pub grad_edge_weights: Vec<f32>,
+    /// `∂L/∂edge_val[v]` through `P_sym`.
+    pub grad_value_weights: Vec<f32>,
+    /// `∂L/∂w_r` contribution from the `P_sym` factorized prior path alone.
+    pub psym_grad_rule_weights: Vec<f32>,
+    /// `∂L/∂w_r` contribution from the CSR structural attention bias path summed across passes & heads.
+    pub attn_grad_rule_weights: Vec<f32>,
+    /// Per-pass, per-head attention-bias gradient `∂L/∂w_{head,r}^{(t)}` in row-major
+    /// `[pass_count, heads, num_rules]` order (`pass_count == 1` when tied, `DEPTHS` when untied).
+    pub grad_attention_rule_weights: Vec<f32>,
+    /// Shape `[pass_count, heads, num_rules]` of `grad_attention_rule_weights`.
+    pub attention_rule_weights_shape: [usize; 3],
+    /// `∂L/∂edge_val[e]` contribution from the `P_sym` path alone.
+    pub psym_grad_edge_weights: Vec<f32>,
+    /// `∂L/∂edge_val[e]` contribution from the CSR structural attention bias path alone.
+    pub attn_grad_edge_weights: Vec<f32>,
+}
 
 /// Maximum number of sequential transitions per chunk in `fit_sequence`.
 pub const MAX_SEQUENCE_CHUNK_LEN: usize = 16;
@@ -73,6 +104,12 @@ pub struct GridWorldReadout {
     pub action_role_width: usize,
     /// Add per-patch zero-init symbolic AdaLN and Q/K modulation inside refinement blocks.
     pub symbolic_attention_modulation: bool,
+    /// Enable sparse CSR structural attention bias `Σ_r w_{head,r}^{(t)} · A_r` in refinement attention layers.
+    pub relational_attention_bias: bool,
+    /// Tie relational attention bias weights across refinement passes (`[1, heads, R]` instead of `[DEPTHS, heads, R]`).
+    pub tie_relational_attention_weights: bool,
+    /// Zero-initialize output residual head weights (`*.outcome.weight`) so step-0 residual is exact zero.
+    pub zero_init_residual_head: bool,
     /// Refinement depth (`1..=4`, default `4`) at which acquired spatial insertions execute.
     pub insertion_depth: Option<usize>,
     /// Apply 2D spatial rotary embeddings on the 32x32 patch grid (CLS unrotated) in attention.
@@ -93,6 +130,9 @@ impl From<bool> for GridWorldReadout {
             shared_cell_head: false,
             action_role_width: 0,
             symbolic_attention_modulation: false,
+            relational_attention_bias: false,
+            tie_relational_attention_weights: false,
+            zero_init_residual_head: true,
             insertion_depth: None,
             spatial_rope_2d: false,
             episode_state_slots: 0,
@@ -137,10 +177,15 @@ pub struct GridWorldActionInputs {
     pub disable_role_features: bool,
     /// Optional EDB scene facts evaluated by registered GPU Datalog/DRed relational definitions.
     pub scene_facts: Option<SceneFacts>,
-    /// Optional raster-ordered `4096 x u16` little-endian cell object IDs (`65535` = no object).
-    pub cell_object_ids: Option<Vec<u8>>,
-    /// Optional explicit background fill color (`0..16`) for vacated symbolic cells.
-    pub bg_color: Option<u8>,
+    /// Optional direct sparse COO state-routing edges `(rule_slot, dst_cell, src_cell, edge_val)`.
+    pub relational_edges: Option<Vec<RelationalRouteEdge>>,
+    /// Optional direct sparse COO discrete value assignments `(rule_slot, dst_cell, value, edge_val)`.
+    pub relational_values: Option<Vec<RelationalValueEdge>>,
+    /// Optional rule weights `w_r` aligned with `relational_edges` / `relational_values`.
+    pub rule_weights: Option<Vec<f32>>,
+    /// Optional per-pass, per-head attention bias weights `w_{head,r}^{(t)}`
+    /// (`[DEPTHS, heads, R]`, tied `[heads, R]`, or `[R]`).
+    pub attention_rule_weights: Option<Vec<f32>>,
 }
 
 /// One actually played transition, with history ordered from oldest to newest.
@@ -260,12 +305,15 @@ pub struct GridWorldRollout {
     pub seed: u64,
 }
 
-/// Result of one sequence or rollout update, optionally carrying detached final episode states.
+/// Result of one sequence or rollout update, optionally carrying detached final episode states
+/// and per-step relational gradients.
 pub struct GridWorldSequenceFit {
     /// Standard published minibatch metrics.
     pub fit: GridWorldFit,
     /// Detached final episode states (one per chunk) when requested with `return_final_states=true`.
     pub final_episode_states: Vec<Option<Vec<u8>>>,
+    /// Per-step relational gradients when requested with `return_relational_grads=true`.
+    pub relational_grads: Vec<RelationalVjpResult>,
 }
 
 fn is_zero(value: &usize) -> bool {
@@ -286,6 +334,10 @@ struct Configuration {
     action_role_width: Option<usize>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     symbolic_attention_modulation: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    relational_attention_bias: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    tie_relational_attention_weights: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     insertion_depth: Option<usize>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -316,6 +368,7 @@ impl Configuration {
     fn graph_options(&self) -> GridGraphOptions {
         GridGraphOptions {
             symbolic_attention_modulation: self.symbolic_attention_modulation,
+            relational_attention_bias: self.relational_attention_bias,
             insertion_depth: self.insertion_depth.unwrap_or(DEPTHS),
             spatial_rope_2d: self.spatial_rope_2d,
             episode_state_slots: self.episode_state_slots,
@@ -504,6 +557,8 @@ impl NativeGridWorldModel {
             action_role_width: (readout.action_role_width != 0)
                 .then_some(readout.action_role_width),
             symbolic_attention_modulation: readout.symbolic_attention_modulation,
+            relational_attention_bias: readout.relational_attention_bias,
+            tie_relational_attention_weights: readout.tie_relational_attention_weights,
             insertion_depth: (insertion_depth != DEPTHS).then_some(insertion_depth),
             spatial_rope_2d: readout.spatial_rope_2d,
             episode_state_slots: readout.episode_state_slots,
@@ -535,7 +590,7 @@ impl NativeGridWorldModel {
         let mut parameters = Vec::with_capacity(program.parameters.len());
         let mut optimizers = BTreeMap::new();
         for (id, p) in program.parameters.iter().enumerate() {
-            let zero = p.name.ends_with(".outcome.weight")
+            let zero = (readout.zero_init_residual_head && p.name.ends_with(".outcome.weight"))
                 || p.name.ends_with(".bias")
                 || p.name == graph::ACTION_ROLE_WEIGHT
                 || p.name == graph::EPISODE_IN_WEIGHT
@@ -1259,11 +1314,90 @@ impl NativeGridWorldModel {
 
     fn prior_input_from_synthesis(
         &self,
-        frame: &GridWorldFrame,
-        synthesis: &symbolic_prior::SymbolicTransitionSynthesis,
+        synthesis: &symbolic_prior::RelationalPriorSynthesis,
     ) -> Result<NativeTensor> {
-        let rows = symbolic_prior::build_prior_readout_rows(&self.prior, frame, synthesis)?;
-        upload(&self.model.executor, &rows, GRID_READOUT)
+        upload(
+            &self.model.executor,
+            &synthesis.prior_readout_rows,
+            GRID_READOUT,
+        )
+    }
+
+    /// Number of attention heads per refinement pass (`width / 64`).
+    pub fn attention_heads(&self) -> usize {
+        self.config.encoding.width() / 64
+    }
+
+    /// Number of refinement attention passes (`DEPTHS = 4`).
+    pub fn refinement_depths(&self) -> usize {
+        DEPTHS
+    }
+
+    /// Whether relational attention bias weights are tied across refinement passes.
+    pub fn tie_relational_attention_weights(&self) -> bool {
+        self.config.tie_relational_attention_weights
+    }
+
+    fn upload_sparse_bias_from_routes(
+        &self,
+        route_edges: &[RelationalRouteEdge],
+        rule_weights: &[f32],
+        attention_rule_weights: Option<&[f32]>,
+    ) -> Result<Option<SparseAttentionBias>> {
+        if !self.config.relational_attention_bias
+            || route_edges.is_empty()
+            || rule_weights.is_empty()
+        {
+            return Ok(None);
+        }
+        let pass_count = if self.config.tie_relational_attention_weights {
+            1
+        } else {
+            DEPTHS
+        };
+        let heads = self.attention_heads();
+        let host = symbolic_prior::build_patch_csr_from_route_edges(
+            route_edges,
+            rule_weights,
+            attention_rule_weights,
+            pass_count,
+            heads,
+        )?;
+        self.model.executor.upload_sparse_attention_bias(&host)
+    }
+
+    /// CUDA device ordinal owning this resident grid world model.
+    pub fn device(&self) -> usize {
+        self.model.device
+    }
+
+    /// Export a 1D FP32 host slice as a CUDA DLPack tensor (`[1, len]`) on the model's device.
+    pub fn export_f32_row_dlpack(&self, values: &[f32]) -> Result<DlpackManagedTensor> {
+        let tensor = self.model.executor.upload_f32_row(values)?;
+        tensor.export()
+    }
+
+    /// Export a 2D row-major FP32 host slice as a CUDA DLPack tensor (`[rows, columns]`).
+    pub fn export_f32_matrix_dlpack(
+        &self,
+        rows: usize,
+        columns: usize,
+        values: &[f32],
+    ) -> Result<DlpackManagedTensor> {
+        if rows.checked_mul(columns) != Some(values.len()) {
+            return Err(invalid("DLPack matrix shape mismatch"));
+        }
+        let mut tensor = self.model.executor.allocate_tensor(TensorValueShape {
+            rows,
+            columns,
+            float32: true,
+        })?;
+        let mut bytes = Vec::with_capacity(values.len() * size_of::<f32>());
+        for &v in values {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        self.model.executor.write_tensor(&mut tensor, 0, &bytes)?;
+        tensor.export()
     }
 
     fn action_role_input(&self, inputs: &GridWorldActionInputs) -> Result<Option<NativeTensor>> {
@@ -1432,14 +1566,6 @@ impl NativeGridWorldModel {
             .iter()
             .map(|&action| ActionFeatures::new(self.config.encoding, current, available, action))
             .collect::<Result<Vec<_>>>()?;
-        if let Some(rows) = action_inputs {
-            for row in rows {
-                if let Some(ids) = row.cell_object_ids.as_deref() {
-                    let _ = symbolic_prior::parse_cell_object_ids(ids)?;
-                }
-                symbolic_prior::validate_bg_color(row.bg_color)?;
-            }
-        }
         let mut history = self.history_inputs(frames, roles)?;
         let current_frame_tensor = history[2].clone();
         if let Some(ep) = &ep_tensor {
@@ -1487,7 +1613,8 @@ impl NativeGridWorldModel {
                            action_tensor: &NativeTensor,
                            prior: &NativeTensor,
                            component: &Option<NativeTensor>,
-                           role_tensor: &Option<NativeTensor>|
+                           role_tensor: &Option<NativeTensor>,
+                           sparse_bias: Option<&SparseAttentionBias>|
          -> Result<NativeTensor> {
             let mut obs = vec![encoded.clone(), action_tensor.clone(), prior.clone()];
             if self.config.encoding.has_local_readout() {
@@ -1498,13 +1625,14 @@ impl NativeGridWorldModel {
             if let Some(ep) = &ep_tensor {
                 obs.push(ep.clone());
             }
-            let (output, _) = self.model.executor.execute_inputs(
+            let (output, _) = self.model.executor.execute_inputs_with_sparse_bias(
                 prog,
                 dec_weights,
                 TensorInputs::Observations(&obs),
                 0,
                 None,
                 None,
+                sparse_bias,
             )?;
             Ok(output)
         };
@@ -1588,6 +1716,8 @@ impl NativeGridWorldModel {
                     roles_ablated,
                     prior_enabled,
                     prior_ablated,
+                    bias_enabled,
+                    bias_ablated,
                     fired_rule_ids,
                     fired_patch_mask,
                     rule_provenance,
@@ -1618,29 +1748,59 @@ impl NativeGridWorldModel {
                         (None, None)
                     };
 
-                    let syn_enabled = inputs
-                        .cell_object_ids
-                        .as_deref()
-                        .map(|ids| {
-                            symbolic_prior::synthesize_symbolic_transition(
-                                current,
-                                ids,
-                                inputs.bg_color,
-                                &pair.enabled.derived_effects,
-                            )
-                        })
-                        .transpose()?;
-                    let syn_ablated = if let (Some(ids), Some(ab)) =
-                        (inputs.cell_object_ids.as_deref(), pair.ablated.as_ref())
-                    {
-                        Some(symbolic_prior::synthesize_symbolic_transition(
+                    let (routes_on, values_on, weights_on) =
+                        symbolic_prior::resolve_step_relational_coo(
+                            &self.config.relational_definitions,
+                            Some(&pair.enabled.derived_effects),
+                            inputs.relational_edges.as_deref(),
+                            inputs.relational_values.as_deref(),
+                            inputs.rule_weights.as_deref(),
+                        )?;
+                    let syn_enabled = if !routes_on.is_empty() || !values_on.is_empty() {
+                        Some(symbolic_prior::synthesize_relational_prior(
+                            &self.prior,
                             current,
-                            ids,
-                            inputs.bg_color,
-                            &ab.derived_effects,
+                            &routes_on,
+                            &values_on,
+                            &weights_on,
                         )?)
                     } else {
                         None
+                    };
+                    let b_on = self.upload_sparse_bias_from_routes(
+                        &routes_on,
+                        &weights_on,
+                        inputs.attention_rule_weights.as_deref(),
+                    )?;
+
+                    let (syn_ablated, b_off) = if let Some(ab) = pair.ablated.as_ref() {
+                        let (routes_off, values_off, weights_off) =
+                            symbolic_prior::resolve_step_relational_coo(
+                                &self.config.relational_definitions,
+                                Some(&ab.derived_effects),
+                                inputs.relational_edges.as_deref(),
+                                inputs.relational_values.as_deref(),
+                                inputs.rule_weights.as_deref(),
+                            )?;
+                        let syn_off = if !routes_off.is_empty() || !values_off.is_empty() {
+                            Some(symbolic_prior::synthesize_relational_prior(
+                                &self.prior,
+                                current,
+                                &routes_off,
+                                &values_off,
+                                &weights_off,
+                            )?)
+                        } else {
+                            None
+                        };
+                        let bias_off = self.upload_sparse_bias_from_routes(
+                            &routes_off,
+                            &weights_off,
+                            inputs.attention_rule_weights.as_deref(),
+                        )?;
+                        (syn_off, bias_off)
+                    } else {
+                        (None, b_on.clone())
                     };
 
                     let (prior_on, prior_off, manual_override) =
@@ -1650,15 +1810,16 @@ impl NativeGridWorldModel {
                         } else {
                             let p_on = match syn_enabled.as_ref() {
                                 Some(se) if se.applied_cells > 0 => {
-                                    self.prior_input_from_synthesis(current, se)?
+                                    self.prior_input_from_synthesis(se)?
                                 }
                                 _ => get_default_prior()?,
                             };
                             let p_off = match syn_ablated.as_ref() {
                                 Some(sa) if sa.applied_cells > 0 => {
-                                    self.prior_input_from_synthesis(current, sa)?
+                                    self.prior_input_from_synthesis(sa)?
                                 }
                                 Some(_) => get_default_prior()?,
+                                None if pair.ablated.is_some() => get_default_prior()?,
                                 None => p_on.clone(),
                             };
                             (p_on, p_off, false)
@@ -1672,7 +1833,7 @@ impl NativeGridWorldModel {
                         &pair.enabled
                     };
                     let active_syn = if use_ablated_view {
-                        syn_ablated.as_ref().or(syn_enabled.as_ref())
+                        syn_ablated.as_ref()
                     } else {
                         syn_enabled.as_ref()
                     };
@@ -1692,6 +1853,8 @@ impl NativeGridWorldModel {
                         off_tensor,
                         prior_on,
                         prior_off,
+                        b_on,
+                        b_off,
                         active_view.fired_rule_ids.clone(),
                         mask,
                         active_view.rule_provenance.clone(),
@@ -1706,24 +1869,63 @@ impl NativeGridWorldModel {
                         pair.disabled_calls,
                     )
                 } else {
-                    let prior = if let Some(logs) = inputs.prior_log_probs.as_deref() {
-                        self.prior_input(current, Some(logs))?
+                    let (routes, values, weights) = symbolic_prior::resolve_step_relational_coo(
+                        &self.config.relational_definitions,
+                        None,
+                        inputs.relational_edges.as_deref(),
+                        inputs.relational_values.as_deref(),
+                        inputs.rule_weights.as_deref(),
+                    )?;
+                    let syn = if !routes.is_empty() || !values.is_empty() {
+                        Some(symbolic_prior::synthesize_relational_prior(
+                            &self.prior,
+                            current,
+                            &routes,
+                            &values,
+                            &weights,
+                        )?)
                     } else {
-                        get_default_prior()?
+                        None
                     };
+                    let bias = self.upload_sparse_bias_from_routes(
+                        &routes,
+                        &weights,
+                        inputs.attention_rule_weights.as_deref(),
+                    )?;
+                    let (prior, applied_cells, mask) =
+                        if let Some(logs) = inputs.prior_log_probs.as_deref() {
+                            (
+                                self.prior_input(current, Some(logs))?,
+                                0,
+                                syn.as_ref().map_or_else(
+                                    || vec![false; GRID_PATCHES],
+                                    |s| s.applied_patch_mask.clone(),
+                                ),
+                            )
+                        } else if let Some(s) = syn.as_ref().filter(|s| s.applied_cells > 0) {
+                            (
+                                self.prior_input_from_synthesis(s)?,
+                                s.applied_cells,
+                                s.applied_patch_mask.clone(),
+                            )
+                        } else {
+                            (get_default_prior()?, 0, vec![false; GRID_PATCHES])
+                        };
                     let roles = self.action_role_input(inputs)?;
                     (
                         roles.clone(),
                         roles,
                         prior.clone(),
                         prior,
+                        bias.clone(),
+                        bias,
                         Vec::new(),
-                        vec![false; GRID_PATCHES],
+                        mask,
                         Vec::new(),
                         Vec::new(),
                         Vec::new(),
                         Vec::new(),
-                        0,
+                        applied_cells,
                         0,
                     )
                 };
@@ -1736,6 +1938,7 @@ impl NativeGridWorldModel {
                         &prior_enabled,
                         &component,
                         &roles_enabled,
+                        bias_enabled.as_ref(),
                     )?;
                     split_decoder_output(&self.decoder, out)?
                 } else {
@@ -1747,6 +1950,7 @@ impl NativeGridWorldModel {
                                 &prior_ablated,
                                 &component,
                                 &roles_ablated,
+                                bias_ablated.as_ref(),
                             )?;
                             split_decoder_output(&ablated_decoder, out)?
                         }
@@ -1757,6 +1961,7 @@ impl NativeGridWorldModel {
                                 &prior_enabled,
                                 &component,
                                 &roles_enabled,
+                                bias_enabled.as_ref(),
                             )?;
                             let (logits_on, values_on, _) =
                                 split_decoder_output(&self.decoder, out_on)?;
@@ -1766,6 +1971,7 @@ impl NativeGridWorldModel {
                                 &prior_ablated,
                                 &component,
                                 &roles_ablated,
+                                bias_ablated.as_ref(),
                             )?;
                             let (_, _, ep_off) = split_decoder_output(&ablated_decoder, out_off)?;
                             (logits_on, values_on, ep_off)
@@ -1777,6 +1983,7 @@ impl NativeGridWorldModel {
                                 &prior_ablated,
                                 &component,
                                 &roles_ablated,
+                                bias_ablated.as_ref(),
                             )?;
                             let (logits_off, values_off, _) =
                                 split_decoder_output(&ablated_decoder, out_off)?;
@@ -1787,6 +1994,7 @@ impl NativeGridWorldModel {
                                     &prior_enabled,
                                     &component,
                                     &roles_enabled,
+                                    bias_enabled.as_ref(),
                                 )?;
                                 split_decoder_output(&self.decoder, out_on)?.2
                             } else {
@@ -1833,7 +2041,7 @@ impl NativeGridWorldModel {
             .collect()
     }
 
-    /// Execute only the compiled GPU Datalog/DRed program and deterministic symbolic prior
+    /// Execute only the compiled GPU Datalog/DRed program and smooth relational prior
     /// synthesizer across a menu of actions from one state, skipping the neural transformer.
     #[allow(clippy::too_many_arguments)]
     pub fn predict_symbolic_batch(
@@ -1843,9 +2051,7 @@ impl NativeGridWorldModel {
         actions: &[GridAction],
         shared_scene_facts: Option<&SceneFacts>,
         per_action_scene_facts: Option<&[Option<SceneFacts>]>,
-        shared_cell_object_ids: Option<&[u8]>,
-        per_action_cell_object_ids: Option<&[Option<Vec<u8>>]>,
-        bg_color: Option<u8>,
+        per_action_direct: Option<&[Option<DirectRelationalInputs>]>,
         disabled_definition: Option<&str>,
         return_log_probs: bool,
         collect_provenance: bool,
@@ -1855,19 +2061,10 @@ impl NativeGridWorldModel {
                 "scene_facts list must be aligned with the proposed action menu",
             ));
         }
-        if per_action_cell_object_ids.is_some_and(|rows| rows.len() != actions.len()) {
+        if per_action_direct.is_some_and(|rows| rows.len() != actions.len()) {
             return Err(invalid(
-                "cell_object_ids list must be aligned with the proposed action menu",
+                "direct relational inputs list must be aligned with the proposed action menu",
             ));
-        }
-        symbolic_prior::validate_bg_color(bg_color)?;
-        if let Some(ids) = shared_cell_object_ids {
-            let _ = symbolic_prior::parse_cell_object_ids(ids)?;
-        }
-        if let Some(rows) = per_action_cell_object_ids {
-            for row in rows.iter().flatten() {
-                let _ = symbolic_prior::parse_cell_object_ids(row)?;
-            }
         }
         let current = frames[2];
         if current.iter().any(|&c| usize::from(c) > GRID_COLORS) {
@@ -1929,10 +2126,6 @@ impl NativeGridWorldModel {
                 None
             };
 
-            let cell_ids = per_action_cell_object_ids
-                .and_then(|rows| rows[index].as_deref())
-                .or(shared_cell_object_ids);
-
             let (
                 fired_rule_ids,
                 mut fired_patch_mask,
@@ -1968,22 +2161,21 @@ impl NativeGridWorldModel {
                 )
             };
 
-            let syn = if let Some(ids) = cell_ids {
-                symbolic_prior::synthesize_symbolic_transition(
-                    current,
-                    ids,
-                    bg_color,
-                    &effect_pairs,
-                )?
-            } else {
-                symbolic_prior::SymbolicTransitionSynthesis {
-                    next_frame: *current,
-                    cell_overrides: vec![None; GRID_CELLS],
-                    applied_cells: 0,
-                    changed_cells: 0,
-                    applied_patch_mask: vec![false; GRID_PATCHES],
-                }
-            };
+            let direct = per_action_direct.and_then(|rows| rows[index].as_ref());
+            let (routes, values, weights) = symbolic_prior::resolve_step_relational_coo(
+                &self.config.relational_definitions,
+                Some(&effect_pairs),
+                direct.map(|d| d.route_edges.as_slice()),
+                direct.map(|d| d.value_edges.as_slice()),
+                direct.and_then(|d| d.rule_weights.as_deref()),
+            )?;
+            let syn = symbolic_prior::synthesize_relational_prior(
+                &self.prior,
+                current,
+                &routes,
+                &values,
+                &weights,
+            )?;
             for (dst, &src) in fired_patch_mask
                 .iter_mut()
                 .zip(syn.applied_patch_mask.iter())
@@ -1991,7 +2183,7 @@ impl NativeGridWorldModel {
                 *dst |= src;
             }
             let symbolic_prior_log_probs = return_log_probs
-                .then(|| symbolic_prior::build_prior_log_probs_bytes(&self.prior, current, &syn));
+                .then(|| symbolic_prior::build_prior_log_probs_bytes(current, &syn));
             let derived_effects = effect_pairs.into_iter().map(|(_, e)| e).collect();
             out.push(SymbolicGridPrediction {
                 symbolic_next_frame: syn.next_frame,
@@ -2122,17 +2314,15 @@ impl NativeGridWorldModel {
             None,
             None,
         )?;
-        if let Some(ids) = action_inputs.cell_object_ids.as_deref() {
-            let _ = symbolic_prior::parse_cell_object_ids(ids)?;
-        }
-        symbolic_prior::validate_bg_color(action_inputs.bg_color)?;
         let (action_tensor, component) = action_features.upload(&self.model.executor)?;
 
-        let (roles_on, roles_off, prior_on, prior_off, effective_mask): (
+        let (roles_on, roles_off, prior_on, prior_off, bias_on, bias_off, effective_mask): (
             Option<NativeTensor>,
             Option<NativeTensor>,
             NativeTensor,
             NativeTensor,
+            Option<SparseAttentionBias>,
+            Option<SparseAttentionBias>,
             Vec<bool>,
         ) = if let (false, Some(facts)) = (
             self.config.relational_definitions.is_empty(),
@@ -2154,12 +2344,8 @@ impl NativeGridWorldModel {
                 )?);
                 let off_t = if let Some(baseline) = baseline_action_role_features {
                     let off_inputs = GridWorldActionInputs {
-                        prior_log_probs: None,
                         action_role_features: Some(baseline.to_vec()),
-                        disable_role_features: false,
-                        scene_facts: None,
-                        cell_object_ids: None,
-                        bg_color: None,
+                        ..Default::default()
                     };
                     self.action_role_input(&off_inputs)?
                 } else if let Some(ab) = &pair.ablated {
@@ -2177,31 +2363,61 @@ impl NativeGridWorldModel {
             };
             let mut ablated_mask = pair.ablated_patch_mask;
             let mut enabled_mask = pair.enabled.fired_patch_mask;
-            let syn_on = action_inputs
-                .cell_object_ids
-                .as_deref()
-                .map(|ids| {
-                    symbolic_prior::synthesize_symbolic_transition(
-                        current,
-                        ids,
-                        action_inputs.bg_color,
-                        &pair.enabled.derived_effects,
-                    )
-                })
-                .transpose()?;
-            let syn_off = if let (Some(ids), Some(ab)) = (
-                action_inputs.cell_object_ids.as_deref(),
-                pair.ablated.as_ref(),
-            ) {
-                Some(symbolic_prior::synthesize_symbolic_transition(
+
+            let (routes_on, values_on, weights_on) = symbolic_prior::resolve_step_relational_coo(
+                &self.config.relational_definitions,
+                Some(&pair.enabled.derived_effects),
+                action_inputs.relational_edges.as_deref(),
+                action_inputs.relational_values.as_deref(),
+                action_inputs.rule_weights.as_deref(),
+            )?;
+            let syn_on = if !routes_on.is_empty() || !values_on.is_empty() {
+                Some(symbolic_prior::synthesize_relational_prior(
+                    &self.prior,
                     current,
-                    ids,
-                    action_inputs.bg_color,
-                    &ab.derived_effects,
+                    &routes_on,
+                    &values_on,
+                    &weights_on,
                 )?)
             } else {
                 None
             };
+            let b_on = self.upload_sparse_bias_from_routes(
+                &routes_on,
+                &weights_on,
+                action_inputs.attention_rule_weights.as_deref(),
+            )?;
+
+            let (syn_off, b_off) = if let Some(ab) = pair.ablated.as_ref() {
+                let (routes_off, values_off, weights_off) =
+                    symbolic_prior::resolve_step_relational_coo(
+                        &self.config.relational_definitions,
+                        Some(&ab.derived_effects),
+                        action_inputs.relational_edges.as_deref(),
+                        action_inputs.relational_values.as_deref(),
+                        action_inputs.rule_weights.as_deref(),
+                    )?;
+                let syn_o = if !routes_off.is_empty() || !values_off.is_empty() {
+                    Some(symbolic_prior::synthesize_relational_prior(
+                        &self.prior,
+                        current,
+                        &routes_off,
+                        &values_off,
+                        &weights_off,
+                    )?)
+                } else {
+                    None
+                };
+                let b_o = self.upload_sparse_bias_from_routes(
+                    &routes_off,
+                    &weights_off,
+                    action_inputs.attention_rule_weights.as_deref(),
+                )?;
+                (syn_o, b_o)
+            } else {
+                (None, None)
+            };
+
             if let Some(ref s_on) = syn_on {
                 for (dst, &src) in enabled_mask.iter_mut().zip(s_on.applied_patch_mask.iter()) {
                     *dst |= src;
@@ -2211,6 +2427,10 @@ impl NativeGridWorldModel {
                     for (dst, &src) in ablated_mask.iter_mut().zip(diff.iter()) {
                         *dst |= src;
                     }
+                } else if pair.ablated.is_some() {
+                    for (dst, &src) in ablated_mask.iter_mut().zip(s_on.applied_patch_mask.iter()) {
+                        *dst |= src;
+                    }
                 }
             }
             let (p_on, p_off) = if let Some(logs) = action_inputs.prior_log_probs.as_deref() {
@@ -2218,16 +2438,13 @@ impl NativeGridWorldModel {
                 (manual.clone(), manual)
             } else {
                 let p_on = match syn_on.as_ref() {
-                    Some(s) if s.applied_cells > 0 => {
-                        self.prior_input_from_synthesis(current, s)?
-                    }
+                    Some(s) if s.applied_cells > 0 => self.prior_input_from_synthesis(s)?,
                     _ => self.prior_input(current, None)?,
                 };
                 let p_off = match syn_off.as_ref() {
-                    Some(s) if s.applied_cells > 0 => {
-                        self.prior_input_from_synthesis(current, s)?
-                    }
+                    Some(s) if s.applied_cells > 0 => self.prior_input_from_synthesis(s)?,
                     Some(_) => self.prior_input(current, None)?,
+                    None if pair.ablated.is_some() => self.prior_input(current, None)?,
                     None => p_on.clone(),
                 };
                 (p_on, p_off)
@@ -2241,40 +2458,64 @@ impl NativeGridWorldModel {
             } else {
                 enabled_mask
             };
-            (on_tensor, off_tensor, p_on, p_off, mask)
+            (on_tensor, off_tensor, p_on, p_off, b_on, b_off, mask)
         } else {
-            let prior = self.prior_input(current, action_inputs.prior_log_probs.as_deref())?;
-            let mask = target_patch_mask
-                .or(fired_patch_mask)
-                .ok_or_else(|| {
-                    invalid(
-                        "attention_kl requires fired_patch_mask, target_patch_mask, or relational scene_facts",
-                    )
-                })?
-                .to_vec();
+            let (routes, values, weights) = symbolic_prior::resolve_step_relational_coo(
+                &self.config.relational_definitions,
+                None,
+                action_inputs.relational_edges.as_deref(),
+                action_inputs.relational_values.as_deref(),
+                action_inputs.rule_weights.as_deref(),
+            )?;
+            let syn = if !routes.is_empty() || !values.is_empty() {
+                Some(symbolic_prior::synthesize_relational_prior(
+                    &self.prior,
+                    current,
+                    &routes,
+                    &values,
+                    &weights,
+                )?)
+            } else {
+                None
+            };
+            let b_on = self.upload_sparse_bias_from_routes(
+                &routes,
+                &weights,
+                action_inputs.attention_rule_weights.as_deref(),
+            )?;
+            let prior = if let Some(logs) = action_inputs.prior_log_probs.as_deref() {
+                self.prior_input(current, Some(logs))?
+            } else if let Some(s) = syn.as_ref().filter(|s| s.applied_cells > 0) {
+                self.prior_input_from_synthesis(s)?
+            } else {
+                self.prior_input(current, None)?
+            };
+            let mask = if let Some(t) = target_patch_mask {
+                t.to_vec()
+            } else if let Some(f) = fired_patch_mask {
+                f.to_vec()
+            } else if let Some(s) = syn.as_ref() {
+                s.applied_patch_mask.clone()
+            } else {
+                return Err(invalid(
+                    "attention_kl requires fired_patch_mask, target_patch_mask, relational_edges, or scene_facts",
+                ));
+            };
             let on_inputs = GridWorldActionInputs {
-                prior_log_probs: None,
                 action_role_features: action_inputs.action_role_features.clone(),
-                disable_role_features: false,
-                scene_facts: None,
-                cell_object_ids: None,
-                bg_color: None,
+                ..Default::default()
             };
             let roles_on = self.action_role_input(&on_inputs)?;
             let roles_off = if let Some(baseline) = baseline_action_role_features {
                 let off_inputs = GridWorldActionInputs {
-                    prior_log_probs: None,
                     action_role_features: Some(baseline.to_vec()),
-                    disable_role_features: false,
-                    scene_facts: None,
-                    cell_object_ids: None,
-                    bg_color: None,
+                    ..Default::default()
                 };
                 self.action_role_input(&off_inputs)?
             } else {
                 self.empty_action_roles.clone()
             };
-            (roles_on, roles_off, prior.clone(), prior, mask)
+            (roles_on, roles_off, prior.clone(), prior, b_on, None, mask)
         };
 
         let build_inputs = |prior_tensor: NativeTensor, role_tensor: Option<NativeTensor>| {
@@ -2305,20 +2546,28 @@ impl NativeGridWorldModel {
         } else {
             &self.decoder
         };
-        let (_, probs_on) = self.model.executor.execute_inputs_with_attention_probs(
-            on_program,
-            dec_weights,
-            TensorInputs::Observations(&inputs_on),
-            0,
-            None,
-        )?;
-        let (_, probs_off) = self.model.executor.execute_inputs_with_attention_probs(
-            &decoder_program,
-            dec_weights,
-            TensorInputs::Observations(&inputs_off),
-            0,
-            None,
-        )?;
+        let (_, probs_on) = self
+            .model
+            .executor
+            .execute_inputs_with_attention_probs_and_sparse_bias(
+                on_program,
+                dec_weights,
+                TensorInputs::Observations(&inputs_on),
+                0,
+                None,
+                bias_on.as_ref(),
+            )?;
+        let (_, probs_off) = self
+            .model
+            .executor
+            .execute_inputs_with_attention_probs_and_sparse_bias(
+                &decoder_program,
+                dec_weights,
+                TensorInputs::Observations(&inputs_off),
+                0,
+                None,
+                bias_off.as_ref(),
+            )?;
         if probs_on.len() != probs_off.len() || probs_on.is_empty() {
             return Err(invalid(
                 "refinement attention layers differ between role-enabled and role-disabled passes",
@@ -2466,12 +2715,8 @@ impl NativeGridWorldModel {
         &self,
         frames: [&GridWorldFrame; 3],
         example: &GridWorldExample,
-    ) -> Result<Vec<NativeTensor>> {
+    ) -> Result<(Vec<NativeTensor>, StepRelationalBundle)> {
         let current = frames[2];
-        if let Some(ids) = example.action_inputs.cell_object_ids.as_deref() {
-            let _ = symbolic_prior::parse_cell_object_ids(ids)?;
-        }
-        symbolic_prior::validate_bg_color(example.action_inputs.bg_color)?;
         let mut inputs = self.history_inputs(frames, example.role_features.as_deref())?;
         let (action, component) = ActionFeatures::new(
             self.config.encoding,
@@ -2501,26 +2746,40 @@ impl NativeGridWorldModel {
             None
         };
 
-        let prior_tensor = if let Some(logs) = example.action_inputs.prior_log_probs.as_deref() {
-            self.prior_input(current, Some(logs))?
-        } else if let (Some(pair), Some(ids)) = (
-            relational_pair.as_ref(),
-            example.action_inputs.cell_object_ids.as_deref(),
-        ) {
-            let syn = symbolic_prior::synthesize_symbolic_transition(
-                current,
-                ids,
-                example.action_inputs.bg_color,
-                &pair.enabled.derived_effects,
-            )?;
-            if syn.applied_cells > 0 {
-                self.prior_input_from_synthesis(current, &syn)?
+        let (route_edges, value_edges, rule_weights) = symbolic_prior::resolve_step_relational_coo(
+            &self.config.relational_definitions,
+            relational_pair
+                .as_ref()
+                .map(|p| p.enabled.derived_effects.as_slice()),
+            example.action_inputs.relational_edges.as_deref(),
+            example.action_inputs.relational_values.as_deref(),
+            example.action_inputs.rule_weights.as_deref(),
+        )?;
+        let sparse_bias = self.upload_sparse_bias_from_routes(
+            &route_edges,
+            &rule_weights,
+            example.action_inputs.attention_rule_weights.as_deref(),
+        )?;
+
+        let (prior_tensor, used_manual_prior) =
+            if let Some(logs) = example.action_inputs.prior_log_probs.as_deref() {
+                (self.prior_input(current, Some(logs))?, true)
+            } else if !route_edges.is_empty() || !value_edges.is_empty() {
+                let syn = symbolic_prior::synthesize_relational_prior(
+                    &self.prior,
+                    current,
+                    &route_edges,
+                    &value_edges,
+                    &rule_weights,
+                )?;
+                if syn.applied_cells > 0 {
+                    (self.prior_input_from_synthesis(&syn)?, false)
+                } else {
+                    (self.prior_input(current, None)?, false)
+                }
             } else {
-                self.prior_input(current, None)?
-            }
-        } else {
-            self.prior_input(current, None)?
-        };
+                (self.prior_input(current, None)?, false)
+            };
         inputs.push(prior_tensor);
         inputs.extend(component);
 
@@ -2538,7 +2797,255 @@ impl NativeGridWorldModel {
             self.action_role_input(&example.action_inputs)?
         };
         inputs.extend(role_tensor);
-        Ok(inputs)
+        Ok((
+            inputs,
+            StepRelationalBundle {
+                route_edges,
+                value_edges,
+                rule_weights,
+                sparse_bias,
+                used_manual_prior,
+            },
+        ))
+    }
+
+    fn combine_step_relational_vjp(
+        &self,
+        loss: f32,
+        current: &GridWorldFrame,
+        bundle: &StepRelationalBundle,
+        prior_cotangent: Option<&NativeTensor>,
+        attn_grads: Option<&xlog_cuda::tensor::SparseAttentionBiasGrads>,
+    ) -> Result<RelationalVjpResult> {
+        let num_rules = bundle.rule_weights.len();
+        let num_edges = bundle.route_edges.len();
+        let num_values = bundle.value_edges.len();
+
+        let psym = if !bundle.used_manual_prior {
+            if let Some(dp_tensor) = prior_cotangent {
+                let d_prior_host = self.model.executor.read_f32_vec(dp_tensor)?;
+                symbolic_prior::relational_prior_vjp(
+                    &self.prior,
+                    current,
+                    &bundle.route_edges,
+                    &bundle.value_edges,
+                    &bundle.rule_weights,
+                    &d_prior_host,
+                )?
+            } else {
+                RelationalPriorGrads {
+                    grad_rule_weights: vec![0.0; num_rules],
+                    grad_edge_weights: vec![0.0; num_edges],
+                    grad_value_weights: vec![0.0; num_values],
+                }
+            }
+        } else {
+            RelationalPriorGrads {
+                grad_rule_weights: vec![0.0; num_rules],
+                grad_edge_weights: vec![0.0; num_edges],
+                grad_value_weights: vec![0.0; num_values],
+            }
+        };
+
+        let default_pass_count = if self.config.tie_relational_attention_weights {
+            1
+        } else {
+            DEPTHS
+        };
+        let default_heads = self.attention_heads();
+        let (attn_rule, grad_attn_per_pass, attn_shape, attn_edge) = if let Some(ag) = attn_grads {
+            let flat = self.model.executor.read_f32_vec(&ag.grad_rule_weights)?;
+            let mut summed = vec![0.0f32; num_rules];
+            for p in 0..ag.pass_count {
+                for h in 0..ag.heads {
+                    let base = (p * ag.heads + h) * ag.num_rules;
+                    for r in 0..num_rules.min(ag.num_rules) {
+                        summed[r] += flat[base + r];
+                    }
+                }
+            }
+            (
+                summed,
+                flat,
+                [ag.pass_count, ag.heads, ag.num_rules],
+                self.model.executor.read_f32_vec(&ag.grad_edge_val)?,
+            )
+        } else {
+            (
+                vec![0.0; num_rules],
+                vec![0.0; default_pass_count * default_heads * num_rules],
+                [default_pass_count, default_heads, num_rules],
+                vec![0.0; num_edges],
+            )
+        };
+
+        let grad_rule_weights: Vec<f32> = psym
+            .grad_rule_weights
+            .iter()
+            .zip(&attn_rule)
+            .map(|(&a, &b)| a + b)
+            .collect();
+        let grad_edge_weights: Vec<f32> = psym
+            .grad_edge_weights
+            .iter()
+            .zip(&attn_edge)
+            .map(|(&a, &b)| a + b)
+            .collect();
+
+        Ok(RelationalVjpResult {
+            loss,
+            grad_rule_weights,
+            grad_edge_weights,
+            grad_value_weights: psym.grad_value_weights,
+            psym_grad_rule_weights: psym.grad_rule_weights,
+            attn_grad_rule_weights: attn_rule,
+            grad_attention_rule_weights: grad_attn_per_pass,
+            attention_rule_weights_shape: attn_shape,
+            psym_grad_edge_weights: psym.grad_edge_weights,
+            attn_grad_edge_weights: attn_edge,
+        })
+    }
+
+    /// Evaluate exact non-mutating reverse-mode gradients (`∂L/∂w_r`, `∂L/∂edge_val`,
+    /// `∂L/∂val_weight`) combining the smooth `P_sym` prior path and CSR structural
+    /// attention bias path on a single transition without modifying model parameters.
+    pub fn relational_vjp(
+        &self,
+        example: &GridWorldExample,
+        cell_loss: impl Into<GridWorldCellLoss>,
+        episode_state: Option<&[u8]>,
+    ) -> Result<RelationalVjpResult> {
+        let GridWorldCellLoss {
+            changed_weight,
+            change_loss_scale,
+            value_loss_scale,
+        } = cell_loss.into();
+        if !change_loss_scale.is_finite() || change_loss_scale <= 0.0 {
+            return Err(invalid("change_loss_scale must be finite and positive"));
+        }
+        if !value_loss_scale.is_finite() || value_loss_scale < 0.0 {
+            return Err(invalid("value_loss_scale must be finite and nonnegative"));
+        }
+        if changed_weight.is_some() && change_loss_scale != 1.0 {
+            return Err(invalid(
+                "an explicit changed_weight requires change_loss_scale=1",
+            ));
+        }
+        if changed_weight.is_some_and(|w| !(0.0..=1.0).contains(&w)) {
+            return Err(invalid("changed_weight must be in [0, 1]"));
+        }
+        if example
+            .next_frame
+            .iter()
+            .any(|&after| after as usize > GRID_COLORS)
+        {
+            return Err(invalid("next frame contains an unknown colour or pad code"));
+        }
+        let current = example.frames[2].as_ref();
+        let mut counts = [0usize; 2];
+        for (&before, &after) in current.iter().zip(example.next_frame.iter()) {
+            if (before as usize) < GRID_COLORS && (after as usize) < GRID_COLORS {
+                counts[usize::from(before == after)] += 1;
+            }
+        }
+        let weights = if let Some(changed) = changed_weight {
+            let group_mass = [changed, 1.0 - changed];
+            let mass: f64 = counts
+                .iter()
+                .zip(group_mass)
+                .filter(|(count, _)| **count != 0)
+                .map(|(_, w)| f64::from(w))
+                .sum();
+            std::array::from_fn(|i| {
+                if counts[i] == 0 || mass == 0.0 {
+                    0.0
+                } else {
+                    (f64::from(group_mass[i]) / (mass * counts[i] as f64)) as f32
+                }
+            })
+        } else {
+            let visible = counts[0] + counts[1];
+            let per_cell = if visible == 0 {
+                0.0
+            } else {
+                (1.0 / visible as f64) as f32
+            };
+            [per_cell; 2]
+        };
+        let (mut step_inputs, bundle) =
+            self.build_step_base_inputs(example.frames.each_ref().map(Box::as_ref), example)?;
+        let ep_width = self.config.episode_state_width();
+        if ep_width > 0 {
+            let ep_row = self.upload_episode_state_row(episode_state)?;
+            step_inputs.push(self.model.executor.state_prefix(
+                GRID_TOKENS,
+                ep_width,
+                ep_row.as_ref(),
+            )?);
+        }
+        let loss = TensorLoss::DenseGrid(DenseGridTarget {
+            current,
+            next: &example.next_frame,
+            progress: example.progress.unwrap_or_default(),
+            progress_weight: example.progress.map_or(0.0, |_| 0.05),
+            changed_weight: weights[0],
+            kept_weight: weights[1],
+            change_loss_scale,
+            has_signed_value_head: self.config.signed_value_head,
+            value: example.value_target.unwrap_or_default(),
+            value_weight: example.value_target.map_or(0.0, |_| value_loss_scale),
+            q_value: example.q_target.unwrap_or_default(),
+            q_weight: example.q_target.map_or(0.0, |_| value_loss_scale),
+            value_huber_delta: VALUE_HUBER_DELTA,
+        });
+        let collect_sparse = self.config.relational_attention_bias && bundle.sparse_bias.is_some();
+        let vjp = self.model.executor.evaluate_vjp_only(
+            &self.training,
+            &self.model.parameters,
+            TensorInputs::Observations(&step_inputs),
+            0,
+            None,
+            loss,
+            ep_width,
+            Some(5), // argument 5 is always the factorized prior in WORLD
+            bundle.sparse_bias.as_ref(),
+            collect_sparse,
+        )?;
+        self.combine_step_relational_vjp(
+            vjp.loss,
+            current,
+            &bundle,
+            vjp.input_cotangent.as_ref(),
+            vjp.sparse_bias_grads.as_ref(),
+        )
+    }
+
+    /// Fit all world parameters (or only newly inserted spatial definitions when `trainable_only`)
+    /// and simultaneously return exact per-example relational gradients in the same reverse pass.
+    pub fn fit_batch_with_relational_grads(
+        &mut self,
+        examples: &[GridWorldExample],
+        learning_rate: f32,
+        cell_loss: impl Into<GridWorldCellLoss>,
+        weight_decay: f32,
+        trainable_only: bool,
+    ) -> Result<(GridWorldFit, Vec<RelationalVjpResult>)> {
+        if examples.is_empty() {
+            return Err(invalid("training requires a nonempty batch"));
+        }
+        let chunks: Vec<&[GridWorldExample]> = examples.iter().map(std::slice::from_ref).collect();
+        let out = self.fit_sequence_with_relational_options(
+            &chunks,
+            learning_rate,
+            cell_loss,
+            weight_decay,
+            trainable_only,
+            None,
+            false,
+            None,
+            true,
+        )?;
+        Ok((out.fit, out.relational_grads))
     }
 
     /// Backpropagate across sequential episode chunks (`1..=16` steps each) with optional
@@ -2555,6 +3062,32 @@ impl NativeGridWorldModel {
         initial_episode_states: Option<&[Option<&[u8]>]>,
         return_final_states: bool,
         rollout: Option<GridWorldRollout>,
+    ) -> Result<GridWorldSequenceFit> {
+        self.fit_sequence_with_relational_options(
+            chunks,
+            learning_rate,
+            cell_loss,
+            weight_decay,
+            trainable_only,
+            initial_episode_states,
+            return_final_states,
+            rollout,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fit_sequence_with_relational_options(
+        &mut self,
+        chunks: &[&[GridWorldExample]],
+        learning_rate: f32,
+        cell_loss: impl Into<GridWorldCellLoss>,
+        weight_decay: f32,
+        trainable_only: bool,
+        initial_episode_states: Option<&[Option<&[u8]>]>,
+        return_final_states: bool,
+        rollout: Option<GridWorldRollout>,
+        return_relational_grads: bool,
     ) -> Result<GridWorldSequenceFit> {
         let GridWorldCellLoss {
             changed_weight,
@@ -2669,6 +3202,7 @@ impl NativeGridWorldModel {
         let value_cols = if self.config.signed_value_head { 2 } else { 0 };
         let mut counts = [0usize; 2];
         let mut chunk_observations: Vec<Vec<Vec<NativeTensor>>> = Vec::with_capacity(chunks.len());
+        let mut chunk_bundles: Vec<Vec<StepRelationalBundle>> = Vec::with_capacity(chunks.len());
         let mut rollout_currents: Vec<Vec<Box<GridWorldFrame>>> = Vec::new();
         let mut precomputed_carried: Option<Vec<Vec<Option<NativeTensor>>>> = None;
 
@@ -2681,6 +3215,7 @@ impl NativeGridWorldModel {
             };
             for (ci, &chunk) in chunks.iter().enumerate() {
                 let mut observations = Vec::with_capacity(chunk.len());
+                let mut bundles = Vec::with_capacity(chunk.len());
                 let mut currents = Vec::with_capacity(chunk.len());
                 let mut carried_chunk = if ep_width > 0 {
                     Vec::with_capacity(chunk.len())
@@ -2717,7 +3252,7 @@ impl NativeGridWorldModel {
                             counts[usize::from(before == after)] += 1;
                         }
                     }
-                    let base_inputs =
+                    let (base_inputs, bundle) =
                         self.build_step_base_inputs(window.each_ref().map(Box::as_ref), example)?;
                     if ep_width > 0 {
                         carried_chunk.push(current_row.clone());
@@ -2736,13 +3271,14 @@ impl NativeGridWorldModel {
                                 current_row.as_ref(),
                             )?);
                         }
-                        let (output, _) = self.model.executor.execute_inputs(
+                        let (output, _) = self.model.executor.execute_inputs_with_sparse_bias(
                             &self.training,
                             &self.model.parameters,
                             TensorInputs::Observations(&step_inputs),
                             0,
                             None,
                             None,
+                            bundle.sparse_bias.as_ref(),
                         )?;
                         if next_needs_pred {
                             let total_tail = value_cols + ep_width;
@@ -2785,9 +3321,11 @@ impl NativeGridWorldModel {
                         }
                     }
                     observations.push(base_inputs);
+                    bundles.push(bundle);
                     currents.push(model_current);
                 }
                 chunk_observations.push(observations);
+                chunk_bundles.push(bundles);
                 rollout_currents.push(currents);
                 if ep_width > 0 {
                     carried_all.push(carried_chunk);
@@ -2799,6 +3337,7 @@ impl NativeGridWorldModel {
         } else {
             for &chunk in chunks {
                 let mut observations = Vec::with_capacity(chunk.len());
+                let mut bundles = Vec::with_capacity(chunk.len());
                 for example in chunk {
                     let current = example.frames[2].as_ref();
                     for (&before, &after) in current.iter().zip(example.next_frame.iter()) {
@@ -2806,12 +3345,15 @@ impl NativeGridWorldModel {
                             counts[usize::from(before == after)] += 1;
                         }
                     }
-                    observations.push(self.build_step_base_inputs(
+                    let (obs, bundle) = self.build_step_base_inputs(
                         example.frames.each_ref().map(Box::as_ref),
                         example,
-                    )?);
+                    )?;
+                    observations.push(obs);
+                    bundles.push(bundle);
                 }
                 chunk_observations.push(observations);
+                chunk_bundles.push(bundles);
             }
         }
 
@@ -2879,7 +3421,9 @@ impl NativeGridWorldModel {
             .completed_updates
             .checked_add(1)
             .ok_or_else(|| invalid("training step overflow"))?;
-        let (updates, result, final_episode_states) = if ep_width > 0 {
+        let prior_cotangent_arg = return_relational_grads.then_some(5usize);
+        let collect_sparse_grads = return_relational_grads && self.config.relational_attention_bias;
+        let (updates, result, final_episode_states, per_step_aux) = if ep_width > 0 {
             let state_argument = self
                 .training
                 .signature
@@ -2936,22 +3480,33 @@ impl NativeGridWorldModel {
                         .collect()
                 })
                 .collect();
-            let (updates, result, final_rows) = self.model.executor.train_sequences_with_options(
-                &self.training,
-                &self.model.parameters,
-                &states,
-                &seq_chunks,
-                state_argument,
-                ep_width,
-                if precomputed_carried.is_none() {
-                    Some(&initial_rows)
-                } else {
-                    None
-                },
-                precomputed_carried.as_deref(),
-                return_final_states,
-                weight_decay,
-            )?;
+            let step_sparse_biases: Vec<Vec<Option<SparseAttentionBias>>> = chunk_bundles
+                .iter()
+                .map(|cb| cb.iter().map(|b| b.sparse_bias.clone()).collect())
+                .collect();
+            let has_any_bias = step_sparse_biases
+                .iter()
+                .any(|cb| cb.iter().any(Option::is_some));
+            let (updates, result, final_rows, aux) =
+                self.model.executor.train_sequences_with_sparse_bias(
+                    &self.training,
+                    &self.model.parameters,
+                    &states,
+                    &seq_chunks,
+                    has_any_bias.then_some(step_sparse_biases.as_slice()),
+                    state_argument,
+                    ep_width,
+                    if precomputed_carried.is_none() {
+                        Some(&initial_rows)
+                    } else {
+                        None
+                    },
+                    precomputed_carried.as_deref(),
+                    return_final_states,
+                    prior_cotangent_arg,
+                    collect_sparse_grads,
+                    weight_decay,
+                )?;
             let final_bytes = if return_final_states {
                 final_rows
                     .iter()
@@ -2960,11 +3515,20 @@ impl NativeGridWorldModel {
             } else {
                 Vec::new()
             };
-            (updates, result, final_bytes)
+            (updates, result, final_bytes, aux)
         } else {
             let mut batch = Vec::with_capacity(total_steps);
-            for ((ci, &chunk), observations) in chunks.iter().enumerate().zip(&chunk_observations) {
-                for ((t, example), inputs) in chunk.iter().enumerate().zip(observations) {
+            let mut flat_biases = Vec::with_capacity(total_steps);
+            for ((ci, &chunk), (observations, bundles)) in chunks
+                .iter()
+                .enumerate()
+                .zip(chunk_observations.iter().zip(chunk_bundles.iter()))
+            {
+                for ((t, example), (inputs, bundle)) in chunk
+                    .iter()
+                    .enumerate()
+                    .zip(observations.iter().zip(bundles.iter()))
+                {
                     let current: &GridWorldFrame = if rollout.is_some() {
                         rollout_currents[ci][t].as_ref()
                     } else {
@@ -3006,12 +3570,17 @@ impl NativeGridWorldModel {
                         None,
                         loss,
                     ));
+                    flat_biases.push(bundle.sparse_bias.clone());
                 }
             }
-            let (updates, result) = self.model.executor.train_inputs_with_weight_decay(
+            let has_any_bias = flat_biases.iter().any(Option::is_some);
+            let (updates, result, aux) = self.model.executor.train_inputs_with_sparse_bias(
                 &self.model.parameters,
                 &states,
                 &batch,
+                has_any_bias.then_some(flat_biases.as_slice()),
+                prior_cotangent_arg,
+                collect_sparse_grads,
                 weight_decay,
             )?;
             let final_bytes = if return_final_states {
@@ -3019,8 +3588,31 @@ impl NativeGridWorldModel {
             } else {
                 Vec::new()
             };
-            (updates, result, final_bytes)
+            (updates, result, final_bytes, aux)
         };
+        let mut relational_grads = Vec::new();
+        if return_relational_grads {
+            relational_grads.reserve(total_steps);
+            let mut slot = 0usize;
+            for (ci, (&chunk, bundles)) in chunks.iter().zip(chunk_bundles.iter()).enumerate() {
+                for (t, (example, bundle)) in chunk.iter().zip(bundles.iter()).enumerate() {
+                    let current: &GridWorldFrame = if rollout.is_some() {
+                        rollout_currents[ci][t].as_ref()
+                    } else {
+                        example.frames[2].as_ref()
+                    };
+                    let (ref dp_opt, ref ag_opt) = per_step_aux[slot];
+                    relational_grads.push(self.combine_step_relational_vjp(
+                        result.mean_loss,
+                        current,
+                        bundle,
+                        dp_opt.as_ref(),
+                        ag_opt.as_ref(),
+                    )?);
+                    slot += 1;
+                }
+            }
+        }
         let result = self.model.publish_update(updates, result, next);
         self.last_gradient_norms = result
             .parameter_gradient_norms
@@ -3037,8 +3629,17 @@ impl NativeGridWorldModel {
                 step: result.step,
             },
             final_episode_states,
+            relational_grads,
         })
     }
+}
+
+struct StepRelationalBundle {
+    route_edges: Vec<RelationalRouteEdge>,
+    value_edges: Vec<RelationalValueEdge>,
+    rule_weights: Vec<f32>,
+    sparse_bias: Option<SparseAttentionBias>,
+    used_manual_prior: bool,
 }
 
 fn splitmix64(mut x: u64) -> u64 {
@@ -3121,6 +3722,8 @@ mod config_tests {
             symmetric_prior: false,
             action_role_width: Some(16),
             symbolic_attention_modulation: false,
+            relational_attention_bias: false,
+            tie_relational_attention_weights: false,
             insertion_depth: None,
             spatial_rope_2d: false,
             episode_state_slots: 0,
@@ -3137,6 +3740,8 @@ mod config_tests {
         let encoded = serde_json::to_string(&legacy_config).unwrap();
         for omitted in [
             "symbolic_attention_modulation",
+            "relational_attention_bias",
+            "tie_relational_attention_weights",
             "insertion_depth",
             "spatial_rope_2d",
             "episode_state_slots",
@@ -3181,6 +3786,7 @@ mod config_tests {
             .unwrap();
         let extended = Configuration {
             symbolic_attention_modulation: true,
+            relational_attention_bias: true,
             insertion_depth: Some(2),
             spatial_rope_2d: true,
             episode_state_slots: 8,
@@ -3223,6 +3829,7 @@ mod config_tests {
             decoded_ext.graph_options(),
             GridGraphOptions {
                 symbolic_attention_modulation: true,
+                relational_attention_bias: true,
                 insertion_depth: 2,
                 spatial_rope_2d: true,
                 episode_state_slots: 8,

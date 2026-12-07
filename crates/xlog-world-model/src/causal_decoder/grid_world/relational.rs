@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use xlog_core::{MemoryBudget, Result, ScalarType, Schema};
-use xlog_cuda::tensor::GRID_TOKENS;
+use xlog_cuda::tensor::{GRID_CELLS, GRID_COLORS, GRID_SIDE, GRID_TOKENS};
 use xlog_cuda::{CudaBuffer, CudaKernelProvider, CudaProviderBuilder, DlpackManagedTensor};
 use xlog_gpu::logic::{LogicDeltaReport, LogicProgram, LogicSessionRuntime};
 use xlog_logic::ast::{Atom, BodyLiteral, PredColumn, PredDecl, Program, Rule, Term, TypeRef};
@@ -25,34 +25,6 @@ use super::{encoding, invalid};
 /// Number of spatial 2-by-2 patches on the 64-by-64 grid (tokens `1..=1024`).
 pub const GRID_PATCHES: usize = GRID_TOKENS - 1;
 
-/// Bias added to signed `(dx, dy)` grid offsets when encoded as `u64` (`0..=128`, `64` = `0`).
-pub const OFFSET_ENCODING_BIAS: i64 = 64;
-/// Maximum valid bias-encoded `u64` grid offset (`128` = `+64`).
-pub const MAX_ENCODED_OFFSET: u64 = 128;
-
-/// Decode a bias-64 `u64` offset (`0..=128`) into a signed grid delta (`-64..=64`), failing closed
-/// on any out-of-range value `> 128`.
-pub fn decode_encoded_offset(encoded: u64) -> Result<i64> {
-    if encoded > MAX_ENCODED_OFFSET {
-        return Err(invalid(format!(
-            "encoded symbolic grid offset {encoded} exceeds maximum {MAX_ENCODED_OFFSET} (bias +{OFFSET_ENCODING_BIAS})"
-        )));
-    }
-    Ok(encoded as i64 - OFFSET_ENCODING_BIAS)
-}
-
-/// Encode a signed grid delta (`-64..=64`) into bias-64 `u64` (`0..=128`).
-pub fn encode_signed_offset(delta: i64) -> Result<u64> {
-    let shifted = delta
-        .checked_add(OFFSET_ENCODING_BIAS)
-        .ok_or_else(|| invalid(format!("signed grid offset {delta} overflow")))?;
-    if !(0..=MAX_ENCODED_OFFSET as i64).contains(&shifted) {
-        return Err(invalid(format!(
-            "signed grid offset {delta} out of range -64..=64"
-        )));
-    }
-    Ok(shifted as u64)
-}
 /// Default Bayesian reliability weight in basis points (`0.80`).
 pub const DEFAULT_CONFIDENCE_BP: u32 = 8_000;
 /// Maximum Bayesian reliability weight in basis points (`1.00`).
@@ -64,13 +36,39 @@ pub(super) const SELECTED_ACTION_PRED: &str = "selected_action";
 pub(super) const SELECTED_CLICK_PRED: &str = "selected_click";
 const RESERVED_PREFIX: &str = "__xlog_";
 
-pub(super) const EFFECT_TRANSLATE_PRED: &str = "effect_translate";
-pub(super) const EFFECT_RECOLOR_FROM_PRED: &str = "effect_recolor_from";
-pub(super) const EFFECT_RECOLOR_COLOR_PRED: &str = "effect_recolor_color";
-pub(super) const EFFECT_DESPAWN_PRED: &str = "effect_despawn";
-pub(super) const EFFECT_SPAWN_COPY_PRED: &str = "effect_spawn_copy";
+pub(super) const RELATIONAL_ROUTE_PRED: &str = "relational_route";
+pub(super) const RELATIONAL_VALUE_PRED: &str = "relational_value";
 pub(super) const HAZARD_FLAG_PRED: &str = "hazard_flag";
 pub(super) const SUBGOAL_SATISFIED_PRED: &str = "subgoal_satisfied";
+
+/// Project a grid cell index `cell` (`0..4096`) directly into its 2-by-2 patch index (`0..1024`).
+pub(super) fn cell_to_patch(cell: u64) -> Result<u64> {
+    if cell >= GRID_CELLS as u64 {
+        return Err(invalid(format!(
+            "direct role cell index {cell} out of range 0..{GRID_CELLS} (supply obj_patch for non-cell object IDs)"
+        )));
+    }
+    let y = cell / (GRID_SIDE as u64);
+    let x = cell % (GRID_SIDE as u64);
+    Ok((y / 2) * ((GRID_SIDE / 2) as u64) + (x / 2))
+}
+
+/// Resolve `(entity, patch)` pairs for a `Role` definition: use `obj_patch` tuples when the caller
+/// supplied `obj_patch` in `scene_facts`, or project derived cell indices `0..4096` directly.
+pub(super) fn resolve_role_patch_pairs(
+    obj_ids: &[u64],
+    obj_patch_pairs: Vec<(u64, u64)>,
+    caller_supplied_obj_patch: bool,
+) -> Result<Vec<(u64, u64)>> {
+    if caller_supplied_obj_patch {
+        return Ok(obj_patch_pairs);
+    }
+    let mut direct = Vec::with_capacity(obj_ids.len());
+    for &cell in obj_ids {
+        direct.push((cell, cell_to_patch(cell)?));
+    }
+    Ok(direct)
+}
 
 fn default_true() -> bool {
     true
@@ -102,7 +100,8 @@ pub enum RelationalDefinitionKind {
     Role,
     /// Multi-arity (`1..=4`) derived predicate exported as `rule_id(...)` for composition.
     Predicate,
-    /// Executable object-transition rule deriving typed `effect_*` predicates.
+    /// Universal transition rule deriving `relational_route(Dst, Src, WeightBp)` and/or
+    /// `relational_value(Dst, Val, WeightBp)` sparse COO predicates.
     Effect,
     /// Action-hazard rule deriving `hazard_flag(Act, RiskBp)`.
     Hazard,
@@ -219,50 +218,24 @@ impl RelationalDefinition {
     }
 }
 
-/// One derived symbolic object-transition effect produced by an active `Effect` definition.
+/// One derived sparse COO relational effect produced by an active `Effect` definition.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "effect_type", rename_all = "snake_case")]
 pub enum DerivedRelationalEffect {
-    /// Translate all cells of `object_id` by bias-64 encoded `(dx_enc, dy_enc)` (`0..=128`, `64` = `0`).
-    Translate {
+    /// Sparse state-routing edge `dst_cell <- src_cell` (`0..4096`) with edge weight in `0..=10000`.
+    RelationalRoute {
         rule_id: String,
-        object_id: u64,
-        dx_enc: u64,
-        dy_enc: u64,
-        priority_bp: u64,
+        dst_cell: u64,
+        src_cell: u64,
+        weight_bp: u64,
         confidence_bp: u32,
     },
-    /// Recolor all cells of `object_id` to the mode visible color of `source_object_id`.
-    RecolorFrom {
+    /// Sparse discrete state assignment `dst_cell -> value` (`0..16`) with weight in `0..=10000`.
+    RelationalValue {
         rule_id: String,
-        object_id: u64,
-        source_object_id: u64,
-        priority_bp: u64,
-        confidence_bp: u32,
-    },
-    /// Recolor all cells of `object_id` to explicit palette index `target_color` (`0..16`).
-    RecolorColor {
-        rule_id: String,
-        object_id: u64,
-        target_color: u64,
-        priority_bp: u64,
-        confidence_bp: u32,
-    },
-    /// Vacate all cells of `object_id` using `bg_color` (or resolved board background if `>= 16`).
-    Despawn {
-        rule_id: String,
-        object_id: u64,
-        bg_color: u64,
-        priority_bp: u64,
-        confidence_bp: u32,
-    },
-    /// Copy all visible cells of `source_object_id` by bias-64 `(dx_enc, dy_enc)` without vacating source.
-    SpawnCopy {
-        rule_id: String,
-        source_object_id: u64,
-        dx_enc: u64,
-        dy_enc: u64,
-        priority_bp: u64,
+        dst_cell: u64,
+        value: u64,
+        weight_bp: u64,
         confidence_bp: u32,
     },
 }
@@ -451,57 +424,39 @@ pub(super) struct RelationalEvaluationPair {
     pub ablated_patch_mask: Vec<bool>,
 }
 
-/// Standard typed `Effect` output predicate category.
+/// Standard universal `Effect` output predicate category.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub(super) enum EffectPredicateKind {
-    Translate,
-    RecolorFrom,
-    RecolorColor,
-    Despawn,
-    SpawnCopy,
+    RelationalRoute,
+    RelationalValue,
 }
 
 impl EffectPredicateKind {
     pub(super) fn from_predicate_name(name: &str) -> Option<Self> {
         match name {
-            EFFECT_TRANSLATE_PRED => Some(Self::Translate),
-            EFFECT_RECOLOR_FROM_PRED => Some(Self::RecolorFrom),
-            EFFECT_RECOLOR_COLOR_PRED => Some(Self::RecolorColor),
-            EFFECT_DESPAWN_PRED => Some(Self::Despawn),
-            EFFECT_SPAWN_COPY_PRED => Some(Self::SpawnCopy),
+            RELATIONAL_ROUTE_PRED => Some(Self::RelationalRoute),
+            RELATIONAL_VALUE_PRED => Some(Self::RelationalValue),
             _ => None,
         }
     }
 
     pub(super) const fn predicate_name(self) -> &'static str {
         match self {
-            Self::Translate => EFFECT_TRANSLATE_PRED,
-            Self::RecolorFrom => EFFECT_RECOLOR_FROM_PRED,
-            Self::RecolorColor => EFFECT_RECOLOR_COLOR_PRED,
-            Self::Despawn => EFFECT_DESPAWN_PRED,
-            Self::SpawnCopy => EFFECT_SPAWN_COPY_PRED,
+            Self::RelationalRoute => RELATIONAL_ROUTE_PRED,
+            Self::RelationalValue => RELATIONAL_VALUE_PRED,
         }
     }
 
     pub(super) const fn suffix(self) -> &'static str {
         match self {
-            Self::Translate => "translate",
-            Self::RecolorFrom => "recolor_from",
-            Self::RecolorColor => "recolor_color",
-            Self::Despawn => "despawn",
-            Self::SpawnCopy => "spawn_copy",
+            Self::RelationalRoute => "route",
+            Self::RelationalValue => "value",
         }
     }
 
     pub(super) const fn schema_types(self) -> &'static [ScalarType] {
         match self {
-            Self::Translate | Self::SpawnCopy => &[
-                ScalarType::U64,
-                ScalarType::U64,
-                ScalarType::U64,
-                ScalarType::U64,
-            ],
-            Self::RecolorFrom | Self::RecolorColor | Self::Despawn => {
+            Self::RelationalRoute | Self::RelationalValue => {
                 &[ScalarType::U64, ScalarType::U64, ScalarType::U64]
             }
         }
@@ -882,7 +837,7 @@ fn validate_single_parsed_source(
             }
             if effects.is_empty() {
                 return Err(invalid(format!(
-                    "effect relational definition {rule_id:?} must derive at least one typed effect_* predicate"
+                    "effect relational definition {rule_id:?} must derive {RELATIONAL_ROUTE_PRED}(Dst, Src, WeightBp) or {RELATIONAL_VALUE_PRED}(Dst, Val, WeightBp)"
                 )));
             }
             for &eff_kind in &effects {
@@ -2132,26 +2087,6 @@ fn download_u64_triple(
     Ok(rows)
 }
 
-fn download_u64_quad(
-    provider: &CudaKernelProvider,
-    buf: &CudaBuffer,
-) -> Result<Vec<(u64, u64, u64, u64)>> {
-    let c0 = provider.download_column::<u64>(buf, 0)?;
-    let c1 = provider.download_column::<u64>(buf, 1)?;
-    let c2 = provider.download_column::<u64>(buf, 2)?;
-    let c3 = provider.download_column::<u64>(buf, 3)?;
-    let mut rows: Vec<(u64, u64, u64, u64)> = c0
-        .into_iter()
-        .zip(c1)
-        .zip(c2)
-        .zip(c3)
-        .map(|(((a, b), c), d)| (a, b, c, d))
-        .collect();
-    rows.sort_unstable();
-    rows.dedup();
-    Ok(rows)
-}
-
 fn download_first_column_u64(
     provider: &CudaKernelProvider,
     buf: &CudaBuffer,
@@ -2776,6 +2711,7 @@ impl RelationalRuntime {
         disabled_rule_id: Option<&str>,
         collect_provenance: bool,
         need_role_bytes: bool,
+        caller_supplied_obj_patch: bool,
     ) -> Result<RelationalEvaluationPair> {
         let need_derived_tuples = disabled_rule_id.is_some();
         let enabled = self.read_current_outputs(
@@ -2784,6 +2720,7 @@ impl RelationalRuntime {
             collect_provenance,
             need_role_bytes,
             need_derived_tuples,
+            caller_supplied_obj_patch,
         )?;
 
         let Some(disabled_id) = disabled_rule_id else {
@@ -2804,6 +2741,7 @@ impl RelationalRuntime {
             collect_provenance,
             need_role_bytes,
             true,
+            caller_supplied_obj_patch,
         );
         // Always restore the session's active rule set before returning, even on read error.
         let restore_res = self.set_enabled_ids(enabled_target.clone());
@@ -2842,6 +2780,7 @@ impl RelationalRuntime {
         need_role_bytes: bool,
     ) -> Result<RelationalEvaluationPair> {
         let enabled_target = self.compiled.effective_enabled_indices(None)?;
+        let caller_supplied_obj_patch = scene_facts.relations.contains_key(OBJ_PATCH_PRED);
         let _ = self.sync_scene_edb(scene_facts, action, &enabled_target)?;
         self.read_enabled_and_ablated(
             action_role_width,
@@ -2850,6 +2789,7 @@ impl RelationalRuntime {
             disabled_rule_id,
             collect_provenance,
             need_role_bytes,
+            caller_supplied_obj_patch,
         )
     }
 
@@ -2870,6 +2810,7 @@ impl RelationalRuntime {
             return Ok(Vec::new());
         }
         let enabled_target = self.compiled.effective_enabled_indices(None)?;
+        let caller_supplied_obj_patch = scene_facts.relations.contains_key(OBJ_PATCH_PRED);
         let (caller_owns_action, caller_owns_click) =
             self.sync_scene_edb(scene_facts, Some(actions[0]), &enabled_target)?;
         let action_dependent = (self.compiled.uses_selected_action && !caller_owns_action)
@@ -2882,6 +2823,7 @@ impl RelationalRuntime {
             disabled_rule_id,
             collect_provenance,
             need_role_bytes,
+            caller_supplied_obj_patch,
         )?;
         if !action_dependent {
             return Ok(vec![first; actions.len()]);
@@ -2898,6 +2840,7 @@ impl RelationalRuntime {
                 disabled_rule_id,
                 collect_provenance,
                 need_role_bytes,
+                caller_supplied_obj_patch,
             )?);
         }
         Ok(results)
@@ -2910,6 +2853,7 @@ impl RelationalRuntime {
         collect_provenance: bool,
         need_role_bytes: bool,
         need_derived_tuples: bool,
+        caller_supplied_obj_patch: bool,
     ) -> Result<RelationalSceneOutput> {
         let store = self
             .session_runtime
@@ -2948,11 +2892,17 @@ impl RelationalRuntime {
                     obj_ids.sort_unstable();
                     obj_ids.dedup();
 
-                    let patch_pairs: Vec<(u64, u64)> = if let Some(buf) = store.get(patch_pred) {
+                    let raw_patch_pairs: Vec<(u64, u64)> = if let Some(buf) = store.get(patch_pred)
+                    {
                         download_u64_pair(&self.provider, buf)?
                     } else {
                         Vec::new()
                     };
+                    let patch_pairs = resolve_role_patch_pairs(
+                        &obj_ids,
+                        raw_patch_pairs,
+                        caller_supplied_obj_patch,
+                    )?;
 
                     if need_derived_tuples {
                         for &o in &obj_ids {
@@ -3070,154 +3020,86 @@ impl RelationalRuntime {
                             continue;
                         };
                         match eff_kind {
-                            EffectPredicateKind::Translate => {
-                                for (obj, dx_enc, dy_enc, prio) in
-                                    download_u64_quad(&self.provider, buf)?
-                                {
-                                    let _ = decode_encoded_offset(dx_enc)?;
-                                    let _ = decode_encoded_offset(dy_enc)?;
-                                    proof_count += 1;
-                                    obj_ids.push(obj);
-                                    if need_derived_tuples {
-                                        derived_tuples.insert((
-                                            idx,
-                                            eff_kind.predicate_name().to_string(),
-                                            vec![
-                                                i128::from(obj),
-                                                i128::from(dx_enc),
-                                                i128::from(dy_enc),
-                                                i128::from(prio),
-                                            ],
-                                        ));
-                                    }
-                                    derived_effects.push((
-                                        idx,
-                                        DerivedRelationalEffect::Translate {
-                                            rule_id: def.rule_id.clone(),
-                                            object_id: obj,
-                                            dx_enc,
-                                            dy_enc,
-                                            priority_bp: prio,
-                                            confidence_bp: def.confidence_bp,
-                                        },
-                                    ));
-                                }
-                            }
-                            EffectPredicateKind::RecolorFrom => {
-                                for (obj, src_obj, prio) in
+                            EffectPredicateKind::RelationalRoute => {
+                                for (dst_cell, src_cell, weight_bp) in
                                     download_u64_triple(&self.provider, buf)?
                                 {
+                                    if dst_cell >= GRID_CELLS as u64
+                                        || src_cell >= GRID_CELLS as u64
+                                    {
+                                        return Err(invalid(format!(
+                                            "relational_route ({dst_cell}, {src_cell}) out of range 0..{GRID_CELLS}"
+                                        )));
+                                    }
+                                    if weight_bp > u64::from(MAX_CONFIDENCE_BP) {
+                                        return Err(invalid(format!(
+                                            "relational_route weight_bp {weight_bp} exceeds {MAX_CONFIDENCE_BP}"
+                                        )));
+                                    }
                                     proof_count += 1;
-                                    obj_ids.push(obj);
+                                    obj_ids.push(dst_cell);
                                     if need_derived_tuples {
                                         derived_tuples.insert((
                                             idx,
                                             eff_kind.predicate_name().to_string(),
                                             vec![
-                                                i128::from(obj),
-                                                i128::from(src_obj),
-                                                i128::from(prio),
+                                                i128::from(dst_cell),
+                                                i128::from(src_cell),
+                                                i128::from(weight_bp),
                                             ],
                                         ));
                                     }
                                     derived_effects.push((
                                         idx,
-                                        DerivedRelationalEffect::RecolorFrom {
+                                        DerivedRelationalEffect::RelationalRoute {
                                             rule_id: def.rule_id.clone(),
-                                            object_id: obj,
-                                            source_object_id: src_obj,
-                                            priority_bp: prio,
+                                            dst_cell,
+                                            src_cell,
+                                            weight_bp,
                                             confidence_bp: def.confidence_bp,
                                         },
                                     ));
                                 }
                             }
-                            EffectPredicateKind::RecolorColor => {
-                                for (obj, target_color, prio) in
+                            EffectPredicateKind::RelationalValue => {
+                                for (dst_cell, value, weight_bp) in
                                     download_u64_triple(&self.provider, buf)?
                                 {
+                                    if dst_cell >= GRID_CELLS as u64 {
+                                        return Err(invalid(format!(
+                                            "relational_value dst_cell {dst_cell} out of range 0..{GRID_CELLS}"
+                                        )));
+                                    }
+                                    if value >= GRID_COLORS as u64 {
+                                        return Err(invalid(format!(
+                                            "relational_value value {value} out of range 0..{GRID_COLORS}"
+                                        )));
+                                    }
+                                    if weight_bp > u64::from(MAX_CONFIDENCE_BP) {
+                                        return Err(invalid(format!(
+                                            "relational_value weight_bp {weight_bp} exceeds {MAX_CONFIDENCE_BP}"
+                                        )));
+                                    }
                                     proof_count += 1;
-                                    obj_ids.push(obj);
+                                    obj_ids.push(dst_cell);
                                     if need_derived_tuples {
                                         derived_tuples.insert((
                                             idx,
                                             eff_kind.predicate_name().to_string(),
                                             vec![
-                                                i128::from(obj),
-                                                i128::from(target_color),
-                                                i128::from(prio),
+                                                i128::from(dst_cell),
+                                                i128::from(value),
+                                                i128::from(weight_bp),
                                             ],
                                         ));
                                     }
                                     derived_effects.push((
                                         idx,
-                                        DerivedRelationalEffect::RecolorColor {
+                                        DerivedRelationalEffect::RelationalValue {
                                             rule_id: def.rule_id.clone(),
-                                            object_id: obj,
-                                            target_color,
-                                            priority_bp: prio,
-                                            confidence_bp: def.confidence_bp,
-                                        },
-                                    ));
-                                }
-                            }
-                            EffectPredicateKind::Despawn => {
-                                for (obj, bg_color, prio) in
-                                    download_u64_triple(&self.provider, buf)?
-                                {
-                                    proof_count += 1;
-                                    obj_ids.push(obj);
-                                    if need_derived_tuples {
-                                        derived_tuples.insert((
-                                            idx,
-                                            eff_kind.predicate_name().to_string(),
-                                            vec![
-                                                i128::from(obj),
-                                                i128::from(bg_color),
-                                                i128::from(prio),
-                                            ],
-                                        ));
-                                    }
-                                    derived_effects.push((
-                                        idx,
-                                        DerivedRelationalEffect::Despawn {
-                                            rule_id: def.rule_id.clone(),
-                                            object_id: obj,
-                                            bg_color,
-                                            priority_bp: prio,
-                                            confidence_bp: def.confidence_bp,
-                                        },
-                                    ));
-                                }
-                            }
-                            EffectPredicateKind::SpawnCopy => {
-                                for (src_obj, dx_enc, dy_enc, prio) in
-                                    download_u64_quad(&self.provider, buf)?
-                                {
-                                    let _ = decode_encoded_offset(dx_enc)?;
-                                    let _ = decode_encoded_offset(dy_enc)?;
-                                    proof_count += 1;
-                                    obj_ids.push(src_obj);
-                                    if need_derived_tuples {
-                                        derived_tuples.insert((
-                                            idx,
-                                            eff_kind.predicate_name().to_string(),
-                                            vec![
-                                                i128::from(src_obj),
-                                                i128::from(dx_enc),
-                                                i128::from(dy_enc),
-                                                i128::from(prio),
-                                            ],
-                                        ));
-                                    }
-                                    derived_effects.push((
-                                        idx,
-                                        DerivedRelationalEffect::SpawnCopy {
-                                            rule_id: def.rule_id.clone(),
-                                            source_object_id: src_obj,
-                                            dx_enc,
-                                            dy_enc,
-                                            priority_bp: prio,
+                                            dst_cell,
+                                            value,
+                                            weight_bp,
                                             confidence_bp: def.confidence_bp,
                                         },
                                     ));
@@ -3583,7 +3465,8 @@ mod tests {
             "obj_patch",
             "selected_action",
             "selected_click",
-            "effect_translate",
+            "relational_route",
+            "relational_value",
             "hazard_flag",
             "subgoal_satisfied",
             "__xlog_bad",
@@ -3853,32 +3736,31 @@ mod tests {
     #[test]
     fn compiles_typed_predicate_effect_hazard_subgoal_chain_without_action_role_width() {
         let p_actor = sample_typed_def(
-            "actor_dir",
+            "active_pair",
             concat!(
-                "pred obj_tag(u64, u64).\n",
+                "pred cell_tag(u64, u64).\n",
                 "pred selected_action(u64).\n",
-                "pred actor_dir(u64, u64, u64).\n",
-                "actor_dir(O, 65, 64) :- obj_tag(O, 1), selected_action(4).\n",
+                "pred active_pair(u64, u64).\n",
+                "active_pair(Dst, Src) :- cell_tag(Src, 1), selected_action(4), Dst is Src + cast(1, u64).\n",
             ),
             RelationalDefinitionKind::Predicate,
             &[],
             9000,
         );
         let p_eff = sample_typed_def(
-            "move_and_paint",
+            "route_and_set",
             concat!(
-                "pred adjacent(u64, u64).\n",
-                "pred effect_translate(u64, u64, u64, u64).\n",
-                "pred effect_recolor_from(u64, u64, u64).\n",
-                "effect_translate(O, DxEnc, DyEnc, 8000) :- actor_dir(O, DxEnc, DyEnc).\n",
-                "effect_recolor_from(O, B, 7500) :- actor_dir(O, _, _), adjacent(O, B).\n",
+                "pred relational_route(u64, u64, u64).\n",
+                "pred relational_value(u64, u64, u64).\n",
+                "relational_route(Dst, Src, 9000) :- active_pair(Dst, Src).\n",
+                "relational_value(Src, 0, 8000) :- active_pair(_, Src).\n",
             ),
             RelationalDefinitionKind::Effect,
-            &["actor_dir"],
+            &["active_pair"],
             9500,
         );
         let p_haz = sample_typed_def(
-            "lava_hazard",
+            "boundary_hazard",
             concat!(
                 "pred danger(u64).\n",
                 "pred selected_action(u64).\n",
@@ -3894,10 +3776,10 @@ mod tests {
             concat!(
                 "pred on_goal(u64).\n",
                 "pred subgoal_satisfied(u64, u64).\n",
-                "subgoal_satisfied(1, 10000) :- actor_dir(O, _, _), on_goal(O).\n",
+                "subgoal_satisfied(1, 10000) :- active_pair(Dst, _), on_goal(Dst).\n",
             ),
             RelationalDefinitionKind::Subgoal,
-            &["actor_dir"],
+            &["active_pair"],
             8000,
         );
 
@@ -3906,13 +3788,13 @@ mod tests {
         assert!(compiled.uses_selected_action);
         assert!(!compiled.uses_selected_click);
         assert!(compiled.edb_relations.contains("selected_action"));
-        assert!(compiled.edb_relations.contains("obj_tag"));
-        assert!(!compiled.edb_relations.contains("actor_dir"));
+        assert!(compiled.edb_relations.contains("cell_tag"));
+        assert!(!compiled.edb_relations.contains("active_pair"));
         assert!(!compiled.edb_relations.contains("obj_patch"));
         // Retracting parent Predicate cascades to both Effect and Subgoal descendants.
         assert_eq!(
             compiled
-                .effective_enabled_indices(Some("actor_dir"))
+                .effective_enabled_indices(Some("active_pair"))
                 .unwrap(),
             BTreeSet::from([2])
         );
@@ -3921,8 +3803,8 @@ mod tests {
     #[test]
     fn non_role_definitions_never_clear_action_role_channels() {
         let eff = sample_typed_def(
-            "eff_move",
-            "pred obj_tag(u64, u64).\npred effect_translate(u64, u64, u64, u64).\neffect_translate(O, 65, 64, 5000) :- obj_tag(O, 1).",
+            "eff_route",
+            "pred cell_tag(u64, u64).\npred relational_route(u64, u64, u64).\nrelational_route(U, U, 5000) :- cell_tag(U, 1).",
             RelationalDefinitionKind::Effect,
             &[],
             9000,
@@ -3973,11 +3855,11 @@ mod tests {
             None,
         )
         .is_err());
-        // Effect with wrong effect_translate schema (i64 instead of bias-64 u64) fails closed.
+        // Effect with wrong relational_route schema (i64 instead of u64) fails closed.
         assert!(validate_new_definition(
             &[],
             "bad_eff_schema",
-            "pred a(u64).\npred effect_translate(u64, i64, i64, u64).\neffect_translate(X, 1, 0, 5000) :- a(X).",
+            "pred a(u64).\npred relational_route(u64, i64, u64).\nrelational_route(X, 1, 5000) :- a(X).",
             None,
             vec![],
             RelationalDefinitionKind::Effect,
@@ -3985,16 +3867,6 @@ mod tests {
             None,
         )
         .is_err());
-        // Offset encoding/decoding bounds.
-        assert_eq!(decode_encoded_offset(0).unwrap(), -64);
-        assert_eq!(decode_encoded_offset(64).unwrap(), 0);
-        assert_eq!(decode_encoded_offset(128).unwrap(), 64);
-        assert!(decode_encoded_offset(129).is_err());
-        assert_eq!(encode_signed_offset(-64).unwrap(), 0);
-        assert_eq!(encode_signed_offset(0).unwrap(), 64);
-        assert_eq!(encode_signed_offset(64).unwrap(), 128);
-        assert!(encode_signed_offset(65).is_err());
-        assert!(encode_signed_offset(-65).is_err());
         // Hazard missing hazard_flag fails closed.
         assert!(validate_new_definition(
             &[],
@@ -4011,7 +3883,7 @@ mod tests {
         assert!(validate_new_definition(
             &[],
             "bad_sub",
-            "pred a(u64).\neffect_despawn(X, 0, 5000) :- a(X).",
+            "pred a(u64).\nrelational_value(X, 0, 5000) :- a(X).",
             None,
             vec![],
             RelationalDefinitionKind::Subgoal,
@@ -4022,11 +3894,78 @@ mod tests {
     }
 
     #[test]
+    fn compiles_signed_arithmetic_rotation_and_aggregate_cellular_automaton_effects() {
+        let rotate_def = validate_new_definition(
+            &[],
+            "rotate_90_cw",
+            concat!(
+                "pred cell(u64, i64, i64, u64).\n",
+                "pred pivot(i64, i64).\n",
+                "pred rot_coord(u64, i64, i64).\n",
+                "pred relational_route(u64, u64, u64).\n",
+                "rot_coord(Src, DstX, DstY) :-\n",
+                "    cell(Src, X, Y, Val), Val != 0,\n",
+                "    pivot(Cx, Cy),\n",
+                "    DstX is Cx - (Y - Cy),\n",
+                "    DstY is Cy + (X - Cx).\n",
+                "relational_route(Dst, Src, 10000) :-\n",
+                "    rot_coord(Src, DstX, DstY),\n",
+                "    cell(Dst, DstX, DstY, _).\n",
+            ),
+            None,
+            vec![],
+            RelationalDefinitionKind::Effect,
+            9000,
+            None,
+        )
+        .unwrap();
+        let life_def = validate_new_definition(
+            std::slice::from_ref(&rotate_def),
+            "neighbor_count_birth",
+            concat!(
+                "pred cell(u64, i64, i64, u64).\n",
+                "pred neighbor(u64, u64).\n",
+                "pred live_neighbors(u64, u64).\n",
+                "pred relational_value(u64, u64, u64).\n",
+                "live_neighbors(Dst, count(Src)) :- neighbor(Dst, Src), cell(Src, _, _, 1).\n",
+                "relational_value(Dst, 1, 10000) :- cell(Dst, _, _, 0), live_neighbors(Dst, 3).\n",
+            ),
+            None,
+            vec![],
+            RelationalDefinitionKind::Effect,
+            9500,
+            None,
+        )
+        .unwrap();
+
+        let compiled = compile_relational_program(&[rotate_def, life_def], None).unwrap();
+        assert!(compiled.edb_relations.contains("cell"));
+        assert!(compiled.edb_relations.contains("pivot"));
+        assert!(compiled.edb_relations.contains("neighbor"));
+    }
+
+    #[test]
+    fn direct_role_cell_to_patch_projection_without_obj_patch_and_legacy_override() {
+        // Without obj_patch in scene_facts, Role(U) projects cell U in 0..4096 directly.
+        let cell_a = 2 * (GRID_SIDE as u64) + 4; // (4, 2) -> patch (2, 1) = 34
+        let cell_b = 63 * (GRID_SIDE as u64) + 63; // (63, 63) -> patch (31, 31) = 1023
+        let direct = resolve_role_patch_pairs(&[cell_a, cell_b], vec![], false).unwrap();
+        assert_eq!(direct, vec![(cell_a, 34), (cell_b, 1023)]);
+
+        // Out-of-range cell ID without obj_patch fails closed.
+        assert!(resolve_role_patch_pairs(&[GRID_CELLS as u64], vec![], false).is_err());
+
+        // When caller supplies obj_patch, obj_patch pairs take precedence (even for IDs >= 4096).
+        let legacy = resolve_role_patch_pairs(&[99_999], vec![(99_999, 17)], true).unwrap();
+        assert_eq!(legacy, vec![(99_999, 17)]);
+    }
+
+    #[test]
     fn compiled_relational_program_emits_no_redundant_query_rules() {
         let p_def = validate_new_definition(
             &[],
-            "mover",
-            "pred obj_color(u64, u64).\npred co_moved(u64).\nmover(X) :- obj_color(X, 2), not co_moved(X).",
+            "active_cell",
+            "pred cell_color(u64, u64).\npred masked(u64).\nactive_cell(X) :- cell_color(X, 2), not masked(X).",
             None,
             vec![],
             RelationalDefinitionKind::Predicate,
@@ -4036,10 +3975,10 @@ mod tests {
         .unwrap();
         let e_def = validate_new_definition(
             std::slice::from_ref(&p_def),
-            "mover_eff",
-            "pred mover(u64).\neffect_translate(X, 65, 64, 9000) :- mover(X), selected_action(1).",
+            "active_eff",
+            "pred active_cell(u64).\nrelational_route(X, X, 9000) :- active_cell(X), selected_action(1).",
             None,
-            vec!["mover".to_string()],
+            vec!["active_cell".to_string()],
             RelationalDefinitionKind::Effect,
             9000,
             Some(2),
@@ -4047,10 +3986,10 @@ mod tests {
         .unwrap();
         let r_def = validate_new_definition(
             &[p_def.clone(), e_def.clone()],
-            "mover_role",
-            "pred mover(u64).\nfires(X) :- mover(X).",
+            "active_role",
+            "pred active_cell(u64).\nfires(X) :- active_cell(X).",
             Some(0),
-            vec!["mover".to_string()],
+            vec!["active_cell".to_string()],
             RelationalDefinitionKind::Role,
             8000,
             Some(2),
@@ -4070,9 +4009,9 @@ mod tests {
         let s_def = validate_new_definition(
             &[p_def.clone(), e_def.clone(), r_def.clone(), h_def.clone()],
             "goal_sub",
-            "pred mover(u64).\nsubgoal_satisfied(1, 10000) :- mover(_).",
+            "pred active_cell(u64).\nsubgoal_satisfied(1, 10000) :- active_cell(_).",
             None,
-            vec!["mover".to_string()],
+            vec!["active_cell".to_string()],
             RelationalDefinitionKind::Subgoal,
             8000,
             Some(2),
@@ -4295,7 +4234,7 @@ mod tests {
             validate_new_definition(
                 &[],
                 "eff_only",
-                "pred a(u64).\neffect_despawn(X, 0, 5000) :- a(X).",
+                "pred a(u64).\nrelational_value(X, 0, 5000) :- a(X).",
                 None,
                 vec![],
                 RelationalDefinitionKind::Effect,

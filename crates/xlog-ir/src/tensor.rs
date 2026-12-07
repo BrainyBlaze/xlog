@@ -265,6 +265,9 @@ pub enum TensorOperation {
         /// Allow every spatial token to attend to every other position.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         bidirectional: bool,
+        /// Apply optional per-step sparse CSR relational attention bias when provided at runtime.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        relational_bias: bool,
         /// Number of query heads.
         heads: usize,
         /// Number of shared key/value heads, dividing the query head count.
@@ -538,10 +541,13 @@ impl TensorProgram {
                 kv_heads,
                 head_dim,
                 bidirectional,
+                relational_bias,
             } => {
-                if bidirectional && !matches!(self.signature, TensorSignature::Spatial { .. }) {
+                if (bidirectional || relational_bias)
+                    && !matches!(self.signature, TensorSignature::Spatial { .. })
+                {
                     return Err(invalid(
-                        "bidirectional attention requires spatial observations",
+                        "bidirectional or relational-bias attention requires spatial observations",
                     ));
                 }
                 let q = input(query)?;

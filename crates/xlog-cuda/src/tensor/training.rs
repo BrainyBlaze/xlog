@@ -353,14 +353,62 @@ impl TensorExecutor {
         Ok(output)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn attention_probabilities(
         &self,
         scores: &NativeTensor,
         sequence: usize,
+        heads: usize,
         head_dim: usize,
         bidirectional: bool,
+        sparse_bias: Option<&SparseAttentionBias>,
+        sparse_pass_idx: usize,
     ) -> Result<NativeTensor> {
         let output = self.allocate_tensor(scores.shape)?;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        if let Some(bias) = sparse_bias.filter(|b| b.num_edges > 0 && b.num_rules > 0) {
+            if bias.device != self.provider.device().ordinal()
+                || bias.sequence != sequence
+                || bias.heads != heads
+            {
+                return Err(failure(
+                    "sparse attention bias device, sequence, or head count differs from attention scores",
+                ));
+            }
+            if sequence > MAX_SPARSE_BIAS_SEQUENCE {
+                return Err(failure(
+                    "sparse attention bias sequence exceeds shared-memory limit",
+                ));
+            }
+            let shared_bytes = u32::try_from(sequence * size_of::<f32>())
+                .map_err(|_| failure("sparse attention bias shared memory overflow"))?;
+            let mut recorder = self.recorder(&[scores], &output);
+            recorder
+                .read(bias.row_ptr.as_ref())
+                .read(bias.col_idx.as_ref())
+                .read(bias.rule_slot.as_ref())
+                .read(bias.edge_val.as_ref())
+                .read(bias.rule_weights.as_ref());
+            self.launch(
+                recorder,
+                "tensor_attention_softmax_coo_bf16",
+                grid_with_shared(scores.shape.rows, shared_bytes)?,
+                (
+                    scores.pointer(),
+                    output.pointer(),
+                    bias.row_ptr.device_ptr_value(),
+                    bias.col_idx.device_ptr_value(),
+                    bias.rule_slot.device_ptr_value(),
+                    bias.edge_val.device_ptr_value(),
+                    bias.pass_weights_ptr(sparse_pass_idx),
+                    sequence as u32,
+                    bias.num_rules as u32,
+                    scale,
+                    u32::from(bidirectional),
+                ),
+            )?;
+            return Ok(output);
+        }
         self.launch(
             self.recorder(&[scores], &output),
             "tensor_attention_softmax_bf16",
@@ -369,13 +417,14 @@ impl TensorExecutor {
                 scores.pointer(),
                 output.pointer(),
                 sequence as u32,
-                1.0f32 / (head_dim as f32).sqrt(),
+                scale,
                 u32::from(bidirectional),
             ),
         )?;
         Ok(output)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn attention_vjp(
         &self,
         query: &NativeTensor,
@@ -386,6 +435,9 @@ impl TensorExecutor {
         kv_heads: usize,
         head_dim: usize,
         bidirectional: bool,
+        sparse_bias: Option<&SparseAttentionBias>,
+        sparse_pass_idx: usize,
+        bias_grads: Option<&SparseAttentionBiasGrads>,
     ) -> Result<(NativeTensor, NativeTensor, NativeTensor)> {
         let sequence = query.shape.rows;
         let q = self.attention_pack(query, heads, heads, head_dim)?;
@@ -402,8 +454,11 @@ impl TensorExecutor {
         let probabilities = self.as_float(&self.attention_probabilities(
             &scores,
             sequence,
+            heads,
             head_dim,
             bidirectional,
+            sparse_bias,
+            sparse_pass_idx,
         )?)?;
         let (q, k, v) = (self.as_float(&q)?, self.as_float(&k)?, self.as_float(&v)?);
         let dy = self.attention_pack(cotangent, heads, heads, head_dim)?;
@@ -427,19 +482,128 @@ impl TensorExecutor {
         drop(dy);
         drop(probabilities);
         let ds = self.float_shape(scores.shape)?;
-        self.launch(
-            self.recorder(&[&scores, &dp], &ds),
-            "tensor_attention_softmax_vjp_f32",
-            grid(heads * sequence)?,
-            (
-                scores.pointer(),
-                dp.pointer(),
-                ds.pointer(),
-                sequence as u32,
-                1.0f32 / (head_dim as f32).sqrt(),
-                u32::from(bidirectional),
-            ),
-        )?;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        if let Some(bias) = sparse_bias.filter(|b| b.num_edges > 0 && b.num_rules > 0) {
+            if bias.device != self.provider.device().ordinal()
+                || bias.sequence != sequence
+                || bias.heads != heads
+            {
+                return Err(failure(
+                    "sparse attention bias device, sequence, or head count differs from attention scores",
+                ));
+            }
+            if sequence > MAX_SPARSE_BIAS_SEQUENCE {
+                return Err(failure(
+                    "sparse attention bias sequence exceeds shared-memory limit",
+                ));
+            }
+            let shared_bytes = u32::try_from(sequence * size_of::<f32>())
+                .map_err(|_| failure("sparse attention bias shared memory overflow"))?;
+            let edge_d_bias = if bias_grads.is_some() {
+                let count = heads
+                    .checked_mul(bias.num_edges)
+                    .ok_or_else(|| failure("sparse attention bias gradient buffer overflow"))?;
+                Some(self.workspace_buffer::<f32>(count)?)
+            } else {
+                None
+            };
+            let pass_weights_ptr = bias.pass_weights_ptr(sparse_pass_idx);
+            let mut recorder = self.recorder(&[&scores, &dp], &ds);
+            recorder
+                .read(bias.row_ptr.as_ref())
+                .read(bias.col_idx.as_ref())
+                .read(bias.rule_slot.as_ref())
+                .read(bias.edge_val.as_ref())
+                .read(bias.rule_weights.as_ref());
+            if let Some(buf) = edge_d_bias.as_ref() {
+                recorder.write(buf);
+            }
+            self.launch(
+                recorder,
+                "tensor_attention_softmax_coo_vjp_f32",
+                grid_with_shared(heads * sequence, shared_bytes)?,
+                (
+                    scores.pointer(),
+                    dp.pointer(),
+                    ds.pointer(),
+                    bias.row_ptr.device_ptr_value(),
+                    bias.col_idx.device_ptr_value(),
+                    bias.rule_slot.device_ptr_value(),
+                    bias.edge_val.device_ptr_value(),
+                    pass_weights_ptr,
+                    edge_d_bias
+                        .as_ref()
+                        .map_or(0u64, |buf| buf.device_ptr_value()),
+                    sequence as u32,
+                    bias.num_rules as u32,
+                    bias.num_edges as u32,
+                    scale,
+                    u32::from(bidirectional),
+                ),
+            )?;
+            if let (Some(grads), Some(edge_db)) = (bias_grads, edge_d_bias.as_ref()) {
+                let mut edge_rec = LaunchRecorder::new_strict(self.stream);
+                edge_rec
+                    .read(edge_db)
+                    .read(bias.rule_slot.as_ref())
+                    .read(bias.orig_edge_idx.as_ref())
+                    .read(bias.rule_weights.as_ref())
+                    .read_write(grads.grad_edge_val.storage.as_ref());
+                self.launch(
+                    edge_rec,
+                    "tensor_attention_coo_reduce_edge_grads_f32",
+                    grid(bias.num_edges.div_ceil(256))?,
+                    (
+                        edge_db.device_ptr_value(),
+                        bias.rule_slot.device_ptr_value(),
+                        bias.orig_edge_idx.device_ptr_value(),
+                        pass_weights_ptr,
+                        grads.grad_edge_val.pointer(),
+                        heads as u32,
+                        bias.num_rules as u32,
+                        bias.num_edges as u32,
+                    ),
+                )?;
+
+                let mut rule_rec = LaunchRecorder::new_strict(self.stream);
+                rule_rec
+                    .read(edge_db)
+                    .read(bias.rule_slot.as_ref())
+                    .read(bias.edge_val.as_ref())
+                    .read_write(grads.grad_rule_weights.storage.as_ref());
+                let head_rule_blocks = heads
+                    .checked_mul(bias.num_rules)
+                    .ok_or_else(|| failure("sparse attention bias head*rule block overflow"))?;
+                self.launch(
+                    rule_rec,
+                    "tensor_attention_coo_reduce_rule_grads_f32",
+                    grid(head_rule_blocks)?,
+                    (
+                        edge_db.device_ptr_value(),
+                        bias.rule_slot.device_ptr_value(),
+                        bias.edge_val.device_ptr_value(),
+                        grads.pass_grad_weights_ptr(sparse_pass_idx),
+                        heads as u32,
+                        bias.num_rules as u32,
+                        bias.num_edges as u32,
+                    ),
+                )?;
+            }
+        } else {
+            self.launch(
+                self.recorder(&[&scores, &dp], &ds),
+                "tensor_attention_softmax_vjp_f32",
+                grid(heads * sequence)?,
+                (
+                    scores.pointer(),
+                    dp.pointer(),
+                    ds.pointer(),
+                    sequence as u32,
+                    scale,
+                    u32::from(bidirectional),
+                ),
+            )?;
+        }
         drop(dp);
         drop(scores);
         let dq = self.float_shape(q.shape)?;
@@ -458,35 +622,6 @@ impl TensorExecutor {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn gradients(
-        &self,
-        program: &TensorProgram,
-        parameters: &[NativeTensor],
-        trainable: &[usize],
-        inputs: TensorInputs<'_>,
-        prediction_position: usize,
-        history_span: Option<(usize, usize)>,
-        loss: TensorLoss<'_>,
-        scalars: &DeviceMemoryView<f32>,
-    ) -> Result<Vec<NativeTensor>> {
-        self.gradients_with_io(
-            program,
-            parameters,
-            trainable,
-            inputs,
-            prediction_position,
-            history_span,
-            loss,
-            scalars,
-            0,
-            None,
-            None,
-            false,
-        )
-        .map(|(grads, _, _)| grads)
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn gradients_with_io(
         &self,
         program: &TensorProgram,
@@ -500,21 +635,34 @@ impl TensorExecutor {
         trailing_state_columns: usize,
         extra_output_cotangent: Option<&NativeTensor>,
         input_cotangent_arg: Option<usize>,
+        extra_input_cotangent_arg: Option<usize>,
         capture_final_state: bool,
-    ) -> Result<(
-        Vec<NativeTensor>,
-        Option<NativeTensor>,
-        Option<NativeTensor>,
-    )> {
+        sparse_bias: Option<&SparseAttentionBias>,
+        collect_sparse_bias_grads: bool,
+    ) -> Result<GradientsWithIoResult> {
         let mut trainable_active = vec![false; program.operations.len()];
         let mut active = vec![false; program.operations.len()];
+        let track_sparse = collect_sparse_bias_grads
+            && sparse_bias.is_some_and(|b| b.num_edges > 0 && b.num_rules > 0);
         for (id, operation) in program.operations.iter().enumerate() {
             let is_trainable = operation
                 .parameter()
                 .is_some_and(|parameter| trainable.contains(&parameter));
-            let is_tracked_arg = input_cotangent_arg.is_some_and(
-                |arg| matches!(operation, Op::Argument { argument } if *argument == arg),
-            );
+            let is_tracked_arg = match operation {
+                Op::Argument { argument } => {
+                    input_cotangent_arg == Some(*argument)
+                        || extra_input_cotangent_arg == Some(*argument)
+                }
+                _ => false,
+            };
+            let is_tracked_sparse = track_sparse
+                && matches!(
+                    operation,
+                    Op::Attention {
+                        relational_bias: true,
+                        ..
+                    }
+                );
             trainable_active[id] = is_trainable
                 || operation
                     .inputs()
@@ -522,10 +670,14 @@ impl TensorExecutor {
                     .any(|&input| trainable_active[input]);
             active[id] = is_trainable
                 || is_tracked_arg
+                || is_tracked_sparse
                 || operation.inputs().iter().any(|&input| active[input]);
         }
-        if !trainable_active[program.output] {
+        if !trainable.is_empty() && !trainable_active[program.output] {
             return Err(failure("trainable parameter does not reach the output"));
+        }
+        if trainable.is_empty() && !active[program.output] {
+            return Err(failure("tracked gradient source does not reach the output"));
         }
         let mut retained = vec![false; program.operations.len()];
         for (id, operation) in program.operations.iter().enumerate().rev() {
@@ -544,6 +696,7 @@ impl TensorExecutor {
             &retained,
             None,
             None,
+            sparse_bias,
         )?;
         let logits = values[program.output]
             .as_ref()
@@ -670,6 +823,41 @@ impl TensorExecutor {
         cotangents[program.output] = Some(seed);
         let mut parameter_gradients: Vec<Option<NativeTensor>> = vec![None; trainable.len()];
         let mut input_cotangent: Option<NativeTensor> = None;
+        let mut extra_input_cotangent: Option<NativeTensor> = None;
+        let mut rel_pass_of_op = vec![0usize; program.operations.len()];
+        let mut next_rel_pass = 0usize;
+        for (id, operation) in program.operations.iter().enumerate() {
+            if matches!(
+                operation,
+                Op::Attention {
+                    relational_bias: true,
+                    ..
+                }
+            ) {
+                rel_pass_of_op[id] = next_rel_pass;
+                next_rel_pass += 1;
+            }
+        }
+        let sparse_bias_grads = if track_sparse {
+            let bias = sparse_bias.expect("track_sparse implies sparse_bias.is_some()");
+            Some(SparseAttentionBiasGrads {
+                pass_count: bias.pass_count,
+                heads: bias.heads,
+                num_rules: bias.num_rules,
+                grad_rule_weights: self.zeros(TensorValueShape {
+                    rows: bias.pass_count * bias.heads,
+                    columns: bias.num_rules,
+                    float32: true,
+                })?,
+                grad_edge_val: self.zeros(TensorValueShape {
+                    rows: 1,
+                    columns: bias.num_edges,
+                    float32: true,
+                })?,
+            })
+        } else {
+            None
+        };
         for id in (0..program.operations.len()).rev() {
             // Later consumers have finished. This VJP reads the operation's inputs.
             values[id] = None;
@@ -786,6 +974,7 @@ impl TensorExecutor {
                 }
                 Op::Attention {
                     bidirectional,
+                    relational_bias,
                     query,
                     key,
                     value,
@@ -793,6 +982,12 @@ impl TensorExecutor {
                     kv_heads,
                     head_dim,
                 } => {
+                    let active_bias = if relational_bias { sparse_bias } else { None };
+                    let active_bias_grads = if relational_bias {
+                        sparse_bias_grads.as_ref()
+                    } else {
+                        None
+                    };
                     let (dq, dk, dv) = self.attention_vjp(
                         input(query)?,
                         input(key)?,
@@ -802,6 +997,9 @@ impl TensorExecutor {
                         kv_heads,
                         head_dim,
                         bidirectional,
+                        active_bias,
+                        rel_pass_of_op[id],
+                        active_bias_grads,
                     )?;
                     contributions.extend([(query, dq), (key, dk), (value, dv)]);
                 }
@@ -850,7 +1048,10 @@ impl TensorExecutor {
                 }
                 Op::Argument { argument } => {
                     if input_cotangent_arg == Some(argument) {
-                        self.accumulate(&mut input_cotangent, dy)?;
+                        self.accumulate(&mut input_cotangent, dy.clone())?;
+                    }
+                    if extra_input_cotangent_arg == Some(argument) {
+                        self.accumulate(&mut extra_input_cotangent, dy)?;
                     }
                 }
                 Op::Embedding { .. } => {
@@ -875,7 +1076,72 @@ impl TensorExecutor {
             .zip(trainable)
             .map(|(gradient, &id)| gradient.map_or_else(|| self.zeros(parameters[id].shape), Ok))
             .collect::<Result<Vec<_>>>()?;
-        Ok((grads, input_cotangent, captured_final_state))
+        Ok(GradientsWithIoResult {
+            grads,
+            input_cotangent,
+            extra_input_cotangent,
+            captured_final_state,
+            sparse_bias_grads,
+        })
+    }
+
+    /// Execute one non-mutating forward+backward pass returning the scalar loss, optional
+    /// cotangent for one input argument (e.g. factorized prior), and optional sparse CSR
+    /// attention-bias gradients accumulated across all relational-bias attention layers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_vjp_only(
+        &self,
+        program: &TensorProgram,
+        parameters: &[NativeTensor],
+        inputs: TensorInputs<'_>,
+        prediction_position: usize,
+        history_span: Option<(usize, usize)>,
+        loss: TensorLoss<'_>,
+        trailing_state_columns: usize,
+        input_cotangent_arg: Option<usize>,
+        sparse_bias: Option<&SparseAttentionBias>,
+        collect_sparse_bias_grads: bool,
+    ) -> Result<TensorVjpOutput> {
+        let scalars = self.workspace_buffer::<f32>(EXAMPLE_SCALARS)?;
+        let mut clear = LaunchRecorder::new_strict(self.stream);
+        clear.write(&scalars);
+        self.launch(
+            clear,
+            "tensor_fill_f32",
+            grid(EXAMPLE_SCALARS.div_ceil(256))?,
+            (scalars.device_ptr_value(), EXAMPLE_SCALARS as u64),
+        )?;
+        let res = self.gradients_with_io(
+            program,
+            parameters,
+            &[],
+            inputs,
+            prediction_position,
+            history_span,
+            loss,
+            &scalars.view(),
+            trailing_state_columns,
+            None,
+            None,
+            input_cotangent_arg,
+            false,
+            sparse_bias,
+            collect_sparse_bias_grads,
+        )?;
+        let mut host = [0.0f32; EXAMPLE_SCALARS];
+        self.provider
+            .dtoh_sync_copy_into_tracked(&scalars, &mut host)?;
+        if host[3] != 0.0 {
+            return Err(failure("nonfinite program output in VJP evaluation"));
+        }
+        if !host[0].is_finite() {
+            return Err(failure("nonfinite loss in VJP evaluation"));
+        }
+        Ok(TensorVjpOutput {
+            loss: host[0],
+            input_cotangent: res.extra_input_cotangent,
+            sparse_bias_grads: res.sparse_bias_grads,
+        })
     }
 
     /// Initialize an FP32 master and zero moments from the actual physical parameter.
@@ -1184,8 +1450,49 @@ impl TensorExecutor {
         Vec<(usize, NativeTensor, TensorAdamState)>,
         TensorTrainingResult,
     )> {
+        let (updates, result, _) = self.train_inputs_with_sparse_bias(
+            parameters,
+            states,
+            batch,
+            None,
+            None,
+            false,
+            weight_decay,
+        )?;
+        Ok((updates, result))
+    }
+
+    /// Apply one AdamW update with optional per-example sparse CSR attention bias, optionally
+    /// collecting per-example input cotangents (e.g. factorized prior) and sparse attention-bias
+    /// gradients in the same reverse pass.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn train_inputs_with_sparse_bias(
+        &self,
+        parameters: &[NativeTensor],
+        states: &[(&TensorAdamState, f32)],
+        batch: &[(
+            &TensorProgram,
+            TensorInputs<'_>,
+            usize,
+            Option<(usize, usize)>,
+            TensorLoss<'_>,
+        )],
+        sparse_biases: Option<&[Option<SparseAttentionBias>]>,
+        extra_input_cotangent_arg: Option<usize>,
+        collect_sparse_bias_grads: bool,
+        weight_decay: f32,
+    ) -> Result<(
+        Vec<(usize, NativeTensor, TensorAdamState)>,
+        TensorTrainingResult,
+        Vec<(Option<NativeTensor>, Option<SparseAttentionBiasGrads>)>,
+    )> {
         if batch.is_empty() {
             return Err(failure("training requires data and selected parameters"));
+        }
+        if sparse_biases.is_some_and(|biases| biases.len() != batch.len()) {
+            return Err(failure(
+                "sparse attention biases length differs from minibatch length",
+            ));
         }
         let ids = Self::validate_optimizer_states(parameters, states, weight_decay)?;
         let mut mass = 0.0f64;
@@ -1220,8 +1527,15 @@ impl TensorExecutor {
         )?;
 
         let mut sums: Vec<Option<NativeTensor>> = vec![None; ids.len()];
+        let mut per_example_aux =
+            if extra_input_cotangent_arg.is_some() || collect_sparse_bias_grads {
+                Vec::with_capacity(batch.len())
+            } else {
+                Vec::new()
+            };
         for (i, &(program, tokens, position, history_span, loss)) in batch.iter().enumerate() {
-            let gradients = self.gradients(
+            let bias = sparse_biases.and_then(|b| b[i].as_ref());
+            let res = self.gradients_with_io(
                 program,
                 parameters,
                 &ids,
@@ -1230,12 +1544,22 @@ impl TensorExecutor {
                 history_span,
                 loss,
                 &scalars.slice(i * EXAMPLE_SCALARS..(i + 1) * EXAMPLE_SCALARS),
+                0,
+                None,
+                None,
+                extra_input_cotangent_arg,
+                false,
+                bias,
+                collect_sparse_bias_grads,
             )?;
-            for (sum, gradient) in sums.iter_mut().zip(gradients) {
+            for (sum, gradient) in sums.iter_mut().zip(res.grads) {
                 self.accumulate(sum, gradient)?;
             }
+            if extra_input_cotangent_arg.is_some() || collect_sparse_bias_grads {
+                per_example_aux.push((res.extra_input_cotangent, res.sparse_bias_grads));
+            }
         }
-        self.finalize_adam_update(
+        let (updates, result) = self.finalize_adam_update(
             parameters,
             states,
             &ids,
@@ -1244,7 +1568,8 @@ impl TensorExecutor {
             loss_slots,
             inverse_mass,
             weight_decay,
-        )
+        )?;
+        Ok((updates, result, per_example_aux))
     }
 
     /// Apply one AdamW update using exact checkpointed truncated-BPTT across chunks.
@@ -1301,6 +1626,48 @@ impl TensorExecutor {
         Vec<(usize, NativeTensor, TensorAdamState)>,
         TensorTrainingResult,
         Vec<NativeTensor>,
+    )> {
+        let (updates, result, final_states, _) = self.train_sequences_with_sparse_bias(
+            program,
+            parameters,
+            states,
+            chunks,
+            None,
+            state_argument,
+            state_columns,
+            initial_states,
+            precomputed_carried_rows,
+            return_final_states,
+            None,
+            false,
+            weight_decay,
+        )?;
+        Ok((updates, result, final_states))
+    }
+
+    /// Sequence truncated-BPTT training with optional per-step sparse CSR attention bias and
+    /// optional collection of per-step extra input cotangents / sparse bias gradients.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn train_sequences_with_sparse_bias(
+        &self,
+        program: &TensorProgram,
+        parameters: &[NativeTensor],
+        states: &[(&TensorAdamState, f32)],
+        chunks: &[Vec<(Vec<NativeTensor>, DenseGridTarget<'_>)>],
+        step_sparse_biases: Option<&[Vec<Option<SparseAttentionBias>>]>,
+        state_argument: usize,
+        state_columns: usize,
+        initial_states: Option<&[Option<NativeTensor>]>,
+        precomputed_carried_rows: Option<&[Vec<Option<NativeTensor>>]>,
+        return_final_states: bool,
+        extra_input_cotangent_arg: Option<usize>,
+        collect_sparse_bias_grads: bool,
+        weight_decay: f32,
+    ) -> Result<(
+        Vec<(usize, NativeTensor, TensorAdamState)>,
+        TensorTrainingResult,
+        Vec<NativeTensor>,
+        Vec<(Option<NativeTensor>, Option<SparseAttentionBiasGrads>)>,
     )> {
         if chunks.is_empty() || chunks.iter().any(Vec::is_empty) {
             return Err(failure("sequence training requires nonempty chunks"));
@@ -1386,6 +1753,22 @@ impl TensorExecutor {
         } else {
             Vec::new()
         };
+        let collect_aux = extra_input_cotangent_arg.is_some() || collect_sparse_bias_grads;
+        let mut per_step_aux: Vec<(Option<NativeTensor>, Option<SparseAttentionBiasGrads>)> =
+            if collect_aux {
+                vec![(None, None); total_steps]
+            } else {
+                Vec::new()
+            };
+        if let Some(biases) = step_sparse_biases {
+            if biases.len() != chunks.len()
+                || biases.iter().zip(chunks).any(|(b, c)| b.len() != c.len())
+            {
+                return Err(failure(
+                    "step_sparse_biases shape differs from sequence chunks",
+                ));
+            }
+        }
         let mut step_offset = 0usize;
         for (chunk_idx, chunk) in chunks.iter().enumerate() {
             let carried_rows: Vec<Option<NativeTensor>> =
@@ -1428,13 +1811,16 @@ impl TensorExecutor {
                                 state_columns,
                                 current_row.as_ref(),
                             )?);
-                            let (output, _) = self.execute_inputs(
+                            let step_bias =
+                                step_sparse_biases.and_then(|b| b[chunk_idx][t].as_ref());
+                            let (output, _) = self.execute_inputs_with_sparse_bias(
                                 program,
                                 parameters,
                                 TensorInputs::Observations(&step_inputs),
                                 0,
                                 None,
                                 None,
+                                step_bias,
                             )?;
                             let tail_start =
                                 output.shape.columns.checked_sub(state_columns).ok_or_else(
@@ -1461,7 +1847,8 @@ impl TensorExecutor {
                 )?);
                 let slot = step_offset + t;
                 let capture_final = return_final_states && t + 1 == chunk.len();
-                let (step_grads, dx_ep, captured) = self.gradients_with_io(
+                let step_bias = step_sparse_biases.and_then(|b| b[chunk_idx][t].as_ref());
+                let res = self.gradients_with_io(
                     program,
                     parameters,
                     &ids,
@@ -1473,15 +1860,21 @@ impl TensorExecutor {
                     state_columns,
                     dh_next.as_ref(),
                     (t > 0).then_some(state_argument),
+                    extra_input_cotangent_arg,
                     capture_final,
+                    step_bias,
+                    collect_sparse_bias_grads,
                 )?;
                 if capture_final {
-                    chunk_final_state = captured;
+                    chunk_final_state = res.captured_final_state;
                 }
-                for (sum, gradient) in sums.iter_mut().zip(step_grads) {
+                for (sum, gradient) in sums.iter_mut().zip(res.grads) {
                     self.accumulate(sum, gradient)?;
                 }
-                dh_next = dx_ep;
+                if collect_aux {
+                    per_step_aux[slot] = (res.extra_input_cotangent, res.sparse_bias_grads);
+                }
+                dh_next = res.input_cotangent;
             }
             if return_final_states {
                 final_states.push(
@@ -1501,6 +1894,14 @@ impl TensorExecutor {
             inverse_mass,
             weight_decay,
         )?;
-        Ok((updates, result, final_states))
+        Ok((updates, result, final_states, per_step_aux))
     }
+}
+
+struct GradientsWithIoResult {
+    grads: Vec<NativeTensor>,
+    input_cotangent: Option<NativeTensor>,
+    extra_input_cotangent: Option<NativeTensor>,
+    captured_final_state: Option<NativeTensor>,
+    sparse_bias_grads: Option<SparseAttentionBiasGrads>,
 }

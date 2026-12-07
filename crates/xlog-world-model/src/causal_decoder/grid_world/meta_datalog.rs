@@ -1526,14 +1526,14 @@ mod tests {
         assert!(!simple.uses_negation);
         assert_eq!(simple.body_atom_count, 1);
 
-        // Effect definition exposes def_kind=2, head_arity=4, and derives_pred_hash.
+        // Effect definition exposes def_kind=2, head_arity=3, and derives_pred_hash.
         let effect_facts = extract_datalog_edit_ast_facts(
             concat!(
-                "pred obj_tag(u64, u64).\n",
-                "pred effect_translate(u64, u64, u64, u64).\n",
-                "pred effect_recolor_color(u64, u64, u64).\n",
-                "effect_translate(O, 65, 64, 8000) :- obj_tag(O, 1).\n",
-                "effect_recolor_color(O, 3, 7000) :- obj_tag(O, 1).\n",
+                "pred cell_tag(u64, u64).\n",
+                "pred relational_route(u64, u64, u64).\n",
+                "pred relational_value(u64, u64, u64).\n",
+                "relational_route(Dst, Src, 8000) :- cell_tag(Src, 1), Dst is Src + 1.\n",
+                "relational_value(Src, 3, 7000) :- cell_tag(Src, 1).\n",
             ),
             EDIT_KIND_RELATIONAL_DEFINITION,
             Some(RelationalDefinitionKind::Effect.code()),
@@ -1542,16 +1542,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(effect_facts.def_kind, Some(2));
-        assert_eq!(effect_facts.head_arity, Some(4));
+        assert_eq!(effect_facts.head_arity, Some(3));
         assert!(effect_facts
             .derives_pred_hashes
-            .contains(&ast_predicate_hash("effect_translate")));
+            .contains(&ast_predicate_hash("relational_route")));
         assert!(effect_facts
             .derives_pred_hashes
-            .contains(&ast_predicate_hash("effect_recolor_color")));
+            .contains(&ast_predicate_hash("relational_value")));
         let rows = effect_facts.to_relation_rows();
         assert_eq!(rows["def_kind"], vec![vec![1, 2]]);
-        assert_eq!(rows["head_arity"], vec![vec![1, 4]]);
+        assert_eq!(rows["head_arity"], vec![vec![1, 3]]);
     }
 
     #[test]
@@ -1569,11 +1569,11 @@ mod tests {
         );
         assert!(ok_hash.is_ok());
 
-        let recolor_hash = ast_predicate_hash("effect_recolor_color");
+        let value_hash = ast_predicate_hash("relational_value");
         let ok_effect_guard = compile_datalog_constraint(
-            "forbid_raw_recolor_color",
+            "forbid_raw_relational_value",
             &format!(
-                "reject_edit(E) :- edit_kind(E, 2), def_kind(E, 2), derives_pred_hash(E, {recolor_hash})."
+                "reject_edit(E) :- edit_kind(E, 2), def_kind(E, 2), derives_pred_hash(E, {value_hash})."
             ),
         );
         assert!(ok_effect_guard.is_ok());

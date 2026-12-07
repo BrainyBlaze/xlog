@@ -21,6 +21,11 @@ pub use dense_grid::{
     DenseGridTarget, GRID_CELLS, GRID_COLORS, GRID_READOUT, GRID_SIDE, GRID_TOKENS,
 };
 mod functions;
+mod sparse_bias;
+pub use sparse_bias::{
+    SparseAttentionBias, SparseAttentionBiasGrads, SparseAttentionBiasHost, SparseAttentionEdge,
+    TensorVjpOutput, MAX_SPARSE_BIAS_SEQUENCE,
+};
 mod training;
 mod workspace;
 pub use training::{TensorAdamState, TensorLoss, TensorTrainingResult};
@@ -91,6 +96,14 @@ fn grid(blocks: usize) -> Result<LaunchConfig> {
     })
 }
 
+fn grid_with_shared(blocks: usize, shared_mem_bytes: u32) -> Result<LaunchConfig> {
+    Ok(LaunchConfig {
+        grid_dim: (dimension(blocks)?, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes,
+    })
+}
+
 /// A retained allocation, including its exact logical extent and storage type.
 /// Clones share storage; they do not make additional parameter copies.
 #[derive(Clone)]
@@ -106,6 +119,11 @@ impl NativeTensor {
     }
     fn elements(&self) -> usize {
         self.shape.rows * self.shape.columns
+    }
+
+    /// Logical shape and scalar storage type of this retained tensor.
+    pub fn shape(&self) -> TensorValueShape {
+        self.shape
     }
 
     /// Export the actual retained producer allocation after its recorded writes.
@@ -249,6 +267,36 @@ impl TensorExecutor {
         }
         self.provider
             .dtoh_sync_copy_into_tracked(&tensor.storage.slice(offset..end), bytes)
+    }
+
+    /// Read an entire resident FP32 tensor into a host `Vec<f32>`.
+    pub fn read_f32_vec(&self, tensor: &NativeTensor) -> Result<Vec<f32>> {
+        if !tensor.shape.float32 || tensor.device != self.provider.device().ordinal() {
+            return Err(failure(
+                "read_f32_vec requires an FP32 tensor on this executor's device",
+            ));
+        }
+        let mut bytes = vec![0u8; tensor.storage.len()];
+        self.read_tensor(tensor, 0, &mut bytes)?;
+        Ok(bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect())
+    }
+
+    /// Upload a 1D host FP32 slice as a `[1, len]` resident `NativeTensor` (for DLPack export).
+    pub fn upload_f32_row(&self, values: &[f32]) -> Result<NativeTensor> {
+        let mut tensor = self.allocate_tensor(TensorValueShape {
+            rows: 1,
+            columns: values.len(),
+            float32: true,
+        })?;
+        let mut bytes = Vec::with_capacity(values.len() * 4);
+        for &v in values {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        self.write_tensor(&mut tensor, 0, &bytes)?;
+        Ok(tensor)
     }
 
     fn recorder(&self, inputs: &[&NativeTensor], output: &NativeTensor) -> LaunchRecorder {
@@ -403,6 +451,7 @@ impl TensorExecutor {
         .map_err(failure)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn attention(
         &self,
         query: &NativeTensor,
@@ -413,6 +462,8 @@ impl TensorExecutor {
         kv_heads: usize,
         head_dim: usize,
         bidirectional: bool,
+        sparse_bias: Option<&SparseAttentionBias>,
+        sparse_pass_idx: usize,
         read_mass: Option<(usize, usize)>,
         collect_probabilities: Option<&mut Vec<(usize, NativeTensor)>>,
     ) -> Result<Option<NativeTensor>> {
@@ -435,8 +486,15 @@ impl TensorExecutor {
         )?;
         drop(q);
         drop(k);
-        let probabilities =
-            self.attention_probabilities(&scores, sequence, head_dim, bidirectional)?;
+        let probabilities = self.attention_probabilities(
+            &scores,
+            sequence,
+            heads,
+            head_dim,
+            bidirectional,
+            sparse_bias,
+            sparse_pass_idx,
+        )?;
         drop(scores);
         if let Some(collected) = collect_probabilities {
             collected.push((heads, probabilities.clone()));
@@ -527,6 +585,30 @@ impl TensorExecutor {
         history_span: Option<(usize, usize)>,
         attention_key: Option<(usize, usize)>,
     ) -> Result<(NativeTensor, Option<f32>)> {
+        self.execute_inputs_with_sparse_bias(
+            program,
+            parameters,
+            inputs,
+            prediction_position,
+            history_span,
+            attention_key,
+            None,
+        )
+    }
+
+    /// Execute on the declared inputs with an optional sparse CSR attention bias applied
+    /// to every `Op::Attention` marked `relational_bias: true`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_inputs_with_sparse_bias(
+        &self,
+        program: &TensorProgram,
+        parameters: &[NativeTensor],
+        inputs: TensorInputs<'_>,
+        prediction_position: usize,
+        history_span: Option<(usize, usize)>,
+        attention_key: Option<(usize, usize)>,
+        sparse_bias: Option<&SparseAttentionBias>,
+    ) -> Result<(NativeTensor, Option<f32>)> {
         let (mut values, mass) = self.execute_retaining(
             program,
             parameters,
@@ -536,6 +618,7 @@ impl TensorExecutor {
             &[],
             attention_key,
             None,
+            sparse_bias,
         )?;
         let value = values[program.output]
             .take()
@@ -560,6 +643,27 @@ impl TensorExecutor {
         prediction_position: usize,
         history_span: Option<(usize, usize)>,
     ) -> Result<(NativeTensor, Vec<(usize, NativeTensor)>)> {
+        self.execute_inputs_with_attention_probs_and_sparse_bias(
+            program,
+            parameters,
+            inputs,
+            prediction_position,
+            history_span,
+            None,
+        )
+    }
+
+    /// Diagnostic execution with optional sparse CSR attention bias that retains BF16
+    /// post-softmax attention probability matrices for every `Op::Attention` layer.
+    pub fn execute_inputs_with_attention_probs_and_sparse_bias(
+        &self,
+        program: &TensorProgram,
+        parameters: &[NativeTensor],
+        inputs: TensorInputs<'_>,
+        prediction_position: usize,
+        history_span: Option<(usize, usize)>,
+        sparse_bias: Option<&SparseAttentionBias>,
+    ) -> Result<(NativeTensor, Vec<(usize, NativeTensor)>)> {
         let mut collected = Vec::new();
         let (mut values, _) = self.execute_retaining(
             program,
@@ -570,6 +674,7 @@ impl TensorExecutor {
             &[],
             None,
             Some(&mut collected),
+            sparse_bias,
         )?;
         let value = values[program.output]
             .take()
@@ -694,6 +799,7 @@ impl TensorExecutor {
         retained: &[bool],
         attention_key: Option<(usize, usize)>,
         mut collect_attention: Option<&mut Vec<(usize, NativeTensor)>>,
+        sparse_bias: Option<&SparseAttentionBias>,
     ) -> Result<(Vec<Option<NativeTensor>>, Option<NativeTensor>)> {
         let rows = inputs.rows();
         let shapes = program.shapes(rows, prediction_position)?;
@@ -756,6 +862,7 @@ impl TensorExecutor {
         }
         let mut values: Vec<Option<NativeTensor>> = vec![None; program.operations.len()];
         let mut attention_layer = 0;
+        let mut relational_pass_idx = 0usize;
         let mut attention_mass = None;
         for (id, operation) in program.operations.iter().enumerate() {
             if let Op::Argument { argument } = *operation {
@@ -875,6 +982,7 @@ impl TensorExecutor {
                 }
                 Op::Attention {
                     bidirectional,
+                    relational_bias,
                     query,
                     key,
                     value,
@@ -885,6 +993,11 @@ impl TensorExecutor {
                     let read_mass = attention_key
                         .filter(|(layer, _)| *layer == attention_layer)
                         .map(|(_, key)| (prediction_position, key));
+                    let active_bias = if relational_bias { sparse_bias } else { None };
+                    let pass_idx = relational_pass_idx;
+                    if relational_bias {
+                        relational_pass_idx += 1;
+                    }
                     let mass = self.attention(
                         input(query)?,
                         input(key)?,
@@ -894,6 +1007,8 @@ impl TensorExecutor {
                         kv_heads,
                         head_dim,
                         bidirectional,
+                        active_bias,
+                        pass_idx,
                         read_mass,
                         collect_attention.as_deref_mut(),
                     )?;
