@@ -534,6 +534,9 @@ pub(super) struct RelationalRuntime {
     /// Exact host-side row cache for static `SceneRelationData::Rows` EDB relations
     /// currently resident in `session_runtime`. DLPack inputs are excluded so they always refresh.
     cached_static_edb_rows: BTreeMap<String, Vec<Vec<i128>>>,
+    /// Cached immutable certified 1-row `u64` GPU buffers (e.g. for `selected_action`)
+    /// so action-menu swaps avoid H2D uploads and share storage pointers for O(1) deletes.
+    cached_singleton_u64: HashMap<u64, CudaBuffer>,
     /// Cached GPU template for built-in `cell(Id, X, Y, Color)` holding static coordinate
     /// columns `Id (0..4096)`, `X (id % 64)`, `Y (id / 64)` so board updates upload only the
     /// 32 KiB `Color` column.
@@ -2171,8 +2174,10 @@ fn download_u64_pair(provider: &CudaKernelProvider, buf: &CudaBuffer) -> Result<
     if provider.device_row_count(buf)? == 0 {
         return Ok(Vec::new());
     }
-    let c0 = provider.download_column::<u64>(buf, 0)?;
-    let c1 = provider.download_column::<u64>(buf, 1)?;
+    let cols = provider.download_columns::<u64>(buf, &[0, 1])?;
+    let mut iter = cols.into_iter();
+    let c0 = iter.next().unwrap_or_default();
+    let c1 = iter.next().unwrap_or_default();
     let mut rows: Vec<(u64, u64)> = c0.into_iter().zip(c1).collect();
     if !buf.canonical_full_row_set_certified() {
         rows.sort_unstable();
@@ -2188,9 +2193,11 @@ fn download_u64_triple(
     if provider.device_row_count(buf)? == 0 {
         return Ok(Vec::new());
     }
-    let c0 = provider.download_column::<u64>(buf, 0)?;
-    let c1 = provider.download_column::<u64>(buf, 1)?;
-    let c2 = provider.download_column::<u64>(buf, 2)?;
+    let cols = provider.download_columns::<u64>(buf, &[0, 1, 2])?;
+    let mut iter = cols.into_iter();
+    let c0 = iter.next().unwrap_or_default();
+    let c1 = iter.next().unwrap_or_default();
+    let c2 = iter.next().unwrap_or_default();
     let mut rows: Vec<(u64, u64, u64)> = c0
         .into_iter()
         .zip(c1)
@@ -2363,6 +2370,7 @@ impl RelationalRuntime {
             provider,
             session_runtime: None,
             cached_static_edb_rows: BTreeMap::new(),
+            cached_singleton_u64: HashMap::new(),
             cached_cell_template: None,
             last_frame_cell: None,
             last_caller_owned_cell: false,
@@ -2384,6 +2392,16 @@ impl RelationalRuntime {
         self.last_selected_click = None;
         self.last_caller_owned_action = false;
         self.last_caller_owned_click = false;
+    }
+
+    fn singleton_u64_buffer(&mut self, value: u64) -> Result<CudaBuffer> {
+        if let Some(cached) = self.cached_singleton_u64.get(&value) {
+            return self.provider.retain_buffer_shallow(cached);
+        }
+        let buf = upload_u64_set(&self.provider, &BTreeSet::from([value]))?;
+        let retained = self.provider.retain_buffer_shallow(&buf)?;
+        self.cached_singleton_u64.insert(value, buf);
+        Ok(retained)
     }
 
     fn build_builtin_cell_buffer(&mut self, frame: &GridWorldFrame) -> Result<CudaBuffer> {
@@ -2661,11 +2679,11 @@ impl RelationalRuntime {
                 && self.last_selected_action != desired_action
             {
                 let ins = desired_action
-                    .map(|v| upload_u64_set(&self.provider, &BTreeSet::from([v])))
+                    .map(|v| self.singleton_u64_buffer(v))
                     .transpose()?;
                 let del = self
                     .last_selected_action
-                    .map(|v| upload_u64_set(&self.provider, &BTreeSet::from([v])))
+                    .map(|v| self.singleton_u64_buffer(v))
                     .transpose()?;
                 deltas.insert(
                     SELECTED_ACTION_PRED.to_string(),
@@ -2756,8 +2774,12 @@ impl RelationalRuntime {
                 if can_preserve {
                     preserve_names.push(SELECTED_ACTION_PRED.to_string());
                 } else {
-                    let (buf, _) =
-                        self.upload_edb_relation(SELECTED_ACTION_PRED, scene_facts, action)?;
+                    let buf = if let Some(act) = desired_action {
+                        self.singleton_u64_buffer(act)?
+                    } else {
+                        self.upload_edb_relation(SELECTED_ACTION_PRED, scene_facts, action)?
+                            .0
+                    };
                     updated_edb.insert(SELECTED_ACTION_PRED.to_string(), buf);
                 }
             }
@@ -2835,6 +2857,13 @@ impl RelationalRuntime {
                     current_frame.expect("builtin_cell_active implies current_frame.is_some()"),
                 )?;
                 initial_edb.insert(edb_name.clone(), buf);
+            } else if edb_name == SELECTED_ACTION_PRED && !caller_owns_action {
+                let buf = if let Some(act) = desired_action {
+                    self.singleton_u64_buffer(act)?
+                } else {
+                    self.upload_edb_relation(edb_name, scene_facts, action)?.0
+                };
+                initial_edb.insert(edb_name.clone(), buf);
             } else {
                 let (buf, maybe_rows) = self.upload_edb_relation(edb_name, scene_facts, action)?;
                 initial_edb.insert(edb_name.clone(), buf);
@@ -2853,6 +2882,7 @@ impl RelationalRuntime {
             false,
         )?;
         runtime.set_common_subexpression_elimination(true);
+        runtime.set_persistent_hash_indexes(true);
         self.compiled
             .program
             .evaluate_in_place_session_runtime(&self.provider, &mut runtime)?;
@@ -2885,10 +2915,10 @@ impl RelationalRuntime {
             && !caller_owns_action
             && self.last_selected_action != Some(next_act)
         {
-            let ins = Some(upload_u64_set(&self.provider, &BTreeSet::from([next_act]))?);
+            let ins = Some(self.singleton_u64_buffer(next_act)?);
             let del = self
                 .last_selected_action
-                .map(|prev| upload_u64_set(&self.provider, &BTreeSet::from([prev])))
+                .map(|prev| self.singleton_u64_buffer(prev))
                 .transpose()?;
             deltas.insert(
                 SELECTED_ACTION_PRED.to_string(),

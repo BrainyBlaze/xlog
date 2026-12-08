@@ -967,8 +967,10 @@ impl super::CudaKernelProvider {
         }
         .map_err(|e| XlogError::Kernel(format!("cast failed: {}", e)))?;
 
-        let d_num_rows = self.clone_device_row_count_async(a)?;
-        self.device.synchronize()?;
+        let d_num_rows = a.num_rows_device().retain();
+        if !(self.memory.uses_stream_ordered_async_mempool() && a.has_only_owned_columns()) {
+            self.device.synchronize()?;
+        }
 
         Ok(Self::wrap_columns_with_device_count(
             vec![out.into()],
@@ -1042,8 +1044,13 @@ impl super::CudaKernelProvider {
         unsafe { func.clone().launch(config, (col_a, col_b, n, op, &mut out)) }
             .map_err(|e| XlogError::Kernel(format!("arith binary failed: {}", e)))?;
 
-        let d_num_rows = self.clone_device_row_count_async(a)?;
-        self.device.synchronize()?;
+        let d_num_rows = a.num_rows_device().retain();
+        if !(self.memory.uses_stream_ordered_async_mempool()
+            && a.has_only_owned_columns()
+            && b.has_only_owned_columns())
+        {
+            self.device.synchronize()?;
+        }
         Ok(Self::wrap_columns_with_device_count(
             vec![out.into()],
             a.num_rows(),

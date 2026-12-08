@@ -3228,6 +3228,21 @@ impl GpuMemoryManager {
         })
     }
 
+    /// Check if this manager allocates natively on the stream-ordered
+    /// `CUmemoryPool` without debug poisoning or backing observation.
+    ///
+    /// When true, dropping any `TrackedCudaSlice` allocated by this manager
+    /// enqueues `cuMemFreeAsync` on the device's default FIFO stream, strictly
+    /// ordered after all prior launches on that same stream without needing a
+    /// host `synchronize()` solely to protect temporary-buffer lifetimes.
+    pub fn uses_stream_ordered_async_mempool(&self) -> bool {
+        self.runtime.is_none()
+            && self.device.inner().async_memory_pool().is_some()
+            && !poison_alloc_enabled()
+            && !poison_free_enabled()
+            && !has_gpu_backing_observer()
+    }
+
     /// Check if an allocation of `bytes` would exceed the budget
     ///
     /// # Arguments
@@ -4160,6 +4175,14 @@ impl CudaBuffer {
     /// Borrow every column without permitting mutation of certified contents.
     pub fn columns(&self) -> &[CudaColumn] {
         &self.columns
+    }
+
+    /// Returns `true` when every column in this buffer is XLOG-owned
+    /// (`CudaColumn::Owned`) rather than an externally owned DLPack/Arrow view.
+    pub fn has_only_owned_columns(&self) -> bool {
+        self.columns
+            .iter()
+            .all(|col| matches!(col, CudaColumn::Owned(_)))
     }
 
     /// Mutably borrow columns after invalidating canonical-set metadata.

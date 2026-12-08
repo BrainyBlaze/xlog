@@ -906,7 +906,7 @@ impl super::CudaKernelProvider {
             && possible_non_empty.len() == 1
             && possible_non_empty[0].canonical_full_row_set_certified()
         {
-            return self.clone_buffer(possible_non_empty[0]);
+            return self.retain_buffer_shallow(possible_non_empty[0]);
         }
 
         let mut non_empty: Vec<(&CudaBuffer, usize)> = Vec::with_capacity(possible_non_empty.len());
@@ -1318,7 +1318,12 @@ impl super::CudaKernelProvider {
             }
         }
 
-        self.device.synchronize()?;
+        if !(self.memory.uses_stream_ordered_async_mempool()
+            && deduped_a.has_only_owned_columns()
+            && deduped_b.has_only_owned_columns())
+        {
+            self.device.synchronize()?;
+        }
         drop(scan_scratch);
 
         let d_out_count = self.capture_compact_count(&d_prefix_sum, &diff_mask, num_a)?;
@@ -1420,18 +1425,26 @@ impl super::CudaKernelProvider {
             col_types.push(scalar_type_code_dedup(ty));
         }
 
-        let mut d_a_ptrs = self.memory.alloc::<u64>(arity)?;
-        let mut d_b_ptrs = self.memory.alloc::<u64>(arity)?;
-        let mut d_sizes = self.memory.alloc::<u32>(arity)?;
-        let mut d_types = self.memory.alloc::<u8>(arity)?;
-        self.htod_launch_metadata_sync_copy_into(&a_col_ptrs, &mut d_a_ptrs)
-            .map_err(|e| XlogError::Kernel(format!("diff_full_row a ptr upload: {}", e)))?;
-        self.htod_launch_metadata_sync_copy_into(&b_col_ptrs, &mut d_b_ptrs)
-            .map_err(|e| XlogError::Kernel(format!("diff_full_row b ptr upload: {}", e)))?;
-        self.htod_launch_metadata_sync_copy_into(&col_sizes, &mut d_sizes)
-            .map_err(|e| XlogError::Kernel(format!("diff_full_row size upload: {}", e)))?;
-        self.htod_launch_metadata_sync_copy_into(&col_types, &mut d_types)
-            .map_err(|e| XlogError::Kernel(format!("diff_full_row type upload: {}", e)))?;
+        let ptr_bytes = arity * std::mem::size_of::<u64>();
+        let size_bytes = arity * std::mem::size_of::<u32>();
+        let mut meta_host = Vec::with_capacity(ptr_bytes * 2 + size_bytes + arity);
+        for &ptr in &a_col_ptrs {
+            meta_host.extend_from_slice(&ptr.to_le_bytes());
+        }
+        for &ptr in &b_col_ptrs {
+            meta_host.extend_from_slice(&ptr.to_le_bytes());
+        }
+        for &sz in &col_sizes {
+            meta_host.extend_from_slice(&sz.to_le_bytes());
+        }
+        meta_host.extend_from_slice(&col_types);
+        let mut d_meta = self.memory.alloc::<u8>(meta_host.len())?;
+        self.htod_launch_metadata_sync_copy_into(&meta_host, &mut d_meta)
+            .map_err(|e| XlogError::Kernel(format!("diff_full_row metadata upload: {}", e)))?;
+        let d_a_ptrs = d_meta.slice(0..ptr_bytes);
+        let d_b_ptrs = d_meta.slice(ptr_bytes..ptr_bytes * 2);
+        let d_sizes = d_meta.slice(ptr_bytes * 2..ptr_bytes * 2 + size_bytes);
+        let d_types = d_meta.slice(ptr_bytes * 2 + size_bytes..meta_host.len());
 
         let block_size = 256u32;
         let grid = a_rows.div_ceil(block_size);
@@ -1632,12 +1645,12 @@ impl super::CudaKernelProvider {
             return self.create_empty_buffer(input.schema().clone());
         }
         if input.canonical_full_row_set_certified() {
-            return self.clone_buffer(input);
+            return self.retain_buffer_shallow(input);
         }
         if row_count == 1 {
-            let mut cloned = self.clone_buffer(input)?;
-            cloned.certify_canonical_full_row_set();
-            return Ok(cloned);
+            let mut retained = self.retain_buffer_shallow(input)?;
+            retained.certify_canonical_full_row_set();
+            return Ok(retained);
         }
         if row_count > u32::MAX as usize {
             return Err(XlogError::Kernel(format!(
@@ -1685,12 +1698,20 @@ impl super::CudaKernelProvider {
             col_sizes_host.push(ty.size_bytes() as u32);
         }
 
-        let mut d_col_ptrs = self.memory.alloc::<u64>(arity)?;
-        let mut d_col_sizes = self.memory.alloc::<u32>(arity)?;
-        self.htod_launch_metadata_sync_copy_into(&col_ptrs_host, &mut d_col_ptrs)
-            .map_err(|e| XlogError::Kernel(format!("dedup_full_row_gpu col ptr upload: {}", e)))?;
-        self.htod_launch_metadata_sync_copy_into(&col_sizes_host, &mut d_col_sizes)
-            .map_err(|e| XlogError::Kernel(format!("dedup_full_row_gpu col size upload: {}", e)))?;
+        let ptr_bytes = arity * std::mem::size_of::<u64>();
+        let size_bytes = arity * std::mem::size_of::<u32>();
+        let mut meta_host = Vec::with_capacity(ptr_bytes + size_bytes);
+        for &ptr in &col_ptrs_host {
+            meta_host.extend_from_slice(&ptr.to_le_bytes());
+        }
+        for &sz in &col_sizes_host {
+            meta_host.extend_from_slice(&sz.to_le_bytes());
+        }
+        let mut d_meta = self.memory.alloc::<u8>(meta_host.len())?;
+        self.htod_launch_metadata_sync_copy_into(&meta_host, &mut d_meta)
+            .map_err(|e| XlogError::Kernel(format!("dedup_full_row_gpu metadata upload: {}", e)))?;
+        let d_col_ptrs = d_meta.slice(0..ptr_bytes);
+        let d_col_sizes = d_meta.slice(ptr_bytes..meta_host.len());
 
         let block_size = 256u32;
         let grid = n.div_ceil(block_size);
@@ -1769,7 +1790,7 @@ impl super::CudaKernelProvider {
             return self.create_empty_buffer(input.schema().clone());
         }
         if row_count == 1 {
-            return self.clone_buffer(input);
+            return self.retain_buffer_shallow(input);
         }
 
         let arity = input.arity();
@@ -1816,15 +1837,24 @@ impl super::CudaKernelProvider {
             col_types_host.push(scalar_type_code_dedup(ty));
         }
 
-        let mut d_col_ptrs = self.memory.alloc::<u64>(arity)?;
-        let mut d_col_sizes = self.memory.alloc::<u32>(arity)?;
-        let mut d_col_types = self.memory.alloc::<u8>(arity)?;
-        self.htod_launch_metadata_sync_copy_into(&col_ptrs_host, &mut d_col_ptrs)
-            .map_err(|e| XlogError::Kernel(format!("small full-row sort ptr upload: {}", e)))?;
-        self.htod_launch_metadata_sync_copy_into(&col_sizes_host, &mut d_col_sizes)
-            .map_err(|e| XlogError::Kernel(format!("small full-row sort size upload: {}", e)))?;
-        self.htod_launch_metadata_sync_copy_into(&col_types_host, &mut d_col_types)
-            .map_err(|e| XlogError::Kernel(format!("small full-row sort type upload: {}", e)))?;
+        let ptr_bytes = arity * std::mem::size_of::<u64>();
+        let size_bytes = arity * std::mem::size_of::<u32>();
+        let mut meta_host = Vec::with_capacity(ptr_bytes + size_bytes + arity);
+        for &ptr in &col_ptrs_host {
+            meta_host.extend_from_slice(&ptr.to_le_bytes());
+        }
+        for &sz in &col_sizes_host {
+            meta_host.extend_from_slice(&sz.to_le_bytes());
+        }
+        meta_host.extend_from_slice(&col_types_host);
+        let mut d_meta = self.memory.alloc::<u8>(meta_host.len())?;
+        self.htod_launch_metadata_sync_copy_into(&meta_host, &mut d_meta)
+            .map_err(|e| {
+                XlogError::Kernel(format!("small full-row sort metadata upload: {}", e))
+            })?;
+        let d_col_ptrs = d_meta.slice(0..ptr_bytes);
+        let d_col_sizes = d_meta.slice(ptr_bytes..ptr_bytes + size_bytes);
+        let d_col_types = d_meta.slice(ptr_bytes + size_bytes..meta_host.len());
 
         let mut d_indices = self.memory.alloc::<u32>(row_count)?;
         let sort_fn = device
@@ -3127,7 +3157,11 @@ impl super::CudaKernelProvider {
             )));
         }
 
-        let d_output_rows = self.upload_device_row_count(output_rows)?;
+        let d_output_rows = if input.cached_row_count() == Some(output_rows) {
+            input.num_rows_device().retain()
+        } else {
+            self.upload_device_row_count(output_rows)?
+        };
         let device = self.device.inner();
         let block_size = 256u32;
         let grid_size = output_rows.div_ceil(block_size);
@@ -3191,13 +3225,117 @@ impl super::CudaKernelProvider {
             new_columns.push(dst_col.into());
         }
 
-        self.device.synchronize()?;
+        if !(self.memory.uses_stream_ordered_async_mempool() && input.has_only_owned_columns()) {
+            self.device.synchronize()?;
+        }
 
         Ok(CudaBuffer::from_columns_with_host_count(
             new_columns,
             output_rows as u64,
             d_output_rows,
             input.schema.clone(),
+            output_rows,
+        ))
+    }
+
+    /// Gather matched left and right join columns in one batched pass sharing a
+    /// single `d_output_rows` metadata upload and avoiding intermediate syncs
+    /// when the stream-ordered async mempool is active.
+    fn gather_join_pair_columns(
+        &self,
+        left: &CudaBuffer,
+        left_indices: &impl DeviceRead<u32>,
+        right: &CudaBuffer,
+        right_indices: &impl DeviceRead<u32>,
+        output_rows: u32,
+    ) -> Result<CudaBuffer> {
+        let combined_schema = self.combine_schemas(left.schema(), right.schema());
+        if output_rows == 0 {
+            return self.create_empty_buffer(combined_schema);
+        }
+        let left_indices = &left_indices.device_view();
+        let right_indices = &right_indices.device_view();
+        if left.num_rows() > u32::MAX as u64 || right.num_rows() > u32::MAX as u64 {
+            return Err(XlogError::Kernel(format!(
+                "GPU gather supports at most {} input rows (left={}, right={})",
+                u32::MAX,
+                left.num_rows(),
+                right.num_rows()
+            )));
+        }
+
+        let d_output_rows = self.upload_device_row_count(output_rows)?;
+        let device = self.device.inner();
+        let block_size = 256u32;
+        let grid_size = output_rows.div_ceil(block_size);
+        let launch_config = LaunchConfig {
+            grid_dim: (grid_size, 1, 1),
+            block_dim: (block_size, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let gather_fn = device
+            .get_func(SORT_MODULE, sort_kernels::APPLY_PERMUTATION_BYTES)
+            .ok_or_else(|| {
+                XlogError::Kernel("apply_permutation_bytes kernel not found".to_string())
+            })?;
+
+        let mut result_columns = Vec::with_capacity(combined_schema.arity());
+        for (side, indices) in [(left, left_indices), (right, right_indices)] {
+            for col_idx in 0..side.columns.len() {
+                let src_col = side
+                    .column(col_idx)
+                    .ok_or_else(|| XlogError::Kernel(format!("Column {} not found", col_idx)))?;
+                let elem_size = side
+                    .schema
+                    .column_type(col_idx)
+                    .ok_or_else(|| {
+                        XlogError::Kernel(format!("Schema type for column {} not found", col_idx))
+                    })?
+                    .size_bytes() as u32;
+                let expected_src_bytes = (side.num_rows() as usize) * (elem_size as usize);
+                if src_col.num_bytes() != expected_src_bytes {
+                    return Err(XlogError::Kernel(format!(
+                        "Column {} has {} bytes but expected {} (num_rows={}, elem_size={})",
+                        col_idx,
+                        src_col.num_bytes(),
+                        expected_src_bytes,
+                        side.num_rows(),
+                        elem_size
+                    )));
+                }
+                let dst_bytes = (output_rows as usize) * (elem_size as usize);
+                let dst_col = self.memory.alloc::<u8>(dst_bytes)?;
+                // SAFETY: Kernel signature matches apply_permutation_bytes(input, output, permutation, num_rows_device, row_cap, elem_size)
+                unsafe {
+                    gather_fn.clone().launch(
+                        launch_config,
+                        (
+                            src_col,
+                            &dst_col,
+                            indices,
+                            &d_output_rows,
+                            output_rows,
+                            elem_size,
+                        ),
+                    )
+                }
+                .map_err(|e| XlogError::Kernel(format!("apply_permutation_bytes failed: {}", e)))?;
+                result_columns.push(dst_col.into());
+            }
+        }
+
+        if !(self.memory.uses_stream_ordered_async_mempool()
+            && left.has_only_owned_columns()
+            && right.has_only_owned_columns())
+        {
+            self.device.synchronize()?;
+        }
+
+        Ok(CudaBuffer::from_columns_with_host_count(
+            result_columns,
+            output_rows as u64,
+            d_output_rows,
+            combined_schema,
             output_rows,
         ))
     }
@@ -4424,6 +4562,23 @@ impl super::CudaKernelProvider {
         hashes: &impl DeviceRead<u64>,
         num_rows: u32,
     ) -> Result<JoinHashTableV2> {
+        let (table, scratch) = self.build_hash_table_v2_async(hashes, num_rows)?;
+        if !self.memory.uses_stream_ordered_async_mempool() {
+            self.device.synchronize()?;
+        }
+        drop(scratch);
+        Ok(table)
+    }
+
+    /// Enqueue hash-table v2 build without a trailing host synchronization.
+    ///
+    /// Callers must keep the returned scratch vector live until a subsequent
+    /// synchronization on the default stream (or rely on stream-ordered mempool).
+    fn build_hash_table_v2_async(
+        &self,
+        hashes: &impl DeviceRead<u64>,
+        num_rows: u32,
+    ) -> Result<(JoinHashTableV2, Vec<TrackedCudaSlice<u32>>)> {
         let hashes = &hashes.device_view();
         let device = self.device.inner();
 
@@ -4540,15 +4695,17 @@ impl super::CudaKernelProvider {
             )));
         }
 
-        self.device.synchronize()?;
-        drop(scan_scratch);
-        Ok(JoinHashTableV2 {
-            bucket_counts,
-            bucket_offsets,
-            bucket_entries,
-            bucket_entry_hashes,
-            bucket_mask,
-        })
+        scan_scratch.push(bucket_cursors);
+        Ok((
+            JoinHashTableV2 {
+                bucket_counts,
+                bucket_offsets,
+                bucket_entries,
+                bucket_entry_hashes,
+                bucket_mask,
+            },
+            scan_scratch,
+        ))
     }
 
     /// Build a bucketed hash table from a u64 hash array.
@@ -4637,14 +4794,16 @@ impl super::CudaKernelProvider {
             }
         };
 
-        // Build hash table from right side (cache-friendly bucket layout).
-        let table = match self.build_hash_table_v2(&right_packed.hashes, num_right) {
-            Ok(table) => table,
-            Err(err) => {
-                let _ = self.device.synchronize();
-                return Err(err);
-            }
-        };
+        // Build hash table from right side (cache-friendly bucket layout);
+        // keep `table_scratch` alive until the count-pass D2H syncs the stream.
+        let (table, table_scratch) =
+            match self.build_hash_table_v2_async(&right_packed.hashes, num_right) {
+                Ok(built) => built,
+                Err(err) => {
+                    let _ = self.device.synchronize();
+                    return Err(err);
+                }
+            };
 
         // Count join output (no truncation) to size buffers precisely.
         //
@@ -4709,6 +4868,7 @@ impl super::CudaKernelProvider {
         // stream before returning. See `read_join_output_count_metadata`
         // for the metadata-vs-data-plane rationale.
         let full_count = self.read_join_output_count_metadata(&d_count_only)? as u64;
+        drop(table_scratch);
         let requested = max_output
             .map(|limit| (limit as u64).min(full_count))
             .unwrap_or(full_count);
@@ -4764,33 +4924,15 @@ impl super::CudaKernelProvider {
                 .map_err(|e| XlogError::Kernel(format!("hash_join_probe_v2 failed: {}", e)))?;
         }
 
-        // Metadata read: post-materialize device-side atomic count.
-        // `dtoh_scalar_untracked` synchronizes the stream before returning.
-        // Used as the result buffer's logical row count after clamping
-        // to the host-allocated upper bound. See
-        // `read_join_output_count_metadata` for the rationale.
-        // Clamp to max_output to prevent buffer overflow (kernel atomically
-        // increments before bounds check, so count can exceed max_output).
-        let result_count =
-            (self.read_join_output_count_metadata(&d_output_count)? as u64).min(max_output as u64);
-
-        if result_count == 0 {
-            let combined_schema = self.combine_schemas(left.schema(), right.schema());
-            return self.create_empty_buffer(combined_schema);
+        // The materialize pass probes the exact same immutable hash table and keys
+        // as the count pass, so it deterministically fills slots `0..max_output`.
+        // Gather both sides directly on the FIFO stream without a second D2H stall.
+        let gathered =
+            self.gather_join_pair_columns(left, &d_output_left, right, &d_output_right, max_output);
+        if gathered.is_err() {
+            let _ = self.device.synchronize();
         }
-
-        let output_rows = result_count as u32;
-
-        // Gather join results fully on-GPU (avoid host index download + host gather).
-        let gathered_left = self.gather_buffer_by_indices(left, &d_output_left, output_rows)?;
-        let gathered_right = self.gather_buffer_by_indices(right, &d_output_right, output_rows)?;
-
-        let combined_schema = self.combine_schemas(left.schema(), right.schema());
-        let mut result_columns = Vec::with_capacity(combined_schema.arity());
-        result_columns.extend(gathered_left.columns);
-        result_columns.extend(gathered_right.columns);
-
-        self.buffer_from_columns(result_columns, result_count, combined_schema)
+        gathered
     }
 
     fn hash_join_inner_v2_indexed(
@@ -4936,28 +5078,14 @@ impl super::CudaKernelProvider {
                 .map_err(|e| XlogError::Kernel(format!("hash_join_probe_v2 failed: {}", e)))?;
         }
 
-        // Metadata read: post-materialize device-side atomic count, used
-        // as the result buffer's logical row count after clamping.
-        // `dtoh_scalar_untracked` synchronizes the stream before returning.
-        let result_count =
-            (self.read_join_output_count_metadata(&d_output_count)? as u64).min(max_output as u64);
-
-        if result_count == 0 {
-            let combined_schema = self.combine_schemas(left.schema(), right.schema());
-            return self.create_empty_buffer(combined_schema);
+        // The materialize pass probes the exact same immutable cached index and
+        // keys as the count pass, so it deterministically fills `0..max_output`.
+        let gathered =
+            self.gather_join_pair_columns(left, &d_output_left, right, &d_output_right, max_output);
+        if gathered.is_err() {
+            let _ = self.device.synchronize();
         }
-
-        let output_rows = result_count as u32;
-
-        let gathered_left = self.gather_buffer_by_indices(left, &d_output_left, output_rows)?;
-        let gathered_right = self.gather_buffer_by_indices(right, &d_output_right, output_rows)?;
-
-        let combined_schema = self.combine_schemas(left.schema(), right.schema());
-        let mut result_columns = Vec::with_capacity(combined_schema.arity());
-        result_columns.extend(gathered_left.columns);
-        result_columns.extend(gathered_right.columns);
-
-        self.buffer_from_columns(result_columns, result_count, combined_schema)
+        gathered
     }
 
     /// Semi-join implementation: return left rows that have matches in right
@@ -5026,14 +5154,16 @@ impl super::CudaKernelProvider {
             }
         };
 
-        // Build hash table from right side (cache-friendly bucket layout).
-        let table = match self.build_hash_table_v2(&right_packed.hashes, num_right) {
-            Ok(table) => table,
-            Err(err) => {
-                let _ = self.device.synchronize();
-                return Err(err);
-            }
-        };
+        // Build hash table from right side (cache-friendly bucket layout);
+        // keep `table_scratch` live until `filter_by_device_mask` syncs the stream.
+        let (table, _table_scratch) =
+            match self.build_hash_table_v2_async(&right_packed.hashes, num_right) {
+                Ok(built) => built,
+                Err(err) => {
+                    let _ = self.device.synchronize();
+                    return Err(err);
+                }
+            };
 
         // Allocate output mask
         let d_has_match = self.memory.alloc::<u8>(num_left as usize)?;
@@ -5341,7 +5471,7 @@ impl super::CudaKernelProvider {
         }
         if num_right == 0 {
             // No matches possible - return all left rows
-            return self.clone_buffer(left);
+            return self.retain_buffer_shallow(left);
         }
 
         // Validate key columns
@@ -5382,14 +5512,16 @@ impl super::CudaKernelProvider {
             }
         };
 
-        // Build hash table from right side (cache-friendly bucket layout).
-        let table = match self.build_hash_table_v2(&right_packed.hashes, num_right) {
-            Ok(table) => table,
-            Err(err) => {
-                let _ = self.device.synchronize();
-                return Err(err);
-            }
-        };
+        // Build hash table from right side (cache-friendly bucket layout);
+        // keep `table_scratch` live until `filter_by_device_mask` syncs the stream.
+        let (table, _table_scratch) =
+            match self.build_hash_table_v2_async(&right_packed.hashes, num_right) {
+                Ok(built) => built,
+                Err(err) => {
+                    let _ = self.device.synchronize();
+                    return Err(err);
+                }
+            };
 
         // Allocate output mask
         let d_no_match = self.memory.alloc::<u8>(num_left as usize)?;
@@ -5463,7 +5595,7 @@ impl super::CudaKernelProvider {
             return self.create_empty_buffer(left.schema().clone());
         }
         if num_right == 0 {
-            return self.clone_buffer(left);
+            return self.retain_buffer_shallow(left);
         }
 
         let num_left = num_left as u32;
@@ -7275,7 +7407,7 @@ impl super::CudaKernelProvider {
             return self.create_empty_buffer(input.schema().clone());
         }
         if row_count == 1 {
-            return self.clone_buffer(input);
+            return self.retain_buffer_shallow(input);
         }
         if row_count > u32::MAX as usize {
             return Err(XlogError::Kernel(format!(

@@ -409,9 +409,9 @@ impl Executor {
         del_deltas: &mut HashMap<String, CudaBuffer>,
         ins_deltas: &mut HashMap<String, CudaBuffer>,
         old_snapshots: &mut HashMap<String, CudaBuffer>,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         if rules.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
 
         let mut pred_set: BTreeSet<String> = BTreeSet::new();
@@ -460,7 +460,7 @@ impl Executor {
             .collect();
 
         if active_lower_dels.is_empty() && active_lower_ins.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
 
         // Snapshot `R_old[p]` for every SCC head before modifying the store.
@@ -489,30 +489,68 @@ impl Executor {
                     return Ok(false);
                 }
                 if !is_recursive {
-                    let mut ins_rel_map: HashMap<String, RelId> = HashMap::new();
-                    for dep in &active_lower_ins {
-                        let buf = self.provider.retain_buffer_shallow(
-                            ins_deltas.get(dep).expect("active_lower_ins checked above"),
-                        )?;
-                        let (rel_id, tmp_name) = scratch.allocate(self, "ins", dep);
-                        self.store_put(&tmp_name, buf);
-                        ins_rel_map.insert(dep.clone(), rel_id);
-                    }
-                    let mut new_derived = self.eval_rules_with_single_delta_substitutions(
-                        rules,
-                        &ins_rel_map,
-                        &schema_by_pred,
-                    )?;
-                    for pred in &scc_preds {
-                        let old_buf = r_old.get(pred).expect("r_old populated");
-                        let added = new_derived.remove(pred).expect("new_derived populated");
-                        if self.buffer_row_count(&added)? > 0 {
-                            let merged = if self.buffer_row_count(old_buf)? == 0 {
-                                added
-                            } else {
-                                self.provider.union_gpu(old_buf, &added)?
+                    let all_ins_cover_full_store = all_r_old_empty
+                        && scanned_names.is_disjoint(&pred_set)
+                        && active_lower_ins.iter().all(|dep| {
+                            let (Some(ins_buf), Some(cur_buf)) =
+                                (ins_deltas.get(dep), self.store.get(dep))
+                            else {
+                                return false;
                             };
-                            self.store_put(pred, merged);
+                            matches!(
+                                (self.buffer_row_count(ins_buf), self.buffer_row_count(cur_buf)),
+                                (Ok(ir), Ok(cr)) if ir == cr
+                            )
+                        });
+                    if all_ins_cover_full_store {
+                        // Every head started empty (`R_old == ∅`) and every inserted
+                        // dependency equals its full current relation in `self.store`:
+                        // evaluate directly against `self.store` to avoid scratch RIR
+                        // rewrites and preserve `small_u64_set_cache`, CSE, and join indexes.
+                        self.execute_non_recursive_scc(rules)?;
+                    } else {
+                        let mut ins_rel_map: HashMap<String, RelId> = HashMap::new();
+                        for dep in &active_lower_ins {
+                            let ins_buf =
+                                ins_deltas.get(dep).expect("active_lower_ins checked above");
+                            let buf = self.provider.retain_buffer_shallow(ins_buf)?;
+                            let cached_vals = self
+                                .store
+                                .get(dep)
+                                .filter(|cur| Self::buffers_share_identical_storage(cur, ins_buf))
+                                .and_then(|_| self.store.version(dep))
+                                .and_then(|ver| {
+                                    self.small_u64_set_cache
+                                        .get(dep)
+                                        .filter(|(cv, _)| *cv == ver)
+                                        .map(|(_, vals)| vals.clone())
+                                });
+                            let (rel_id, tmp_name) = scratch.allocate(self, "ins", dep);
+                            self.store_put(&tmp_name, buf);
+                            if let Some(vals) = cached_vals {
+                                if let Some(tmp_ver) = self.store.version(&tmp_name) {
+                                    self.small_u64_set_cache
+                                        .insert(tmp_name.clone(), (tmp_ver, vals));
+                                }
+                            }
+                            ins_rel_map.insert(dep.clone(), rel_id);
+                        }
+                        let mut new_derived = self.eval_rules_with_single_delta_substitutions(
+                            rules,
+                            &ins_rel_map,
+                            &schema_by_pred,
+                        )?;
+                        for pred in &scc_preds {
+                            let old_buf = r_old.get(pred).expect("r_old populated");
+                            let added = new_derived.remove(pred).expect("new_derived populated");
+                            if self.buffer_row_count(&added)? > 0 {
+                                let merged = if self.buffer_row_count(old_buf)? == 0 {
+                                    added
+                                } else {
+                                    self.provider.union_gpu(old_buf, &added)?
+                                };
+                                self.store_put(pred, merged);
+                            }
                         }
                     }
                 } else {
@@ -764,6 +802,7 @@ impl Executor {
         // -----------------------------------------------------------------
         // Step 4: Emit exact net `del_deltas` / `ins_deltas` for downstream strata
         // -----------------------------------------------------------------
+        let mut changed_heads = Vec::new();
         for pred in &scc_preds {
             let old_buf = r_old.remove(pred).expect("r_old populated");
             let new_buf = self.store.get(pred).ok_or_else(|| {
@@ -798,16 +837,22 @@ impl Executor {
                 }
             };
 
+            let mut pred_changed = false;
             if let Some(d) = out_del {
                 del_deltas.insert(pred.clone(), d);
                 old_snapshots.insert(pred.clone(), old_buf);
+                pred_changed = true;
             }
             if let Some(i) = out_ins {
                 ins_deltas.insert(pred.clone(), i);
+                pred_changed = true;
+            }
+            if pred_changed {
+                changed_heads.push(pred.clone());
             }
         }
 
-        Ok(())
+        Ok(changed_heads)
     }
 }
 

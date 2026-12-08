@@ -1932,7 +1932,9 @@ impl super::CudaKernelProvider {
             new_columns.push(dst_col.into());
         }
 
-        self.device.synchronize()?;
+        if !(self.memory.uses_stream_ordered_async_mempool() && input.has_only_owned_columns()) {
+            self.device.synchronize()?;
+        }
 
         Ok(CudaBuffer::from_columns_with_host_count(
             new_columns,

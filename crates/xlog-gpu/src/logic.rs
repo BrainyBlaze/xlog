@@ -714,6 +714,11 @@ impl LogicSessionRuntime {
         self.executor.set_common_subexpression_elimination(enabled);
     }
 
+    /// Enable or disable persistent build-side hash index caching on this session executor.
+    pub fn set_persistent_hash_indexes(&mut self, enabled: bool) {
+        self.executor.set_persistent_hash_indexes(enabled);
+    }
+
     /// Return persistent hash-index cache telemetry for the retained executor.
     pub fn join_index_cache_stats(&self) -> JoinIndexCacheStats {
         self.executor.join_index_cache_stats()

@@ -2826,6 +2826,34 @@ impl CudaKernelProvider {
         Self::wrap_columns_with_device_count(Vec::new(), src.num_rows(), d_num_rows, schema, src)
     }
 
+    /// Construct an immutable empty buffer with `schema`, reusing the zero
+    /// device row count and zero-length owned column backing from `template`
+    /// without GPU allocations or H2D copies.
+    pub fn create_empty_buffer_retaining(
+        &self,
+        template: &CudaBuffer,
+        schema: Schema,
+    ) -> Result<CudaBuffer> {
+        let mut columns = Vec::with_capacity(schema.arity());
+        if schema.arity() > 0 {
+            let Some(CudaColumn::Owned(empty_col)) = template.column(0) else {
+                return self.create_empty_buffer(schema);
+            };
+            for _ in 0..schema.arity() {
+                columns.push(CudaColumn::Owned(empty_col.retain()));
+            }
+        }
+        let mut buf = CudaBuffer::from_columns_with_host_count(
+            columns,
+            0,
+            template.num_rows_device().retain(),
+            schema,
+            0,
+        );
+        buf.certify_canonical_full_row_set();
+        Ok(buf)
+    }
+
     pub(crate) fn buffer_from_columns(
         &self,
         columns: Vec<CudaColumn>,
