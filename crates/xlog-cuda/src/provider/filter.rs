@@ -1828,6 +1828,23 @@ impl super::CudaKernelProvider {
         d_prefix_sum: &impl DeviceRead<u32>,
         d_out_count: TrackedCudaSlice<u32>,
     ) -> Result<CudaBuffer> {
+        self.compact_buffer_by_device_mask_device_count_known(
+            input,
+            d_mask,
+            d_prefix_sum,
+            d_out_count,
+            None,
+        )
+    }
+
+    pub(crate) fn compact_buffer_by_device_mask_device_count_known(
+        &self,
+        input: &CudaBuffer,
+        d_mask: &impl DeviceRead<u8>,
+        d_prefix_sum: &impl DeviceRead<u32>,
+        d_out_count: TrackedCudaSlice<u32>,
+        known_output_rows: Option<u64>,
+    ) -> Result<CudaBuffer> {
         let d_mask = &d_mask.device_view();
         let d_prefix_sum = &d_prefix_sum.device_view();
         let mask_len = u32::try_from(d_mask.len()).map_err(|_| {
@@ -1879,7 +1896,10 @@ impl super::CudaKernelProvider {
         // metadata must still remember the logical span covered by the mask.
         // This keeps host-visible `row_cap` aligned with the masked prefix while
         // the device-side row count tracks the actual compacted cardinality.
-        let output_rows = self.dtoh_scalar_untracked(&d_out_count, 0)? as u64;
+        let output_rows = match known_output_rows {
+            Some(rows) => rows,
+            None => self.dtoh_scalar_untracked(&d_out_count, 0)? as u64,
+        };
         let row_cap = u64::from(n);
 
         if output_rows == 0 {
@@ -1893,11 +1913,10 @@ impl super::CudaKernelProvider {
                 let output_bytes = (row_cap as usize) * elem_size;
                 new_columns.push(self.memory.alloc::<u8>(output_bytes)?.into());
             }
-            let d_zero_rows = self.upload_device_row_count(0)?;
             return Ok(CudaBuffer::from_columns_with_host_count(
                 new_columns,
                 row_cap,
-                d_zero_rows,
+                d_out_count,
                 input.schema.clone(),
                 0,
             ));
