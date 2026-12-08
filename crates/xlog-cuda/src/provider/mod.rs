@@ -1931,7 +1931,7 @@ impl CudaKernelProvider {
         self.admit_tracked_dtoh(bytes as u64)?;
         self.device
             .inner()
-            .dtoh_sync_copy_into(src, dst)
+            .dtoh_sync_copy_into_slice(src, dst)
             .map_err(|e| XlogError::Kernel(format!("Failed to copy from device: {}", e)))
     }
 
@@ -2009,7 +2009,7 @@ impl CudaKernelProvider {
         self.admit_small_metadata_dtoh(bytes)?;
         self.device
             .inner()
-            .dtoh_sync_copy_into(&slice, &mut buf)
+            .dtoh_sync_copy_into_slice(&slice, &mut buf)
             .map_err(|e| {
                 XlogError::Kernel(format!("dtoh_small_metadata_untracked: copy failed: {}", e))
             })?;
@@ -2063,7 +2063,7 @@ impl CudaKernelProvider {
         });
         self.device
             .inner()
-            .dtoh_sync_copy_into(&slice, &mut buf)
+            .dtoh_sync_copy_into_slice(&slice, &mut buf)
             .map_err(|e| XlogError::Kernel(format!("dtoh_scalar_untracked: copy failed: {}", e)))?;
         Ok(buf[0])
     }
@@ -2080,7 +2080,7 @@ impl CudaKernelProvider {
         self.admit_tracked_htod(bytes);
         self.device
             .inner()
-            .htod_sync_copy_into(src, dst)
+            .htod_sync_copy_into_slice(src, dst)
             .map_err(|e| XlogError::Kernel(format!("Failed to copy to device: {}", e)))
     }
 
@@ -2120,9 +2120,34 @@ impl CudaKernelProvider {
         self.admit_launch_metadata_htod(bytes);
         self.device
             .inner()
-            .htod_sync_copy_into(src, dst)
+            .htod_sync_copy_into_slice(src, dst)
             .map_err(|e| {
                 XlogError::Kernel(format!("Failed to copy launch metadata to device: {}", e))
+            })
+    }
+
+    /// Enqueue bounded launch metadata upload asynchronously on the default stream,
+    /// returning the pinned-staging write handle to resolve after a downstream sync.
+    pub(crate) fn htod_launch_metadata_async_copy_into<
+        T: DeviceRepr,
+        Dst: crate::memory::DeviceWrite<T>,
+    >(
+        &self,
+        src: &[T],
+        dst: &mut Dst,
+    ) -> Result<crate::device::RetainedDeviceWrite<T>> {
+        let bytes = std::mem::size_of::<T>()
+            .checked_mul(src.len())
+            .ok_or_else(|| XlogError::Kernel("launch metadata htod size overflow".to_string()))?;
+        self.admit_launch_metadata_htod(bytes);
+        self.device
+            .inner()
+            .htod_async_copy_into_slice(src, dst)
+            .map_err(|e| {
+                XlogError::Kernel(format!(
+                    "Failed to enqueue async launch metadata copy to device: {}",
+                    e
+                ))
             })
     }
 
@@ -2582,8 +2607,10 @@ impl CudaKernelProvider {
 
     fn upload_device_row_count(&self, row_count: u32) -> Result<TrackedCudaSlice<u32>> {
         let mut d_num_rows = self.memory.alloc::<u32>(1)?;
-        self.htod_launch_metadata_sync_copy_into(&[row_count], &mut d_num_rows)
-            .map_err(|e| XlogError::Kernel(format!("Failed to upload row count: {}", e)))?;
+        self.device
+            .inner()
+            .memset_u32_async(&mut d_num_rows, row_count)
+            .map_err(|e| XlogError::Kernel(format!("Failed to set row count: {}", e)))?;
         Ok(d_num_rows)
     }
 
@@ -2762,7 +2789,10 @@ impl CudaKernelProvider {
             .checked_mul(std::mem::size_of::<u32>())
             .ok_or_else(|| XlogError::Kernel("empty relation count size overflow".into()))?;
         let mut counts = self.memory.alloc::<u8>(count_bytes)?;
-        self.htod_launch_metadata_sync_copy_into(&vec![0_u8; count_bytes], &mut counts)?;
+        self.device
+            .inner()
+            .memset_zeros_async(&mut counts)
+            .map_err(|e| XlogError::Kernel(format!("Failed to zero empty row counts: {}", e)))?;
         // Empty columns have no readable or writable payload, so one owner can
         // back every zero-length view. Row counts use disjoint writable spans.
         let empty_column = schemas
@@ -2862,13 +2892,14 @@ impl CudaKernelProvider {
     ) -> Result<CudaBuffer> {
         let row_u32 = u32::try_from(row_cap)
             .map_err(|_| XlogError::Kernel(format!("Row capacity {} exceeds u32::MAX", row_cap)))?;
-        let mut d_num_rows = self.memory.alloc::<u32>(1)?;
-        self.htod_launch_metadata_sync_copy_into(&[row_u32], &mut d_num_rows)
-            .map_err(|e| XlogError::Kernel(format!("Failed to set row count: {}", e)))?;
+        let d_num_rows = self.upload_device_row_count(row_u32)?;
         let mut result =
             CudaBuffer::from_columns_with_host_count(columns, row_cap, d_num_rows, schema, row_u32);
         if row_u32 <= 1 {
             result.certify_canonical_full_row_set();
+            if result.schema().arity() >= 1 {
+                result.certify_canonical_col0_strictly_ascending();
+            }
         }
         Ok(result)
     }

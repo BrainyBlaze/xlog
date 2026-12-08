@@ -2809,8 +2809,9 @@ impl RelationalRuntime {
         let mut buf = self
             .provider
             .replace_column_from_bytes(template, 3, &color_bytes)?;
-        // Column 0 is strictly ascending 0..4096, so rows are canonical sorted unique.
-        buf.certify_canonical_full_row_set();
+        // Column 0 (`Id`) is strictly ascending `0..4096` with no duplicates,
+        // proving both canonical full-row uniqueness and col-0 strict ordering.
+        buf.certify_canonical_col0_strictly_ascending();
         Ok(buf)
     }
 

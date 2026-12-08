@@ -3439,25 +3439,20 @@ impl LogicProgram {
             })?;
         }
         let preserve_set: std::collections::HashSet<&str> = preserve_edb.iter().copied().collect();
-        let mut empty_names = Vec::new();
-        let mut empty_schemas = Vec::new();
+        let mut empty_relations: Vec<(&str, Schema)> = Vec::new();
         for (name, schema) in &self.schemas {
             if preserve_set.contains(name.as_str()) || updated_edb.contains_key(name) {
                 continue;
             }
-            empty_names.push(name);
-            empty_schemas.push(schema.clone());
+            empty_relations.push((name.as_str(), schema.clone()));
         }
-        runtime.executor.reset_for_mc_relations(preserve_edb, &[])?;
-        for (name, schema) in empty_names.into_iter().zip(empty_schemas) {
-            let empty = runtime.executor.create_cached_empty_buffer(schema)?;
-            runtime.executor.store_mut().put(name, empty);
-        }
-        for (name, buffer) in updated_edb {
-            runtime.executor.store_mut().put(&name, buffer);
-        }
+        runtime.executor.reload_relations_preserving_caches(
+            preserve_edb,
+            &empty_relations,
+            updated_edb,
+        )?;
         runtime.executor.set_profiling(runtime.profiling);
-        runtime.executor.execute_plan(plan)?;
+        runtime.executor.execute_plan_preserving_caches(plan)?;
         self.enforce_constraints(provider, &runtime.executor)?;
         Ok(())
     }

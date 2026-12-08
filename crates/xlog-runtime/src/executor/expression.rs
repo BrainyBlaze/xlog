@@ -931,6 +931,28 @@ impl Executor {
     ///
     /// Selects and reorders columns according to the projection list.
     /// Supports both column pass-through and computed expressions.
+    pub(crate) fn classify_project_canonical_preservation(
+        input_arity: usize,
+        input_full_row_certified: bool,
+        input_col0_strictly_ascending: bool,
+        columns: &[ProjectExpr],
+    ) -> (bool, bool, bool) {
+        let is_identity = columns.len() == input_arity
+            && columns
+                .iter()
+                .enumerate()
+                .all(|(i, expr)| matches!(expr, ProjectExpr::Column(c) if *c == i));
+        let preserve_col0 = input_col0_strictly_ascending
+            && matches!(columns.first(), Some(ProjectExpr::Column(0)));
+        let preserve_full = preserve_col0
+            || (input_full_row_certified
+                && input_arity > 0
+                && columns.len() >= input_arity
+                && (0..input_arity)
+                    .all(|i| matches!(columns[i], ProjectExpr::Column(c) if c == i)));
+        (is_identity, preserve_full, preserve_col0)
+    }
+
     pub(crate) fn execute_project(
         &self,
         input: &CudaBuffer,
@@ -950,6 +972,25 @@ impl Executor {
             return Ok(self
                 .provider
                 .retain_zero_arity_buffer(input, projected_schema));
+        }
+
+        let (is_identity, preserve_full, preserve_col0) =
+            Self::classify_project_canonical_preservation(
+                input.arity(),
+                input.canonical_full_row_set_certified(),
+                input.canonical_col0_strictly_ascending(),
+                columns,
+            );
+        if is_identity {
+            let projected_schema = self.project_schema(input.schema(), columns)?;
+            let mut output = self.provider.retain_buffer_shallow(input)?;
+            output.set_schema(projected_schema);
+            if preserve_col0 {
+                output.certify_canonical_col0_strictly_ascending();
+            } else if preserve_full {
+                output.certify_canonical_full_row_set();
+            }
+            return Ok(output);
         }
 
         // Build result columns as single-column CudaBuffers
@@ -982,6 +1023,11 @@ impl Executor {
             .provider
             .combine_columns(result_buffers, result_types)?;
         output.set_schema(projected_schema);
+        if preserve_col0 {
+            output.certify_canonical_col0_strictly_ascending();
+        } else if preserve_full {
+            output.certify_canonical_full_row_set();
+        }
         Ok(output)
     }
 
