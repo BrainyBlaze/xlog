@@ -4068,6 +4068,9 @@ pub struct CudaBuffer {
     /// True only when construction or a set operation proves that rows are
     /// lexicographically sorted by every schema column and full-row unique.
     canonical_full_row_set_certified: bool,
+    /// True only when column 0 alone is strictly ascending in canonical total
+    /// order with zero duplicates (implies `canonical_full_row_set_certified`).
+    canonical_col0_strictly_ascending: bool,
 }
 
 impl CudaBuffer {
@@ -4101,6 +4104,7 @@ impl CudaBuffer {
             schema,
             cached_row_count: AtomicU32::new(u32::MAX),
             canonical_full_row_set_certified: false,
+            canonical_col0_strictly_ascending: false,
         }
     }
 
@@ -4127,6 +4131,7 @@ impl CudaBuffer {
             schema,
             cached_row_count: AtomicU32::new(host_row_count),
             canonical_full_row_set_certified: false,
+            canonical_col0_strictly_ascending: false,
         }
     }
 
@@ -4164,12 +4169,28 @@ impl CudaBuffer {
         self.canonical_full_row_set_certified
     }
 
+    /// Whether column 0 alone is strictly ascending in canonical total order with no duplicates.
+    pub fn canonical_col0_strictly_ascending(&self) -> bool {
+        self.canonical_col0_strictly_ascending
+    }
+
     /// Record a full-schema ordering and uniqueness proof.
     ///
     /// Callers must only invoke this when the buffer's rows are already strictly
     /// ascending in schema-column order with no duplicate full rows.
     pub fn certify_canonical_full_row_set(&mut self) {
         self.canonical_full_row_set_certified = true;
+        if self.schema.arity() == 1 {
+            self.canonical_col0_strictly_ascending = true;
+        }
+    }
+
+    /// Record that column 0 alone is strictly ascending in canonical total order
+    /// with no duplicates (which also guarantees canonical full-row uniqueness).
+    pub fn certify_canonical_col0_strictly_ascending(&mut self) {
+        debug_assert!(self.schema.arity() >= 1);
+        self.canonical_full_row_set_certified = true;
+        self.canonical_col0_strictly_ascending = true;
     }
 
     /// Borrow every column without permitting mutation of certified contents.
@@ -4188,6 +4209,7 @@ impl CudaBuffer {
     /// Mutably borrow columns after invalidating canonical-set metadata.
     pub fn columns_mut(&mut self) -> &mut [CudaColumn] {
         self.canonical_full_row_set_certified = false;
+        self.canonical_col0_strictly_ascending = false;
         &mut self.columns
     }
 
@@ -4196,6 +4218,7 @@ impl CudaBuffer {
         assert_eq!(self.columns.len(), schema.arity());
         self.schema = schema;
         self.canonical_full_row_set_certified = false;
+        self.canonical_col0_strictly_ascending = false;
     }
 
     /// Set row capacity and invalidate all host-derived row metadata.
@@ -4203,12 +4226,14 @@ impl CudaBuffer {
         self.row_cap = row_cap;
         self.cached_row_count.store(u32::MAX, Ordering::Relaxed);
         self.canonical_full_row_set_certified = false;
+        self.canonical_col0_strictly_ascending = false;
     }
 
     /// Mutably borrow the device row count after invalidating derived metadata.
     pub fn num_rows_device_mut(&mut self) -> &mut TrackedCudaSlice<u32> {
         self.cached_row_count.store(u32::MAX, Ordering::Relaxed);
         self.canonical_full_row_set_certified = false;
+        self.canonical_col0_strictly_ascending = false;
         &mut self.d_num_rows
     }
 

@@ -583,7 +583,12 @@ impl super::CudaKernelProvider {
             result_columns.push(out_col.into());
         }
 
-        self.device.synchronize()?;
+        if !(self.memory.uses_stream_ordered_async_mempool()
+            && a.has_only_owned_columns()
+            && b.has_only_owned_columns())
+        {
+            self.device.synchronize()?;
+        }
 
         self.buffer_from_columns(result_columns, total_rows, schema)
     }
@@ -937,7 +942,7 @@ impl super::CudaKernelProvider {
         if non_empty.len() == 1 {
             let input = non_empty[0].0;
             if input.canonical_full_row_set_certified() {
-                return self.clone_buffer(input);
+                return self.retain_buffer_shallow(input);
             }
             let mut result = self.dedup(input, &key_cols)?;
             result.certify_canonical_full_row_set();
@@ -999,11 +1004,14 @@ impl super::CudaKernelProvider {
         } else {
             self.concat_many_buffers_gpu(inputs, chunk_rows)?
         };
-        if inputs[0].schema().arity() > 1 {
-            // Full-row dedup sorts internally (including the env-gated
-            // small-row CUDA-graph path that `dedup_sorted` would route
-            // multi-column full-row keys through anyway); a pre-sort here
-            // would be computed and then discarded.
+        let single_col_float = inputs[0].schema().arity() == 1
+            && matches!(
+                inputs[0].schema().column_type(0),
+                Some(ScalarType::F32 | ScalarType::F64)
+            );
+        if !single_col_float {
+            // Non-float full-row dedup uses the single-sync deterministic pipeline
+            // (including single-block sort up to `SMALL_FULL_ROW_SORT_MAX_ROWS`).
             return self.dedup_full_row_deterministic(&concat);
         }
         let sorted = self.sort(&concat, key_cols)?;
@@ -1085,10 +1093,14 @@ impl super::CudaKernelProvider {
             Ok(())
         })();
 
-        // Quiesce enqueued async copies before returning on either path, so
-        // an error never escapes while copies are still in flight against
-        // buffers this frame is about to drop.
-        self.device.synchronize()?;
+        // Quiesce enqueued async copies on error, or whenever the stream-ordered
+        // async mempool cannot safely defer freeing inputs on the same stream.
+        if enqueue_result.is_err()
+            || !(self.memory.uses_stream_ordered_async_mempool()
+                && inputs.iter().all(|b| b.has_only_owned_columns()))
+        {
+            self.device.synchronize()?;
+        }
         enqueue_result?;
 
         self.buffer_from_columns(result_columns, total_rows as u64, schema)
@@ -1439,7 +1451,8 @@ impl super::CudaKernelProvider {
         }
         meta_host.extend_from_slice(&col_types);
         let mut d_meta = self.memory.alloc::<u8>(meta_host.len())?;
-        self.htod_launch_metadata_sync_copy_into(&meta_host, &mut d_meta)
+        let mut meta_write = self
+            .htod_launch_metadata_async_copy_into(&meta_host, &mut d_meta)
             .map_err(|e| XlogError::Kernel(format!("diff_full_row metadata upload: {}", e)))?;
         let d_a_ptrs = d_meta.slice(0..ptr_bytes);
         let d_b_ptrs = d_meta.slice(ptr_bytes..ptr_bytes * 2);
@@ -1481,9 +1494,9 @@ impl super::CudaKernelProvider {
         }
         .map_err(|e| XlogError::Kernel(format!("mark_diff_full_row_typed_sorted launch: {}", e)))?;
 
-        // Step 4 + 5: scan + column-wise gather of kept a rows. The scan runs
-        // on the same FIFO stream and synchronizes before `d_a_ptrs`/`d_b_ptrs`
-        // drop; synchronize on early error to protect in-flight raw launches.
+        // Step 4 + 5: scan + column-wise gather of kept a rows. The compaction's
+        // `dtoh_scalar_untracked` syncs the FIFO stream before `d_meta` drops;
+        // resolve `meta_write` afterwards to recycle its pinned slab with zero wait.
         let (d_prefix_sum, d_out_count) =
             match self.scan_mask_to_prefix_with_count(&d_keep_mask, a_rows) {
                 Ok(scanned) => scanned,
@@ -1499,7 +1512,14 @@ impl super::CudaKernelProvider {
             &d_prefix_sum,
             d_out_count,
         )?;
-        result.certify_canonical_full_row_set();
+        meta_write
+            .resolve()
+            .map_err(|e| XlogError::Kernel(format!("diff_full_row metadata resolve: {}", e)))?;
+        if deduped_a.canonical_col0_strictly_ascending() {
+            result.certify_canonical_col0_strictly_ascending();
+        } else {
+            result.certify_canonical_full_row_set();
+        }
         Ok(result)
     }
 
@@ -1671,16 +1691,22 @@ impl super::CudaKernelProvider {
         // normalization; signed integers use sign-flipped unsigned compare.
         // Relations up to `SMALL_FULL_ROW_SORT_MAX_ROWS` sort in a single
         // shared-memory block rather than dispatching multi-pass radix sort.
-        let mut sorted = if row_count <= SMALL_FULL_ROW_SORT_MAX_ROWS {
+        let (mut sorted, mut sort_meta_write) = if row_count <= SMALL_FULL_ROW_SORT_MAX_ROWS {
             self.small_sort_full_row_deterministic(input, row_count)?
         } else {
             let all_cols: Vec<usize> = (0..arity).collect();
-            self.sort(input, &all_cols)?
+            (self.sort(input, &all_cols)?, None)
         };
 
         // Step 2: bytewise adjacent-equality mask on the sorted buffer.
         let n = self.device_row_count(&sorted)? as u32;
         if n <= 1 {
+            if let Some(mut write) = sort_meta_write.take() {
+                write.resolve().map_err(|e| {
+                    XlogError::Kernel(format!("small full-row sort metadata resolve: {}", e))
+                })?;
+            }
+            sorted.certify_canonical_full_row_set();
             return Ok(sorted);
         }
 
@@ -1708,7 +1734,8 @@ impl super::CudaKernelProvider {
             meta_host.extend_from_slice(&sz.to_le_bytes());
         }
         let mut d_meta = self.memory.alloc::<u8>(meta_host.len())?;
-        self.htod_launch_metadata_sync_copy_into(&meta_host, &mut d_meta)
+        let mut dedup_meta_write = self
+            .htod_launch_metadata_async_copy_into(&meta_host, &mut d_meta)
             .map_err(|e| XlogError::Kernel(format!("dedup_full_row_gpu metadata upload: {}", e)))?;
         let d_col_ptrs = d_meta.slice(0..ptr_bytes);
         let d_col_sizes = d_meta.slice(ptr_bytes..meta_host.len());
@@ -1751,8 +1778,7 @@ impl super::CudaKernelProvider {
             ))
         })?;
 
-        // Step 3: exclusive prefix scan over the mask. Runs on the same FIFO
-        // stream and synchronizes before `d_col_ptrs`/`d_col_sizes` drop.
+        // Step 3: exclusive prefix scan over the mask on the same FIFO stream.
         let (d_prefix_sum, d_out_count) =
             match self.scan_mask_to_prefix_with_count(&d_unique_mask, n) {
                 Ok(scanned) => scanned,
@@ -1762,10 +1788,20 @@ impl super::CudaKernelProvider {
                 }
             };
 
-        // Step 4: read unique count once (syncs the FIFO stream before `d_meta`
-        // drops). If every sorted row is already unique and `sorted` has tight
-        // row capacity, certify and return `sorted` directly without compacting.
+        // Step 4: read unique count once (the single FIFO stream sync for the
+        // entire sort + mark_unique + scan pipeline), then recycle both async
+        // metadata pinned slabs immediately with zero extra wait. If every sorted
+        // row is already unique and `sorted` has tight row capacity, certify and
+        // return `sorted` directly without compacting.
         let unique_rows = self.dtoh_scalar_untracked(&d_out_count, 0)?;
+        if let Some(mut write) = sort_meta_write.take() {
+            write.resolve().map_err(|e| {
+                XlogError::Kernel(format!("small full-row sort metadata resolve: {}", e))
+            })?;
+        }
+        dedup_meta_write.resolve().map_err(|e| {
+            XlogError::Kernel(format!("dedup_full_row_gpu metadata resolve: {}", e))
+        })?;
         if unique_rows == n
             && sorted.cached_row_count() == Some(n)
             && sorted.num_rows() == u64::from(n)
@@ -1789,7 +1825,7 @@ impl super::CudaKernelProvider {
         &self,
         input: &CudaBuffer,
         row_count: usize,
-    ) -> Result<CudaBuffer> {
+    ) -> Result<(CudaBuffer, Option<crate::device::RetainedDeviceWrite<u8>>)> {
         if row_count > SMALL_FULL_ROW_SORT_MAX_ROWS {
             return Err(XlogError::Kernel(format!(
                 "small full-row sort supports at most {} rows, got {}",
@@ -1797,10 +1833,10 @@ impl super::CudaKernelProvider {
             )));
         }
         if row_count == 0 {
-            return self.create_empty_buffer(input.schema().clone());
+            return Ok((self.create_empty_buffer(input.schema().clone())?, None));
         }
         if row_count == 1 {
-            return self.retain_buffer_shallow(input);
+            return Ok((self.retain_buffer_shallow(input)?, None));
         }
 
         let arity = input.arity();
@@ -1858,7 +1894,8 @@ impl super::CudaKernelProvider {
         }
         meta_host.extend_from_slice(&col_types_host);
         let mut d_meta = self.memory.alloc::<u8>(meta_host.len())?;
-        self.htod_launch_metadata_sync_copy_into(&meta_host, &mut d_meta)
+        let meta_write = self
+            .htod_launch_metadata_async_copy_into(&meta_host, &mut d_meta)
             .map_err(|e| {
                 XlogError::Kernel(format!("small full-row sort metadata upload: {}", e))
             })?;
@@ -1911,7 +1948,7 @@ impl super::CudaKernelProvider {
         if gathered.is_err() {
             let _ = self.device.synchronize();
         }
-        gathered
+        Ok((gathered?, Some(meta_write)))
     }
 
     /// Stable single-block GPU sort by an arbitrary subset of key columns for
@@ -3135,7 +3172,9 @@ impl super::CudaKernelProvider {
         }
 
         let d_num_rows_copy = self.clone_device_row_count_async(input)?;
-        self.device.synchronize()?;
+        if !(self.memory.uses_stream_ordered_async_mempool() && input.has_only_owned_columns()) {
+            self.device.synchronize()?;
+        }
 
         Ok(Self::wrap_columns_with_device_count(
             new_columns,
@@ -3260,6 +3299,7 @@ impl super::CudaKernelProvider {
         right: &CudaBuffer,
         right_indices: &impl DeviceRead<u32>,
         output_rows: u32,
+        existing_d_output_rows: Option<TrackedCudaSlice<u32>>,
     ) -> Result<CudaBuffer> {
         let combined_schema = self.combine_schemas(left.schema(), right.schema());
         if output_rows == 0 {
@@ -3276,7 +3316,10 @@ impl super::CudaKernelProvider {
             )));
         }
 
-        let d_output_rows = self.upload_device_row_count(output_rows)?;
+        let d_output_rows = match existing_d_output_rows {
+            Some(existing) => existing,
+            None => self.upload_device_row_count(output_rows)?,
+        };
         let device = self.device.inner();
         let block_size = 256u32;
         let grid_size = output_rows.div_ceil(block_size);
@@ -4200,8 +4243,14 @@ impl super::CudaKernelProvider {
         }
 
         let num_right = num_right as u32;
-        let right_packed = self.compute_hashes_and_pack_keys(right, right_keys)?;
-        let table = self.build_hash_table_v2(&right_packed.hashes, num_right)?;
+        let right_packed = self.compute_hashes_and_pack_keys_async(right, right_keys)?;
+        let table = match self.build_hash_table_v2(&right_packed.hashes, num_right) {
+            Ok(table) => table,
+            Err(err) => {
+                let _ = self.device.synchronize();
+                return Err(err);
+            }
+        };
 
         Ok(JoinIndexV2 {
             right_num_rows: num_right,
@@ -4938,9 +4987,17 @@ impl super::CudaKernelProvider {
 
         // The materialize pass probes the exact same immutable hash table and keys
         // as the count pass, so it deterministically fills slots `0..max_output`.
-        // Gather both sides directly on the FIFO stream without a second D2H stall.
-        let gathered =
-            self.gather_join_pair_columns(left, &d_output_left, right, &d_output_right, max_output);
+        // Gather both sides directly on the FIFO stream without a second D2H stall,
+        // reusing `d_count_only` when no truncation cap changed the row count.
+        let existing_count = (requested == full_count).then_some(d_count_only);
+        let gathered = self.gather_join_pair_columns(
+            left,
+            &d_output_left,
+            right,
+            &d_output_right,
+            max_output,
+            existing_count,
+        );
         if gathered.is_err() {
             let _ = self.device.synchronize();
         }
@@ -5092,8 +5149,15 @@ impl super::CudaKernelProvider {
 
         // The materialize pass probes the exact same immutable cached index and
         // keys as the count pass, so it deterministically fills `0..max_output`.
-        let gathered =
-            self.gather_join_pair_columns(left, &d_output_left, right, &d_output_right, max_output);
+        let existing_count = (requested == full_count).then_some(d_count_only);
+        let gathered = self.gather_join_pair_columns(
+            left,
+            &d_output_left,
+            right,
+            &d_output_right,
+            max_output,
+            existing_count,
+        );
         if gathered.is_err() {
             let _ = self.device.synchronize();
         }
@@ -6543,7 +6607,9 @@ impl super::CudaKernelProvider {
         if let Some(cached) = buffer.cached_row_count() {
             cloned.set_cached_row_count_if_unset(cached);
         }
-        if buffer.canonical_full_row_set_certified() {
+        if buffer.canonical_col0_strictly_ascending() {
+            cloned.certify_canonical_col0_strictly_ascending();
+        } else if buffer.canonical_full_row_set_certified() {
             cloned.certify_canonical_full_row_set();
         }
         Ok(cloned)
@@ -6572,7 +6638,9 @@ impl super::CudaKernelProvider {
             buffer.schema().clone(),
             buffer,
         );
-        if buffer.canonical_full_row_set_certified() {
+        if buffer.canonical_col0_strictly_ascending() {
+            retained.certify_canonical_col0_strictly_ascending();
+        } else if buffer.canonical_full_row_set_certified() {
             retained.certify_canonical_full_row_set();
         }
         Ok(retained)

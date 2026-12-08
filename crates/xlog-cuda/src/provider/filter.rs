@@ -1922,6 +1922,13 @@ impl super::CudaKernelProvider {
             ));
         }
 
+        if output_rows == row_cap
+            && input.cached_row_count() == Some(n)
+            && input.num_rows() == row_cap
+        {
+            return self.retain_buffer_shallow(input);
+        }
+
         let mut new_columns = Vec::with_capacity(input.columns.len());
         for col_idx in 0..input.columns.len() {
             let src_col = input
@@ -2050,23 +2057,32 @@ impl super::CudaKernelProvider {
         let block_size = 256u32;
         let num_blocks = n.div_ceil(block_size);
 
-        let mut d_mask_clamped = self.memory.alloc::<u8>(n as usize)?;
-        let clamp_fn = device
-            .get_func(FILTER_MODULE, filter_kernels::MASK_CLAMP_ROWS)
-            .ok_or_else(|| XlogError::Kernel("mask_clamp_rows kernel not found".to_string()))?;
+        let owned_clamped_mask = if input.cached_row_count() == Some(n) {
+            None
+        } else {
+            let mut d_mask_clamped = self.memory.alloc::<u8>(n as usize)?;
+            let clamp_fn = device
+                .get_func(FILTER_MODULE, filter_kernels::MASK_CLAMP_ROWS)
+                .ok_or_else(|| XlogError::Kernel("mask_clamp_rows kernel not found".to_string()))?;
 
-        // SAFETY: mask_clamp_rows(in_mask, num_rows_device, row_cap, out_mask)
-        unsafe {
-            clamp_fn.clone().launch(
-                LaunchConfig {
-                    grid_dim: (num_blocks, 1, 1),
-                    block_dim: (block_size, 1, 1),
-                    shared_mem_bytes: 0,
-                },
-                (d_mask, input.num_rows_device(), n, &mut d_mask_clamped),
-            )
-        }
-        .map_err(|e| XlogError::Kernel(format!("mask_clamp_rows failed: {}", e)))?;
+            // SAFETY: mask_clamp_rows(in_mask, num_rows_device, row_cap, out_mask)
+            unsafe {
+                clamp_fn.clone().launch(
+                    LaunchConfig {
+                        grid_dim: (num_blocks, 1, 1),
+                        block_dim: (block_size, 1, 1),
+                        shared_mem_bytes: 0,
+                    },
+                    (d_mask, input.num_rows_device(), n, &mut d_mask_clamped),
+                )
+            }
+            .map_err(|e| XlogError::Kernel(format!("mask_clamp_rows failed: {}", e)))?;
+            Some(d_mask_clamped)
+        };
+        let effective_mask = owned_clamped_mask
+            .as_ref()
+            .map(|m| m.device_view())
+            .unwrap_or_else(|| d_mask.clone());
 
         let d_prefix_sum = self.memory.alloc::<u32>(n as usize)?;
         let mut d_block_sums = self.memory.alloc::<u32>(num_blocks as usize)?;
@@ -2085,7 +2101,7 @@ impl super::CudaKernelProvider {
                     block_dim: (block_size, 1, 1),
                     shared_mem_bytes: 0,
                 },
-                (&d_mask_clamped, &d_prefix_sum, &d_block_sums, n),
+                (&effective_mask, &d_prefix_sum, &d_block_sums, n),
             )
         }
         .map_err(|e| XlogError::Kernel(format!("multiblock_scan_phase1 failed: {}", e)))?;
@@ -2133,16 +2149,16 @@ impl super::CudaKernelProvider {
             }
         }
 
-        let d_out_count = match self.capture_compact_count(&d_prefix_sum, &d_mask_clamped, n) {
+        let d_out_count = match self.capture_compact_count(&d_prefix_sum, &effective_mask, n) {
             Ok(count) => count,
             Err(err) => {
                 let _ = self.device.synchronize();
                 return Err(err);
             }
         };
-        let compacted = self.compact_buffer_by_device_mask_device_count(
+        let mut compacted = self.compact_buffer_by_device_mask_device_count(
             input,
-            &d_mask_clamped,
+            &effective_mask,
             &d_prefix_sum,
             d_out_count,
         );
@@ -2150,6 +2166,14 @@ impl super::CudaKernelProvider {
             let _ = self.device.synchronize();
         }
         drop(scan_scratch);
+        // Order-preserving subsequence compaction preserves strict ascending canonical order.
+        if let Ok(buf) = compacted.as_mut() {
+            if input.canonical_col0_strictly_ascending() {
+                buf.certify_canonical_col0_strictly_ascending();
+            } else if input.canonical_full_row_set_certified() {
+                buf.certify_canonical_full_row_set();
+            }
+        }
         compacted
     }
 

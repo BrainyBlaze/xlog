@@ -2727,6 +2727,110 @@ impl CudaDeviceInner {
         )
     }
 
+    /// Enqueue a 32-bit scalar fill on the device stream without synchronizing the host.
+    ///
+    /// Callers must ensure subsequent readers run on the same stream or synchronize
+    /// before observing the destination from the host or another stream.
+    pub fn memset_u32_async<Dst: DeviceWrite<u32>>(
+        &self,
+        dst: &mut Dst,
+        value: u32,
+    ) -> ResourceResult<()> {
+        let dst = dst.device_view();
+        let len = dst.len();
+        if len == 0 {
+            return Ok(());
+        }
+        with_memory_access(
+            Arc::clone(&self.stream),
+            vec![dst.access(Access::Write)?],
+            |proof| {
+                let mut view = proof.write(&dst)?;
+                let (ptr, _guard) = view.device_ptr_mut(&self.stream);
+                // SAFETY: `view` is an admitted write to `len` u32 elements on `self.stream`.
+                unsafe {
+                    sys::cuMemsetD32Async(ptr, value, len, self.stream.cu_stream()).result()?;
+                }
+                Ok(())
+            },
+        )
+    }
+
+    /// Enqueue an asynchronous host-to-device copy from a plain host slice `&[T]`
+    /// into `dst` without a pre-copy stream sync. The returned `RetainedDeviceWrite`
+    /// keeps the pooled pinned staging buffer alive until resolved or dropped.
+    pub(crate) fn htod_async_copy_into_slice<T: DeviceRepr, Dst: DeviceWrite<T>>(
+        &self,
+        src: &[T],
+        dst: &mut Dst,
+    ) -> ResourceResult<RetainedDeviceWrite<T>> {
+        let _ordinary = crate::cuda_graph::reserve_uncaptured_stream(&self.stream)?;
+        let dst = dst.device_view().try_slice(..src.len()).ok_or_else(|| {
+            crate::device_runtime::ResourceError::StreamMisuse(
+                "host-to-device copy destination is shorter than its source".into(),
+            )
+        })?;
+        let mut original = RetainedDeviceWrite::new(&self.stream, src, dst)?;
+        original.enqueue(&self.stream)?;
+        Ok(original)
+    }
+
+    /// Copy a plain host slice `&[T]` into `dst` and wait for DMA completion
+    /// without a redundant pre-copy stream synchronization.
+    pub fn htod_sync_copy_into_slice<T: DeviceRepr, Dst: DeviceWrite<T>>(
+        &self,
+        src: &[T],
+        dst: &mut Dst,
+    ) -> ResourceResult<()> {
+        let mut original = self.htod_async_copy_into_slice(src, dst)?;
+        Ok(original.resolve()?)
+    }
+
+    /// Copy `src` from device into a plain host slice `&mut [T]` with a single
+    /// completion wait (omitting the extra `stream.synchronize()` only needed for
+    /// generic GPU-pinned `HostSlice` destinations).
+    pub fn dtoh_sync_copy_into_slice<T: DeviceRepr, Src: DeviceRead<T>>(
+        &self,
+        src: &Src,
+        dst: &mut [T],
+    ) -> ResourceResult<()> {
+        let _ordinary = crate::cuda_graph::reserve_uncaptured_stream(&self.stream)?;
+        let src = src.device_view();
+        let len = src.len();
+        if dst.len() < len {
+            return Err(crate::device_runtime::ResourceError::StreamMisuse(
+                "device-to-host copy destination is shorter than its source".into(),
+            ));
+        }
+        let bytes = len.checked_mul(std::mem::size_of::<T>()).ok_or_else(|| {
+            crate::device_runtime::ResourceError::StreamMisuse(
+                "host copy byte size overflow".into(),
+            )
+        })?;
+        let mut staging = PinnedHostBuffer::new(&self.stream, bytes)?;
+        with_memory_access(
+            Arc::clone(&self.stream),
+            vec![src.access(Access::Read)?],
+            |proof| {
+                let source = proof.read(&src)?;
+                let (ptr, _guard) = source.device_ptr(&self.stream);
+                // SAFETY: admitted source and uniquely owned pinned destination
+                // remain retained through the transaction's failure cleanup.
+                unsafe {
+                    staging.enqueue(&self.stream, |host| {
+                        sys::cuMemcpyDtoHAsync_v2(host.cast(), ptr, bytes, self.stream.cu_stream())
+                            .result()
+                    })?;
+                }
+                Ok(staging.wait()?)
+            },
+        )?;
+        // SAFETY: `dst` is a plain host slice with no GPU producers, and
+        // `staging.wait()` proved DMA completion before CPU copy-out.
+        unsafe { staging.read_into(&mut dst[..len])? };
+        Ok(())
+    }
+
     pub fn htod_sync_copy_into<T: DeviceRepr, Dst: DeviceWrite<T>, Src: HostSlice<T> + ?Sized>(
         &self,
         src: &Src,

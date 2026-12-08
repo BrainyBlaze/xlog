@@ -681,6 +681,54 @@ impl Executor {
         Ok(())
     }
 
+    /// Reload dynamic/updated relations while keeping static-EDB-only caches intact.
+    ///
+    /// Preserves relations in `preserve` along with any cached CSE buffers, CSE
+    /// join indexes, persistent base join indexes, and small-set guard caches that
+    /// depend exclusively on preserved relations. Every removed, cleared, or
+    /// replaced relation selectively evicts only entries referencing its `RelId`.
+    pub fn reload_relations_preserving_caches(
+        &mut self,
+        preserve: &[&str],
+        empty_relations: &[(&str, Schema)],
+        updated: HashMap<String, CudaBuffer>,
+    ) -> Result<()> {
+        let preserve_set: HashSet<&str> = preserve.iter().copied().collect();
+        let existing_names: Vec<String> = self.store.names().map(|s| s.to_string()).collect();
+
+        for name in &existing_names {
+            if !preserve_set.contains(name.as_str()) && !updated.contains_key(name.as_str()) {
+                self.invalidate_named_relation_caches(name);
+                self.store.remove(name);
+            }
+        }
+
+        for (name, schema) in empty_relations {
+            let empty = self.create_cached_empty_buffer(schema.clone())?;
+            self.invalidate_named_relation_caches(name);
+            self.store.put(name, empty);
+        }
+
+        for (name, buffer) in updated {
+            self.invalidate_named_relation_caches(&name);
+            self.store.put(&name, buffer);
+        }
+
+        self.adaptive_join_observations.clear();
+        Ok(())
+    }
+
+    fn invalidate_named_relation_caches(&mut self, name: &str) {
+        self.small_u64_set_cache.remove(name);
+        if let Some(&rel_id) = self.name_to_rel.get(name) {
+            self.common_subexpression_cache
+                .retain(|key, _| !key.references_rel(rel_id));
+            self.cse_join_index_cache
+                .retain(|(key, _), _| !key.references_rel(rel_id));
+            self.join_index_cache.invalidate_rel(rel_id);
+        }
+    }
+
     /// Reset executor state for ILP attempt reuse.
     ///
     /// Clears ILP registry (masks + tagged results), relation storage,
@@ -1475,9 +1523,25 @@ impl Executor {
     /// # Errors
     /// Returns an error if any stratum or query execution fails
     pub fn execute_plan(&mut self, plan: &ExecutionPlan) -> Result<CudaBuffer> {
+        self.execute_plan_inner(plan, true)
+    }
+
+    /// Execute a complete execution plan while preserving CSE buffers and CSE join
+    /// indexes whose scanned relations stayed at identical store versions.
+    pub fn execute_plan_preserving_caches(&mut self, plan: &ExecutionPlan) -> Result<CudaBuffer> {
+        self.execute_plan_inner(plan, false)
+    }
+
+    fn execute_plan_inner(
+        &mut self,
+        plan: &ExecutionPlan,
+        clear_cse_caches: bool,
+    ) -> Result<CudaBuffer> {
         self.adaptive_join_observations.clear();
-        self.common_subexpression_cache.clear();
-        self.cse_join_index_cache.clear();
+        if clear_cse_caches {
+            self.common_subexpression_cache.clear();
+            self.cse_join_index_cache.clear();
+        }
         // Opt-in deterministic-Datalog D2H gate. Enabled only for the
         // duration of this call; the provider is shared so we restore the
         // prior state on every exit path (including errors). This PR ships
@@ -1539,7 +1603,7 @@ impl Executor {
             self.adaptive_join_observations.clone();
 
         // If there are no strata, return empty buffer
-        self.provider.create_empty_buffer(Schema::new(vec![]))
+        self.create_cached_empty_buffer(Schema::new(vec![]))
     }
 
     /// Execute a stratum (public API)
@@ -4593,6 +4657,95 @@ mod tests {
         assert_eq!(
             Executor::classify_small_u64_set_change(&[], &[3]),
             SmallU64SetRelation::Disjoint
+        );
+    }
+
+    #[test]
+    fn test_classify_project_canonical_preservation() {
+        let const_u64 =
+            ProjectExpr::Computed(Expr::Const(ConstValue::U64(10_000)), ScalarType::U64);
+
+        // Identity projection on a col-0 strictly ascending 4-col table preserves both flags.
+        assert_eq!(
+            Executor::classify_project_canonical_preservation(
+                4,
+                true,
+                true,
+                &[
+                    ProjectExpr::Column(0),
+                    ProjectExpr::Column(1),
+                    ProjectExpr::Column(2),
+                    ProjectExpr::Column(3),
+                ],
+            ),
+            (true, true, true)
+        );
+
+        // Dropping columns / appending computed constants while keeping strictly ascending col 0
+        // in output position 0 preserves both full-row uniqueness and col-0 strict ascending order.
+        assert_eq!(
+            Executor::classify_project_canonical_preservation(
+                4,
+                true,
+                true,
+                &[
+                    ProjectExpr::Column(0),
+                    ProjectExpr::Column(3),
+                    const_u64.clone(),
+                ],
+            ),
+            (false, true, true)
+        );
+
+        // Moving col 0 out of output position 0 must not certify col-0 or full-row order.
+        assert_eq!(
+            Executor::classify_project_canonical_preservation(
+                4,
+                true,
+                true,
+                &[
+                    ProjectExpr::Column(3),
+                    ProjectExpr::Column(0),
+                    const_u64.clone()
+                ],
+            ),
+            (false, false, false)
+        );
+
+        // Multi-column full-row certified input (without col-0 uniqueness) preserves full-row
+        // uniqueness on prefix-preserving extensions, but rejects projections that drop columns.
+        assert_eq!(
+            Executor::classify_project_canonical_preservation(
+                2,
+                true,
+                false,
+                &[
+                    ProjectExpr::Column(0),
+                    ProjectExpr::Column(1),
+                    const_u64.clone(),
+                ],
+            ),
+            (false, true, false)
+        );
+        assert_eq!(
+            Executor::classify_project_canonical_preservation(
+                2,
+                true,
+                false,
+                &[ProjectExpr::Column(0), const_u64.clone()],
+            ),
+            (false, false, false)
+        );
+
+        // Uncertified input never certifies output.
+        assert_eq!(
+            Executor::classify_project_canonical_preservation(
+                2,
+                false,
+                false,
+                &[ProjectExpr::Column(0), ProjectExpr::Column(1)],
+            ),
+            (true, false, false)
         );
     }
 }
