@@ -842,9 +842,11 @@ fn test_logic_program_evaluate_with_config_enforces_quotas() {
         Ok(_) => panic!("expected max_iterations error"),
         Err(err) => err,
     };
+    let err_iter_msg = err_iter.to_string();
     assert!(
-        err_iter.to_string().contains("iteration limit (1)"),
-        "unexpected error: {err_iter}"
+        err_iter_msg.contains("iteration limit (1)")
+            || err_iter_msg.contains("IterationLimit { limit: 1"),
+        "unexpected error: {err_iter_msg}"
     );
 
     // 3 edge + 6 reach + 6 __xlog_query_0 = 15 live tuples at query completion.

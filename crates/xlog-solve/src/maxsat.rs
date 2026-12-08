@@ -785,6 +785,7 @@ fn alloc_aux_var(next_var: &mut u32) -> Result<u32> {
 trait AssumptionSatOracle {
     fn solve_assumptions(
         &mut self,
+        clauses_epoch: u64,
         num_vars: u32,
         clauses: &[Clause],
         assumptions: &[Literal],
@@ -796,6 +797,7 @@ struct GpuCdclAssumptionOracle {
     provider: Arc<CudaKernelProvider>,
     solver: GpuCdclSolver,
     workspace: Option<GpuCdclWorkspace>,
+    cached_cnf: Option<(u64, GpuCnf)>,
 }
 
 impl GpuCdclAssumptionOracle {
@@ -805,6 +807,7 @@ impl GpuCdclAssumptionOracle {
             provider,
             solver,
             workspace: None,
+            cached_cnf: None,
         }
     }
 
@@ -834,6 +837,7 @@ impl GpuCdclAssumptionOracle {
 impl AssumptionSatOracle for GpuCdclAssumptionOracle {
     fn solve_assumptions(
         &mut self,
+        clauses_epoch: u64,
         num_vars: u32,
         clauses: &[Clause],
         assumptions: &[Literal],
@@ -847,14 +851,25 @@ impl AssumptionSatOracle for GpuCdclAssumptionOracle {
                 unit: "clauses".to_string(),
             })?;
         self.ensure_workspace(num_vars, clause_count)?;
-        let instance = SolveInstance::new(num_vars, clauses.to_vec());
-        let cnf = GpuCnf::from_host(&instance, &self.provider)?;
+        let cache_hit = self
+            .cached_cnf
+            .as_ref()
+            .is_some_and(|(epoch, _)| *epoch == clauses_epoch);
+        if !cache_hit {
+            let instance = SolveInstance::new(num_vars, clauses.to_vec());
+            let cnf = GpuCnf::from_host(&instance, &self.provider)?;
+            self.cached_cnf = Some((clauses_epoch, cnf));
+        }
+        let (_, cnf) = self
+            .cached_cnf
+            .as_ref()
+            .expect("cached GPU CNF populated immediately above");
         let ws = self
             .workspace
             .as_mut()
             .expect("workspace ensured immediately above");
         self.solver
-            .solve_assumptions_ws(ws, &cnf, num_vars, assumptions, max_conflicts)
+            .solve_assumptions_ws(ws, cnf, num_vars, assumptions, max_conflicts)
     }
 }
 
@@ -876,6 +891,110 @@ fn remaining_conflict_budget(max_conflicts: u32, used_conflicts: u64) -> Option<
     } else {
         Some((limit - used_conflicts) as u32)
     }
+}
+
+/// Compute a per-call conflict budget respecting both `config.max_conflicts`,
+/// an optional caller cap (`cap_override`), and remaining wall-clock budget
+/// under `config.timeout_ms` so a single GPU CDCL call does not overshoot timeout.
+fn bounded_call_budget(
+    config: &GpuMaxSatConfig,
+    started: Instant,
+    used_conflicts: u64,
+    cap_override: Option<u32>,
+) -> Option<u32> {
+    let user_rem = remaining_conflict_budget(config.max_conflicts, used_conflicts)?;
+    let time_cap = match config.timeout_ms {
+        Some(limit_ms) => {
+            let elapsed = elapsed_ms_since(started);
+            if elapsed >= limit_ms {
+                return None;
+            }
+            let rem_ms = limit_ms - elapsed;
+            Some(rem_ms.saturating_mul(2).clamp(64, u64::from(u32::MAX)) as u32)
+        }
+        None => None,
+    };
+
+    let mut combined: Option<u32> = if user_rem > 0 { Some(user_rem) } else { None };
+    if let Some(tc) = time_cap {
+        combined = Some(combined.map_or(tc, |c| c.min(tc)));
+    }
+    if let Some(ov) = cap_override {
+        if ov > 0 {
+            combined = Some(combined.map_or(ov, |c| c.min(ov)));
+        }
+    }
+    Some(combined.unwrap_or(0))
+}
+
+/// RC2 core trimming: re-solve on the reversed core up to 3 times with a small
+/// conflict cap to drop irrelevant literals before building a Totalizer.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "core trimming updates shared solver counters against the active working CNF"
+)]
+fn trim_unsat_core<O: AssumptionSatOracle>(
+    oracle: &mut O,
+    clauses_epoch: u64,
+    num_vars: u32,
+    clauses: &[Clause],
+    mut core: Vec<Literal>,
+    config: &GpuMaxSatConfig,
+    started: Instant,
+    total_conflicts: &mut u64,
+    sat_calls: &mut u32,
+) -> Result<Vec<Literal>> {
+    const MAX_TRIM_PASSES: usize = 3;
+    const TRIM_CONFLICT_CAP: u32 = 128;
+
+    if core.len() <= 2 {
+        return Ok(core);
+    }
+
+    for _ in 0..MAX_TRIM_PASSES {
+        let Some(trim_budget) =
+            bounded_call_budget(config, started, *total_conflicts, Some(TRIM_CONFLICT_CAP))
+        else {
+            break;
+        };
+        let mut reversed = core.clone();
+        reversed.reverse();
+        *sat_calls = sat_calls.saturating_add(1);
+        match oracle.solve_assumptions(clauses_epoch, num_vars, clauses, &reversed, trim_budget) {
+            Ok(GpuCdclAssumptionOutcome::Unsat {
+                core: mut trimmed,
+                conflicts,
+            }) => {
+                *total_conflicts = total_conflicts.saturating_add(u64::from(conflicts));
+                if trimmed.is_empty() {
+                    return Ok(Vec::new());
+                }
+                trimmed.sort_unstable_by_key(|lit| (lit.var, lit.negated));
+                trimmed.dedup();
+                if trimmed.len() < core.len() {
+                    core = trimmed;
+                    if core.len() <= 2 {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            Ok(GpuCdclAssumptionOutcome::BudgetExhausted { conflicts }) => {
+                *total_conflicts = total_conflicts.saturating_add(u64::from(conflicts));
+                break;
+            }
+            Ok(GpuCdclAssumptionOutcome::Sat { .. }) => {
+                return Err(XlogError::Kernel(
+                    "GPU CDCL returned SAT when re-checking a previously extracted UNSAT core"
+                        .to_string(),
+                ));
+            }
+            Err(XlogError::CapacityExceeded { .. }) => break,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(core)
 }
 
 fn greedy_unconstrained_assignment(normalized: &NormalizedWcnf) -> Vec<bool> {
@@ -936,6 +1055,7 @@ fn solve_wcnf_with_oracle<O: AssumptionSatOracle>(
 
     let mut total_conflicts = 0u64;
     let mut sat_calls = 0u32;
+    let mut clauses_epoch = 1u64;
 
     // Step 0: obtain an initial hard-feasible incumbent (or prove UNSAT) before
     // relaxing any soft clauses so anytime calls always hold a certified incumbent.
@@ -955,8 +1075,7 @@ fn solve_wcnf_with_oracle<O: AssumptionSatOracle>(
                 elapsed_ms: elapsed_ms_since(started),
             });
         }
-        let Some(step_budget) = remaining_conflict_budget(config.max_conflicts, total_conflicts)
-        else {
+        let Some(step_budget) = bounded_call_budget(config, started, total_conflicts, None) else {
             return Ok(GpuMaxSatResult {
                 status: MaxSatStatus::Unknown,
                 cost: None,
@@ -971,6 +1090,7 @@ fn solve_wcnf_with_oracle<O: AssumptionSatOracle>(
         };
         sat_calls = sat_calls.saturating_add(1);
         match oracle.solve_assumptions(
+            clauses_epoch,
             instance.num_vars,
             &normalized.hard_clauses,
             &[],
@@ -1062,9 +1182,12 @@ fn solve_wcnf_with_oracle<O: AssumptionSatOracle>(
         let entry = soft_weights.entry(assumption).or_insert(0);
         *entry = entry.saturating_add(soft.reduced_weight);
     }
+    clauses_epoch = clauses_epoch.saturating_add(1);
 
     // Weight stratification: start at the maximum reduced weight and halve across strata.
     let mut stratum_threshold = soft_weights.values().copied().max().unwrap_or(1);
+
+    const DISJOINT_PROBE_CONFLICT_CAP: u32 = 128;
 
     loop {
         if lower_bound >= upper_bound {
@@ -1088,10 +1211,13 @@ fn solve_wcnf_with_oracle<O: AssumptionSatOracle>(
             .iter()
             .filter_map(|(&lit, &w)| (w > gap_reduced).then_some(lit))
             .collect();
-        for lit in to_harden {
-            soft_weights.remove(&lit);
-            bound_meta.remove(&lit);
-            clauses.push(Clause::new(vec![lit]));
+        if !to_harden.is_empty() {
+            for lit in to_harden {
+                soft_weights.remove(&lit);
+                bound_meta.remove(&lit);
+                clauses.push(Clause::new(vec![lit]));
+            }
+            clauses_epoch = clauses_epoch.saturating_add(1);
         }
 
         if soft_weights.is_empty() {
@@ -1115,7 +1241,9 @@ fn solve_wcnf_with_oracle<O: AssumptionSatOracle>(
             stratum_threshold = soft_weights.values().copied().max().unwrap_or(1);
         }
 
-        if timeout_reached(started, config.timeout_ms) {
+        if timeout_reached(started, config.timeout_ms)
+            || remaining_conflict_budget(config.max_conflicts, total_conflicts).is_none()
+        {
             return Ok(GpuMaxSatResult {
                 status: MaxSatStatus::Feasible,
                 cost: Some(upper_bound),
@@ -1128,36 +1256,44 @@ fn solve_wcnf_with_oracle<O: AssumptionSatOracle>(
                 elapsed_ms: elapsed_ms_since(started),
             });
         }
-        let Some(step_budget) = remaining_conflict_budget(config.max_conflicts, total_conflicts)
-        else {
-            return Ok(GpuMaxSatResult {
-                status: MaxSatStatus::Feasible,
-                cost: Some(upper_bound),
-                lower_bound: Some(lower_bound),
-                upper_bound: Some(upper_bound),
-                num_vars: instance.num_vars,
-                assignment: Some(best_assignment),
-                conflicts: total_conflicts,
-                sat_calls,
-                elapsed_ms: elapsed_ms_since(started),
-            });
-        };
 
-        // Order active assumptions by weight descending (heaviest clauses first)
-        // for stronger core focus and smaller totalizer fan-in.
-        let mut active_pairs: Vec<(u64, Literal)> = soft_weights
+        // Place fresh non-Totalizer assumptions first grouped by variable index so
+        // local constraints (e.g. one-hot groups) fire minimal 0-conflict cores before
+        // pulling existing Totalizer bounds into nested cardinality networks.
+        let mut active_items: Vec<(bool, u64, Literal)> = soft_weights
             .iter()
-            .filter_map(|(&lit, &w)| (w >= stratum_threshold).then_some((w, lit)))
+            .filter_map(|(&lit, &w)| {
+                (w >= stratum_threshold).then_some((bound_meta.contains_key(&lit), w, lit))
+            })
             .collect();
-        active_pairs.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        let active_assumptions: Vec<Literal> = active_pairs.iter().map(|&(_, lit)| lit).collect();
-        let all_assumptions_active = active_assumptions.len() == soft_weights.len();
+        active_items.sort_unstable_by(|a, b| {
+            a.0.cmp(&b.0).then_with(|| {
+                if !a.0 {
+                    a.2.cmp(&b.2)
+                } else {
+                    b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2))
+                }
+            })
+        });
+        let mut probe_assumptions: Vec<Literal> =
+            active_items.iter().map(|&(_, _, lit)| lit).collect();
+        let all_assumptions_active = probe_assumptions.len() == soft_weights.len();
 
-        sat_calls = sat_calls.saturating_add(1);
-        let outcome =
-            match oracle.solve_assumptions(next_var, &clauses, &active_assumptions, step_budget) {
-                Ok(outcome) => outcome,
-                Err(XlogError::CapacityExceeded { .. }) => {
+        // Harvest pairwise-disjoint minimal cores within this stratum before adding
+        // Totalizer clauses, reusing the GPU-resident CNF across the entire batch.
+        let mut collected_cores: Vec<Vec<Literal>> = Vec::new();
+        let mut batch_sat = false;
+
+        loop {
+            let cap_override = if collected_cores.is_empty() {
+                None
+            } else {
+                Some(DISJOINT_PROBE_CONFLICT_CAP)
+            };
+            let Some(call_budget) =
+                bounded_call_budget(config, started, total_conflicts, cap_override)
+            else {
+                if collected_cores.is_empty() {
                     return Ok(GpuMaxSatResult {
                         status: MaxSatStatus::Feasible,
                         cost: Some(upper_bound),
@@ -1170,16 +1306,155 @@ fn solve_wcnf_with_oracle<O: AssumptionSatOracle>(
                         elapsed_ms: elapsed_ms_since(started),
                     });
                 }
+                break;
+            };
+
+            sat_calls = sat_calls.saturating_add(1);
+            let outcome = match oracle.solve_assumptions(
+                clauses_epoch,
+                next_var,
+                &clauses,
+                &probe_assumptions,
+                call_budget,
+            ) {
+                Ok(outcome) => outcome,
+                Err(XlogError::CapacityExceeded { .. }) => {
+                    if collected_cores.is_empty() {
+                        return Ok(GpuMaxSatResult {
+                            status: MaxSatStatus::Feasible,
+                            cost: Some(upper_bound),
+                            lower_bound: Some(lower_bound),
+                            upper_bound: Some(upper_bound),
+                            num_vars: instance.num_vars,
+                            assignment: Some(best_assignment),
+                            conflicts: total_conflicts,
+                            sat_calls,
+                            elapsed_ms: elapsed_ms_since(started),
+                        });
+                    }
+                    break;
+                }
                 Err(err) => return Err(err),
             };
 
-        match outcome {
-            GpuCdclAssumptionOutcome::BudgetExhausted { conflicts } => {
-                total_conflicts = total_conflicts.saturating_add(u64::from(conflicts));
+            match outcome {
+                GpuCdclAssumptionOutcome::BudgetExhausted { conflicts } => {
+                    total_conflicts = total_conflicts.saturating_add(u64::from(conflicts));
+                    if collected_cores.is_empty() {
+                        return Ok(GpuMaxSatResult {
+                            status: MaxSatStatus::Feasible,
+                            cost: Some(upper_bound),
+                            lower_bound: Some(lower_bound),
+                            upper_bound: Some(upper_bound),
+                            num_vars: instance.num_vars,
+                            assignment: Some(best_assignment),
+                            conflicts: total_conflicts,
+                            sat_calls,
+                            elapsed_ms: elapsed_ms_since(started),
+                        });
+                    }
+                    break;
+                }
+                GpuCdclAssumptionOutcome::Sat {
+                    assignment,
+                    conflicts,
+                } => {
+                    total_conflicts = total_conflicts.saturating_add(u64::from(conflicts));
+                    let problem_assignment = assignment[..instance.num_vars as usize].to_vec();
+                    let actual_cost = instance
+                        .evaluate_assignment(&problem_assignment)
+                        .ok_or_else(|| {
+                            XlogError::Kernel(
+                                "OLL SAT step returned an assignment violating hard clauses"
+                                    .to_string(),
+                            )
+                        })?;
+                    if actual_cost < upper_bound {
+                        upper_bound = actual_cost;
+                        best_assignment = problem_assignment;
+                    }
+                    if collected_cores.is_empty() {
+                        batch_sat = true;
+                    }
+                    break;
+                }
+                GpuCdclAssumptionOutcome::Unsat { core, conflicts } => {
+                    total_conflicts = total_conflicts.saturating_add(u64::from(conflicts));
+                    if core.is_empty() {
+                        // Base clauses + hardened clauses became UNSAT => no assignment can
+                        // beat the already-certified incumbent `upper_bound`.
+                        return Ok(GpuMaxSatResult {
+                            status: MaxSatStatus::Optimal,
+                            cost: Some(upper_bound),
+                            lower_bound: Some(upper_bound),
+                            upper_bound: Some(upper_bound),
+                            num_vars: instance.num_vars,
+                            assignment: Some(best_assignment),
+                            conflicts: total_conflicts,
+                            sat_calls,
+                            elapsed_ms: elapsed_ms_since(started),
+                        });
+                    }
+
+                    let mut unique_core: Vec<Literal> = core;
+                    unique_core.sort_unstable_by_key(|lit| (lit.var, lit.negated));
+                    unique_core.dedup();
+                    for &lit in &unique_core {
+                        if !soft_weights.contains_key(&lit) {
+                            return Err(XlogError::Kernel(format!(
+                                "GPU CDCL returned core literal {:?} not present in active soft weights",
+                                lit
+                            )));
+                        }
+                    }
+
+                    let trimmed = trim_unsat_core(
+                        oracle,
+                        clauses_epoch,
+                        next_var,
+                        &clauses,
+                        unique_core,
+                        config,
+                        started,
+                        &mut total_conflicts,
+                        &mut sat_calls,
+                    )?;
+                    if trimmed.is_empty() {
+                        return Ok(GpuMaxSatResult {
+                            status: MaxSatStatus::Optimal,
+                            cost: Some(upper_bound),
+                            lower_bound: Some(upper_bound),
+                            upper_bound: Some(upper_bound),
+                            num_vars: instance.num_vars,
+                            assignment: Some(best_assignment),
+                            conflicts: total_conflicts,
+                            sat_calls,
+                            elapsed_ms: elapsed_ms_since(started),
+                        });
+                    }
+
+                    // Drop trimmed core from `probe_assumptions` so every subsequent core
+                    // harvested in this round is pairwise disjoint.
+                    probe_assumptions.retain(|lit| trimmed.binary_search(lit).is_err());
+                    collected_cores.push(trimmed);
+                    if probe_assumptions.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if batch_sat {
+            if all_assumptions_active || lower_bound >= upper_bound {
+                if upper_bound < lower_bound {
+                    return Err(XlogError::Kernel(format!(
+                        "OLL lower bound soundness violation: actual_cost {upper_bound} < lower_bound {lower_bound}"
+                    )));
+                }
                 return Ok(GpuMaxSatResult {
-                    status: MaxSatStatus::Feasible,
+                    status: MaxSatStatus::Optimal,
                     cost: Some(upper_bound),
-                    lower_bound: Some(lower_bound),
+                    lower_bound: Some(upper_bound),
                     upper_bound: Some(upper_bound),
                     num_vars: instance.num_vars,
                     assignment: Some(best_assignment),
@@ -1188,147 +1463,94 @@ fn solve_wcnf_with_oracle<O: AssumptionSatOracle>(
                     elapsed_ms: elapsed_ms_since(started),
                 });
             }
-            GpuCdclAssumptionOutcome::Sat {
-                assignment,
-                conflicts,
-            } => {
-                total_conflicts = total_conflicts.saturating_add(u64::from(conflicts));
-                let problem_assignment = assignment[..instance.num_vars as usize].to_vec();
-                let actual_cost = instance
-                    .evaluate_assignment(&problem_assignment)
-                    .ok_or_else(|| {
-                        XlogError::Kernel(
-                            "OLL SAT step returned an assignment violating hard clauses"
-                                .to_string(),
-                        )
-                    })?;
-                if actual_cost < upper_bound {
-                    upper_bound = actual_cost;
-                    best_assignment = problem_assignment;
-                }
-                if all_assumptions_active || lower_bound >= upper_bound {
-                    if upper_bound < lower_bound {
-                        return Err(XlogError::Kernel(format!(
-                            "OLL lower bound soundness violation: actual_cost {upper_bound} < lower_bound {lower_bound}"
-                        )));
-                    }
-                    return Ok(GpuMaxSatResult {
-                        status: MaxSatStatus::Optimal,
-                        cost: Some(upper_bound),
-                        lower_bound: Some(upper_bound),
-                        upper_bound: Some(upper_bound),
-                        num_vars: instance.num_vars,
-                        assignment: Some(best_assignment),
-                        conflicts: total_conflicts,
-                        sat_calls,
-                        elapsed_ms: elapsed_ms_since(started),
-                    });
-                }
-                // Advance to next lower weight stratum (geometric halving over remaining weights).
-                let half = (stratum_threshold / 2).max(1);
-                let next_below_half = soft_weights
-                    .values()
-                    .copied()
-                    .filter(|&w| w < stratum_threshold && w <= half)
-                    .max();
-                let next_below_cur = soft_weights
-                    .values()
-                    .copied()
-                    .filter(|&w| w < stratum_threshold)
-                    .max();
-                stratum_threshold = next_below_half.or(next_below_cur).unwrap_or(1);
+            // Advance to next lower weight stratum (geometric halving over remaining weights).
+            let half = (stratum_threshold / 2).max(1);
+            let next_below_half = soft_weights
+                .values()
+                .copied()
+                .filter(|&w| w < stratum_threshold && w <= half)
+                .max();
+            let next_below_cur = soft_weights
+                .values()
+                .copied()
+                .filter(|&w| w < stratum_threshold)
+                .max();
+            stratum_threshold = next_below_half.or(next_below_cur).unwrap_or(1);
+            continue;
+        }
+
+        // Relax all pairwise-disjoint cores collected in this round.
+        let clauses_before = clauses.len();
+        for unique_core in collected_cores {
+            let mut w_min = u64::MAX;
+            for &lit in &unique_core {
+                let Some(&w) = soft_weights.get(&lit) else {
+                    return Err(XlogError::Kernel(format!(
+                        "disjoint OLL core literal {:?} missing from active soft weights",
+                        lit
+                    )));
+                };
+                w_min = w_min.min(w);
             }
-            GpuCdclAssumptionOutcome::Unsat { core, conflicts } => {
-                total_conflicts = total_conflicts.saturating_add(u64::from(conflicts));
-                if core.is_empty() {
-                    // Base clauses + hardened clauses became UNSAT => no assignment can
-                    // beat the already-certified incumbent `upper_bound`.
-                    return Ok(GpuMaxSatResult {
-                        status: MaxSatStatus::Optimal,
-                        cost: Some(upper_bound),
-                        lower_bound: Some(upper_bound),
-                        upper_bound: Some(upper_bound),
-                        num_vars: instance.num_vars,
-                        assignment: Some(best_assignment),
-                        conflicts: total_conflicts,
-                        sat_calls,
-                        elapsed_ms: elapsed_ms_since(started),
-                    });
-                }
 
-                // Deduplicate core literals deterministically and verify membership.
-                let mut unique_core: Vec<Literal> = core;
-                unique_core.sort_unstable_by_key(|lit| (lit.var, lit.negated));
-                unique_core.dedup();
+            // Advance proven lower bound monotonically.
+            lb_reduced = lb_reduced.saturating_add(w_min);
+            lower_bound = normalized
+                .base_cost
+                .saturating_add(lb_reduced.saturating_mul(normalized.weight_gcd));
 
-                let mut w_min = u64::MAX;
-                for &lit in &unique_core {
-                    let Some(&w) = soft_weights.get(&lit) else {
-                        return Err(XlogError::Kernel(format!(
-                            "GPU CDCL returned core literal {:?} not present in active soft weights",
-                            lit
-                        )));
-                    };
-                    w_min = w_min.min(w);
-                }
-
-                // Advance proven lower bound monotonically.
-                lb_reduced = lb_reduced.saturating_add(w_min);
-                lower_bound = normalized
-                    .base_cost
-                    .saturating_add(lb_reduced.saturating_mul(normalized.weight_gcd));
-
-                // Split `w_min` off each core literal and lazily extend any existing Totalizer
-                // whose bound literal participated in this core.
-                for &lit in &unique_core {
-                    let rem = soft_weights
-                        .get(&lit)
-                        .copied()
-                        .unwrap_or(0)
-                        .saturating_sub(w_min);
-                    if rem == 0 {
-                        soft_weights.remove(&lit);
-                    } else {
-                        soft_weights.insert(lit, rem);
-                    }
-
-                    if let Some(&(tot_id, cur_bound)) = bound_meta.get(&lit) {
-                        if rem == 0 {
-                            bound_meta.remove(&lit);
-                        }
-                        if cur_bound < totalizers[tot_id].max_sum {
-                            let next_bound = cur_bound + 1;
-                            let next_viol = totalizers[tot_id].output_at_bound(
-                                next_bound,
-                                &mut next_var,
-                                &mut clauses,
-                            )?;
-                            let next_assumption = next_viol.negate();
-                            let entry = soft_weights.entry(next_assumption).or_insert(0);
-                            *entry = entry.saturating_add(w_min);
-                            bound_meta.insert(next_assumption, (tot_id, next_bound));
-                        }
-                    }
-                }
-
-                if unique_core.len() == 1 {
-                    // Unit core `[a]`: `a` is unconditionally falsified by hard clauses.
-                    clauses.push(Clause::new(vec![unique_core[0].negate()]));
+            // Split `w_min` off each core literal and lazily extend any existing Totalizer
+            // whose bound literal participated in this core.
+            for &lit in &unique_core {
+                let rem = soft_weights
+                    .get(&lit)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_sub(w_min);
+                if rem == 0 {
+                    soft_weights.remove(&lit);
                 } else {
-                    // Multi-literal core `K`: at least 1 violation literal `!a` (`a in K`)
-                    // is true; introduce a lazy Totalizer tracking `sum(V) >= 2`.
-                    let viol_lits: Vec<Literal> =
-                        unique_core.iter().map(|lit| lit.negate()).collect();
-                    let mut tot = IncrementalTotalizer::new(&viol_lits);
-                    let bound2_viol = tot.output_at_bound(2, &mut next_var, &mut clauses)?;
-                    let tot_id = totalizers.len();
-                    totalizers.push(tot);
-                    let bound2_assumption = bound2_viol.negate();
-                    let entry = soft_weights.entry(bound2_assumption).or_insert(0);
-                    *entry = entry.saturating_add(w_min);
-                    bound_meta.insert(bound2_assumption, (tot_id, 2));
+                    soft_weights.insert(lit, rem);
+                }
+
+                if let Some(&(tot_id, cur_bound)) = bound_meta.get(&lit) {
+                    if rem == 0 {
+                        bound_meta.remove(&lit);
+                    }
+                    if cur_bound < totalizers[tot_id].max_sum {
+                        let next_bound = cur_bound + 1;
+                        let next_viol = totalizers[tot_id].output_at_bound(
+                            next_bound,
+                            &mut next_var,
+                            &mut clauses,
+                        )?;
+                        let next_assumption = next_viol.negate();
+                        let entry = soft_weights.entry(next_assumption).or_insert(0);
+                        *entry = entry.saturating_add(w_min);
+                        bound_meta.insert(next_assumption, (tot_id, next_bound));
+                    }
                 }
             }
+
+            if unique_core.len() == 1 {
+                // Unit core `[a]`: `a` is unconditionally falsified by hard clauses.
+                clauses.push(Clause::new(vec![unique_core[0].negate()]));
+            } else {
+                // Multi-literal core `K`: at least 1 violation literal `!a` (`a in K`)
+                // is true; introduce a lazy Totalizer tracking `sum(V) >= 2`.
+                let viol_lits: Vec<Literal> = unique_core.iter().map(|lit| lit.negate()).collect();
+                let mut tot = IncrementalTotalizer::new(&viol_lits);
+                let bound2_viol = tot.output_at_bound(2, &mut next_var, &mut clauses)?;
+                let tot_id = totalizers.len();
+                totalizers.push(tot);
+                let bound2_assumption = bound2_viol.negate();
+                let entry = soft_weights.entry(bound2_assumption).or_insert(0);
+                *entry = entry.saturating_add(w_min);
+                bound_meta.insert(bound2_assumption, (tot_id, 2));
+            }
+        }
+        if clauses.len() != clauses_before {
+            clauses_epoch = clauses_epoch.saturating_add(1);
         }
     }
 }
@@ -1551,6 +1773,7 @@ mod tests {
     impl AssumptionSatOracle for TestAssumptionDpllOracle {
         fn solve_assumptions(
             &mut self,
+            _clauses_epoch: u64,
             num_vars: u32,
             clauses: &[Clause],
             assumptions: &[Literal],
