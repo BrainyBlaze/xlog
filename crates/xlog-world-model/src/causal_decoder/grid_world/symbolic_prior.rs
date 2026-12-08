@@ -430,7 +430,36 @@ pub(super) fn synthesize_relational_prior(
     value_edges: &[RelationalValueEdge],
     rule_weights: &[f32],
 ) -> Result<RelationalPriorSynthesis> {
+    synthesize_relational_prior_with_options(
+        base_prior,
+        current_frame,
+        route_edges,
+        value_edges,
+        rule_weights,
+        true,
+    )
+}
+
+pub(super) fn synthesize_relational_prior_with_options(
+    base_prior: &[[f32; GRID_COLORS + 1]; GRID_COLORS],
+    current_frame: &GridWorldFrame,
+    route_edges: &[RelationalRouteEdge],
+    value_edges: &[RelationalValueEdge],
+    rule_weights: &[f32],
+    need_full_prior: bool,
+) -> Result<RelationalPriorSynthesis> {
     validate_relational_coo(route_edges, value_edges, rule_weights)?;
+
+    if !need_full_prior && route_edges.is_empty() && value_edges.is_empty() {
+        return Ok(RelationalPriorSynthesis {
+            next_frame: *current_frame,
+            prior_readout_rows: Vec::new(),
+            cell_probs: Vec::new(),
+            applied_cells: 0,
+            changed_cells: 0,
+            applied_patch_mask: vec![false; GRID_PATCHES],
+        });
+    }
 
     let base_probs_table: [[f64; GRID_COLORS]; GRID_COLORS] = std::array::from_fn(|before| {
         let logs = factorized_prior_to_log_probs_f64(&base_prior[before], before);
@@ -447,8 +476,16 @@ pub(super) fn synthesize_relational_prior(
     let by_dst = collect_cell_contribs(current_frame, route_edges, value_edges, rule_weights);
 
     let mut next_frame = *current_frame;
-    let mut prior_readout_rows = vec![0.0f32; GRID_TOKENS * GRID_READOUT];
-    let mut cell_probs = vec![[0.0f64; GRID_COLORS]; GRID_CELLS];
+    let mut prior_readout_rows = if need_full_prior {
+        vec![0.0f32; GRID_TOKENS * GRID_READOUT]
+    } else {
+        Vec::new()
+    };
+    let mut cell_probs = if need_full_prior {
+        vec![[0.0f64; GRID_COLORS]; GRID_CELLS]
+    } else {
+        Vec::new()
+    };
     let mut applied_cells = 0usize;
     let mut changed_cells = 0usize;
     let mut applied_patch_mask = vec![false; GRID_PATCHES];
@@ -458,10 +495,11 @@ pub(super) fn synthesize_relational_prior(
         if before >= GRID_COLORS {
             continue;
         }
-        let (patch, sub) = patch_coordinate(cell);
-        let start = patch * GRID_READOUT + sub * (GRID_COLORS + 1);
-        let dst_row = &mut prior_readout_rows[start..start + GRID_COLORS + 1];
         let contribs = &by_dst[cell];
+        if !need_full_prior && contribs.is_empty() {
+            continue;
+        }
+        let (patch, sub) = patch_coordinate(cell);
 
         let mut s = [0.0f64; GRID_COLORS];
         let mut total_mass = 0.0f64;
@@ -473,8 +511,12 @@ pub(super) fn synthesize_relational_prior(
         }
 
         if total_mass == 0.0 {
-            dst_row.copy_from_slice(&base_prior[before]);
-            cell_probs[cell] = base_probs_table[before];
+            if need_full_prior {
+                let start = patch * GRID_READOUT + sub * (GRID_COLORS + 1);
+                prior_readout_rows[start..start + GRID_COLORS + 1]
+                    .copy_from_slice(&base_prior[before]);
+                cell_probs[cell] = base_probs_table[before];
+            }
             continue;
         }
 
@@ -493,9 +535,12 @@ pub(super) fn synthesize_relational_prior(
                 *p /= prob_sum;
             }
         }
-        cell_probs[cell] = probs;
-        let factorized = probs_to_factorized_row(&probs, before);
-        dst_row.copy_from_slice(&factorized);
+        if need_full_prior {
+            cell_probs[cell] = probs;
+            let start = patch * GRID_READOUT + sub * (GRID_COLORS + 1);
+            let factorized = probs_to_factorized_row(&probs, before);
+            prior_readout_rows[start..start + GRID_COLORS + 1].copy_from_slice(&factorized);
+        }
 
         let mut best_color = 0usize;
         let mut best_prob = f64::NEG_INFINITY;
@@ -1164,5 +1209,66 @@ mod tests {
         assert_eq!(csr_bcast.rule_weights.len(), 16);
         assert_eq!(&csr_bcast.rule_weights[0..2], &[0.6, 0.9]);
         assert_eq!(&csr_bcast.rule_weights[14..16], &[0.6, 0.9]);
+    }
+
+    #[test]
+    fn frame_only_synthesis_matches_full_prior_next_frame_and_masks_bit_for_bit() {
+        let base_prior = [[0.0f32; GRID_COLORS + 1]; GRID_COLORS];
+        let mut frame = [0u8; GRID_CELLS];
+        frame[5] = 10;
+        frame[10] = 3;
+        let routes = vec![RelationalRouteEdge {
+            rule_slot: 0,
+            dst_cell: 6,
+            src_cell: 5,
+            edge_val: 1.0,
+        }];
+        let values = vec![RelationalValueEdge {
+            rule_slot: 0,
+            dst_cell: 5,
+            value: 0,
+            edge_val: 1.0,
+        }];
+        let weights = [0.8f32];
+
+        let full = synthesize_relational_prior_with_options(
+            &base_prior,
+            &frame,
+            &routes,
+            &values,
+            &weights,
+            true,
+        )
+        .unwrap();
+        let frame_only = synthesize_relational_prior_with_options(
+            &base_prior,
+            &frame,
+            &routes,
+            &values,
+            &weights,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(frame_only.next_frame, full.next_frame);
+        assert_eq!(frame_only.applied_cells, full.applied_cells);
+        assert_eq!(frame_only.changed_cells, full.changed_cells);
+        assert_eq!(frame_only.applied_patch_mask, full.applied_patch_mask);
+        assert!(frame_only.prior_readout_rows.is_empty());
+        assert!(frame_only.cell_probs.is_empty());
+
+        let empty_fast = synthesize_relational_prior_with_options(
+            &base_prior,
+            &frame,
+            &[],
+            &[],
+            &weights,
+            false,
+        )
+        .unwrap();
+        assert_eq!(empty_fast.next_frame, frame);
+        assert_eq!(empty_fast.applied_cells, 0);
+        assert_eq!(empty_fast.changed_cells, 0);
+        assert!(empty_fast.applied_patch_mask.iter().all(|&m| !m));
     }
 }

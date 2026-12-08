@@ -42,6 +42,74 @@ impl super::CudaKernelProvider {
         self.download_column_inner_with_rows::<T>(buffer, col_idx, num_rows)
     }
 
+    /// Download multiple same-typed columns in a single host-synchronized D2H
+    /// transfer by packing them contiguously on GPU via `dtod_copy_async`.
+    pub fn download_columns<T: GpuScalar>(
+        &self,
+        buffer: &CudaBuffer,
+        col_indices: &[usize],
+    ) -> Result<Vec<Vec<T>>> {
+        if col_indices.is_empty() {
+            return Ok(Vec::new());
+        }
+        if col_indices.len() == 1 {
+            return Ok(vec![self.download_column::<T>(buffer, col_indices[0])?]);
+        }
+        let num_rows = self.device_row_count(buffer)?;
+        if num_rows == 0 {
+            return Ok(vec![Vec::new(); col_indices.len()]);
+        }
+
+        let total_elems = num_rows.checked_mul(col_indices.len()).ok_or_else(|| {
+            XlogError::kernel_ctx("download_columns", "element count overflow", &num_rows)
+        })?;
+        self.gate_column_download::<T>("download_columns", total_elems)?;
+        self.d2h_transfer_count.fetch_add(1, Ordering::Relaxed);
+        super::record_resident_transfer(self.provider_identity, |stats| {
+            stats.provider_dtoh_calls += 1;
+        });
+
+        let col_bytes = num_rows.checked_mul(T::BYTE_WIDTH).ok_or_else(|| {
+            XlogError::kernel_ctx("download_columns", "column byte size overflow", &num_rows)
+        })?;
+        let total_bytes = col_bytes.checked_mul(col_indices.len()).ok_or_else(|| {
+            XlogError::kernel_ctx("download_columns", "total byte size overflow", &col_bytes)
+        })?;
+
+        let mut d_packed = self.memory.alloc::<u8>(total_bytes)?;
+        let device = self.device.inner();
+        for (slot, &col_idx) in col_indices.iter().enumerate() {
+            let col = buffer.column(col_idx).ok_or_else(|| {
+                XlogError::kernel_ctx("download_columns", "column not found", &col_idx)
+            })?;
+            let col_view = self.column_bytes_view(col, col_bytes)?;
+            let offset = slot * col_bytes;
+            let mut dst_view = d_packed.slice_mut(offset..offset + col_bytes);
+            if let Err(err) = device.dtod_copy_async(&col_view, &mut dst_view) {
+                let _ = self.device.synchronize();
+                return Err(XlogError::kernel_ctx(
+                    "download_columns",
+                    "async dtod pack failed",
+                    &err,
+                ));
+            }
+        }
+
+        let mut host_bytes = vec![0u8; total_bytes];
+        self.dtoh_sync_copy_into_tracked(&d_packed, &mut host_bytes)
+            .map_err(|e| XlogError::kernel_ctx("download_columns", "dtoh copy failed", &e))?;
+
+        let mut result = Vec::with_capacity(col_indices.len());
+        for slot in 0..col_indices.len() {
+            let start = slot * col_bytes;
+            result.push(Self::decode_column_bytes::<T>(
+                &host_bytes[start..start + col_bytes],
+                num_rows,
+            ));
+        }
+        Ok(result)
+    }
+
     /// Download a column WITHOUT incrementing the per-call
     /// `d2h_transfer_count` (the ILP-style counter). Records in
     /// `transfer_tracker` for byte/call profiling stats.

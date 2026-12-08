@@ -65,6 +65,71 @@ enum ExpressionValue {
 }
 
 impl Executor {
+    /// Fold exact same-type integer arithmetic identities (`X + 0`, `0 + X`,
+    /// `X - 0`, `X * 1`, `1 * X`) and no-op casts on a column to avoid GPU
+    /// allocations and kernel launches. Never folds floats (preserves `-0.0`/`NaN`).
+    pub(crate) fn fold_column_identity<'a>(expr: &'a Expr, schema: &Schema) -> Option<&'a Expr> {
+        fn int_const_value(expr: &Expr) -> Option<(ScalarType, i128)> {
+            match expr {
+                Expr::Const(ConstValue::U32(v)) => Some((ScalarType::U32, i128::from(*v))),
+                Expr::Const(ConstValue::U64(v)) => Some((ScalarType::U64, i128::from(*v))),
+                Expr::Const(ConstValue::I32(v)) => Some((ScalarType::I32, i128::from(*v))),
+                Expr::Const(ConstValue::I64(v)) => Some((ScalarType::I64, i128::from(*v))),
+                _ => None,
+            }
+        }
+        fn col_type(expr: &Expr, schema: &Schema) -> Option<ScalarType> {
+            match expr {
+                Expr::Column(idx) => schema.column_type(*idx),
+                _ => None,
+            }
+        }
+        match expr {
+            Expr::Add(l, r) => {
+                if let (Some(lt), Some((rt, 0))) = (col_type(l, schema), int_const_value(r)) {
+                    if lt == rt {
+                        return Some(l.as_ref());
+                    }
+                }
+                if let (Some((lt, 0)), Some(rt)) = (int_const_value(l), col_type(r, schema)) {
+                    if lt == rt {
+                        return Some(r.as_ref());
+                    }
+                }
+                None
+            }
+            Expr::Sub(l, r) => {
+                if let (Some(lt), Some((rt, 0))) = (col_type(l, schema), int_const_value(r)) {
+                    if lt == rt {
+                        return Some(l.as_ref());
+                    }
+                }
+                None
+            }
+            Expr::Mul(l, r) => {
+                if let (Some(lt), Some((rt, 1))) = (col_type(l, schema), int_const_value(r)) {
+                    if lt == rt {
+                        return Some(l.as_ref());
+                    }
+                }
+                if let (Some((lt, 1)), Some(rt)) = (int_const_value(l), col_type(r, schema)) {
+                    if lt == rt {
+                        return Some(r.as_ref());
+                    }
+                }
+                None
+            }
+            Expr::Cast(inner, target) => {
+                if col_type(inner, schema) == Some(*target) {
+                    Some(inner.as_ref())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// Check if an expression may produce a floating-point result.
     pub(crate) fn expr_may_be_float(expr: &Expr, schema: &Schema) -> bool {
         let mut pending = vec![expr];
@@ -457,24 +522,45 @@ impl Executor {
                             )?,
                         ));
                     }
-                    Expr::Add(left, right) => Self::schedule_arithmetic_binary(
-                        &mut tasks,
-                        left,
-                        right,
-                        ArithmeticBinaryOperation::Add,
-                    ),
-                    Expr::Sub(left, right) => Self::schedule_arithmetic_binary(
-                        &mut tasks,
-                        left,
-                        right,
-                        ArithmeticBinaryOperation::Subtract,
-                    ),
-                    Expr::Mul(left, right) => Self::schedule_arithmetic_binary(
-                        &mut tasks,
-                        left,
-                        right,
-                        ArithmeticBinaryOperation::Multiply,
-                    ),
+                    Expr::Add(left, right) => {
+                        if let Some(folded) = Self::fold_column_identity(expression, input.schema())
+                        {
+                            tasks.push(ExpressionTask::Arithmetic(folded));
+                        } else {
+                            Self::schedule_arithmetic_binary(
+                                &mut tasks,
+                                left,
+                                right,
+                                ArithmeticBinaryOperation::Add,
+                            );
+                        }
+                    }
+                    Expr::Sub(left, right) => {
+                        if let Some(folded) = Self::fold_column_identity(expression, input.schema())
+                        {
+                            tasks.push(ExpressionTask::Arithmetic(folded));
+                        } else {
+                            Self::schedule_arithmetic_binary(
+                                &mut tasks,
+                                left,
+                                right,
+                                ArithmeticBinaryOperation::Subtract,
+                            );
+                        }
+                    }
+                    Expr::Mul(left, right) => {
+                        if let Some(folded) = Self::fold_column_identity(expression, input.schema())
+                        {
+                            tasks.push(ExpressionTask::Arithmetic(folded));
+                        } else {
+                            Self::schedule_arithmetic_binary(
+                                &mut tasks,
+                                left,
+                                right,
+                                ArithmeticBinaryOperation::Multiply,
+                            );
+                        }
+                    }
                     Expr::Div(left, right) => Self::schedule_arithmetic_binary(
                         &mut tasks,
                         left,
@@ -510,8 +596,13 @@ impl Executor {
                         tasks.push(ExpressionTask::Arithmetic(inner));
                     }
                     Expr::Cast(inner, target) => {
-                        tasks.push(ExpressionTask::FinishCast(*target));
-                        tasks.push(ExpressionTask::Arithmetic(inner));
+                        if let Some(folded) = Self::fold_column_identity(expression, input.schema())
+                        {
+                            tasks.push(ExpressionTask::Arithmetic(folded));
+                        } else {
+                            tasks.push(ExpressionTask::FinishCast(*target));
+                            tasks.push(ExpressionTask::Arithmetic(inner));
+                        }
                     }
                     Expr::Conditional {
                         condition,

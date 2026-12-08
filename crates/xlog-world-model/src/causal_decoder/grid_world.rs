@@ -2178,12 +2178,13 @@ impl NativeGridWorldModel {
                 direct.map(|d| d.value_edges.as_slice()),
                 direct.and_then(|d| d.rule_weights.as_deref()),
             )?;
-            let syn = symbolic_prior::synthesize_relational_prior(
+            let syn = symbolic_prior::synthesize_relational_prior_with_options(
                 &self.prior,
                 current,
                 &routes,
                 &values,
                 &weights,
+                return_log_probs,
             )?;
             for (dst, &src) in fired_patch_mask
                 .iter_mut()

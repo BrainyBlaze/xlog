@@ -2,8 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use xlog_core::{RelId, Result, XlogError};
-use xlog_cuda::CudaBuffer;
+use xlog_core::{RelId, Result, ScalarType, XlogError};
+use xlog_cuda::{CudaBuffer, DeviceSlice};
 use xlog_ir::rir::{LookupPerm, ProjectExpr, VariableOrder};
 #[cfg(test)]
 use xlog_ir::JoinType;
@@ -12,6 +12,13 @@ use xlog_ir::{ExecutionPlan, RirNode};
 use super::dred::{classify_affected_sccs, dred_ivm_enabled, is_pure_changed_edb_carry_scc};
 use super::RelationDelta;
 use super::{DeltaRecomputeStats, Executor};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SmallU64SetRelation {
+    Identical,
+    Disjoint,
+    Overlapping,
+}
 
 fn triangle_delta_var_order(leader_idx: u8) -> VariableOrder {
     let lookup_perms = match leader_idx {
@@ -127,6 +134,109 @@ fn delta_outermost_var_order(
 }
 
 impl Executor {
+    /// Returns `true` when two buffers have identical arity, identical known
+    /// logical row counts, and share the exact same device storage pointers for
+    /// every column (e.g., deleting a cached singleton buffer from itself).
+    pub(super) fn buffers_share_identical_storage(a: &CudaBuffer, b: &CudaBuffer) -> bool {
+        if a.arity() != b.arity() || a.num_rows() != b.num_rows() {
+            return false;
+        }
+        match (a.cached_row_count(), b.cached_row_count()) {
+            (Some(ra), Some(rb)) if ra == rb => {}
+            _ => return false,
+        }
+        (0..a.arity()).all(|col_idx| {
+            a.column(col_idx)
+                .zip(b.column(col_idx))
+                .is_some_and(|(ca, cb)| {
+                    *ca.device_ptr() == *cb.device_ptr() && ca.num_bytes() == cb.num_bytes()
+                })
+        })
+    }
+
+    /// Read host values for a tiny (`<= 64`-row) single-column `u64` buffer when
+    /// strict deterministic D2H mode is disabled, reusing `small_u64_set_cache`
+    /// when `cached_name` matches the current store version.
+    fn try_read_small_u64_set(
+        &self,
+        cached_name: Option<&str>,
+        buf: &CudaBuffer,
+    ) -> Result<Option<Vec<u64>>> {
+        const SMALL_U64_DELTA_MAX_ROWS: u32 = 64;
+        if self.provider.strict_deterministic_d2h_enabled()
+            || buf.arity() != 1
+            || buf.schema().column_type(0) != Some(ScalarType::U64)
+        {
+            return Ok(None);
+        }
+        let rows = self.buffer_row_count(buf)?;
+        if rows == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        if rows > SMALL_U64_DELTA_MAX_ROWS {
+            return Ok(None);
+        }
+        if let Some(name) = cached_name {
+            if let (Some(version), Some((cached_ver, vals))) =
+                (self.store.version(name), self.small_u64_set_cache.get(name))
+            {
+                if *cached_ver == version {
+                    return Ok(Some(vals.clone()));
+                }
+            }
+        }
+        Ok(Some(self.provider.download_column::<u64>(buf, 0)?))
+    }
+
+    /// Pure-CPU helper classifying two small `u64` sets into identical,
+    /// strictly disjoint, or overlapping so disjoint singleton swaps avoid
+    /// GPU `diff_gpu` pipelines.
+    pub(crate) fn classify_small_u64_set_change(
+        old_vals: &[u64],
+        new_vals: &[u64],
+    ) -> SmallU64SetRelation {
+        let any_shared = old_vals.iter().any(|v| new_vals.contains(v));
+        if !any_shared {
+            return SmallU64SetRelation::Disjoint;
+        }
+        let all_old_in_new = old_vals.iter().all(|v| new_vals.contains(v));
+        let all_new_in_old = new_vals.iter().all(|v| old_vals.contains(v));
+        if all_old_in_new && all_new_in_old {
+            SmallU64SetRelation::Identical
+        } else {
+            SmallU64SetRelation::Overlapping
+        }
+    }
+
+    /// Check whether a non-monotone recompute SCC has any dependency (or
+    /// directly updated base head) present in `actually_changed_preds`.
+    pub(crate) fn recompute_scc_has_changed_dependency(
+        &self,
+        scc_preds: &[String],
+        rules: &[xlog_ir::CompiledRule],
+        changed_preds: &HashSet<&str>,
+        actually_changed_preds: &HashSet<String>,
+    ) -> bool {
+        if scc_preds.iter().any(|p| {
+            changed_preds.contains(p.as_str()) && actually_changed_preds.contains(p.as_str())
+        }) {
+            return true;
+        }
+        let scc_pred_set: HashSet<&str> = scc_preds.iter().map(String::as_str).collect();
+        for rule in rules {
+            let mut rels = Vec::new();
+            Self::collect_scan_rels(&rule.body, &mut rels);
+            for rel in rels {
+                if let Some(name) = self.get_rel_name(rel) {
+                    if !scc_pred_set.contains(name) && actually_changed_preds.contains(name) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// Apply base-relation deltas and recompute affected SCCs (no recompilation).
     ///
     /// This provides correctness for both insertions and deletions by recomputing any SCCs that
@@ -150,6 +260,7 @@ impl Executor {
         let mut del_deltas: HashMap<String, CudaBuffer> = HashMap::new();
         let mut ins_deltas: HashMap<String, CudaBuffer> = HashMap::new();
         let mut old_snapshots: HashMap<String, CudaBuffer> = HashMap::new();
+        let mut actually_changed_preds: HashSet<String> = HashSet::new();
 
         for (name, delta) in deltas {
             let existing = self.store.get(name);
@@ -168,13 +279,22 @@ impl Executor {
             let old_buf = if let Some(buf) = existing {
                 self.provider.retain_buffer_shallow(buf)?
             } else {
-                self.create_empty_buffer(base_schema)?
+                self.create_empty_buffer(base_schema.clone())?
+            };
+            let old_small_vals = if use_dred {
+                self.try_read_small_u64_set(Some(name), &old_buf)?
+            } else {
+                None
             };
 
             let mut updated = self.provider.retain_buffer_shallow(&old_buf)?;
             if let Some(delete_buf) = &delta.delete {
                 if self.buffer_row_count(&updated)? > 0 && self.buffer_row_count(delete_buf)? > 0 {
-                    updated = self.provider.diff_gpu(&updated, delete_buf)?;
+                    if Self::buffers_share_identical_storage(&updated, delete_buf) {
+                        updated = self.create_empty_buffer(base_schema.clone())?;
+                    } else {
+                        updated = self.provider.diff_gpu(&updated, delete_buf)?;
+                    }
                 }
             }
             if let Some(insert_buf) = &delta.insert {
@@ -191,34 +311,80 @@ impl Executor {
                 }
             }
 
+            let new_small_vals = if use_dred && old_small_vals.is_some() {
+                self.try_read_small_u64_set(None, &updated)?
+            } else {
+                None
+            };
+
             if use_dred {
                 let old_rows = self.buffer_row_count(&old_buf)?;
                 let new_rows = self.buffer_row_count(&updated)?;
-                if old_rows > 0 {
-                    let net_del = if new_rows == 0 {
-                        self.provider.retain_buffer_shallow(&old_buf)?
-                    } else {
-                        self.provider.diff_gpu(&old_buf, &updated)?
-                    };
-                    if self.buffer_row_count(&net_del)? > 0 {
-                        del_deltas.insert(name.clone(), net_del);
-                        old_snapshots
-                            .insert(name.clone(), self.provider.retain_buffer_shallow(&old_buf)?);
+                let small_relation = match (&old_small_vals, &new_small_vals) {
+                    (Some(ov), Some(nv)) => Some(Self::classify_small_u64_set_change(ov, nv)),
+                    _ => None,
+                };
+                match small_relation {
+                    Some(SmallU64SetRelation::Identical) => {}
+                    Some(SmallU64SetRelation::Disjoint) => {
+                        if old_rows > 0 {
+                            del_deltas.insert(
+                                name.clone(),
+                                self.provider.retain_buffer_shallow(&old_buf)?,
+                            );
+                            old_snapshots.insert(
+                                name.clone(),
+                                self.provider.retain_buffer_shallow(&old_buf)?,
+                            );
+                        }
+                        if new_rows > 0 {
+                            ins_deltas.insert(
+                                name.clone(),
+                                self.provider.retain_buffer_shallow(&updated)?,
+                            );
+                        }
+                    }
+                    _ => {
+                        if old_rows > 0 {
+                            let net_del = if new_rows == 0 {
+                                self.provider.retain_buffer_shallow(&old_buf)?
+                            } else {
+                                self.provider.diff_gpu(&old_buf, &updated)?
+                            };
+                            if self.buffer_row_count(&net_del)? > 0 {
+                                del_deltas.insert(name.clone(), net_del);
+                                old_snapshots.insert(
+                                    name.clone(),
+                                    self.provider.retain_buffer_shallow(&old_buf)?,
+                                );
+                            }
+                        }
+                        if new_rows > 0 {
+                            let net_ins = if old_rows == 0 {
+                                self.provider.retain_buffer_shallow(&updated)?
+                            } else {
+                                self.provider.diff_gpu(&updated, &old_buf)?
+                            };
+                            if self.buffer_row_count(&net_ins)? > 0 {
+                                ins_deltas.insert(name.clone(), net_ins);
+                            }
+                        }
                     }
                 }
-                if new_rows > 0 {
-                    let net_ins = if old_rows == 0 {
-                        self.provider.retain_buffer_shallow(&updated)?
-                    } else {
-                        self.provider.diff_gpu(&updated, &old_buf)?
-                    };
-                    if self.buffer_row_count(&net_ins)? > 0 {
-                        ins_deltas.insert(name.clone(), net_ins);
-                    }
+                if del_deltas.contains_key(name) || ins_deltas.contains_key(name) {
+                    actually_changed_preds.insert(name.clone());
                 }
+            } else {
+                actually_changed_preds.insert(name.clone());
             }
 
             self.store_put(name, updated);
+            if let Some(vals) = new_small_vals {
+                if let Some(version) = self.store.version(name) {
+                    self.small_u64_set_cache
+                        .insert(name.clone(), (version, vals));
+                }
+            }
         }
 
         // 2) Compute affected SCC closure and classify monotone DRed vs full-recompute SCCs.
@@ -238,49 +404,12 @@ impl Executor {
             });
         }
 
-        // 3) Clear IDB relations for SCCs requiring full recompute (never clearing updated bases).
-        for scc_id in &recompute_sccs {
-            let Some(scc) = plan.sccs.iter().find(|s| s.id == *scc_id) else {
-                continue;
-            };
-
-            for pred in &scc.predicates {
-                if changed_preds.contains(pred.as_str()) {
-                    continue;
-                }
-                let schema = self
-                    .store
-                    .get(pred)
-                    .map(|b| b.schema().clone())
-                    .or_else(|| {
-                        plan.rules_by_scc
-                            .get(*scc_id as usize)
-                            .and_then(|rules| rules.iter().find(|r| r.head == pred.as_str()))
-                            .and_then(|r| {
-                                let schema = r.meta.schema.clone();
-                                if schema.arity() > 0 {
-                                    Some(schema)
-                                } else {
-                                    None
-                                }
-                            })
-                    })
-                    .ok_or_else(|| {
-                        XlogError::Execution(format!(
-                            "Missing schema for predicate {} during recompute",
-                            pred
-                        ))
-                    })?;
-
-                let empty = self.create_empty_buffer(schema)?;
-                self.store_put(pred, empty);
-            }
-        }
-
-        // 4) Execute affected SCCs in topological stratum order:
-        //    - full recompute for non-monotone SCCs (or when DRed is disabled on deletes),
+        // 3) Execute affected SCCs in topological stratum order:
+        //    - lazily skip non-monotone recompute SCCs whose upstream dependencies
+        //      produced zero actual changes in earlier strata,
         //    - no-op for pure EDB carry rules already updated in step 1,
         //    - GPU-native 3-phase DRed / insert-delta maintenance for monotone SCCs.
+        let mut executed_recompute_sccs = 0usize;
         for stratum in &plan.strata {
             for &scc_id in &stratum.sccs {
                 if !affected.contains(&scc_id) {
@@ -289,33 +418,102 @@ impl Executor {
                 let rules = plan.rules_by_scc.get(scc_id as usize).ok_or_else(|| {
                     XlogError::Execution(format!("Missing rules for SCC {}", scc_id))
                 })?;
-                let is_recursive = plan
-                    .sccs
-                    .iter()
-                    .find(|s| s.id == scc_id)
-                    .map(|s| s.is_recursive)
-                    .unwrap_or(false);
+                let scc = plan.sccs.iter().find(|s| s.id == scc_id);
+                let is_recursive = scc.map(|s| s.is_recursive).unwrap_or(false);
 
                 if recompute_sccs.contains(&scc_id) {
+                    let scc_preds: &[String] = scc.map(|s| s.predicates.as_slice()).unwrap_or(&[]);
+                    if !self.recompute_scc_has_changed_dependency(
+                        scc_preds,
+                        rules,
+                        &changed_preds,
+                        &actually_changed_preds,
+                    ) {
+                        continue;
+                    }
+
+                    // Snapshot prior head row counts and clear non-base heads right before recompute.
+                    let mut prior_rows: HashMap<&str, u32> =
+                        HashMap::with_capacity(scc_preds.len());
+                    for pred in scc_preds {
+                        if changed_preds.contains(pred.as_str()) {
+                            continue;
+                        }
+                        let existing_rows = match self.store.get(pred) {
+                            Some(buf) => self.buffer_row_count(buf)?,
+                            None => 0,
+                        };
+                        prior_rows.insert(pred.as_str(), existing_rows);
+
+                        let schema = self
+                            .store
+                            .get(pred)
+                            .map(|b| b.schema().clone())
+                            .or_else(|| {
+                                rules
+                                    .iter()
+                                    .find(|r| r.head == pred.as_str())
+                                    .and_then(|r| {
+                                        let schema = r.meta.schema.clone();
+                                        if schema.arity() > 0 {
+                                            Some(schema)
+                                        } else {
+                                            None
+                                        }
+                                    })
+                            })
+                            .ok_or_else(|| {
+                                XlogError::Execution(format!(
+                                    "Missing schema for predicate {} during recompute",
+                                    pred
+                                ))
+                            })?;
+
+                        let empty = self.create_empty_buffer(schema)?;
+                        self.store_put(pred, empty);
+                    }
+
                     if is_recursive {
                         self.execute_recursive_scc(rules)?;
                     } else {
                         self.execute_non_recursive_scc(rules)?;
                     }
+                    executed_recompute_sccs += 1;
+
+                    for pred in scc_preds {
+                        if !use_dred {
+                            actually_changed_preds.insert(pred.clone());
+                            continue;
+                        }
+                        let old_rows = prior_rows.get(pred.as_str()).copied().unwrap_or(1);
+                        let new_rows = match self.store.get(pred) {
+                            Some(buf) => self.buffer_row_count(buf)?,
+                            None => 0,
+                        };
+                        if old_rows > 0 || new_rows > 0 {
+                            actually_changed_preds.insert(pred.clone());
+                        }
+                    }
                 } else if is_pure_changed_edb_carry_scc(rules, &changed_preds, &self.rel_names) {
                     // Base relation already updated in step 1 with exact net deltas recorded.
                 } else if use_dred {
-                    self.execute_dred_monotone_scc(
+                    let changed_heads = self.execute_dred_monotone_scc(
                         rules,
                         is_recursive,
                         &mut del_deltas,
                         &mut ins_deltas,
                         &mut old_snapshots,
                     )?;
-                } else if is_recursive {
-                    self.execute_recursive_scc(rules)?;
+                    actually_changed_preds.extend(changed_heads);
                 } else {
-                    self.execute_non_recursive_scc(rules)?;
+                    if is_recursive {
+                        self.execute_recursive_scc(rules)?;
+                    } else {
+                        self.execute_non_recursive_scc(rules)?;
+                    }
+                    if let Some(scc) = scc {
+                        actually_changed_preds.extend(scc.predicates.iter().cloned());
+                    }
                 }
             }
         }
@@ -324,8 +522,8 @@ impl Executor {
             changed_relations: deltas.len(),
             has_deletes,
             affected_sccs: affected.len(),
-            recomputed_sccs: recompute_sccs.len(),
-            incremental_sccs: affected.len().saturating_sub(recompute_sccs.len()),
+            recomputed_sccs: executed_recompute_sccs,
+            incremental_sccs: affected.len().saturating_sub(executed_recompute_sccs),
         })
     }
 

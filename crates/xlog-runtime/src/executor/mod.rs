@@ -290,6 +290,9 @@ pub struct Executor {
     /// Lazily allocated immutable 0-arity 0-row relation reused across false
     /// ground existence guards via shallow retain.
     empty_unit_buffer_cache: Option<CudaBuffer>,
+    /// Lazily allocated immutable 1-column empty template reused across
+    /// `create_empty_buffer` calls without GPU allocs or H2D syncs.
+    empty_buffer_backing: std::sync::OnceLock<CudaBuffer>,
     /// Runtime CSE telemetry for evidence and diagnostics.
     common_subexpression_stats: CommonSubexpressionStats,
     /// Runtime adaptive re-optimization telemetry for adoption/rollback evidence.
@@ -484,6 +487,7 @@ impl Executor {
             small_u64_set_cache: HashMap::new(),
             unit_buffer_cache: None,
             empty_unit_buffer_cache: None,
+            empty_buffer_backing: std::sync::OnceLock::new(),
             common_subexpression_stats: CommonSubexpressionStats::default(),
             adaptive_reoptimization_stats: AdaptiveReoptimizationStats::default(),
             adaptive_join_observations: Vec::new(),
@@ -627,6 +631,9 @@ impl Executor {
         self.join_index_cache.clear();
         self.common_subexpression_cache.clear();
         self.small_u64_set_cache.clear();
+        self.unit_buffer_cache = None;
+        self.empty_unit_buffer_cache = None;
+        let _ = self.empty_buffer_backing.take();
         self.adaptive_join_observations.clear();
     }
 
@@ -681,6 +688,9 @@ impl Executor {
         self.join_index_cache.clear();
         self.common_subexpression_cache.clear();
         self.small_u64_set_cache.clear();
+        self.unit_buffer_cache = None;
+        self.empty_unit_buffer_cache = None;
+        let _ = self.empty_buffer_backing.take();
         self.adaptive_join_observations.clear();
         self.stats = StatsManager::new();
         self.profiler = Profiler::default();
@@ -709,6 +719,14 @@ impl Executor {
         self.config.common_subexpression_elimination = Some(enabled);
         if !enabled {
             self.common_subexpression_cache.clear();
+        }
+    }
+
+    /// Enable or disable persistent build-side hash index caching on this executor.
+    pub fn set_persistent_hash_indexes(&mut self, enabled: bool) {
+        self.config.persistent_hash_indexes = Some(enabled);
+        if !enabled {
+            self.join_index_cache.clear();
         }
     }
 
@@ -1893,9 +1911,23 @@ impl Executor {
 
     // ============== Helper methods ==============
 
-    /// Create an empty buffer with the given schema
+    /// Create an immutable empty buffer with the given schema, reusing cached
+    /// zero row-count and zero-length column storage without H2D syncs.
     fn create_empty_buffer(&self, schema: Schema) -> Result<CudaBuffer> {
-        self.provider.create_empty_buffer(schema)
+        let template = if let Some(backing) = self.empty_buffer_backing.get() {
+            backing
+        } else {
+            let backing = self.provider.create_empty_buffer(Schema::new(vec![(
+                "empty".to_string(),
+                xlog_core::ScalarType::Bool,
+            )]))?;
+            let _ = self.empty_buffer_backing.set(backing);
+            self.empty_buffer_backing
+                .get()
+                .expect("empty_buffer_backing initialized")
+        };
+        self.provider
+            .create_empty_buffer_retaining(template, schema)
     }
 
     /// Clone a buffer (device-to-device copy)
@@ -4448,5 +4480,97 @@ mod tests {
         assert!(joined.references_rel(RelId(1)));
         assert!(joined.references_rel(RelId(2)));
         assert!(!joined.references_rel(RelId(3)));
+    }
+
+    #[test]
+    fn test_fold_column_identity_folds_integer_identities_only() {
+        let schema = Schema::new(vec![
+            ("x".to_string(), ScalarType::I64),
+            ("u".to_string(), ScalarType::U64),
+            ("f".to_string(), ScalarType::F64),
+        ]);
+        let col_x = Expr::Column(0);
+        let col_u = Expr::Column(1);
+        let col_f = Expr::Column(2);
+
+        let add_zero = Expr::Add(
+            Box::new(col_x.clone()),
+            Box::new(Expr::Const(ConstValue::I64(0))),
+        );
+        assert_eq!(
+            Executor::fold_column_identity(&add_zero, &schema),
+            Some(&col_x)
+        );
+
+        let zero_add = Expr::Add(
+            Box::new(Expr::Const(ConstValue::U64(0))),
+            Box::new(col_u.clone()),
+        );
+        assert_eq!(
+            Executor::fold_column_identity(&zero_add, &schema),
+            Some(&col_u)
+        );
+
+        let sub_zero = Expr::Sub(
+            Box::new(col_x.clone()),
+            Box::new(Expr::Const(ConstValue::I64(0))),
+        );
+        assert_eq!(
+            Executor::fold_column_identity(&sub_zero, &schema),
+            Some(&col_x)
+        );
+
+        let mul_one = Expr::Mul(
+            Box::new(col_u.clone()),
+            Box::new(Expr::Const(ConstValue::U64(1))),
+        );
+        assert_eq!(
+            Executor::fold_column_identity(&mul_one, &schema),
+            Some(&col_u)
+        );
+
+        let same_cast = Expr::Cast(Box::new(col_x.clone()), ScalarType::I64);
+        assert_eq!(
+            Executor::fold_column_identity(&same_cast, &schema),
+            Some(&col_x)
+        );
+
+        // Mismatched type, non-identity constant, and floats must never fold.
+        let mismatched = Expr::Add(
+            Box::new(col_x.clone()),
+            Box::new(Expr::Const(ConstValue::U32(0))),
+        );
+        assert_eq!(Executor::fold_column_identity(&mismatched, &schema), None);
+
+        let add_one = Expr::Add(
+            Box::new(col_x.clone()),
+            Box::new(Expr::Const(ConstValue::I64(1))),
+        );
+        assert_eq!(Executor::fold_column_identity(&add_one, &schema), None);
+
+        let float_zero = Expr::Add(Box::new(col_f), Box::new(Expr::Const(ConstValue::F64(0.0))));
+        assert_eq!(Executor::fold_column_identity(&float_zero, &schema), None);
+    }
+
+    #[test]
+    fn test_classify_small_u64_set_change() {
+        use super::rewrite::SmallU64SetRelation;
+
+        assert_eq!(
+            Executor::classify_small_u64_set_change(&[1], &[2]),
+            SmallU64SetRelation::Disjoint
+        );
+        assert_eq!(
+            Executor::classify_small_u64_set_change(&[1, 2], &[2, 1]),
+            SmallU64SetRelation::Identical
+        );
+        assert_eq!(
+            Executor::classify_small_u64_set_change(&[0, 1, 2], &[0, 2]),
+            SmallU64SetRelation::Overlapping
+        );
+        assert_eq!(
+            Executor::classify_small_u64_set_change(&[], &[3]),
+            SmallU64SetRelation::Disjoint
+        );
     }
 }
