@@ -19,6 +19,34 @@ const SAT_STATUS_SAT: i32 = 1;
 /// as a fail-closed decline, never as a proof.
 const SAT_STATUS_BUDGET_EXHAUSTED: i32 = 2;
 
+const SAT_ERR_OK: i32 = 0;
+const SAT_ERR_LEARNED_CLAUSES_OVERFLOW: i32 = 1;
+const SAT_ERR_LEARNED_LITS_OVERFLOW: i32 = 2;
+const SAT_ERR_PROOF_OVERFLOW: i32 = 3;
+const SAT_ERR_WATCH_OVERFLOW: i32 = 4;
+
+/// Terminal outcome of a standalone GPU CDCL SAT solve.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GpuCdclOutcome {
+    /// Satisfiable with a 0-indexed boolean assignment (`len == num_vars`).
+    Sat {
+        /// Boolean assignment for variables `0..num_vars`.
+        assignment: Vec<bool>,
+        /// Learned clauses (conflicts) recorded during this solve.
+        learned_clauses: u32,
+    },
+    /// Proven unsatisfiable.
+    Unsat {
+        /// Learned clauses (conflicts) recorded during this solve.
+        learned_clauses: u32,
+    },
+    /// Conflict budget reached before terminating (indeterminate).
+    BudgetExhausted {
+        /// Learned clauses (conflicts) recorded before stopping.
+        learned_clauses: u32,
+    },
+}
+
 struct GpuCdclRun {
     assignment: TrackedCudaSlice<i8>,
     // Every buffer passed to the asynchronous sat_cdcl_solve launch must remain
@@ -332,6 +360,11 @@ impl GpuCdclSolver {
     /// Create a solver that allocates and launches through `provider` using `config`.
     pub fn new(provider: Arc<CudaKernelProvider>, config: GpuCdclConfig) -> Self {
         Self { provider, config }
+    }
+
+    /// Borrow the active GPU CDCL solver configuration.
+    pub fn config(&self) -> &GpuCdclConfig {
+        &self.config
     }
 
     /// Pre-allocate a reusable solver arena.
@@ -698,6 +731,33 @@ impl GpuCdclSolver {
         decision_extra_count: &TrackedCudaSlice<u32>,
         import_existing_learned: bool,
     ) -> Result<()> {
+        self.launch_cdcl_with_workspace_gated_with_conflicts(
+            ws,
+            cnf,
+            compile_needed,
+            decision_base_limit,
+            decision_extra_base,
+            decision_extra_count,
+            import_existing_learned,
+            self.config.max_conflicts,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the kernel launch contract keeps its workspace, CNF, decision bounds, learned-arena mode, and per-call conflict limit explicit"
+    )]
+    fn launch_cdcl_with_workspace_gated_with_conflicts(
+        &self,
+        ws: &mut GpuCdclWorkspace,
+        cnf: &GpuCnf,
+        compile_needed: &TrackedCudaSlice<u32>,
+        decision_base_limit: &TrackedCudaSlice<u32>,
+        decision_extra_base: &TrackedCudaSlice<u32>,
+        decision_extra_count: &TrackedCudaSlice<u32>,
+        import_existing_learned: bool,
+        max_conflicts: u32,
+    ) -> Result<()> {
         cnf.require_provider_memory(&self.provider, "GPU CDCL solver provider boundary")?;
         self.require_workspace_on_provider(ws)?;
         self.require_slice_on_provider("compile_needed", compile_needed)?;
@@ -779,7 +839,7 @@ impl GpuCdclSolver {
         let cfg_max_proof_u32 = self.config.max_proof_u32;
         let cfg_restart_base = self.config.restart_base;
         let cfg_reduce_interval = self.config.reduce_interval;
-        let cfg_max_conflicts = self.config.max_conflicts;
+        let cfg_max_conflicts = max_conflicts;
         let learned_import_count_param = (&ws.out_learned_count).as_kernel_param();
 
         // Parameter order MUST match launch_cdcl_with_decision_ranges_gated exactly.
@@ -846,6 +906,119 @@ impl GpuCdclSolver {
         .map_err(|e| XlogError::Kernel(format!("Failed to launch SAT solver kernel: {}", e)))?;
 
         Ok(())
+    }
+
+    /// Solve a GPU-resident CNF using a pre-allocated workspace and return its
+    /// terminal SAT / UNSAT / conflict-budget outcome to host control flow.
+    ///
+    /// `decision_var_limit` restricts CDCL branching to variables `1..=decision_var_limit`
+    /// (pass `num_vars` to branch on all variables, or the original problem-variable
+    /// count when auxiliary Tseitin variables are uniquely forced by unit propagation).
+    /// `max_conflicts == 0` disables the per-call conflict cap. Fixed-capacity
+    /// solver arena overflows surface as typed [`XlogError::CapacityExceeded`]
+    /// errors so callers (such as anytime MaxSAT) can handle them fail-closed.
+    pub fn solve_cnf_ws(
+        &self,
+        ws: &mut GpuCdclWorkspace,
+        cnf: &GpuCnf,
+        num_vars: u32,
+        decision_var_limit: u32,
+        max_conflicts: u32,
+    ) -> Result<GpuCdclOutcome> {
+        let compile_needed = self.alloc_u32_scalar(1)?;
+        let decision_limit = self.alloc_u32_scalar(decision_var_limit.min(num_vars))?;
+        let zero = self.alloc_u32_scalar(0)?;
+        self.launch_cdcl_with_workspace_gated_with_conflicts(
+            ws,
+            cnf,
+            &compile_needed,
+            &decision_limit,
+            &zero,
+            &zero,
+            false,
+            max_conflicts,
+        )?;
+        self.provider.device().synchronize()?;
+
+        let status = self
+            .provider
+            .dtoh_scalar_untracked(&ws.out_status, 0)
+            .map_err(|e| XlogError::Kernel(format!("Failed to read GPU CDCL status: {e}")))?;
+        let error = self
+            .provider
+            .dtoh_scalar_untracked(&ws.out_error, 0)
+            .map_err(|e| XlogError::Kernel(format!("Failed to read GPU CDCL error: {e}")))?;
+        let learned_clauses = self
+            .provider
+            .dtoh_scalar_untracked(&ws.out_learned_count, 0)
+            .map_err(|e| {
+                XlogError::Kernel(format!("Failed to read GPU CDCL learned count: {e}"))
+            })?;
+
+        if error != SAT_ERR_OK {
+            return match error {
+                SAT_ERR_LEARNED_CLAUSES_OVERFLOW => Err(XlogError::CapacityExceeded {
+                    context: "GPU CDCL learned clause arena overflow".to_string(),
+                    required: u64::from(self.config.max_learned_clauses).saturating_add(1),
+                    limit: u64::from(self.config.max_learned_clauses),
+                    unit: "learned clauses".to_string(),
+                }),
+                SAT_ERR_LEARNED_LITS_OVERFLOW => Err(XlogError::CapacityExceeded {
+                    context: "GPU CDCL learned literal arena overflow".to_string(),
+                    required: u64::from(self.config.max_learned_lits).saturating_add(1),
+                    limit: u64::from(self.config.max_learned_lits),
+                    unit: "learned literals".to_string(),
+                }),
+                SAT_ERR_PROOF_OVERFLOW => Err(XlogError::CapacityExceeded {
+                    context: "GPU CDCL proof arena overflow".to_string(),
+                    required: u64::from(self.config.max_proof_u32).saturating_add(1),
+                    limit: u64::from(self.config.max_proof_u32),
+                    unit: "proof words".to_string(),
+                }),
+                SAT_ERR_WATCH_OVERFLOW => Err(XlogError::CapacityExceeded {
+                    context: "GPU CDCL watch-list arena overflow".to_string(),
+                    required: (ws.clause_total_cap as u64).saturating_add(1),
+                    limit: ws.clause_total_cap as u64,
+                    unit: "clauses".to_string(),
+                }),
+                other => Err(XlogError::Kernel(format!(
+                    "GPU CDCL solver kernel failed with status={status} error={other}"
+                ))),
+            };
+        }
+
+        match status {
+            SAT_STATUS_UNSAT => Ok(GpuCdclOutcome::Unsat { learned_clauses }),
+            SAT_STATUS_BUDGET_EXHAUSTED => Ok(GpuCdclOutcome::BudgetExhausted { learned_clauses }),
+            SAT_STATUS_SAT => {
+                let expected_vars = num_vars as usize;
+                let mut host_assign = vec![0i8; ws.assign.len()];
+                self.provider
+                    .device()
+                    .inner()
+                    .dtoh_sync_copy_into_slice(&ws.assign, &mut host_assign)
+                    .map_err(|e| {
+                        XlogError::Kernel(format!("Failed to copy GPU CDCL assignment: {e}"))
+                    })?;
+                if host_assign.len() <= expected_vars {
+                    return Err(XlogError::Kernel(format!(
+                        "GPU CDCL assignment buffer too small: len={} num_vars={expected_vars}",
+                        host_assign.len()
+                    )));
+                }
+                let mut assignment = Vec::with_capacity(expected_vars);
+                for &val in &host_assign[1..=expected_vars] {
+                    assignment.push(val > 0);
+                }
+                Ok(GpuCdclOutcome::Sat {
+                    assignment,
+                    learned_clauses,
+                })
+            }
+            other => Err(XlogError::Kernel(format!(
+                "GPU CDCL solver returned unknown status {other}"
+            ))),
+        }
     }
 
     /// Launch CDCL and return raw device outputs without enforcing SAT/UNSAT on device.

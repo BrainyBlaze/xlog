@@ -39,14 +39,22 @@ mod gpu_cdcl;
 /// GPU-resident conjunctive-normal-form representation.
 mod gpu_cnf;
 mod instance;
+/// Standalone GPU-backed weighted partial MaxSAT solver.
+mod maxsat;
 mod production;
 mod proof;
 mod service;
 mod solver;
 
-pub use gpu_cdcl::{GpuCdclConfig, GpuCdclRawOutput, GpuCdclSolver, GpuCdclWorkspace};
+pub use gpu_cdcl::{
+    GpuCdclConfig, GpuCdclOutcome, GpuCdclRawOutput, GpuCdclSolver, GpuCdclWorkspace,
+};
 pub use gpu_cnf::GpuCnf;
 pub use instance::{Clause, Literal, Objective, SolveInstance};
+pub use maxsat::{
+    GpuMaxSatConfig, GpuMaxSatResult, GpuMaxSatSolver, MaxSatStatus, WcnfInstance,
+    WeightedSoftClause,
+};
 pub use production::{
     production_capabilities, GpuSolverAcceptedCandidateState, GpuSolverProductionAdapter,
     GpuSolverProductionBatchExecutionEvidence, GpuSolverProductionCapabilities,
