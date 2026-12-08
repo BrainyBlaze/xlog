@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use xlog_core::{resolve_bool, symbol, RelId, Result, ScalarType, Schema, XlogError};
+use xlog_core::{
+    resolve_bool, symbol, RelId, Result, RuntimeConfig, ScalarType, Schema, XlogError,
+};
 use xlog_cuda::{CudaBuffer, CudaColumn, CudaKernelProvider};
 use xlog_ir::{EpistemicExecutablePlan, ExecutionPlan};
 use xlog_logic::ast::{PredColumn, PredDecl, TypeRef};
@@ -707,6 +709,19 @@ impl LogicSessionRuntime {
     /// Borrow the live materialized relation store directly without cloning GPU buffers.
     pub fn materialized_store(&self) -> &RelationStore {
         self.executor.store()
+    }
+
+    /// Borrow the active runtime configuration of this session executor.
+    pub fn runtime_config(&self) -> &RuntimeConfig {
+        self.executor.config()
+    }
+
+    /// Update the runtime configuration (including execution quotas and profiling)
+    /// on this session executor.
+    pub fn set_runtime_config(&mut self, config: RuntimeConfig) {
+        self.profiling = config.profile;
+        self.executor.set_profiling(config.profile);
+        self.executor.set_config(config);
     }
 
     /// Enable or disable runtime common-subexpression elimination on this session executor.
@@ -3264,13 +3279,31 @@ impl LogicProgram {
         relation_store: &RelationStore,
         profiling: bool,
     ) -> Result<(LogicEvalResult, LogicMaterializedStore)> {
+        let mut config = RuntimeConfig::default();
+        config.profile = profiling;
+        self.evaluate_with_relation_store_and_cache_config(provider, relation_store, config)
+    }
+
+    /// Evaluate using a persistent relation store and explicit [`RuntimeConfig`],
+    /// returning the query result and complete runtime store.
+    pub fn evaluate_with_relation_store_and_cache_config(
+        &self,
+        provider: Arc<CudaKernelProvider>,
+        relation_store: &RelationStore,
+        runtime_config: RuntimeConfig,
+    ) -> Result<(LogicEvalResult, LogicMaterializedStore)> {
+        runtime_config.validate_execution_quotas()?;
+        let profiling = runtime_config.profile;
         self.reject_compiler_generated_query_relation_names(
             relation_store.names(),
             "persistent caller",
         )?;
         let resident_mode = ResidentSelectionMode::from_env()?;
-        let mut executor =
-            self.executor_from_materialized_store(provider.clone(), relation_store, profiling)?;
+        let mut executor = self.executor_from_materialized_store_with_config(
+            provider.clone(),
+            relation_store,
+            runtime_config,
+        )?;
         executor.execute_plan(self.ordinary_plan("relation-store evaluation")?)?;
         self.enforce_constraints(&provider, &executor)?;
 
@@ -3306,13 +3339,31 @@ impl LogicProgram {
         relation_store: &RelationStore,
         profiling: bool,
     ) -> Result<LogicSessionRuntime> {
+        let mut config = RuntimeConfig::default();
+        config.profile = profiling;
+        self.create_session_runtime_with_config(provider, relation_store, config)
+    }
+
+    /// Create retained runtime state for a persistent relation session using an
+    /// explicit [`RuntimeConfig`].
+    pub fn create_session_runtime_with_config(
+        &self,
+        provider: Arc<CudaKernelProvider>,
+        relation_store: &RelationStore,
+        runtime_config: RuntimeConfig,
+    ) -> Result<LogicSessionRuntime> {
+        runtime_config.validate_execution_quotas()?;
+        let profiling = runtime_config.profile;
         self.reject_compiler_generated_query_relation_names(
             relation_store.names(),
             "persistent caller",
         )?;
         self.ordinary_plan("persistent relation session")?;
-        let executor =
-            self.executor_from_materialized_store(provider, relation_store, profiling)?;
+        let executor = self.executor_from_materialized_store_with_config(
+            provider,
+            relation_store,
+            runtime_config,
+        )?;
         Ok(LogicSessionRuntime {
             reusable_state_identity: self.reusable_state_identity.clone(),
             executor,
@@ -3328,6 +3379,21 @@ impl LogicProgram {
         edb_relations: HashMap<String, CudaBuffer>,
         profiling: bool,
     ) -> Result<LogicSessionRuntime> {
+        let mut config = RuntimeConfig::default();
+        config.profile = profiling;
+        self.create_session_runtime_from_edb_with_config(provider, edb_relations, config)
+    }
+
+    /// Create retained runtime state by moving owned EDB buffers directly into an
+    /// executor configured with `runtime_config`.
+    pub fn create_session_runtime_from_edb_with_config(
+        &self,
+        provider: Arc<CudaKernelProvider>,
+        edb_relations: HashMap<String, CudaBuffer>,
+        runtime_config: RuntimeConfig,
+    ) -> Result<LogicSessionRuntime> {
+        runtime_config.validate_execution_quotas()?;
+        let profiling = runtime_config.profile;
         self.reject_compiler_generated_query_relation_names(
             edb_relations.keys().map(String::as_str),
             "persistent caller",
@@ -3347,7 +3413,7 @@ impl LogicProgram {
                 ))
             })?;
         }
-        let mut executor = Executor::new(provider.clone());
+        let mut executor = Executor::new_with_config(provider.clone(), runtime_config);
         executor.set_profiling(profiling);
         for (name, rel_id) in &self.rel_ids {
             executor.register_relation(*rel_id, name);
@@ -3589,6 +3655,41 @@ impl LogicProgram {
             &relation_store.reusable_state_identity,
             "materialized cache",
         )?;
+        self.logic_result_from_store(provider.as_ref(), &relation_store.store, None)
+    }
+
+    /// Return query results from a cached materialized store while enforcing
+    /// configured runtime execution quotas (timeout and tuple limits).
+    pub fn evaluate_cached_relation_store_with_config(
+        &self,
+        provider: Arc<CudaKernelProvider>,
+        relation_store: &LogicMaterializedStore,
+        runtime_config: &RuntimeConfig,
+    ) -> Result<LogicEvalResult> {
+        runtime_config.validate_execution_quotas()?;
+        let started_at = std::time::Instant::now();
+        self.validate_reusable_state_identity(
+            &relation_store.reusable_state_identity,
+            "materialized cache",
+        )?;
+        runtime_config.check_eval_timeout(started_at, "cached relation store")?;
+        if runtime_config.max_tuples_per_relation.is_some()
+            || runtime_config.max_total_tuples.is_some()
+        {
+            let mut total_rows = 0u64;
+            for name in relation_store.store.names() {
+                if name.starts_with("__delta_") || name.starts_with("__dred_") {
+                    continue;
+                }
+                if let Some(buffer) = relation_store.store.get(name) {
+                    let rows =
+                        u64::try_from(provider.device_row_count(buffer)?).unwrap_or(u64::MAX);
+                    runtime_config.check_per_relation_tuples(name, rows)?;
+                    total_rows = total_rows.saturating_add(rows);
+                }
+            }
+            runtime_config.check_total_tuples(total_rows, "cached relation store")?;
+        }
         self.logic_result_from_store(provider.as_ref(), &relation_store.store, None)
     }
 
@@ -4105,9 +4206,10 @@ impl LogicProgram {
         &self,
         provider: Arc<CudaKernelProvider>,
         inputs: HashMap<String, CudaBuffer>,
-        profiling: bool,
+        runtime_config: RuntimeConfig,
         mode: ResidentSelectionMode,
     ) -> Result<LogicEvalResult> {
+        let profiling = runtime_config.profile;
         let mut latency_diagnostic =
             resident_latency_diagnostics_enabled()?.then(ResidentLatencyDiagnostic::new);
         let total_started = latency_diagnostic
@@ -4121,7 +4223,7 @@ impl LogicProgram {
             return self.evaluate_existing_gpu_after_resident_decline(
                 provider,
                 inputs,
-                profiling,
+                runtime_config,
                 ordinary_plan,
                 mode,
                 ResidentGraphDeclineReason::FullStoreRequested,
@@ -4143,7 +4245,7 @@ impl LogicProgram {
                     return self.evaluate_existing_gpu_after_resident_decline(
                         provider,
                         inputs,
-                        profiling,
+                        runtime_config,
                         ordinary_plan,
                         mode,
                         ResidentGraphDeclineReason::WorkspaceUnbounded {
@@ -4162,7 +4264,7 @@ impl LogicProgram {
             return self.evaluate_existing_gpu_after_resident_decline(
                 provider,
                 inputs,
-                profiling,
+                runtime_config,
                 ordinary_plan,
                 mode,
                 reason,
@@ -4199,7 +4301,7 @@ impl LogicProgram {
             return self.evaluate_existing_gpu_after_resident_decline(
                 provider,
                 inputs,
-                profiling,
+                runtime_config,
                 ordinary_plan,
                 mode,
                 ResidentGraphDeclineReason::ImportedInputUnsupported { relation },
@@ -4285,7 +4387,7 @@ impl LogicProgram {
             return self.evaluate_existing_gpu_after_resident_decline(
                 resident_provider,
                 resident_inputs,
-                profiling,
+                runtime_config,
                 ordinary_plan,
                 mode,
                 ResidentGraphDeclineReason::WorkspaceUnbounded {
@@ -4308,7 +4410,11 @@ impl LogicProgram {
         // Fixed authored facts need no replacement when there are no external
         // inputs. With external inputs, fact merging can change captured source
         // geometry, so reuse is limited to programs without authored facts.
-        let reusable_source_shape = input_shape.is_empty() || self.program.facts().next().is_none();
+        // Custom iteration caps also disable cached resident owner reuse so the
+        // captured SCC iteration limit always matches `runtime_config`.
+        let reusable_source_shape = (input_shape.is_empty()
+            || self.program.facts().next().is_none())
+            && runtime_config.max_iterations == RuntimeConfig::default().max_iterations;
 
         if let Some(diagnostic) = latency_diagnostic.as_mut() {
             diagnostic.input_setup_ns = resident_latency_elapsed_ns(input_setup_started);
@@ -4348,10 +4454,10 @@ impl LogicProgram {
                 .map_err(Self::resident_execution_error)?;
             (owner.executor, owner.prepared)
         } else {
-            let mut executor = self.prepare_resident_executor(
+            let mut executor = self.prepare_resident_executor_with_config(
                 &resident_provider,
                 resident_inputs,
-                profiling,
+                runtime_config,
                 ordinary_plan,
             )?;
             let prepared = match executor
@@ -4631,17 +4737,19 @@ impl LogicProgram {
         &self,
         provider: Arc<CudaKernelProvider>,
         inputs: HashMap<String, CudaBuffer>,
-        profiling: bool,
+        runtime_config: RuntimeConfig,
         plan: &ExecutionPlan,
         mode: ResidentSelectionMode,
         reason: ResidentGraphDeclineReason,
     ) -> Result<LogicEvalResult> {
+        let profiling = runtime_config.profile;
         match mode {
             ResidentSelectionMode::Require => Err(XlogError::Execution(format!(
                 "resident conditional-graph execution was required but declined: {reason:?}"
             ))),
             ResidentSelectionMode::Auto | ResidentSelectionMode::Disabled => {
-                let mut executor = self.prepare_executor(&provider, inputs, profiling)?;
+                let mut executor =
+                    self.prepare_executor_with_config(&provider, inputs, runtime_config)?;
                 executor.execute_plan(plan)?;
                 let mut result =
                     self.finish_ordinary_evaluation(&provider, executor, profiling, None, None)?;
@@ -4790,11 +4898,24 @@ impl LogicProgram {
         Ok(result)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn prepare_resident_executor(
         &self,
         provider: &Arc<CudaKernelProvider>,
         inputs: HashMap<String, CudaBuffer>,
         profiling: bool,
+        plan: &ExecutionPlan,
+    ) -> Result<Executor> {
+        let mut config = RuntimeConfig::default();
+        config.profile = profiling;
+        self.prepare_resident_executor_with_config(provider, inputs, config, plan)
+    }
+
+    fn prepare_resident_executor_with_config(
+        &self,
+        provider: &Arc<CudaKernelProvider>,
+        inputs: HashMap<String, CudaBuffer>,
+        runtime_config: RuntimeConfig,
         plan: &ExecutionPlan,
     ) -> Result<Executor> {
         let derived_relations = plan
@@ -4806,7 +4927,7 @@ impl LogicProgram {
         self.prepare_executor_excluding_derived_placeholders(
             provider,
             inputs,
-            profiling,
+            runtime_config,
             Some(&derived_relations),
         )
     }
@@ -4815,10 +4936,11 @@ impl LogicProgram {
         &self,
         provider: &Arc<CudaKernelProvider>,
         inputs: HashMap<String, CudaBuffer>,
-        profiling: bool,
+        runtime_config: RuntimeConfig,
         derived_relations: Option<&BTreeSet<String>>,
     ) -> Result<Executor> {
-        let mut executor = Executor::new(provider.clone());
+        let profiling = runtime_config.profile;
+        let mut executor = Executor::new_with_config(provider.clone(), runtime_config);
         executor.set_profiling(profiling);
         for (name, rel_id) in &self.rel_ids {
             executor.register_relation(*rel_id, name);
@@ -4890,7 +5012,19 @@ impl LogicProgram {
         relation_store: &RelationStore,
         profiling: bool,
     ) -> Result<Executor> {
-        let mut executor = Executor::new(provider.clone());
+        let mut config = RuntimeConfig::default();
+        config.profile = profiling;
+        self.executor_from_materialized_store_with_config(provider, relation_store, config)
+    }
+
+    fn executor_from_materialized_store_with_config(
+        &self,
+        provider: Arc<CudaKernelProvider>,
+        relation_store: &RelationStore,
+        runtime_config: RuntimeConfig,
+    ) -> Result<Executor> {
+        let profiling = runtime_config.profile;
+        let mut executor = Executor::new_with_config(provider.clone(), runtime_config);
         executor.set_profiling(profiling);
         for (name, rel_id) in &self.rel_ids {
             executor.register_relation(*rel_id, name);
@@ -5227,20 +5361,45 @@ impl LogicProgram {
         inputs: HashMap<String, CudaBuffer>,
         profiling: bool,
     ) -> Result<LogicEvalResult> {
+        let mut config = RuntimeConfig::default();
+        config.profile = profiling;
+        self.evaluate_with_config(provider, inputs, config)
+    }
+
+    /// Evaluate the program with an explicit [`RuntimeConfig`] (profiling,
+    /// fixpoint iteration cap, tuple cardinality quotas, and wall-clock timeout).
+    pub fn evaluate_with_config(
+        &self,
+        provider: Arc<CudaKernelProvider>,
+        inputs: HashMap<String, CudaBuffer>,
+        runtime_config: RuntimeConfig,
+    ) -> Result<LogicEvalResult> {
+        runtime_config.validate_execution_quotas()?;
+        let profiling = runtime_config.profile;
         self.reject_compiler_generated_query_relation_names(
             inputs.keys().map(String::as_str),
             "caller input",
         )?;
         let resident_mode = ResidentSelectionMode::from_env()?;
         if matches!(&self.plan, LogicExecutionPlan::Ordinary(_)) && resident_mode.enabled() {
-            return self.evaluate_ordinary_with_resident_mode(
-                provider,
-                inputs,
-                profiling,
-                resident_mode,
-            );
+            if runtime_config.has_host_execution_quotas() {
+                if resident_mode == ResidentSelectionMode::Require {
+                    return Err(XlogError::Execution(
+                        "resident conditional-graph execution was required, but host-enforced \
+                         execution quotas require the host-checked GPU executor path"
+                            .to_string(),
+                    ));
+                }
+            } else {
+                return self.evaluate_ordinary_with_resident_mode(
+                    provider,
+                    inputs,
+                    runtime_config,
+                    resident_mode,
+                );
+            }
         }
-        let mut executor = self.prepare_executor(&provider, inputs, profiling)?;
+        let mut executor = self.prepare_executor_with_config(&provider, inputs, runtime_config)?;
 
         if let LogicExecutionPlan::EpistemicG91Compatibility(g91_plan) = &self.plan {
             let result = self
@@ -5287,7 +5446,16 @@ impl LogicProgram {
         let stats = if profiling {
             let total_output_rows =
                 total_logical_rows(provider.as_ref(), queries.iter().map(|query| &query.buffer))?;
-            Some(executor.execution_stats(total_output_rows))
+            let mut stats = executor.execution_stats(total_output_rows);
+            if resident_mode.enabled() {
+                stats.resident_graph = Some(ResidentGraphExecutionStats::declined(
+                    ResidentGraphDeclineReason::WorkspaceUnbounded {
+                        detail: "host-enforced execution quotas require host-checked GPU executor"
+                            .into(),
+                    },
+                ));
+            }
+            Some(stats)
         } else {
             None
         };
@@ -5305,7 +5473,18 @@ impl LogicProgram {
         inputs: HashMap<String, CudaBuffer>,
         profiling: bool,
     ) -> Result<Executor> {
-        self.prepare_executor_excluding_derived_placeholders(provider, inputs, profiling, None)
+        let mut config = RuntimeConfig::default();
+        config.profile = profiling;
+        self.prepare_executor_with_config(provider, inputs, config)
+    }
+
+    fn prepare_executor_with_config(
+        &self,
+        provider: &Arc<CudaKernelProvider>,
+        inputs: HashMap<String, CudaBuffer>,
+        runtime_config: RuntimeConfig,
+    ) -> Result<Executor> {
+        self.prepare_executor_excluding_derived_placeholders(provider, inputs, runtime_config, None)
     }
 
     /// Execute an epistemic program and return its accepted GPU execution evidence.
@@ -5697,10 +5876,20 @@ impl LogicProgram {
         wfs: &EpistemicWfsGpuPlan,
         profiling: bool,
     ) -> Result<LogicEvalResult> {
+        let runtime_config = base_executor.config().clone();
+        let eval_started_at = std::time::Instant::now();
+        runtime_config.check_eval_timeout(eval_started_at, "epistemic WFS evaluation")?;
         let base_store = self.clone_relation_store(&provider, base_executor.store())?;
         let mut stats = profiling.then(ExecutionStats::default);
-        let lower_store =
-            self.run_wfs_gpu_fixpoint(&provider, &base_store, wfs, profiling, &mut stats)?;
+        let lower_store = self.run_wfs_gpu_fixpoint(
+            &provider,
+            &base_store,
+            wfs,
+            profiling,
+            &runtime_config,
+            eval_started_at,
+            &mut stats,
+        )?;
         self.enforce_constraints_in_store(provider.as_ref(), &lower_store)?;
         if stats.is_some() {
             let total_output_rows = self.total_query_rows(provider.as_ref(), &lower_store)?;
@@ -5709,21 +5898,38 @@ impl LogicProgram {
         self.logic_result_from_store(provider.as_ref(), &lower_store, stats)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_wfs_gpu_fixpoint(
         &self,
         provider: &Arc<CudaKernelProvider>,
         base_store: &RelationStore,
         wfs: &EpistemicWfsGpuPlan,
         profiling: bool,
+        runtime_config: &RuntimeConfig,
+        eval_started_at: std::time::Instant,
         stats: &mut Option<ExecutionStats>,
     ) -> Result<RelationStore> {
-        let upper_executor =
-            self.run_gpu_ordinary_pass(provider, &wfs.overapprox, base_store, &[], profiling)?;
+        let upper_executor = self.run_gpu_ordinary_pass(
+            provider,
+            &wfs.overapprox,
+            base_store,
+            &[],
+            profiling,
+            runtime_config,
+            eval_started_at,
+        )?;
         collect_iterative_execution_stats(stats, &upper_executor);
         let mut upper_store = self.clone_relation_store(provider, upper_executor.store())?;
         let mut lower_store = self.clone_relation_store(provider, base_store)?;
 
-        for _ in 0..wfs.max_iterations {
+        let effective_max_iterations = wfs
+            .max_iterations
+            .min(runtime_config.max_iterations as usize);
+        for iteration in 0..effective_max_iterations {
+            runtime_config.check_eval_timeout(
+                eval_started_at,
+                &format!("epistemic WFS iteration {}", iteration + 1),
+            )?;
             let upper_fixed: Vec<_> = wfs
                 .upper_fixed_names
                 .iter()
@@ -5735,6 +5941,8 @@ impl LogicProgram {
                 base_store,
                 &upper_fixed,
                 profiling,
+                runtime_config,
+                eval_started_at,
             )?;
             collect_iterative_execution_stats(stats, &lower_executor);
             let next_lower = self.clone_relation_store(provider, lower_executor.store())?;
@@ -5750,6 +5958,8 @@ impl LogicProgram {
                 base_store,
                 &lower_fixed,
                 profiling,
+                runtime_config,
+                eval_started_at,
             )?;
             collect_iterative_execution_stats(stats, &next_upper_executor);
             let next_upper = self.clone_relation_store(provider, next_upper_executor.store())?;
@@ -5767,8 +5977,8 @@ impl LogicProgram {
 
         Err(XlogError::Execution(format!(
             "GPU-backed WFS did not converge within {} alternating-fixpoint iterations; raise \
-             #pragma max_recursion_depth only when the finite relation domain requires it",
-            wfs.max_iterations
+             #pragma max_recursion_depth or max_iterations only when the finite relation domain requires it",
+            effective_max_iterations
         )))
     }
 
@@ -5779,6 +5989,10 @@ impl LogicProgram {
         g91: &EpistemicG91CompatibilityGpuPlan,
         profiling: bool,
     ) -> Result<LogicEvalResult> {
+        let runtime_config = base_executor.config().clone();
+        let eval_started_at = std::time::Instant::now();
+        runtime_config
+            .check_eval_timeout(eval_started_at, "Gelfond-1991 compatibility evaluation")?;
         let base_store = self.clone_relation_store(&provider, base_executor.store())?;
         let mut stats = profiling.then(ExecutionStats::default);
         let mut current_store = self.run_gpu_evaluation_pass(
@@ -5787,11 +6001,20 @@ impl LogicProgram {
             &base_store,
             &[],
             profiling,
+            &runtime_config,
+            eval_started_at,
             &mut stats,
         )?;
         let refinement_schemas = gpu_evaluation_pass_schemas(&g91.refinement);
 
-        for _ in 0..g91.max_iterations {
+        let effective_max_iterations = g91
+            .max_iterations
+            .min(runtime_config.max_iterations as usize);
+        for iteration in 0..effective_max_iterations {
+            runtime_config.check_eval_timeout(
+                eval_started_at,
+                &format!("Gelfond-1991 refinement iteration {}", iteration + 1),
+            )?;
             let snapshots = g91
                 .snapshot_relations
                 .iter()
@@ -5803,6 +6026,8 @@ impl LogicProgram {
                 &base_store,
                 &snapshots,
                 profiling,
+                &runtime_config,
+                eval_started_at,
                 &mut stats,
             )?;
             let converged = self.gpu_stores_equivalent(
@@ -5826,11 +6051,12 @@ impl LogicProgram {
 
         Err(XlogError::Execution(format!(
             "Gelfond-1991 tuple compatibility did not converge within {} refinement iterations; \
-             raise #pragma max_recursion_depth only when the finite relation domain requires it",
-            g91.max_iterations
+             raise #pragma max_recursion_depth or max_iterations only when the finite relation domain requires it",
+            effective_max_iterations
         )))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_gpu_ordinary_pass(
         &self,
         provider: &Arc<CudaKernelProvider>,
@@ -5838,9 +6064,12 @@ impl LogicProgram {
         base_store: &RelationStore,
         fixed_relations: &[(&str, &str, &RelationStore)],
         profiling: bool,
+        runtime_config: &RuntimeConfig,
+        eval_started_at: std::time::Instant,
     ) -> Result<Executor> {
-        let mut executor = Executor::new(provider.clone());
+        let mut executor = Executor::new_with_config(provider.clone(), runtime_config.clone());
         executor.set_profiling(profiling);
+        executor.set_eval_started_at(Some(eval_started_at));
         for (name, rel_id) in &pass.rel_ids {
             executor.register_relation(*rel_id, name);
         }
@@ -5874,6 +6103,7 @@ impl LogicProgram {
         Ok(executor)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_gpu_evaluation_pass(
         &self,
         provider: &Arc<CudaKernelProvider>,
@@ -5881,6 +6111,8 @@ impl LogicProgram {
         base_store: &RelationStore,
         fixed_relations: &[(&str, &str, &RelationStore)],
         profiling: bool,
+        runtime_config: &RuntimeConfig,
+        eval_started_at: std::time::Instant,
         stats: &mut Option<ExecutionStats>,
     ) -> Result<RelationStore> {
         match pass {
@@ -5891,6 +6123,8 @@ impl LogicProgram {
                     base_store,
                     fixed_relations,
                     profiling,
+                    runtime_config,
+                    eval_started_at,
                 )?;
                 collect_iterative_execution_stats(stats, &executor);
                 self.clone_relation_store(provider, executor.store())
@@ -5903,7 +6137,15 @@ impl LogicProgram {
                         self.gpu_clone_or_empty(provider, &schemas, source, fixed, source_store)?;
                     pass_base.put(fixed, buffer);
                 }
-                self.run_wfs_gpu_fixpoint(provider, &pass_base, wfs, profiling, stats)
+                self.run_wfs_gpu_fixpoint(
+                    provider,
+                    &pass_base,
+                    wfs,
+                    profiling,
+                    runtime_config,
+                    eval_started_at,
+                    stats,
+                )
             }
         }
     }
@@ -6000,6 +6242,10 @@ impl LogicProgram {
         mut executor: Executor,
         profiling: bool,
     ) -> Result<LogicEvalResult> {
+        let runtime_config = executor.config().clone();
+        let eval_started_at = std::time::Instant::now();
+        executor.set_eval_started_at(Some(eval_started_at));
+        runtime_config.check_eval_timeout(eval_started_at, "epistemic evaluation")?;
         let mut queries = Vec::new();
         let mut accumulated_stats = None;
         match &self.plan {
@@ -6060,6 +6306,10 @@ impl LogicProgram {
                 let has_authored_queries = !self.program.queries.is_empty();
                 let stratum_count = stratified.strata.len();
                 for (stratum_index, stratum) in stratified.strata.iter().enumerate() {
+                    runtime_config.check_eval_timeout(
+                        eval_started_at,
+                        &format!("epistemic stratum {stratum_index}"),
+                    )?;
                     let is_last = stratum_index + 1 == stratum_count;
                     match &stratum.plan {
                         StratumPlanKind::Single(executable) => {
@@ -6159,6 +6409,8 @@ impl LogicProgram {
                     executor.store(),
                     &[],
                     profiling,
+                    &runtime_config,
+                    eval_started_at,
                 )?;
                 if profiling {
                     collect_iterative_execution_stats(&mut accumulated_stats, &executor);
@@ -6193,6 +6445,18 @@ impl LogicProgram {
         }
 
         self.enforce_constraints_in_store(provider, executor.store())?;
+        if runtime_config.max_tuples_per_relation.is_some()
+            || runtime_config.max_total_tuples.is_some()
+        {
+            let mut total_rows = 0u64;
+            for query in &queries {
+                let rows =
+                    u64::try_from(provider.device_row_count(&query.buffer)?).unwrap_or(u64::MAX);
+                runtime_config.check_per_relation_tuples(&query.relation_name, rows)?;
+                total_rows = total_rows.saturating_add(rows);
+            }
+            runtime_config.check_total_tuples(total_rows, "epistemic query results")?;
+        }
         let stats = if profiling {
             let total_output_rows =
                 total_logical_rows(provider, queries.iter().map(|query| &query.buffer))?;

@@ -164,6 +164,7 @@ impl Executor {
         let mut pending_head: Option<&str> = None;
         let mut pending: Vec<CudaBuffer> = Vec::new();
         for rule in rules {
+            self.check_eval_timeout(&format!("rule {}", rule.head))?;
             if pending_head != Some(rule.head.as_str()) {
                 if let Some(head) = pending_head.take() {
                     let batch = std::mem::take(&mut pending);
@@ -179,6 +180,7 @@ impl Executor {
                 self.install_plain_head_batch(&rule.head, batch)?;
             }
             let result = self.execute_node(&rule.body)?;
+            self.check_buffer_tuple_quota(&rule.head, &result)?;
             pending.push(result);
         }
         if let Some(head) = pending_head {
@@ -233,7 +235,7 @@ impl Executor {
             union_inputs.extend(non_empty);
             let merged =
                 Self::union_batch_profiled(&self.provider, &mut self.profiler, &union_inputs)?;
-            self.store_put(head, merged);
+            self.store_put_checked(head, merged)?;
         } else if non_empty.is_empty() {
             // All contributions are empty: an absent head gets an empty
             // relation with the result schema; an existing (empty) head is
@@ -242,12 +244,12 @@ impl Executor {
                 let first = results.into_iter().next().ok_or_else(|| {
                     XlogError::Execution(format!("No results collected for head {}", head))
                 })?;
-                self.store_put(head, first);
+                self.store_put_checked(head, first)?;
             }
         } else {
             let merged =
                 Self::union_batch_profiled(&self.provider, &mut self.profiler, &non_empty)?;
-            self.store_put(head, merged);
+            self.store_put_checked(head, merged)?;
         }
         Ok(())
     }
@@ -276,24 +278,24 @@ impl Executor {
             union_inputs.extend(results.iter().map(|(buf, _)| buf));
             let merged =
                 Self::union_batch_profiled(&self.provider, &mut self.profiler, &union_inputs)?;
-            self.store_put(head, merged);
+            self.store_put_checked(head, merged)?;
         } else if results.len() == 1 {
             let (result, already_deduped) = results.into_iter().next().expect("len checked");
             if already_deduped || result.is_empty() {
-                self.store_put(head, result);
+                self.store_put_checked(head, result)?;
             } else {
                 // Set semantics for a lone raw result: a single-input
                 // multiway union (internally one dedup), recorded as a
                 // "union" op like the union-with-empty install it replaces.
                 let merged =
                     Self::union_batch_profiled(&self.provider, &mut self.profiler, &[&result])?;
-                self.store_put(head, merged);
+                self.store_put_checked(head, merged)?;
             }
         } else {
             let union_inputs: Vec<&CudaBuffer> = results.iter().map(|(buf, _)| buf).collect();
             let merged =
                 Self::union_batch_profiled(&self.provider, &mut self.profiler, &union_inputs)?;
-            self.store_put(head, merged);
+            self.store_put_checked(head, merged)?;
         }
         Ok(())
     }
@@ -309,6 +311,7 @@ impl Executor {
     ) -> Result<()> {
         // Process each SCC in the stratum
         for &scc_id in &stratum.sccs {
+            self.check_eval_timeout(&format!("stratum scc {scc_id}"))?;
             // Get rules for this SCC
             if let Some(rules) = plan.rules_by_scc.get(scc_id as usize) {
                 // Get SCC metadata
@@ -334,6 +337,7 @@ impl Executor {
                     let mut pending_head: Option<&str> = None;
                     let mut pending: Vec<(CudaBuffer, bool)> = Vec::new();
                     for rule in rules {
+                        self.check_eval_timeout(&format!("rule {}", rule.head))?;
                         if pending_head != Some(rule.head.as_str()) {
                             if let Some(head) = pending_head.take() {
                                 let batch = std::mem::take(&mut pending);
@@ -423,6 +427,7 @@ impl Executor {
                             (self.execute_node(body_to_execute)?, false)
                         };
 
+                        self.check_buffer_tuple_quota(&rule.head, &entry.0)?;
                         pending.push(entry);
                     }
                     if let Some(head) = pending_head {
@@ -503,445 +508,458 @@ impl Executor {
             delta_tracker.insert(pred.clone(), rel_id, name);
         }
 
-        // Execute all rules once against the current store to seed initial results.
-        // Accumulate per-head before mutating the store to avoid order dependence.
-        //
-        // Route through `execute_wcoj_or_fallback_node` so promoted
-        // MultiWayJoin bodies for stable and linear-recursive triangles or
-        // 4-cycles get a chance at WCOJ dispatch on the seeding pass. Stable
-        // rules with zero recursive scans only run here, so without this hook
-        // they would never see a kernel.
-        let mut derived_initial: HashMap<String, Vec<CudaBuffer>> = HashMap::new();
-        for rule in rules {
-            let result = self.execute_wcoj_or_fallback_node(&rule.body)?;
-            derived_initial
-                .entry(rule.head.clone())
-                .or_default()
-                .push(result);
-        }
-
-        // Initialize delta from the newly-derived tuples only.
-        //
-        // This supports incremental maintenance: if the SCC is executed again after EDB inserts,
-        // the delta relations start with only the *new* tuples, not a full rescan of the current
-        // fixed point.
-        for pred in &recursive_preds {
-            // Read the prior full relation in place: the store is only
-            // mutated after the merge succeeds, so a failed union leaves the
-            // relation (and its version counter) intact.
-            let full_old = self
-                .store
-                .get(pred)
-                .ok_or_else(|| XlogError::Execution(format!("Missing relation: {}", pred)))?;
-
-            let derived = derived_initial.remove(pred).unwrap_or_default();
-
-            // One multiway union per head: the prior full relation and every
-            // same-head seed contribution are concatenated, sorted, and
-            // deduplicated in a single pass instead of one union per rule.
-            let mut union_inputs: Vec<&CudaBuffer> = Vec::with_capacity(derived.len() + 1);
-            union_inputs.push(full_old);
-            union_inputs.extend(derived.iter());
-            let full_new =
-                Self::union_batch_profiled(&self.provider, &mut self.profiler, &union_inputs)?;
-            drop(union_inputs);
-            drop(derived);
-
-            let delta_name = delta_tracker.delta_name(pred)?;
-
-            let full_old_rows = self.buffer_row_count(full_old)?;
-            let full_new_rows = self.buffer_row_count(&full_new)?;
-            let delta_initial = if full_new_rows == 0 {
-                self.create_empty_buffer(full_new.schema().clone())?
-            } else if full_old_rows == 0 {
-                self.clone_buffer(&full_new)?
-            } else {
-                let diff_input = full_new.num_rows() + full_old.num_rows();
-                let start = self.profiler.start_op();
-                let diffed = self.provider.diff_gpu(&full_new, full_old)?;
-                if let Some(start) = start {
-                    let mem = self.provider.memory().allocated_bytes();
-                    self.profiler
-                        .record_op("diff", diff_input, diffed.num_rows(), start, mem);
-                    self.profiler.record_peak_memory(mem);
-                }
-                diffed
-            };
-
-            // Seed-iteration cardinality refresh. Capture the actual
-            // `delta_initial` row count before the `store_put` move; after the
-            // move, the buffer is gone.
-            let delta_initial_rows = self.buffer_row_count(&delta_initial)? as u64;
-            let seed_full_rows = full_new_rows as u64;
-            // Pre-resolve rel_id lookups before the &mut self stats
-            // borrow below.
-            let full_rel_opt = self.name_to_rel_id(pred);
-            let delta_rel = delta_tracker.delta_rel_id(pred)?;
-
-            self.store_put(pred, full_new);
-            self.store_put(delta_name, delta_initial);
-
-            // Stats updates fire whether or not WCOJ ran on the seed
-            // pass. update_cardinality is a no-op for unregistered
-            // rel_ids (defensive: tests that don't register an IDB
-            // head get a no-op for the full_rel write).
-            if let Some(full_rel) = full_rel_opt {
-                self.stats.update_cardinality(full_rel, seed_full_rows);
-            }
-            self.stats.update_cardinality(delta_rel, delta_initial_rows);
-
-            // Seed stats trace entry, gated on `recursive-stats-trace`.
-            #[cfg(feature = "recursive-stats-trace")]
-            self.last_recursive_stats_trace
-                .entries
-                .push(super::RecursiveStatsTraceEntry {
-                    iteration: 0,
-                    pred: pred.clone(),
-                    full_rel: full_rel_opt.unwrap_or(RelId(u32::MAX)),
-                    delta_rel,
-                    full_rows: seed_full_rows,
-                    delta_rows: delta_initial_rows,
-                    phase: super::RecursiveStatsPhase::Seed,
-                    binary_est_for_variant: None,
-                });
-        }
-
-        // Iterate until no new tuples are produced.
-        let mut reached_fixpoint = false;
-        let max_iterations = self.config.max_iterations as usize;
-        let mut iteration_count = 0usize;
-        // D3 — per-fixpoint dispatch context for the factorized delta
-        // (domain bounds + normalized EDB statics are cached across
-        // iterations).
-        let mut fd_ctx = super::wcoj_dispatch::FactorizedDeltaCtx::default();
-        for _iteration in 0..max_iterations {
-            iteration_count += 1;
-            // Compute delta_new_raw per head by evaluating each rule once per recursive Scan occurrence.
-            // Contributions are collected unmerged; the per-head finalize
-            // below unions each head's batch in one multiway pass instead of
-            // one union per rule.
-            let mut delta_new_raw_by_head: HashMap<String, Vec<CudaBuffer>> = HashMap::new();
-            // D3 — factorized novel sets per head: already diffed
-            // against the stable relation and full-row deduped at
-            // dispatch time. Kept separate from the raw accumulator so
-            // all-factorized heads can skip the legacy diff entirely.
-            let mut delta_novel_by_head: HashMap<String, Vec<CudaBuffer>> = HashMap::new();
-
+        let scc_outcome: Result<(bool, usize)> = (|| {
+            // Execute all rules once against the current store to seed initial results.
+            // Accumulate per-head before mutating the store to avoid order dependence.
+            //
+            // Route through `execute_wcoj_or_fallback_node` so promoted
+            // MultiWayJoin bodies for stable and linear-recursive triangles or
+            // 4-cycles get a chance at WCOJ dispatch on the seeding pass. Stable
+            // rules with zero recursive scans only run here, so without this hook
+            // they would never see a kernel.
+            let mut derived_initial: HashMap<String, Vec<CudaBuffer>> = HashMap::new();
             for rule in rules {
-                let mut scans = Vec::new();
-                Self::collect_scan_rels(&rule.body, &mut scans);
-
-                // Build a list of (rel_id, occurrence_idx, pred_name) for recursive scans.
-                let mut seen: HashMap<RelId, usize> = HashMap::new();
-                let mut variants: Vec<(RelId, usize, String)> = Vec::new();
-                for rel_id in scans {
-                    let pred_name = match self.get_rel_name(rel_id) {
-                        Some(n) => n.to_string(),
-                        None => continue,
-                    };
-                    if !recursive_pred_lookup.contains(&pred_name) {
-                        continue;
-                    }
-
-                    // Skip variants where the delta for this predicate is empty.
-                    let delta_name = match delta_tracker.get(&pred_name) {
-                        Some((_rel_id, name)) => name.as_str(),
-                        None => continue,
-                    };
-                    let delta_is_empty = match self.store.get(delta_name) {
-                        Some(delta) => self.buffer_row_count(delta)? == 0,
-                        None => true,
-                    };
-                    if delta_is_empty {
-                        continue;
-                    }
-
-                    let occ = seen.entry(rel_id).or_insert(0);
-                    variants.push((rel_id, *occ, pred_name));
-                    *occ += 1;
-                }
-
-                if variants.is_empty() {
-                    // Base rule: it can only contribute on the first seeding pass.
-                    continue;
-                }
-
-                let mut rule_delta_raw: Vec<CudaBuffer> = Vec::new();
-                let mut rule_delta_novel: Vec<CudaBuffer> = Vec::new();
-                for (rel_id, occ, pred_name) in variants {
-                    let delta_rel_id = delta_tracker.delta_rel_id(&pred_name)?;
-
-                    let variant_node =
-                        Self::rewrite_scan_nth(&rule.body, rel_id, occ, delta_rel_id).ok_or_else(
-                            || {
-                                XlogError::Execution(format!(
-                                    "Failed to rewrite rule body for predicate {}",
-                                    pred_name
-                                ))
-                            },
-                        )?;
-
-                    // Try the factorized delta pipeline first: a qualifying
-                    // ChainJoin variant returns the novel set directly
-                    // (already diffed against the head's stable relation and
-                    // deduped). Declines are silent and fall through to the
-                    // legacy path.
-                    if let Some(novel) = self.try_dispatch_factorized_delta(
-                        &variant_node,
-                        delta_rel_id,
-                        &rule.head,
-                        &recursive_pred_lookup,
-                        &mut fd_ctx,
-                    )? {
-                        rule_delta_novel.push(novel);
-                        continue;
-                    }
-                    self.record_factorized_delta_fallback(&variant_node);
-
-                    // Try WCOJ on the rewritten variant body before falling
-                    // back to the binary-join walker.
-                    // For a linear-recursive triangle/4-cycle, the
-                    // variant has one Scan's RelId swapped to its
-                    // delta — the kernel reads from the delta store
-                    // entry transparently, no special-case dispatch
-                    // logic needed.
-                    let out = self.execute_wcoj_or_fallback_node(&variant_node)?;
-                    rule_delta_raw.push(out);
-                }
-
-                // D3 — a rule with BOTH factorized and legacy variant
-                // outputs folds its novel rows into the raw batch
-                // (the legacy diff is a no-op on novel rows, so this is
-                // sound); an all-factorized rule keeps its novel rows on
-                // the diff-free track.
-                if !rule_delta_raw.is_empty() {
-                    rule_delta_raw.append(&mut rule_delta_novel);
-                    delta_new_raw_by_head
-                        .entry(rule.head.clone())
-                        .or_default()
-                        .append(&mut rule_delta_raw);
-                } else if !rule_delta_novel.is_empty() {
-                    delta_novel_by_head
-                        .entry(rule.head.clone())
-                        .or_default()
-                        .append(&mut rule_delta_novel);
-                }
+                self.check_eval_timeout(&format!("recursive seed {}", rule.head))?;
+                let result = self.execute_wcoj_or_fallback_node(&rule.body)?;
+                self.check_buffer_tuple_quota(&rule.head, &result)?;
+                derived_initial
+                    .entry(rule.head.clone())
+                    .or_default()
+                    .push(result);
             }
 
-            // Finalize delta_new per head: delta_new = dedup(delta_raw - full).
-            delta_tracker.begin_iteration();
-
+            // Initialize delta from the newly-derived tuples only.
+            //
+            // This supports incremental maintenance: if the SCC is executed again after EDB inserts,
+            // the delta relations start with only the *new* tuples, not a full rescan of the current
+            // fixed point.
             for pred in &recursive_preds {
-                let full = self
-                    .store
-                    .get(pred)
-                    .ok_or_else(|| XlogError::Execution(format!("Missing relation: {}", pred)))?;
-                // Capture the current full row count for the trace's
-                // `full_rows` field before this iteration's delta relation is
-                // replaced. Gated on `recursive-stats-trace` so production
-                // builds do not compute it.
-                #[cfg(feature = "recursive-stats-trace")]
-                let pre_phase4_full_rows = self.buffer_row_count(full)? as u64;
-
-                let mut raw_bufs = delta_new_raw_by_head.remove(pred).unwrap_or_default();
-                let mut novel_bufs = delta_novel_by_head.remove(pred).unwrap_or_default();
-                // D3 — when a head received both raw and factorized
-                // contributions (different rules), fold the novel rows
-                // into the raw batch before the legacy diff (sound: the
-                // diff is a no-op on novel rows). An all-factorized
-                // head skips the diff entirely — its novel rows are
-                // already diffed and deduped by construction.
-                if !raw_bufs.is_empty() {
-                    raw_bufs.append(&mut novel_bufs);
-                }
-                let delta_new = if !novel_bufs.is_empty() {
-                    if novel_bufs.len() == 1 {
-                        novel_bufs.pop().expect("len checked")
-                    } else {
-                        // Novel sets are deduped per rule, not across rules,
-                        // so a multi-rule head still unions its novel batch.
-                        let union_inputs: Vec<&CudaBuffer> = novel_bufs.iter().collect();
-                        Self::union_batch_profiled(
-                            &self.provider,
-                            &mut self.profiler,
-                            &union_inputs,
-                        )?
-                    }
-                } else if !raw_bufs.is_empty() {
-                    let delta_raw = if raw_bufs.len() == 1 {
-                        raw_bufs.pop().expect("len checked")
-                    } else {
-                        // One multiway union per head instead of one union
-                        // per rule contribution.
-                        let union_inputs: Vec<&CudaBuffer> = raw_bufs.iter().collect();
-                        Self::union_batch_profiled(
-                            &self.provider,
-                            &mut self.profiler,
-                            &union_inputs,
-                        )?
-                    };
-                    drop(raw_bufs);
-                    if self.buffer_row_count(&delta_raw)? == 0 {
-                        self.create_empty_buffer(full.schema().clone())?
-                    } else {
-                        let diff_input = delta_raw.num_rows() + full.num_rows();
-                        let start = self.profiler.start_op();
-                        let diffed = self.provider.diff_gpu(&delta_raw, full)?;
-                        if let Some(start) = start {
-                            let mem = self.provider.memory().allocated_bytes();
-                            self.profiler.record_op(
-                                "diff",
-                                diff_input,
-                                diffed.num_rows(),
-                                start,
-                                mem,
-                            );
-                            self.profiler.record_peak_memory(mem);
-                        }
-                        diffed
-                    }
-                } else {
-                    self.create_empty_buffer(full.schema().clone())?
-                };
-
-                let delta_name = delta_tracker.delta_name(pred)?.to_string();
-                let delta_new_rows = self.buffer_row_count(&delta_new)? as u64;
-                if delta_new_rows != 0 {
-                    delta_tracker.mark_changed();
-                }
-                // Pre-resolve rel_id lookups before the &mut self
-                // store_put + stats update below. `full_rel_opt` is
-                // only used by the trace under the
-                // `recursive-stats-trace` feature.
-                #[cfg(feature = "recursive-stats-trace")]
-                let full_rel_opt = self.name_to_rel_id(pred);
-                let delta_rel = delta_tracker.delta_rel_id(pred)?;
-                self.store_put(&delta_name, delta_new);
-
-                // Refresh the delta relation cardinality after computing this
-                // iteration's delta. The full relation cardinality is not
-                // updated here because the full relation has not changed yet
-                // this iteration; the merge step owns that.
-                self.stats.update_cardinality(delta_rel, delta_new_rows);
-
-                // Delta stats trace entry, gated on `recursive-stats-trace`.
-                // binary_est_for_variant captures the cost model's
-                // first-binary-hop estimate for the linear-recursive fixtures
-                // (`pred == "e1"` rewrites
-                // Scan(e1) → Scan(delta_e1); first hop is
-                // `delta_e1.col1 ⋈ e2.col0`). Populated inline because
-                // delta_rel is unregistered at fixpoint exit, so the
-                // test cannot recompute after `execute_plan` returns.
-                #[cfg(feature = "recursive-stats-trace")]
-                let binary_est_for_variant: Option<u64> = if pred == "e1" {
-                    self.name_to_rel_id("e2").map(|e2_rel| {
-                        self.stats
-                            .estimate_join_cardinality(delta_rel, e2_rel, &[1], &[0])
-                    })
-                } else {
-                    None
-                };
-                #[cfg(feature = "recursive-stats-trace")]
-                self.last_recursive_stats_trace
-                    .entries
-                    .push(super::RecursiveStatsTraceEntry {
-                        iteration: iteration_count,
-                        pred: pred.clone(),
-                        full_rel: full_rel_opt.unwrap_or(RelId(u32::MAX)),
-                        delta_rel,
-                        full_rows: pre_phase4_full_rows,
-                        delta_rows: delta_new_rows,
-                        phase: super::RecursiveStatsPhase::Phase2Delta,
-                        binary_est_for_variant,
-                    });
-            }
-
-            // Fixpoint reached if no deltas produced.
-            if delta_tracker.is_converged() {
-                reached_fixpoint = true;
-                self.profiler.record_iterations(iteration_count);
-                break;
-            }
-
-            // Merge deltas into full relations.
-            for pred in &recursive_preds {
-                let dn = delta_tracker.delta_name(pred)?.to_string();
-                // Read both relations in place: the store is only mutated
-                // after the merge succeeds, so a failed union leaves the
-                // full relation (and its version counter) intact, and the
-                // unchanged delta never needs a remove/re-put round trip.
+                // Read the prior full relation in place: the store is only
+                // mutated after the merge succeeds, so a failed union leaves the
+                // relation (and its version counter) intact.
                 let full_old = self
                     .store
                     .get(pred)
                     .ok_or_else(|| XlogError::Execution(format!("Missing relation: {}", pred)))?;
-                let delta = self
-                    .store
-                    .get(&dn)
-                    .ok_or_else(|| XlogError::Execution(format!("Missing relation: {}", dn)))?;
 
-                if self.buffer_row_count(delta)? == 0 {
-                    // Zero-delta short-circuit: full and delta are unchanged
-                    // this iteration. The delta relation record with zero
-                    // rows stands, and the full relation record from the prior
-                    // merge stands. No additional update is needed.
-                    continue;
-                }
+                let derived = derived_initial.remove(pred).unwrap_or_default();
 
-                let union_input = full_old.num_rows() + delta.num_rows();
-                let start = self.profiler.start_op();
-                let merged = self.provider.union_gpu(full_old, delta)?;
-                if let Some(start) = start {
-                    let mem = self.provider.memory().allocated_bytes();
-                    self.profiler
-                        .record_op("union", union_input, merged.num_rows(), start, mem);
-                    self.profiler.record_peak_memory(mem);
-                }
+                // One multiway union per head: the prior full relation and every
+                // same-head seed contribution are concatenated, sorted, and
+                // deduplicated in a single pass instead of one union per rule.
+                let mut union_inputs: Vec<&CudaBuffer> = Vec::with_capacity(derived.len() + 1);
+                union_inputs.push(full_old);
+                union_inputs.extend(derived.iter());
+                let full_new =
+                    Self::union_batch_profiled(&self.provider, &mut self.profiler, &union_inputs)?;
+                drop(union_inputs);
+                drop(derived);
 
-                let full_new = merged;
-                // Capture `full_new`'s row count before the `store_put` move
-                // and pre-resolve `full_rel_opt` before the mutable stats
-                // borrow. The delta row count and delta relation id are only
-                // used by the trace under the `recursive-stats-trace` feature.
-                let full_new_rows_phase4 = self.buffer_row_count(&full_new)? as u64;
-                #[cfg(feature = "recursive-stats-trace")]
-                let delta_rows_phase4 = self.buffer_row_count(delta)? as u64;
+                let delta_name = delta_tracker.delta_name(pred)?;
+
+                let full_old_rows = self.buffer_row_count(full_old)?;
+                let full_new_rows = self.buffer_row_count(&full_new)?;
+                let delta_initial = if full_new_rows == 0 {
+                    self.create_empty_buffer(full_new.schema().clone())?
+                } else if full_old_rows == 0 {
+                    self.clone_buffer(&full_new)?
+                } else {
+                    let diff_input = full_new.num_rows() + full_old.num_rows();
+                    let start = self.profiler.start_op();
+                    let diffed = self.provider.diff_gpu(&full_new, full_old)?;
+                    if let Some(start) = start {
+                        let mem = self.provider.memory().allocated_bytes();
+                        self.profiler
+                            .record_op("diff", diff_input, diffed.num_rows(), start, mem);
+                        self.profiler.record_peak_memory(mem);
+                    }
+                    diffed
+                };
+
+                // Seed-iteration cardinality refresh. Capture the actual
+                // `delta_initial` row count before the `store_put` move; after the
+                // move, the buffer is gone.
+                let delta_initial_rows = self.buffer_row_count(&delta_initial)? as u64;
+                let seed_full_rows = full_new_rows as u64;
+                // Pre-resolve rel_id lookups before the &mut self stats
+                // borrow below.
                 let full_rel_opt = self.name_to_rel_id(pred);
-                #[cfg(feature = "recursive-stats-trace")]
                 let delta_rel = delta_tracker.delta_rel_id(pred)?;
-                self.store_put(pred, full_new);
 
-                // Record the full relation's new cardinality. The delta
-                // relation was already recorded for this iteration.
+                self.store_put_checked(pred, full_new)?;
+                self.store_put(delta_name, delta_initial);
+
+                // Stats updates fire whether or not WCOJ ran on the seed
+                // pass. update_cardinality is a no-op for unregistered
+                // rel_ids (defensive: tests that don't register an IDB
+                // head get a no-op for the full_rel write).
                 if let Some(full_rel) = full_rel_opt {
-                    self.stats
-                        .update_cardinality(full_rel, full_new_rows_phase4);
+                    self.stats.update_cardinality(full_rel, seed_full_rows);
                 }
-                self.refresh_kclique_edge_metadata_after_merge(rules, pred);
+                self.stats.update_cardinality(delta_rel, delta_initial_rows);
 
-                // Full-relation stats trace entry, gated on `recursive-stats-trace`.
+                // Seed stats trace entry, gated on `recursive-stats-trace`.
                 #[cfg(feature = "recursive-stats-trace")]
                 self.last_recursive_stats_trace
                     .entries
                     .push(super::RecursiveStatsTraceEntry {
-                        iteration: iteration_count,
+                        iteration: 0,
                         pred: pred.clone(),
                         full_rel: full_rel_opt.unwrap_or(RelId(u32::MAX)),
                         delta_rel,
-                        full_rows: full_new_rows_phase4,
-                        delta_rows: delta_rows_phase4,
-                        phase: super::RecursiveStatsPhase::Phase4Full,
+                        full_rows: seed_full_rows,
+                        delta_rows: delta_initial_rows,
+                        phase: super::RecursiveStatsPhase::Seed,
                         binary_est_for_variant: None,
                     });
             }
-        }
 
-        // Cleanup: remove delta relations from store and relation mapping.
+            // Iterate until no new tuples are produced.
+            let mut reached_fixpoint = false;
+            let max_iterations = self.config.max_iterations as usize;
+            let mut iteration_count = 0usize;
+            // D3 — per-fixpoint dispatch context for the factorized delta
+            // (domain bounds + normalized EDB statics are cached across
+            // iterations).
+            let mut fd_ctx = super::wcoj_dispatch::FactorizedDeltaCtx::default();
+            for _iteration in 0..max_iterations {
+                iteration_count += 1;
+                self.check_eval_timeout(&format!(
+                    "recursive fixpoint iteration {iteration_count}"
+                ))?;
+                // Compute delta_new_raw per head by evaluating each rule once per recursive Scan occurrence.
+                // Contributions are collected unmerged; the per-head finalize
+                // below unions each head's batch in one multiway pass instead of
+                // one union per rule.
+                let mut delta_new_raw_by_head: HashMap<String, Vec<CudaBuffer>> = HashMap::new();
+                // D3 — factorized novel sets per head: already diffed
+                // against the stable relation and full-row deduped at
+                // dispatch time. Kept separate from the raw accumulator so
+                // all-factorized heads can skip the legacy diff entirely.
+                let mut delta_novel_by_head: HashMap<String, Vec<CudaBuffer>> = HashMap::new();
+
+                for rule in rules {
+                    self.check_eval_timeout(&format!("recursive rule {}", rule.head))?;
+                    let mut scans = Vec::new();
+                    Self::collect_scan_rels(&rule.body, &mut scans);
+
+                    // Build a list of (rel_id, occurrence_idx, pred_name) for recursive scans.
+                    let mut seen: HashMap<RelId, usize> = HashMap::new();
+                    let mut variants: Vec<(RelId, usize, String)> = Vec::new();
+                    for rel_id in scans {
+                        let pred_name = match self.get_rel_name(rel_id) {
+                            Some(n) => n.to_string(),
+                            None => continue,
+                        };
+                        if !recursive_pred_lookup.contains(&pred_name) {
+                            continue;
+                        }
+
+                        // Skip variants where the delta for this predicate is empty.
+                        let delta_name = match delta_tracker.get(&pred_name) {
+                            Some((_rel_id, name)) => name.as_str(),
+                            None => continue,
+                        };
+                        let delta_is_empty = match self.store.get(delta_name) {
+                            Some(delta) => self.buffer_row_count(delta)? == 0,
+                            None => true,
+                        };
+                        if delta_is_empty {
+                            continue;
+                        }
+
+                        let occ = seen.entry(rel_id).or_insert(0);
+                        variants.push((rel_id, *occ, pred_name));
+                        *occ += 1;
+                    }
+
+                    if variants.is_empty() {
+                        // Base rule: it can only contribute on the first seeding pass.
+                        continue;
+                    }
+
+                    let mut rule_delta_raw: Vec<CudaBuffer> = Vec::new();
+                    let mut rule_delta_novel: Vec<CudaBuffer> = Vec::new();
+                    for (rel_id, occ, pred_name) in variants {
+                        let delta_rel_id = delta_tracker.delta_rel_id(&pred_name)?;
+
+                        let variant_node =
+                            Self::rewrite_scan_nth(&rule.body, rel_id, occ, delta_rel_id)
+                                .ok_or_else(|| {
+                                    XlogError::Execution(format!(
+                                        "Failed to rewrite rule body for predicate {}",
+                                        pred_name
+                                    ))
+                                })?;
+
+                        // Try the factorized delta pipeline first: a qualifying
+                        // ChainJoin variant returns the novel set directly
+                        // (already diffed against the head's stable relation and
+                        // deduped). Declines are silent and fall through to the
+                        // legacy path.
+                        if let Some(novel) = self.try_dispatch_factorized_delta(
+                            &variant_node,
+                            delta_rel_id,
+                            &rule.head,
+                            &recursive_pred_lookup,
+                            &mut fd_ctx,
+                        )? {
+                            rule_delta_novel.push(novel);
+                            continue;
+                        }
+                        self.record_factorized_delta_fallback(&variant_node);
+
+                        // Try WCOJ on the rewritten variant body before falling
+                        // back to the binary-join walker.
+                        // For a linear-recursive triangle/4-cycle, the
+                        // variant has one Scan's RelId swapped to its
+                        // delta — the kernel reads from the delta store
+                        // entry transparently, no special-case dispatch
+                        // logic needed.
+                        let out = self.execute_wcoj_or_fallback_node(&variant_node)?;
+                        rule_delta_raw.push(out);
+                    }
+
+                    // D3 — a rule with BOTH factorized and legacy variant
+                    // outputs folds its novel rows into the raw batch
+                    // (the legacy diff is a no-op on novel rows, so this is
+                    // sound); an all-factorized rule keeps its novel rows on
+                    // the diff-free track.
+                    if !rule_delta_raw.is_empty() {
+                        rule_delta_raw.append(&mut rule_delta_novel);
+                        delta_new_raw_by_head
+                            .entry(rule.head.clone())
+                            .or_default()
+                            .append(&mut rule_delta_raw);
+                    } else if !rule_delta_novel.is_empty() {
+                        delta_novel_by_head
+                            .entry(rule.head.clone())
+                            .or_default()
+                            .append(&mut rule_delta_novel);
+                    }
+                }
+
+                // Finalize delta_new per head: delta_new = dedup(delta_raw - full).
+                delta_tracker.begin_iteration();
+
+                for pred in &recursive_preds {
+                    let full = self.store.get(pred).ok_or_else(|| {
+                        XlogError::Execution(format!("Missing relation: {}", pred))
+                    })?;
+                    // Capture the current full row count for the trace's
+                    // `full_rows` field before this iteration's delta relation is
+                    // replaced. Gated on `recursive-stats-trace` so production
+                    // builds do not compute it.
+                    #[cfg(feature = "recursive-stats-trace")]
+                    let pre_phase4_full_rows = self.buffer_row_count(full)? as u64;
+
+                    let mut raw_bufs = delta_new_raw_by_head.remove(pred).unwrap_or_default();
+                    let mut novel_bufs = delta_novel_by_head.remove(pred).unwrap_or_default();
+                    // D3 — when a head received both raw and factorized
+                    // contributions (different rules), fold the novel rows
+                    // into the raw batch before the legacy diff (sound: the
+                    // diff is a no-op on novel rows). An all-factorized
+                    // head skips the diff entirely — its novel rows are
+                    // already diffed and deduped by construction.
+                    if !raw_bufs.is_empty() {
+                        raw_bufs.append(&mut novel_bufs);
+                    }
+                    let delta_new = if !novel_bufs.is_empty() {
+                        if novel_bufs.len() == 1 {
+                            novel_bufs.pop().expect("len checked")
+                        } else {
+                            // Novel sets are deduped per rule, not across rules,
+                            // so a multi-rule head still unions its novel batch.
+                            let union_inputs: Vec<&CudaBuffer> = novel_bufs.iter().collect();
+                            Self::union_batch_profiled(
+                                &self.provider,
+                                &mut self.profiler,
+                                &union_inputs,
+                            )?
+                        }
+                    } else if !raw_bufs.is_empty() {
+                        let delta_raw = if raw_bufs.len() == 1 {
+                            raw_bufs.pop().expect("len checked")
+                        } else {
+                            // One multiway union per head instead of one union
+                            // per rule contribution.
+                            let union_inputs: Vec<&CudaBuffer> = raw_bufs.iter().collect();
+                            Self::union_batch_profiled(
+                                &self.provider,
+                                &mut self.profiler,
+                                &union_inputs,
+                            )?
+                        };
+                        drop(raw_bufs);
+                        if self.buffer_row_count(&delta_raw)? == 0 {
+                            self.create_empty_buffer(full.schema().clone())?
+                        } else {
+                            let diff_input = delta_raw.num_rows() + full.num_rows();
+                            let start = self.profiler.start_op();
+                            let diffed = self.provider.diff_gpu(&delta_raw, full)?;
+                            if let Some(start) = start {
+                                let mem = self.provider.memory().allocated_bytes();
+                                self.profiler.record_op(
+                                    "diff",
+                                    diff_input,
+                                    diffed.num_rows(),
+                                    start,
+                                    mem,
+                                );
+                                self.profiler.record_peak_memory(mem);
+                            }
+                            diffed
+                        }
+                    } else {
+                        self.create_empty_buffer(full.schema().clone())?
+                    };
+
+                    let delta_name = delta_tracker.delta_name(pred)?.to_string();
+                    let delta_new_rows = self.buffer_row_count(&delta_new)? as u64;
+                    if delta_new_rows != 0 {
+                        delta_tracker.mark_changed();
+                    }
+                    // Pre-resolve rel_id lookups before the &mut self
+                    // store_put + stats update below. `full_rel_opt` is
+                    // only used by the trace under the
+                    // `recursive-stats-trace` feature.
+                    #[cfg(feature = "recursive-stats-trace")]
+                    let full_rel_opt = self.name_to_rel_id(pred);
+                    let delta_rel = delta_tracker.delta_rel_id(pred)?;
+                    self.store_put(&delta_name, delta_new);
+
+                    // Refresh the delta relation cardinality after computing this
+                    // iteration's delta. The full relation cardinality is not
+                    // updated here because the full relation has not changed yet
+                    // this iteration; the merge step owns that.
+                    self.stats.update_cardinality(delta_rel, delta_new_rows);
+
+                    // Delta stats trace entry, gated on `recursive-stats-trace`.
+                    // binary_est_for_variant captures the cost model's
+                    // first-binary-hop estimate for the linear-recursive fixtures
+                    // (`pred == "e1"` rewrites
+                    // Scan(e1) → Scan(delta_e1); first hop is
+                    // `delta_e1.col1 ⋈ e2.col0`). Populated inline because
+                    // delta_rel is unregistered at fixpoint exit, so the
+                    // test cannot recompute after `execute_plan` returns.
+                    #[cfg(feature = "recursive-stats-trace")]
+                    let binary_est_for_variant: Option<u64> = if pred == "e1" {
+                        self.name_to_rel_id("e2").map(|e2_rel| {
+                            self.stats
+                                .estimate_join_cardinality(delta_rel, e2_rel, &[1], &[0])
+                        })
+                    } else {
+                        None
+                    };
+                    #[cfg(feature = "recursive-stats-trace")]
+                    self.last_recursive_stats_trace
+                        .entries
+                        .push(super::RecursiveStatsTraceEntry {
+                            iteration: iteration_count,
+                            pred: pred.clone(),
+                            full_rel: full_rel_opt.unwrap_or(RelId(u32::MAX)),
+                            delta_rel,
+                            full_rows: pre_phase4_full_rows,
+                            delta_rows: delta_new_rows,
+                            phase: super::RecursiveStatsPhase::Phase2Delta,
+                            binary_est_for_variant,
+                        });
+                }
+
+                // Fixpoint reached if no deltas produced.
+                if delta_tracker.is_converged() {
+                    reached_fixpoint = true;
+                    self.profiler.record_iterations(iteration_count);
+                    break;
+                }
+
+                // Merge deltas into full relations.
+                for pred in &recursive_preds {
+                    let dn = delta_tracker.delta_name(pred)?.to_string();
+                    // Read both relations in place: the store is only mutated
+                    // after the merge succeeds, so a failed union leaves the
+                    // full relation (and its version counter) intact, and the
+                    // unchanged delta never needs a remove/re-put round trip.
+                    let full_old = self.store.get(pred).ok_or_else(|| {
+                        XlogError::Execution(format!("Missing relation: {}", pred))
+                    })?;
+                    let delta = self
+                        .store
+                        .get(&dn)
+                        .ok_or_else(|| XlogError::Execution(format!("Missing relation: {}", dn)))?;
+
+                    if self.buffer_row_count(delta)? == 0 {
+                        // Zero-delta short-circuit: full and delta are unchanged
+                        // this iteration. The delta relation record with zero
+                        // rows stands, and the full relation record from the prior
+                        // merge stands. No additional update is needed.
+                        continue;
+                    }
+
+                    let union_input = full_old.num_rows() + delta.num_rows();
+                    let start = self.profiler.start_op();
+                    let merged = self.provider.union_gpu(full_old, delta)?;
+                    if let Some(start) = start {
+                        let mem = self.provider.memory().allocated_bytes();
+                        self.profiler.record_op(
+                            "union",
+                            union_input,
+                            merged.num_rows(),
+                            start,
+                            mem,
+                        );
+                        self.profiler.record_peak_memory(mem);
+                    }
+
+                    let full_new = merged;
+                    // Capture `full_new`'s row count before the `store_put` move
+                    // and pre-resolve `full_rel_opt` before the mutable stats
+                    // borrow. The delta row count and delta relation id are only
+                    // used by the trace under the `recursive-stats-trace` feature.
+                    let full_new_rows_phase4 = self.buffer_row_count(&full_new)? as u64;
+                    #[cfg(feature = "recursive-stats-trace")]
+                    let delta_rows_phase4 = self.buffer_row_count(delta)? as u64;
+                    let full_rel_opt = self.name_to_rel_id(pred);
+                    #[cfg(feature = "recursive-stats-trace")]
+                    let delta_rel = delta_tracker.delta_rel_id(pred)?;
+                    self.store_put_checked(pred, full_new)?;
+
+                    // Record the full relation's new cardinality. The delta
+                    // relation was already recorded for this iteration.
+                    if let Some(full_rel) = full_rel_opt {
+                        self.stats
+                            .update_cardinality(full_rel, full_new_rows_phase4);
+                    }
+                    self.refresh_kclique_edge_metadata_after_merge(rules, pred);
+
+                    // Full-relation stats trace entry, gated on `recursive-stats-trace`.
+                    #[cfg(feature = "recursive-stats-trace")]
+                    self.last_recursive_stats_trace
+                        .entries
+                        .push(super::RecursiveStatsTraceEntry {
+                            iteration: iteration_count,
+                            pred: pred.clone(),
+                            full_rel: full_rel_opt.unwrap_or(RelId(u32::MAX)),
+                            delta_rel,
+                            full_rows: full_new_rows_phase4,
+                            delta_rows: delta_rows_phase4,
+                            phase: super::RecursiveStatsPhase::Phase4Full,
+                            binary_est_for_variant: None,
+                        });
+                }
+            }
+            Ok((reached_fixpoint, iteration_count))
+        })();
+
+        // Cleanup: remove delta relations from store and relation mapping even on quota/timeout errors.
         for (_pred, (rel_id, delta_name)) in delta_tracker.into_inner() {
             self.store_remove(&delta_name);
             self.rel_names.remove(&rel_id);
             self.name_to_rel.remove(&delta_name);
             let _ = self.stats.unregister_relation(rel_id);
         }
+
+        let (reached_fixpoint, iteration_count) = scc_outcome?;
 
         if !reached_fixpoint {
             // Record iterations even on failure for debugging
@@ -1008,12 +1026,13 @@ impl Executor {
         let full_name = self.get_or_create_rel_name(full_rel, &format!("__full_{}", scc_id));
 
         // Store initial R and delta in relation store
-        self.store_put(&full_name, r_initial);
+        self.store_put_checked(&full_name, r_initial)?;
         self.store_put(&delta_name, delta_initial);
 
         // Iterate until fixpoint
         let max_iterations = self.config.max_iterations as usize;
         for _iteration in 0..max_iterations {
+            self.check_eval_timeout(&format!("fixpoint scc {scc_id} iteration"))?;
             // Evaluate recursive step using current delta
             // The recursive RIR tree should reference delta_rel internally
             let delta_new_raw = self.execute_node(recursive)?;
@@ -1047,9 +1066,16 @@ impl Executor {
 
             // Update relations for next iteration
             // delta = delta_new (the newly discovered tuples)
+            if let Err(err) = self.store_put_checked(&full_name, new_r) {
+                self.store_remove(&full_name);
+                self.store_remove(&delta_name);
+                return Err(err);
+            }
             self.store_put(&delta_name, delta_new);
-            self.store_put(&full_name, new_r);
         }
+
+        self.store_remove(&full_name);
+        self.store_remove(&delta_name);
 
         // Iteration limit exceeded
         Err(XlogError::Execution(format!(

@@ -7,7 +7,7 @@ use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PySequence};
 
-use xlog_core::{symbol, ScalarType};
+use xlog_core::{symbol, RuntimeConfig, ScalarType};
 use xlog_cuda::DlpackManagedTensor;
 use xlog_gpu::logic as gpu_logic;
 use xlog_logic::ast::ProbEngine;
@@ -171,6 +171,24 @@ fn require_logic_memory_budget(memory_mb: u64) -> PyResult<()> {
     Ok(())
 }
 
+fn build_logic_runtime_config(
+    max_iterations: Option<u32>,
+    max_tuples_per_relation: Option<u64>,
+    max_total_tuples: Option<u64>,
+    max_eval_ms: Option<u64>,
+) -> PyResult<RuntimeConfig> {
+    let mut config = RuntimeConfig::default();
+    if let Some(max_iterations) = max_iterations {
+        config = config.with_max_iterations(max_iterations);
+    }
+    config = config
+        .with_max_tuples_per_relation(max_tuples_per_relation)
+        .with_max_total_tuples(max_total_tuples)
+        .with_max_eval_ms(max_eval_ms);
+    config.validate_execution_quotas().map_err(types::val_err)?;
+    Ok(config)
+}
+
 fn compiled_logic_program(
     program: gpu_logic::LogicProgram,
     device: usize,
@@ -225,20 +243,38 @@ pub(crate) fn parse_logic_dlpack_inputs(
 
 #[pymethods]
 impl CompiledLogicProgram {
-    #[pyo3(signature = (dlpack_inputs=None, memory_mb=None))]
+    #[pyo3(signature = (
+        dlpack_inputs=None,
+        memory_mb=None,
+        max_iterations=None,
+        max_tuples_per_relation=None,
+        max_total_tuples=None,
+        max_eval_ms=None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
     pub fn evaluate(
         &self,
         py: Python<'_>,
         dlpack_inputs: Option<&Bound<'_, PyDict>>,
         memory_mb: Option<u64>,
+        max_iterations: Option<u32>,
+        max_tuples_per_relation: Option<u64>,
+        max_total_tuples: Option<u64>,
+        max_eval_ms: Option<u64>,
     ) -> PyResult<LogicEvalResult> {
+        let runtime_config = build_logic_runtime_config(
+            max_iterations,
+            max_tuples_per_relation,
+            max_total_tuples,
+            max_eval_ms,
+        )?;
         enforce_call_memory_limit(&self.provider, memory_mb)?;
         let inputs = parse_logic_dlpack_inputs(&self.program, &self.provider, dlpack_inputs)?;
 
         let program = self.program.clone();
         let provider = self.provider.clone();
         let result = py
-            .detach(move || program.evaluate(provider, inputs))
+            .detach(move || program.evaluate_with_config(provider, inputs, runtime_config))
             .map_err(types::xlog_err)?;
         pack_logic_result_with_provider(py, &self.provider, result)
     }
@@ -415,26 +451,50 @@ impl LogicRelationSession {
         pack_session_evidence(py, snapshots, name)
     }
 
-    #[pyo3(signature = (memory_mb=None))]
+    #[pyo3(signature = (
+        memory_mb=None,
+        max_iterations=None,
+        max_tuples_per_relation=None,
+        max_total_tuples=None,
+        max_eval_ms=None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
     pub fn evaluate(
         &mut self,
         py: Python<'_>,
         memory_mb: Option<u64>,
+        max_iterations: Option<u32>,
+        max_tuples_per_relation: Option<u64>,
+        max_total_tuples: Option<u64>,
+        max_eval_ms: Option<u64>,
     ) -> PyResult<LogicEvalResult> {
+        let runtime_config = build_logic_runtime_config(
+            max_iterations,
+            max_tuples_per_relation,
+            max_total_tuples,
+            max_eval_ms,
+        )?;
         enforce_call_memory_limit(&self.provider, memory_mb)?;
         let result = if let Some(store) = &self.evaluation_store {
             let program = self.program.clone();
             let provider = self.provider.clone();
-            py.detach(move || program.evaluate_cached_relation_store(provider, store))
-                .map_err(types::xlog_err)?
+            py.detach(move || {
+                program.evaluate_cached_relation_store_with_config(provider, store, &runtime_config)
+            })
+            .map_err(types::xlog_err)?
         } else {
             if self.session_runtime.is_none() {
                 let program = self.program.clone();
                 let provider = self.provider.clone();
                 let relation_store = &self.relation_store;
+                let init_config = runtime_config.clone();
                 self.session_runtime = Some(
                     py.detach(move || {
-                        program.create_session_runtime(provider, relation_store, false)
+                        program.create_session_runtime_with_config(
+                            provider,
+                            relation_store,
+                            init_config,
+                        )
                     })
                     .map_err(types::xlog_err)?,
                 );
@@ -442,13 +502,27 @@ impl LogicRelationSession {
             let runtime = self.session_runtime.as_mut().ok_or_else(|| {
                 PyRuntimeError::new_err("session runtime unavailable during evaluation")
             })?;
+            let previous_config = runtime.runtime_config().clone();
+            runtime.set_runtime_config(runtime_config);
             let program = self.program.clone();
             let provider = self.provider.clone();
-            let (result, store) = py
-                .detach(move || program.evaluate_with_session_runtime(provider, runtime))
-                .map_err(types::xlog_err)?;
-            self.evaluation_store = Some(store);
-            result
+            let eval_outcome =
+                py.detach(move || program.evaluate_with_session_runtime(provider, runtime));
+            match eval_outcome {
+                Ok((result, store)) => {
+                    if let Some(runtime) = self.session_runtime.as_mut() {
+                        runtime.set_runtime_config(previous_config);
+                    }
+                    self.evaluation_store = Some(store);
+                    result
+                }
+                Err(error) => {
+                    // Discard partially evaluated runtime state so a subsequent
+                    // call rebuilds cleanly from the authoritative relation store.
+                    self.session_runtime = None;
+                    return Err(types::xlog_err(error));
+                }
+            }
         };
         pack_logic_result_with_provider(py, &self.provider, result)
     }

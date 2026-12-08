@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use arrow::csv::WriterBuilder;
 use arrow::util::pretty::pretty_format_batches;
-use xlog_core::{symbol, MemoryBudget, Result, ScalarType, XlogError};
+use xlog_core::{symbol, MemoryBudget, Result, RuntimeConfig, ScalarType, XlogError};
 use xlog_cuda::{CudaKernelProvider, CudaProviderBuilder};
 use xlog_gpu::logic::{download_logic_rows, LogicProgram, LogicScalarValue};
 use xlog_ir::{EirBodyLiteral, EirTerm};
@@ -91,6 +91,22 @@ struct RunArgs {
     /// Sets the documented WCOJ dispatch gates for this process.
     #[arg(long)]
     wcoj: bool,
+    /// Maximum fixpoint iterations before aborting a recursive SCC or
+    /// iterative epistemic refinement loop.
+    #[arg(long)]
+    max_iterations: Option<u32>,
+    /// Maximum materialized tuples permitted in any single relation or
+    /// intermediate operator output.
+    #[arg(long)]
+    max_tuples_per_relation: Option<u64>,
+    /// Maximum total materialized tuples across all live non-scratch relations
+    /// in the runtime store.
+    #[arg(long)]
+    max_total_tuples: Option<u64>,
+    /// Maximum wall-clock evaluation time in milliseconds, checked fail-closed
+    /// on host operator, stratum, and fixpoint boundaries.
+    #[arg(long)]
+    max_eval_ms: Option<u64>,
 }
 
 #[derive(Copy, Clone, ValueEnum, Default)]
@@ -1211,6 +1227,20 @@ fn parse_inputs(inputs: &[String]) -> Result<HashMap<String, PathBuf>> {
     Ok(out)
 }
 
+fn runtime_config_from_run_args(args: &RunArgs) -> Result<RuntimeConfig> {
+    let mut config = RuntimeConfig::default();
+    config.profile = args.stats;
+    if let Some(max_iterations) = args.max_iterations {
+        config = config.with_max_iterations(max_iterations);
+    }
+    config = config
+        .with_max_tuples_per_relation(args.max_tuples_per_relation)
+        .with_max_total_tuples(args.max_total_tuples)
+        .with_max_eval_ms(args.max_eval_ms);
+    config.validate_execution_quotas()?;
+    Ok(config)
+}
+
 fn run_deterministic(args: RunArgs) -> Result<()> {
     if !args.materialize_relation.is_empty() && !matches!(args.output, OutputFormat::Json) {
         return Err(XlogError::Execution(
@@ -1222,6 +1252,7 @@ fn run_deterministic(args: RunArgs) -> Result<()> {
             "--output-dir is not supported with --output json".to_string(),
         ));
     }
+    let runtime_config = runtime_config_from_run_args(&args)?;
     if args.wcoj {
         // Force the WCOJ dispatch gates (default RuntimeConfig consults these
         // env vars; see xlog_core::RuntimeConfig::wcoj_triangle_dispatch).
@@ -1256,15 +1287,15 @@ fn run_deterministic(args: RunArgs) -> Result<()> {
         for (name, buffer) in inputs {
             relation_store.put(&name, buffer);
         }
-        let (result, materialized_store) = program.evaluate_with_relation_store_and_cache(
+        let (result, materialized_store) = program.evaluate_with_relation_store_and_cache_config(
             provider.clone(),
             &relation_store,
-            args.stats,
+            runtime_config,
         )?;
         (result, Some(materialized_store))
     } else {
         (
-            program.evaluate_with_options(provider.clone(), inputs, args.stats)?,
+            program.evaluate_with_config(provider.clone(), inputs, runtime_config)?,
             None,
         )
     };
@@ -1884,4 +1915,51 @@ fn atom_to_string(atom: &xlog_prob::provenance::GroundAtom) -> String {
     }
     out.push(')');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_run_parses_execution_quota_flags() {
+        let cli = Cli::try_parse_from([
+            "xlog",
+            "run",
+            "program.xlog",
+            "--max-iterations",
+            "64",
+            "--max-tuples-per-relation",
+            "5000",
+            "--max-total-tuples",
+            "25000",
+            "--max-eval-ms",
+            "1500",
+            "--stats",
+        ])
+        .expect("parse xlog run quota flags");
+        let Command::Run(args) = cli.command else {
+            panic!("expected Run command");
+        };
+        let config = runtime_config_from_run_args(&args).expect("valid quota config");
+        assert!(config.profile);
+        assert_eq!(config.max_iterations, 64);
+        assert_eq!(config.max_tuples_per_relation, Some(5_000));
+        assert_eq!(config.max_total_tuples, Some(25_000));
+        assert_eq!(config.max_eval_ms, Some(1_500));
+    }
+
+    #[test]
+    fn cli_run_rejects_zero_max_iterations() {
+        let cli = Cli::try_parse_from(["xlog", "run", "program.xlog", "--max-iterations", "0"])
+            .expect("parse xlog run with zero max-iterations");
+        let Command::Run(args) = cli.command else {
+            panic!("expected Run command");
+        };
+        assert!(matches!(
+            runtime_config_from_run_args(&args),
+            Err(XlogError::Configuration { ref name, ref value, .. })
+                if name == "max_iterations" && value == "0"
+        ));
+    }
 }
