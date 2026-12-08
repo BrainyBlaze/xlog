@@ -4149,8 +4149,11 @@ impl CudaBuffer {
         self.canonical_full_row_set_certified
     }
 
-    /// Record a full-schema ordering and uniqueness proof from a set operation.
-    pub(crate) fn certify_canonical_full_row_set(&mut self) {
+    /// Record a full-schema ordering and uniqueness proof.
+    ///
+    /// Callers must only invoke this when the buffer's rows are already strictly
+    /// ascending in schema-column order with no duplicate full rows.
+    pub fn certify_canonical_full_row_set(&mut self) {
         self.canonical_full_row_set_certified = true;
     }
 

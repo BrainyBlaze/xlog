@@ -186,12 +186,7 @@ impl super::CudaKernelProvider {
         }
 
         let schema = Schema::new(vec![("const".to_string(), col_type)]);
-        let mut d_num_rows = self.memory.alloc::<u32>(1)?;
-        self.device
-            .inner()
-            .dtod_copy_async(d_num_rows_src, &mut d_num_rows)
-            .map_err(|e| XlogError::Kernel(format!("Failed to copy row count: {}", e)))?;
-        self.device.synchronize()?;
+        let d_num_rows = d_num_rows_src.retain();
 
         Ok(CudaBuffer::from_columns(
             vec![dst_col.into()],
@@ -917,6 +912,11 @@ impl super::CudaKernelProvider {
         if a.num_rows() == 0 {
             return self.create_empty_buffer(schema);
         }
+        if source_type == target {
+            let mut extracted = self.extract_column(a, 0)?;
+            extracted.set_schema(schema);
+            return Ok(extracted);
+        }
 
         let n: u32 = a.num_rows().try_into().map_err(|_| {
             XlogError::Kernel(format!(
@@ -967,9 +967,16 @@ impl super::CudaKernelProvider {
         }
         .map_err(|e| XlogError::Kernel(format!("cast failed: {}", e)))?;
 
+        let d_num_rows = self.clone_device_row_count_async(a)?;
         self.device.synchronize()?;
 
-        self.buffer_from_columns_with_device_count(vec![out.into()], a.num_rows(), schema, a)
+        Ok(Self::wrap_columns_with_device_count(
+            vec![out.into()],
+            a.num_rows(),
+            d_num_rows,
+            schema,
+            a,
+        ))
     }
 
     /// Helper for binary arithmetic operations on device.

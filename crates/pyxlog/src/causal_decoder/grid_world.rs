@@ -776,6 +776,40 @@ fn parse_scene_facts(obj: &Bound<'_, PyAny>) -> PyResult<SceneFacts> {
             relations.insert(name, SceneRelationData::from_dlpack(tensors));
         } else {
             let parse_row = |entry: &Bound<'_, PyAny>| -> PyResult<Vec<i128>> {
+                if let Ok(tup) = entry.cast::<pyo3::types::PyTuple>() {
+                    let mut row = Vec::with_capacity(tup.len());
+                    for cell in tup.iter() {
+                        if cell.is_instance_of::<PyString>() || cell.is_instance_of::<PyBytes>() {
+                            return Err(PyValueError::new_err(format!(
+                                "scene_facts relation {name:?} cells must be integers"
+                            )));
+                        }
+                        let val: i128 = cell.extract().map_err(|_| {
+                            PyValueError::new_err(format!(
+                                "scene_facts relation {name:?} cells must be integers"
+                            ))
+                        })?;
+                        row.push(val);
+                    }
+                    return Ok(row);
+                }
+                if let Ok(list) = entry.cast::<pyo3::types::PyList>() {
+                    let mut row = Vec::with_capacity(list.len());
+                    for cell in list.iter() {
+                        if cell.is_instance_of::<PyString>() || cell.is_instance_of::<PyBytes>() {
+                            return Err(PyValueError::new_err(format!(
+                                "scene_facts relation {name:?} cells must be integers"
+                            )));
+                        }
+                        let val: i128 = cell.extract().map_err(|_| {
+                            PyValueError::new_err(format!(
+                                "scene_facts relation {name:?} cells must be integers"
+                            ))
+                        })?;
+                        row.push(val);
+                    }
+                    return Ok(row);
+                }
                 if entry.is_instance_of::<PyString>() || entry.is_instance_of::<PyBytes>() {
                     return Err(PyValueError::new_err(format!(
                         "scene_facts relation {name:?} rows must be integer tuples"
@@ -806,7 +840,8 @@ fn parse_scene_facts(obj: &Bound<'_, PyAny>) -> PyResult<SceneFacts> {
                 }
                 Ok(row)
             };
-            let mut rows = vec![parse_row(&first)?];
+            let mut rows = Vec::with_capacity(v.len().unwrap_or(1).max(1));
+            rows.push(parse_row(&first)?);
             for item_res in iter {
                 rows.push(parse_row(&item_res?)?);
             }

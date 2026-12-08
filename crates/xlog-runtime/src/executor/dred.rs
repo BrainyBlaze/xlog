@@ -323,7 +323,7 @@ impl Executor {
         }
         let only_in_a = self.provider.diff_gpu(a, b)?;
         if self.buffer_row_count(&only_in_a)? == 0 {
-            return self.clone_buffer(a);
+            return self.provider.retain_buffer_shallow(a);
         }
         self.provider.diff_gpu(a, &only_in_a)
     }
@@ -474,7 +474,7 @@ impl Executor {
             if self.buffer_row_count(cur)? > 0 {
                 all_r_old_empty = false;
             }
-            r_old.insert(pred.clone(), self.clone_buffer(cur)?);
+            r_old.insert(pred.clone(), self.provider.retain_buffer_shallow(cur)?);
         }
 
         let mut scratch = DredScratchRegistry::new(self);
@@ -491,7 +491,7 @@ impl Executor {
                 if !is_recursive {
                     let mut ins_rel_map: HashMap<String, RelId> = HashMap::new();
                     for dep in &active_lower_ins {
-                        let buf = self.clone_buffer(
+                        let buf = self.provider.retain_buffer_shallow(
                             ins_deltas.get(dep).expect("active_lower_ins checked above"),
                         )?;
                         let (rel_id, tmp_name) = scratch.allocate(self, "ins", dep);
@@ -569,7 +569,7 @@ impl Executor {
                 Vec::with_capacity(active_lower_dels.len());
             for dep in &active_lower_dels {
                 if let Some(old_snap) = old_snapshots.get(dep) {
-                    let old_clone = self.clone_buffer(old_snap)?;
+                    let old_clone = self.provider.retain_buffer_shallow(old_snap)?;
                     let prev_new = self.store_remove(dep);
                     self.store_put(dep, old_clone);
                     if let Some(prev_new) = prev_new {
@@ -582,7 +582,7 @@ impl Executor {
                 // Seed over-deletions from lower-stratum `del_deltas`.
                 let mut lower_del_rels: HashMap<String, RelId> = HashMap::new();
                 for dep in &active_lower_dels {
-                    let buf = self.clone_buffer(
+                    let buf = self.provider.retain_buffer_shallow(
                         del_deltas
                             .get(dep)
                             .expect("active_lower_dels checked above"),
@@ -606,7 +606,7 @@ impl Executor {
                     let cand = seed_cand.get(pred).expect("seed_cand populated");
                     let old_buf = r_old.get(pred).expect("r_old populated");
                     let clipped = self.intersect_gpu_buffers(cand, old_buf)?;
-                    let cloned = self.clone_buffer(&clipped)?;
+                    let cloned = self.provider.retain_buffer_shallow(&clipped)?;
                     over_deleted.insert(pred.clone(), clipped);
                     frontier.insert(pred.clone(), cloned);
                 }
@@ -628,7 +628,7 @@ impl Executor {
                             if self.buffer_row_count(f_buf)? > 0 {
                                 let (rel_id, tmp_name) =
                                     scc_del_rels.get(pred).expect("scc_del_rels populated");
-                                let cloned = self.clone_buffer(f_buf)?;
+                                let cloned = self.provider.retain_buffer_shallow(f_buf)?;
                                 self.store_put(tmp_name, cloned);
                                 active_map.insert(pred.clone(), *rel_id);
                             }
@@ -702,7 +702,7 @@ impl Executor {
                     let old_buf = r_old.get(pred).expect("r_old populated");
                     let od = over_deleted.get(pred).expect("over_deleted populated");
                     let surviving = if self.buffer_row_count(od)? == 0 {
-                        self.clone_buffer(old_buf)?
+                        self.provider.retain_buffer_shallow(old_buf)?
                     } else {
                         self.provider.diff_gpu(old_buf, od)?
                     };
@@ -723,7 +723,7 @@ impl Executor {
                 // run delta-only evaluation for `active_lower_ins`.
                 let mut ins_rel_map: HashMap<String, RelId> = HashMap::new();
                 for dep in &active_lower_ins {
-                    let buf = self.clone_buffer(
+                    let buf = self.provider.retain_buffer_shallow(
                         ins_deltas.get(dep).expect("active_lower_ins checked above"),
                     )?;
                     let (rel_id, tmp_name) = scratch.allocate(self, "ins2", dep);
@@ -775,7 +775,7 @@ impl Executor {
             let out_del = if old_rows == 0 {
                 None
             } else if new_rows == 0 {
-                Some(self.clone_buffer(&old_buf)?)
+                Some(self.provider.retain_buffer_shallow(&old_buf)?)
             } else {
                 let d = self.provider.diff_gpu(&old_buf, new_buf)?;
                 if self.buffer_row_count(&d)? > 0 {
@@ -788,7 +788,7 @@ impl Executor {
             let out_ins = if new_rows == 0 {
                 None
             } else if old_rows == 0 {
-                Some(self.clone_buffer(new_buf)?)
+                Some(self.provider.retain_buffer_shallow(new_buf)?)
             } else {
                 let i = self.provider.diff_gpu(new_buf, &old_buf)?;
                 if self.buffer_row_count(&i)? > 0 {

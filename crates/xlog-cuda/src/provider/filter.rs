@@ -2131,4 +2131,137 @@ impl super::CudaKernelProvider {
         drop(scan_scratch);
         compacted
     }
+
+    /// Compare a single buffer column directly against a host scalar constant
+    /// using the scalar-immediate `filter_compare_*` kernels without allocating
+    /// a temporary constant column or synchronizing the stream.
+    pub fn compare_column_const_mask(
+        &self,
+        input: &CudaBuffer,
+        col_idx: usize,
+        op: u8,
+        scalar_bytes: &[u8],
+    ) -> Result<TrackedCudaSlice<u8>> {
+        let col_type = input
+            .schema()
+            .column_type(col_idx)
+            .ok_or_else(|| XlogError::Kernel(format!("Column {} not found", col_idx)))?;
+        if scalar_bytes.len() != col_type.size_bytes() {
+            return Err(XlogError::Kernel(format!(
+                "compare_column_const_mask: scalar byte len {} does not match {:?} ({})",
+                scalar_bytes.len(),
+                col_type,
+                col_type.size_bytes()
+            )));
+        }
+        if input.is_empty() {
+            return self.memory.alloc::<u8>(0);
+        }
+        let n = u32::try_from(input.num_rows()).map_err(|_| {
+            XlogError::Kernel(format!(
+                "compare_column_const_mask supports at most {} rows, got {}",
+                u32::MAX,
+                input.num_rows()
+            ))
+        })?;
+        let col = input
+            .column(col_idx)
+            .ok_or_else(|| XlogError::Kernel(format!("Column {} not found in buffer", col_idx)))?;
+        let expected_bytes = (n as usize)
+            .checked_mul(col_type.size_bytes())
+            .ok_or_else(|| XlogError::Kernel("compare_column_const_mask size overflow".into()))?;
+        if col.num_bytes() < expected_bytes {
+            return Err(XlogError::Kernel(format!(
+                "Column {} has {} bytes but expected at least {}",
+                col_idx,
+                col.num_bytes(),
+                expected_bytes
+            )));
+        }
+
+        let mut d_mask = self.memory.alloc::<u8>(n as usize)?;
+        let device = self.device.inner();
+        let config = LaunchConfig::for_num_elems(n);
+
+        macro_rules! launch_scalar_cmp {
+            ($kernel_name:expr, $val:expr) => {{
+                let func = device
+                    .get_func(FILTER_MODULE, $kernel_name)
+                    .ok_or_else(|| XlogError::Kernel(format!("{} kernel not found", $kernel_name)))?;
+                // SAFETY: kernel signature matches filter_compare_*(col, constant, num_rows, op, mask).
+                unsafe { func.clone().launch(config, (col, $val, n, op, &mut d_mask)) }
+                    .map_err(|e| XlogError::Kernel(format!("{} failed: {}", $kernel_name, e)))?;
+            }};
+        }
+
+        match col_type {
+            ScalarType::U32 | ScalarType::Symbol => {
+                let value = u32::from_le_bytes(scalar_bytes.try_into().unwrap());
+                launch_scalar_cmp!(filter_kernels::FILTER_COMPARE_U32, value);
+            }
+            ScalarType::I32 => {
+                let value = i32::from_le_bytes(scalar_bytes.try_into().unwrap());
+                launch_scalar_cmp!(filter_kernels::FILTER_COMPARE_I32, value);
+            }
+            ScalarType::U64 => {
+                let value = u64::from_le_bytes(scalar_bytes.try_into().unwrap());
+                launch_scalar_cmp!(filter_kernels::FILTER_COMPARE_U64, value);
+            }
+            ScalarType::I64 => {
+                let value = i64::from_le_bytes(scalar_bytes.try_into().unwrap());
+                launch_scalar_cmp!(filter_kernels::FILTER_COMPARE_I64, value);
+            }
+            ScalarType::F32 => {
+                let value = f32::from_le_bytes(scalar_bytes.try_into().unwrap());
+                launch_scalar_cmp!(filter_kernels::FILTER_COMPARE_F32, value);
+            }
+            ScalarType::F64 => {
+                let value = f64::from_le_bytes(scalar_bytes.try_into().unwrap());
+                launch_scalar_cmp!(filter_kernels::FILTER_COMPARE_F64, value);
+            }
+            ScalarType::Bool => {
+                launch_scalar_cmp!(filter_kernels::FILTER_COMPARE_U8, scalar_bytes[0]);
+            }
+        }
+
+        Ok(d_mask)
+    }
+
+    /// Count active entries in `d_mask[..logical_rows]` on GPU without
+    /// allocating prefix-sum arrays or compacting any data columns.
+    pub fn count_device_mask(
+        &self,
+        input: &CudaBuffer,
+        d_mask: &impl DeviceRead<u8>,
+    ) -> Result<u32> {
+        let d_mask = &d_mask.device_view();
+        let logical_rows = self.device_row_count(input)?;
+        if logical_rows == 0 || d_mask.is_empty() {
+            return Ok(0);
+        }
+        let n = u32::try_from(logical_rows.min(d_mask.len())).map_err(|_| {
+            XlogError::Kernel(format!(
+                "count_device_mask supports at most {} rows, got {}",
+                u32::MAX,
+                logical_rows
+            ))
+        })?;
+        let device = self.device.inner();
+        let mut d_count = self.memory.alloc::<u32>(1)?;
+        device
+            .memset_zeros_async(&mut d_count)
+            .map_err(|e| XlogError::Kernel(format!("Failed to zero mask count: {}", e)))?;
+
+        let count_fn = device
+            .get_func(SCAN_MODULE, scan_kernels::COUNT_MASK)
+            .ok_or_else(|| XlogError::Kernel("count_mask kernel not found".to_string()))?;
+        let config = LaunchConfig::for_num_elems(n);
+
+        // SAFETY: count_mask(const uint8_t* mask, uint32_t n, uint32_t* count)
+        unsafe { count_fn.clone().launch(config, (d_mask, n, &mut d_count)) }
+            .map_err(|e| XlogError::Kernel(format!("count_mask failed: {}", e)))?;
+
+        // `dtoh_scalar_untracked` synchronizes the stream before returning.
+        self.dtoh_scalar_untracked::<u32>(&d_count, 0)
+    }
 }

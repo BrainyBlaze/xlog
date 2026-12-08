@@ -4307,6 +4307,22 @@ impl super::CudaKernelProvider {
         buffer: &CudaBuffer,
         key_cols: &[usize],
     ) -> Result<PackedKeyData> {
+        let packed = self.compute_hashes_and_pack_keys_async(buffer, key_cols)?;
+        if !packed.hashes.is_empty() {
+            self.device.synchronize()?;
+        }
+        Ok(packed)
+    }
+
+    /// Enqueue composite key packing and hashing without inserting a host sync.
+    ///
+    /// Callers must keep `buffer` and the returned `PackedKeyData` live until a
+    /// subsequent stream synchronization on the same device stream.
+    fn compute_hashes_and_pack_keys_async(
+        &self,
+        buffer: &CudaBuffer,
+        key_cols: &[usize],
+    ) -> Result<PackedKeyData> {
         if key_cols.is_empty() {
             return Err(XlogError::Kernel(
                 "compute_hashes_and_pack_keys: no key columns specified".into(),
@@ -4390,7 +4406,6 @@ impl super::CudaKernelProvider {
                 })?;
                 row_offset += chunk_bytes;
             }
-            self.device.synchronize()?;
         }
 
         Ok(PackedKeyData {
@@ -4611,12 +4626,25 @@ impl super::CudaKernelProvider {
         let num_left = num_left as u32;
         let num_right = num_right as u32;
 
-        // Compute composite hashes and pack keys for both sides
-        let left_packed = self.compute_hashes_and_pack_keys(left, left_keys)?;
-        let right_packed = self.compute_hashes_and_pack_keys(right, right_keys)?;
+        // Compute composite hashes and pack keys for both sides on the FIFO stream;
+        // `build_hash_table_v2` synchronizes before returning.
+        let left_packed = self.compute_hashes_and_pack_keys_async(left, left_keys)?;
+        let right_packed = match self.compute_hashes_and_pack_keys_async(right, right_keys) {
+            Ok(packed) => packed,
+            Err(err) => {
+                let _ = self.device.synchronize();
+                return Err(err);
+            }
+        };
 
         // Build hash table from right side (cache-friendly bucket layout).
-        let table = self.build_hash_table_v2(&right_packed.hashes, num_right)?;
+        let table = match self.build_hash_table_v2(&right_packed.hashes, num_right) {
+            Ok(table) => table,
+            Err(err) => {
+                let _ = self.device.synchronize();
+                return Err(err);
+            }
+        };
 
         // Count join output (no truncation) to size buffers precisely.
         //
@@ -4793,8 +4821,9 @@ impl super::CudaKernelProvider {
         let num_left = num_left as u32;
 
         // Compute composite hashes and pack probe keys.
-        let left_packed = self.compute_hashes_and_pack_keys(left, left_keys)?;
+        let left_packed = self.compute_hashes_and_pack_keys_async(left, left_keys)?;
         if left_packed.key_bytes != index.key_bytes {
+            let _ = self.device.synchronize();
             return Err(XlogError::Kernel(
                 "Join key byte width mismatch between probe and cached index".to_string(),
             ));
@@ -4986,12 +5015,25 @@ impl super::CudaKernelProvider {
         let num_left = num_left as u32;
         let num_right = num_right as u32;
 
-        // Compute composite hashes and pack keys for both sides
-        let left_packed = self.compute_hashes_and_pack_keys(left, left_keys)?;
-        let right_packed = self.compute_hashes_and_pack_keys(right, right_keys)?;
+        // Compute composite hashes and pack keys for both sides on the FIFO stream;
+        // `build_hash_table_v2` synchronizes before returning.
+        let left_packed = self.compute_hashes_and_pack_keys_async(left, left_keys)?;
+        let right_packed = match self.compute_hashes_and_pack_keys_async(right, right_keys) {
+            Ok(packed) => packed,
+            Err(err) => {
+                let _ = self.device.synchronize();
+                return Err(err);
+            }
+        };
 
         // Build hash table from right side (cache-friendly bucket layout).
-        let table = self.build_hash_table_v2(&right_packed.hashes, num_right)?;
+        let table = match self.build_hash_table_v2(&right_packed.hashes, num_right) {
+            Ok(table) => table,
+            Err(err) => {
+                let _ = self.device.synchronize();
+                return Err(err);
+            }
+        };
 
         // Allocate output mask
         let d_has_match = self.memory.alloc::<u8>(num_left as usize)?;
@@ -5037,8 +5079,11 @@ impl super::CudaKernelProvider {
                 .map_err(|e| XlogError::Kernel(format!("hash_join_semi failed: {}", e)))?;
         }
 
-        self.device.synchronize()?;
-        self.filter_by_device_mask(left, &d_has_match)
+        let filtered = self.filter_by_device_mask(left, &d_has_match);
+        if filtered.is_err() {
+            let _ = self.device.synchronize();
+        }
+        filtered
     }
 
     /// Compute a per-row membership mask on device: for each row in `probe`,
@@ -5214,8 +5259,9 @@ impl super::CudaKernelProvider {
 
         let num_left = num_left as u32;
 
-        let left_packed = self.compute_hashes_and_pack_keys(left, left_keys)?;
+        let left_packed = self.compute_hashes_and_pack_keys_async(left, left_keys)?;
         if left_packed.key_bytes != index.key_bytes {
+            let _ = self.device.synchronize();
             return Err(XlogError::Kernel(
                 "Join key byte width mismatch between probe and cached index".to_string(),
             ));
@@ -5263,8 +5309,11 @@ impl super::CudaKernelProvider {
                 .map_err(|e| XlogError::Kernel(format!("hash_join_semi failed: {}", e)))?;
         }
 
-        self.device.synchronize()?;
-        self.filter_by_device_mask(left, &d_has_match)
+        let filtered = self.filter_by_device_mask(left, &d_has_match);
+        if filtered.is_err() {
+            let _ = self.device.synchronize();
+        }
+        filtered
     }
 
     /// Anti-join implementation: return left rows that have NO matches in right
@@ -5322,12 +5371,25 @@ impl super::CudaKernelProvider {
         let num_left = num_left as u32;
         let num_right = num_right as u32;
 
-        // Compute composite hashes and pack keys for both sides
-        let left_packed = self.compute_hashes_and_pack_keys(left, left_keys)?;
-        let right_packed = self.compute_hashes_and_pack_keys(right, right_keys)?;
+        // Compute composite hashes and pack keys for both sides on the FIFO stream;
+        // `build_hash_table_v2` synchronizes before returning.
+        let left_packed = self.compute_hashes_and_pack_keys_async(left, left_keys)?;
+        let right_packed = match self.compute_hashes_and_pack_keys_async(right, right_keys) {
+            Ok(packed) => packed,
+            Err(err) => {
+                let _ = self.device.synchronize();
+                return Err(err);
+            }
+        };
 
         // Build hash table from right side (cache-friendly bucket layout).
-        let table = self.build_hash_table_v2(&right_packed.hashes, num_right)?;
+        let table = match self.build_hash_table_v2(&right_packed.hashes, num_right) {
+            Ok(table) => table,
+            Err(err) => {
+                let _ = self.device.synchronize();
+                return Err(err);
+            }
+        };
 
         // Allocate output mask
         let d_no_match = self.memory.alloc::<u8>(num_left as usize)?;
@@ -5373,8 +5435,11 @@ impl super::CudaKernelProvider {
                 .map_err(|e| XlogError::Kernel(format!("hash_join_anti failed: {}", e)))?;
         }
 
-        self.device.synchronize()?;
-        self.filter_by_device_mask(left, &d_no_match)
+        let filtered = self.filter_by_device_mask(left, &d_no_match);
+        if filtered.is_err() {
+            let _ = self.device.synchronize();
+        }
+        filtered
     }
 
     fn hash_join_anti_indexed(
@@ -5403,8 +5468,9 @@ impl super::CudaKernelProvider {
 
         let num_left = num_left as u32;
 
-        let left_packed = self.compute_hashes_and_pack_keys(left, left_keys)?;
+        let left_packed = self.compute_hashes_and_pack_keys_async(left, left_keys)?;
         if left_packed.key_bytes != index.key_bytes {
+            let _ = self.device.synchronize();
             return Err(XlogError::Kernel(
                 "Join key byte width mismatch between probe and cached index".to_string(),
             ));
@@ -5451,8 +5517,11 @@ impl super::CudaKernelProvider {
                 .map_err(|e| XlogError::Kernel(format!("hash_join_anti failed: {}", e)))?;
         }
 
-        self.device.synchronize()?;
-        self.filter_by_device_mask(left, &d_no_match)
+        let filtered = self.filter_by_device_mask(left, &d_no_match);
+        if filtered.is_err() {
+            let _ = self.device.synchronize();
+        }
+        filtered
     }
 
     fn hash_join_left_outer_indexed(
@@ -5486,8 +5555,9 @@ impl super::CudaKernelProvider {
 
         let num_left = num_left as u32;
 
-        let left_packed = self.compute_hashes_and_pack_keys(left, left_keys)?;
+        let left_packed = self.compute_hashes_and_pack_keys_async(left, left_keys)?;
         if left_packed.key_bytes != index.key_bytes {
+            let _ = self.device.synchronize();
             return Err(XlogError::Kernel(
                 "Join key byte width mismatch between probe and cached index".to_string(),
             ));
@@ -5858,12 +5928,25 @@ impl super::CudaKernelProvider {
         let num_left = num_left as u32;
         let num_right = num_right as u32;
 
-        // Compute composite hashes and pack keys for both sides
-        let left_packed = self.compute_hashes_and_pack_keys(left, left_keys)?;
-        let right_packed = self.compute_hashes_and_pack_keys(right, right_keys)?;
+        // Compute composite hashes and pack keys for both sides on the FIFO stream;
+        // `build_hash_table_v2` synchronizes before returning.
+        let left_packed = self.compute_hashes_and_pack_keys_async(left, left_keys)?;
+        let right_packed = match self.compute_hashes_and_pack_keys_async(right, right_keys) {
+            Ok(packed) => packed,
+            Err(err) => {
+                let _ = self.device.synchronize();
+                return Err(err);
+            }
+        };
 
         // Build hash table from right side (cache-friendly bucket layout).
-        let table = self.build_hash_table_v2(&right_packed.hashes, num_right)?;
+        let table = match self.build_hash_table_v2(&right_packed.hashes, num_right) {
+            Ok(table) => table,
+            Err(err) => {
+                let _ = self.device.synchronize();
+                return Err(err);
+            }
+        };
 
         // Allocate mask for semi-join to check which left rows have matches
         let d_has_match = self.memory.alloc::<u8>(num_left as usize)?;
@@ -6320,6 +6403,107 @@ impl super::CudaKernelProvider {
             cloned.certify_canonical_full_row_set();
         }
         Ok(cloned)
+    }
+
+    /// Zero-copy shallow retain of a read-only buffer whose columns are all
+    /// XLOG-owned (`CudaColumn::Owned`). Falls back to `clone_buffer` if any
+    /// column wraps an external DLPack or Arrow device import.
+    pub fn retain_buffer_shallow(&self, buffer: &CudaBuffer) -> Result<CudaBuffer> {
+        let mut retained_columns = Vec::with_capacity(buffer.arity());
+        for col in buffer.columns() {
+            match col {
+                CudaColumn::Owned(slice) => {
+                    retained_columns.push(CudaColumn::Owned(slice.retain()))
+                }
+                CudaColumn::Dlpack(_) | CudaColumn::ArrowDevice(_) => {
+                    return self.clone_buffer(buffer);
+                }
+            }
+        }
+        let d_num_rows = buffer.num_rows_device().retain();
+        let mut retained = Self::wrap_columns_with_device_count(
+            retained_columns,
+            buffer.row_cap,
+            d_num_rows,
+            buffer.schema().clone(),
+            buffer,
+        );
+        if buffer.canonical_full_row_set_certified() {
+            retained.certify_canonical_full_row_set();
+        }
+        Ok(retained)
+    }
+
+    /// Construct a new buffer retaining every owned column of `template` except
+    /// `col_idx`, replacing column `col_idx` with freshly uploaded `bytes` in a
+    /// single H2D copy. Useful when static coordinate columns stay resident on
+    /// GPU and only one dynamic payload column changes across steps.
+    pub fn replace_column_from_bytes(
+        &self,
+        template: &CudaBuffer,
+        col_idx: usize,
+        bytes: &[u8],
+    ) -> Result<CudaBuffer> {
+        if col_idx >= template.arity() {
+            return Err(XlogError::Kernel(format!(
+                "replace_column_from_bytes: column {col_idx} out of bounds for arity {}",
+                template.arity()
+            )));
+        }
+        let elem_size = template
+            .schema()
+            .column_type(col_idx)
+            .ok_or_else(|| XlogError::Kernel(format!("Column {col_idx} type missing")))?
+            .size_bytes();
+        let expected_bytes = (template.num_rows() as usize)
+            .checked_mul(elem_size)
+            .ok_or_else(|| XlogError::Kernel("replace_column_from_bytes size overflow".into()))?;
+        if bytes.len() != expected_bytes {
+            return Err(XlogError::Kernel(format!(
+                "replace_column_from_bytes: column {col_idx} got {} bytes, expected {expected_bytes}",
+                bytes.len()
+            )));
+        }
+
+        let mut d_new_col = self.memory.alloc::<u8>(bytes.len())?;
+        if !bytes.is_empty() {
+            self.htod_sync_copy_into_tracked(bytes, &mut d_new_col)
+                .map_err(|e| {
+                    XlogError::Kernel(format!(
+                        "Failed to upload replacement column {col_idx}: {e}"
+                    ))
+                })?;
+        }
+
+        let mut new_columns = Vec::with_capacity(template.arity());
+        let mut new_col_opt = Some(d_new_col);
+        for (idx, col) in template.columns().iter().enumerate() {
+            if idx == col_idx {
+                new_columns.push(new_col_opt.take().expect("col_idx visited once").into());
+                continue;
+            }
+            match col {
+                CudaColumn::Owned(slice) => new_columns.push(CudaColumn::Owned(slice.retain())),
+                CudaColumn::Dlpack(_) | CudaColumn::ArrowDevice(_) => {
+                    let mut copy = self.memory.alloc::<u8>(col.len())?;
+                    if !col.is_empty() {
+                        self.device.inner().dtod_copy(col, &mut copy).map_err(|e| {
+                            XlogError::Kernel(format!("Failed to clone column {idx}: {e}"))
+                        })?;
+                    }
+                    new_columns.push(copy.into());
+                }
+            }
+        }
+
+        let d_num_rows = template.num_rows_device().retain();
+        Ok(Self::wrap_columns_with_device_count(
+            new_columns,
+            template.row_cap,
+            d_num_rows,
+            template.schema().clone(),
+            template,
+        ))
     }
     // ============== Arithmetic Operations (GPU) ==============
 

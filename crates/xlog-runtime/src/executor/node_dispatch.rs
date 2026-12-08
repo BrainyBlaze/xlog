@@ -79,7 +79,7 @@ impl Executor {
         self.stats.update_cardinality(rel, buffer.num_rows());
         self.stats.update_byte_size(rel, buffer.estimated_bytes());
 
-        self.clone_buffer(buffer)
+        self.provider.retain_buffer_shallow(buffer)
     }
 
     /// Execute a single RIR node tree
@@ -109,7 +109,7 @@ impl Executor {
                 .common_subexpression_cache
                 .remove(&key)
                 .expect("cache key checked above");
-            let result = self.clone_buffer(&cached)?;
+            let result = self.provider.retain_buffer_shallow(&cached)?;
             self.common_subexpression_cache.insert(key, cached);
             self.common_subexpression_stats.hits =
                 self.common_subexpression_stats.hits.saturating_add(1);
@@ -119,29 +119,14 @@ impl Executor {
         self.common_subexpression_stats.misses =
             self.common_subexpression_stats.misses.saturating_add(1);
         let result = self.execute_node_uncached(node)?;
-        let cached = self.clone_buffer(&result)?;
+        let cached = self.provider.retain_buffer_shallow(&result)?;
         self.common_subexpression_cache.insert(key, cached);
         Ok(result)
     }
 
     fn execute_node_uncached(&mut self, node: &RirNode) -> Result<CudaBuffer> {
         match node {
-            RirNode::Unit => {
-                // Materialize the relational "unit" ({()}) as a 0-arity buffer with one row.
-                let mut d_num_rows = self.provider.memory().alloc::<u32>(1)?;
-                self.provider
-                    .htod_launch_metadata_sync_copy_into(&[1u32], &mut d_num_rows)
-                    .map_err(|e| {
-                        XlogError::Kernel(format!("Failed to create unit row count: {}", e))
-                    })?;
-                Ok(CudaBuffer::from_columns_with_host_count(
-                    Vec::new(),
-                    1,
-                    d_num_rows,
-                    Schema::new(vec![]),
-                    1,
-                ))
-            }
+            RirNode::Unit => self.get_or_create_unit_buffer(),
 
             RirNode::Scan { rel } => {
                 let start = self.profiler.start_op();
@@ -155,19 +140,7 @@ impl Executor {
                 Ok(result)
             }
 
-            RirNode::Filter { input, predicate } => {
-                let input_buf = self.execute_node(input)?;
-                let input_rows = input_buf.num_rows();
-                let start = self.profiler.start_op();
-                let result = self.execute_filter(&input_buf, predicate)?;
-                if let Some(start) = start {
-                    let mem = self.provider.memory().allocated_bytes();
-                    self.profiler
-                        .record_op("filter", input_rows, result.num_rows(), start, mem);
-                    self.profiler.record_peak_memory(mem);
-                }
-                Ok(result)
-            }
+            RirNode::Filter { .. } => self.execute_filter_chain(node),
 
             RirNode::Project { .. } => self.execute_project_chain(node),
 
@@ -178,6 +151,113 @@ impl Executor {
                 right_keys,
                 join_type,
             } => {
+                // Zero-key inner join: handles lifted zero-arity ground guards
+                // `{()} × R = R` and `∅ × R = ∅` without launching any join kernel.
+                if left_keys.is_empty() && right_keys.is_empty() && *join_type == JoinType::Inner {
+                    let left_buf = self.execute_node(left)?;
+                    let left_rows = self.buffer_row_count(&left_buf)?;
+                    if left_rows == 0 {
+                        if let Some(right_schema) = self.infer_rir_schema(right) {
+                            let out_schema = if left_buf.arity() == 0 {
+                                right_schema
+                            } else {
+                                Self::combine_join_schemas(left_buf.schema(), &right_schema)
+                            };
+                            let start = self.profiler.start_op();
+                            let result = self.create_empty_buffer(out_schema)?;
+                            if let Some(start) = start {
+                                let mem = self.provider.memory().allocated_bytes();
+                                self.profiler.record_op("join", 0, 0, start, mem);
+                                self.profiler.record_peak_memory(mem);
+                            }
+                            return Ok(result);
+                        }
+                    } else if left_buf.arity() == 0 {
+                        return self.execute_node(right);
+                    }
+                    let right_buf = self.execute_node(right)?;
+                    let right_rows = self.buffer_row_count(&right_buf)?;
+                    if left_rows == 0 || right_rows == 0 {
+                        let out_schema = if left_buf.arity() == 0 {
+                            right_buf.schema().clone()
+                        } else if right_buf.arity() == 0 {
+                            left_buf.schema().clone()
+                        } else {
+                            Self::combine_join_schemas(left_buf.schema(), right_buf.schema())
+                        };
+                        return self.create_empty_buffer(out_schema);
+                    }
+                    if right_buf.arity() == 0 {
+                        return Ok(left_buf);
+                    }
+                    return Err(XlogError::Kernel(
+                        "Join requires at least one key column".to_string(),
+                    ));
+                }
+
+                // Fused anti-join dispatch for lowered stratified negation:
+                // `Semi(L, Diff(Project(L, left_keys), neg))` is set-equivalent to
+                // `Anti(L, neg)` while evaluating `L` once and avoiding sorting/diff.
+                if *join_type == JoinType::Semi {
+                    if let Some((neg_node, neg_keys)) =
+                        Self::extract_fused_anti_join_right(left, right, left_keys, right_keys)
+                    {
+                        let left_rel = match left.as_ref() {
+                            RirNode::Scan { rel } => Some(*rel),
+                            _ => None,
+                        };
+                        let right_rel = match neg_node {
+                            RirNode::Scan { rel } => Some(*rel),
+                            _ => None,
+                        };
+                        let left_buf = self.execute_node(left)?;
+                        if self.buffer_row_count(&left_buf)? == 0 {
+                            if let Some(neg_schema) = self.infer_rir_schema(neg_node) {
+                                if Self::join_keys_compatible(
+                                    left_buf.schema(),
+                                    &neg_schema,
+                                    left_keys,
+                                    &neg_keys,
+                                ) {
+                                    let start = self.profiler.start_op();
+                                    let result =
+                                        self.create_empty_buffer(left_buf.schema().clone())?;
+                                    if let Some(start) = start {
+                                        let mem = self.provider.memory().allocated_bytes();
+                                        self.profiler.record_op("join", 0, 0, start, mem);
+                                        self.profiler.record_peak_memory(mem);
+                                    }
+                                    return Ok(result);
+                                }
+                            }
+                        }
+                        let right_buf = self.execute_node(neg_node)?;
+                        let input_rows = left_buf.num_rows() + right_buf.num_rows();
+                        let start = self.profiler.start_op();
+                        let result = self.execute_join(
+                            &left_buf,
+                            &right_buf,
+                            left_keys,
+                            &neg_keys,
+                            JoinType::Anti,
+                            left_rel,
+                            right_rel,
+                        )?;
+                        if let Some(start) = start {
+                            let mem = self.provider.memory().allocated_bytes();
+                            self.profiler.record_op(
+                                "join",
+                                input_rows,
+                                result.num_rows(),
+                                start,
+                                mem,
+                            );
+                            self.profiler.record_peak_memory(mem);
+                        }
+                        return Ok(result);
+                    }
+                }
+
                 let left_rel = match left.as_ref() {
                     RirNode::Scan { rel } => Some(*rel),
                     _ => None,
@@ -443,6 +523,317 @@ impl Executor {
         }
     }
 
+    fn get_or_create_unit_buffer(&mut self) -> Result<CudaBuffer> {
+        if let Some(cached) = &self.unit_buffer_cache {
+            return self.provider.retain_buffer_shallow(cached);
+        }
+        let mut d_num_rows = self.provider.memory().alloc::<u32>(1)?;
+        self.provider
+            .htod_launch_metadata_sync_copy_into(&[1u32], &mut d_num_rows)
+            .map_err(|e| XlogError::Kernel(format!("Failed to create unit row count: {}", e)))?;
+        let buf = CudaBuffer::from_columns_with_host_count(
+            Vec::new(),
+            1,
+            d_num_rows,
+            Schema::new(vec![]),
+            1,
+        );
+        let retained = self.provider.retain_buffer_shallow(&buf)?;
+        self.unit_buffer_cache = Some(buf);
+        Ok(retained)
+    }
+
+    fn get_or_create_empty_unit_buffer(&mut self) -> Result<CudaBuffer> {
+        if let Some(cached) = &self.empty_unit_buffer_cache {
+            return self.provider.retain_buffer_shallow(cached);
+        }
+        let buf = self.create_empty_buffer(Schema::new(vec![]))?;
+        let retained = self.provider.retain_buffer_shallow(&buf)?;
+        self.empty_unit_buffer_cache = Some(buf);
+        Ok(retained)
+    }
+
+    /// Conservative structural equality check for standard relational RIR subtrees
+    /// used to match the lowered stratified-negation idiom `Semi(L, Diff(Project(L, k), R))`.
+    fn rir_nodes_equal(a: &RirNode, b: &RirNode) -> bool {
+        match (a, b) {
+            (RirNode::Unit, RirNode::Unit) => true,
+            (RirNode::Scan { rel: a }, RirNode::Scan { rel: b }) => a == b,
+            (
+                RirNode::Filter {
+                    input: ia,
+                    predicate: pa,
+                },
+                RirNode::Filter {
+                    input: ib,
+                    predicate: pb,
+                },
+            ) => pa == pb && Self::rir_nodes_equal(ia, ib),
+            (
+                RirNode::Project {
+                    input: ia,
+                    columns: ca,
+                },
+                RirNode::Project {
+                    input: ib,
+                    columns: cb,
+                },
+            ) => ca == cb && Self::rir_nodes_equal(ia, ib),
+            (
+                RirNode::Join {
+                    left: la,
+                    right: ra,
+                    left_keys: lka,
+                    right_keys: rka,
+                    join_type: jta,
+                },
+                RirNode::Join {
+                    left: lb,
+                    right: rb,
+                    left_keys: lkb,
+                    right_keys: rkb,
+                    join_type: jtb,
+                },
+            ) => {
+                jta == jtb
+                    && lka == lkb
+                    && rka == rkb
+                    && Self::rir_nodes_equal(la, lb)
+                    && Self::rir_nodes_equal(ra, rb)
+            }
+            (
+                RirNode::Distinct {
+                    input: ia,
+                    key_cols: ka,
+                },
+                RirNode::Distinct {
+                    input: ib,
+                    key_cols: kb,
+                },
+            ) => ka == kb && Self::rir_nodes_equal(ia, ib),
+            (
+                RirNode::Diff {
+                    left: la,
+                    right: ra,
+                },
+                RirNode::Diff {
+                    left: lb,
+                    right: rb,
+                },
+            ) => Self::rir_nodes_equal(la, lb) && Self::rir_nodes_equal(ra, rb),
+            (RirNode::Union { inputs: ia }, RirNode::Union { inputs: ib }) => {
+                ia.len() == ib.len()
+                    && ia
+                        .iter()
+                        .zip(ib.iter())
+                        .all(|(x, y)| Self::rir_nodes_equal(x, y))
+            }
+            (
+                RirNode::GroupBy {
+                    input: ia,
+                    key_cols: ka,
+                    aggs: aa,
+                },
+                RirNode::GroupBy {
+                    input: ib,
+                    key_cols: kb,
+                    aggs: ab,
+                },
+            ) => ka == kb && aa == ab && Self::rir_nodes_equal(ia, ib),
+            _ => false,
+        }
+    }
+
+    /// Match the lowered stratified-negation idiom:
+    /// `Semi(left, Diff(Project(left, left_keys), neg))` with `right_keys == 0..k`.
+    /// Returns `(neg_inner, neg_key_cols)` so the caller can dispatch a single
+    /// `Anti(left, neg_inner)` join without duplicating `left` or running `Diff`.
+    pub(crate) fn extract_fused_anti_join_right<'a>(
+        left: &RirNode,
+        right: &'a RirNode,
+        left_keys: &[usize],
+        right_keys: &[usize],
+    ) -> Option<(&'a RirNode, Vec<usize>)> {
+        if left_keys.is_empty()
+            || right_keys.len() != left_keys.len()
+            || !right_keys.iter().enumerate().all(|(i, &k)| k == i)
+        {
+            return None;
+        }
+        let RirNode::Diff {
+            left: diff_left,
+            right: diff_right,
+        } = right
+        else {
+            return None;
+        };
+        let diff_left_matches = match diff_left.as_ref() {
+            RirNode::Project { input, columns } => {
+                Self::rir_nodes_equal(input.as_ref(), left)
+                    && columns.len() == left_keys.len()
+                    && columns
+                        .iter()
+                        .zip(left_keys.iter())
+                        .all(|(expr, &k)| matches!(expr, ProjectExpr::Column(c) if *c == k))
+            }
+            other => {
+                Self::rir_nodes_equal(other, left)
+                    && left_keys.iter().enumerate().all(|(i, &k)| k == i)
+            }
+        };
+        if !diff_left_matches {
+            return None;
+        }
+        if let RirNode::Project {
+            input: neg_inner,
+            columns: neg_cols,
+        } = diff_right.as_ref()
+        {
+            if neg_cols.len() == left_keys.len()
+                && neg_cols
+                    .iter()
+                    .all(|expr| matches!(expr, ProjectExpr::Column(_)))
+            {
+                let keys: Vec<usize> = neg_cols
+                    .iter()
+                    .map(|expr| match expr {
+                        ProjectExpr::Column(c) => *c,
+                        ProjectExpr::Computed(_, _) => unreachable!(),
+                    })
+                    .collect();
+                return Some((neg_inner.as_ref(), keys));
+            }
+        }
+        Some((diff_right.as_ref(), (0..left_keys.len()).collect()))
+    }
+
+    fn filter_chain_parts(node: &RirNode) -> (&RirNode, Vec<&xlog_ir::Expr>) {
+        let mut predicates = Vec::new();
+        let mut base = node;
+        while let RirNode::Filter { input, predicate } = base {
+            predicates.push(predicate);
+            base = input;
+        }
+        predicates.reverse();
+        (base, predicates)
+    }
+
+    fn execute_filter_chain(&mut self, node: &RirNode) -> Result<CudaBuffer> {
+        let (base, predicates) = Self::filter_chain_parts(node);
+        let input_buf = self.execute_node(base)?;
+        let input_rows = input_buf.num_rows();
+        let start = self.profiler.start_op();
+        let result = if predicates.len() == 1 {
+            self.execute_filter(&input_buf, predicates[0])?
+        } else {
+            self.execute_filter_conjunction(&input_buf, &predicates)?
+        };
+        if let Some(start) = start {
+            let mem = self.provider.memory().allocated_bytes();
+            self.profiler
+                .record_op("filter", input_rows, result.num_rows(), start, mem);
+            self.profiler.record_peak_memory(mem);
+        }
+        Ok(result)
+    }
+
+    fn extract_single_u64_eq_guard(predicates: &[&xlog_ir::Expr]) -> Option<u64> {
+        if predicates.len() != 1 {
+            return None;
+        }
+        let xlog_ir::Expr::Compare {
+            left,
+            op: xlog_ir::CompareOp::Eq,
+            right,
+        } = predicates[0]
+        else {
+            return None;
+        };
+        let const_val = match (left.as_ref(), right.as_ref()) {
+            (xlog_ir::Expr::Column(0), xlog_ir::Expr::Const(v))
+            | (xlog_ir::Expr::Const(v), xlog_ir::Expr::Column(0)) => v,
+            _ => return None,
+        };
+        match const_val {
+            xlog_ir::ConstValue::U64(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// Evaluate a zero-column existence guard `Project([], Filter*(Scan(rel), ...))`
+    /// without compacting any data columns. For tiny (<= 64 row) single-column `u64`
+    /// sets (when strict D2H mode is off), caches the relation's host values by
+    /// store version so repeated rule-enable and action-selector checks execute in O(1).
+    fn try_execute_zero_arity_guard(&mut self, base: &RirNode) -> Result<Option<CudaBuffer>> {
+        let (filter_base, predicates) = Self::filter_chain_parts(base);
+        if predicates.is_empty() {
+            return Ok(None);
+        }
+
+        const SMALL_U64_SET_CACHE_MAX_ROWS: u32 = 64;
+        if let RirNode::Scan { rel } = filter_base {
+            if !self.provider.strict_deterministic_d2h_enabled() {
+                if let Some(target) = Self::extract_single_u64_eq_guard(&predicates) {
+                    if let Some(rel_name) = self.get_rel_name(*rel).map(str::to_owned) {
+                        if let (Some(buf), Some(version)) =
+                            (self.store.get(&rel_name), self.store.version(&rel_name))
+                        {
+                            if buf.arity() == 1
+                                && buf.schema().column_type(0) == Some(ScalarType::U64)
+                            {
+                                let row_count = self.buffer_row_count(buf)?;
+                                if row_count == 0 {
+                                    self.stats.record_access(*rel);
+                                    return Ok(Some(self.get_or_create_empty_unit_buffer()?));
+                                }
+                                if row_count <= SMALL_U64_SET_CACHE_MAX_ROWS {
+                                    self.stats.record_access(*rel);
+                                    let exists = match self.small_u64_set_cache.get(&rel_name) {
+                                        Some((cached_ver, vals)) if *cached_ver == version => {
+                                            vals.contains(&target)
+                                        }
+                                        _ => {
+                                            let vals =
+                                                self.provider.download_column::<u64>(buf, 0)?;
+                                            let hit = vals.contains(&target);
+                                            self.small_u64_set_cache
+                                                .insert(rel_name, (version, vals));
+                                            hit
+                                        }
+                                    };
+                                    return Ok(Some(if exists {
+                                        self.get_or_create_unit_buffer()?
+                                    } else {
+                                        self.get_or_create_empty_unit_buffer()?
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // General GPU existence count: evaluate the fused predicate mask and count
+        // matching rows via `count_mask` without prefix-sum or column compaction.
+        let input_buf = self.execute_node(filter_base)?;
+        if input_buf.is_empty() || self.buffer_row_count(&input_buf)? == 0 {
+            return Ok(Some(self.get_or_create_empty_unit_buffer()?));
+        }
+        let mask = self.eval_predicate_conjunction_mask_gpu(&input_buf, &predicates)?;
+        let count = self.provider.count_device_mask(&input_buf, &mask)?;
+        if count == 0 {
+            Ok(Some(self.get_or_create_empty_unit_buffer()?))
+        } else if count == 1 {
+            Ok(Some(self.get_or_create_unit_buffer()?))
+        } else {
+            Ok(Some(
+                self.provider
+                    .create_zero_arity_buffer(Schema::new(vec![]), count)?,
+            ))
+        }
+    }
+
     fn project_chain_parts(node: &RirNode) -> (&RirNode, Vec<&[ProjectExpr]>) {
         let mut projections = Vec::new();
         let mut base = node;
@@ -456,6 +847,11 @@ impl Executor {
 
     fn execute_project_chain(&mut self, node: &RirNode) -> Result<CudaBuffer> {
         let (base, projections) = Self::project_chain_parts(node);
+        if projections.len() == 1 && projections[0].is_empty() {
+            if let Some(guard_result) = self.try_execute_zero_arity_guard(base)? {
+                return Ok(guard_result);
+            }
+        }
         let mut result = self.execute_node(base)?;
         for columns in projections {
             let input = result;

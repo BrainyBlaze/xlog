@@ -108,6 +108,86 @@ impl Executor {
         self.provider.filter_by_device_mask(input, &mask)
     }
 
+    /// Evaluate a conjunction of predicates on `input` into a single combined
+    /// device mask on the FIFO stream without intermediate compactions.
+    pub(crate) fn eval_predicate_conjunction_mask_gpu(
+        &self,
+        input: &CudaBuffer,
+        predicates: &[&Expr],
+    ) -> Result<TrackedCudaSlice<u8>> {
+        let n = u32::try_from(input.num_rows()).map_err(|_| {
+            XlogError::Execution(format!(
+                "Predicate evaluation supports at most {} rows, got {}",
+                u32::MAX,
+                input.num_rows()
+            ))
+        })?;
+        let mut iter = predicates.iter();
+        let Some(first) = iter.next() else {
+            return self.mask_filled(n, 1);
+        };
+        let mut acc = self.eval_predicate_mask_gpu(first, input)?;
+        for pred in iter {
+            let next_mask = self.eval_predicate_mask_gpu(pred, input)?;
+            acc = self.mask_and(&acc, &next_mask, n)?;
+        }
+        Ok(acc)
+    }
+
+    /// Execute a fused chain of Filter nodes with a single mask compaction pass.
+    pub(crate) fn execute_filter_conjunction(
+        &self,
+        input: &CudaBuffer,
+        predicates: &[&Expr],
+    ) -> Result<CudaBuffer> {
+        if input.is_empty() || self.buffer_row_count(input)? == 0 {
+            return self.create_empty_buffer(input.schema().clone());
+        }
+        let mask = self.eval_predicate_conjunction_mask_gpu(input, predicates)?;
+        self.provider.filter_by_device_mask(input, &mask)
+    }
+
+    fn try_eval_scalar_const_compare(
+        &self,
+        input: &CudaBuffer,
+        left: &Expr,
+        op: CompareOp,
+        right: &Expr,
+        use_float: bool,
+    ) -> Result<Option<TrackedCudaSlice<u8>>> {
+        let (col_idx, const_val, effective_op) = match (left, right) {
+            (Expr::Column(idx), Expr::Const(val)) => (*idx, val, op),
+            (Expr::Const(val), Expr::Column(idx)) => {
+                let flipped = match op {
+                    CompareOp::Eq => CompareOp::Eq,
+                    CompareOp::Ne => CompareOp::Ne,
+                    CompareOp::Lt => CompareOp::Gt,
+                    CompareOp::Le => CompareOp::Ge,
+                    CompareOp::Gt => CompareOp::Lt,
+                    CompareOp::Ge => CompareOp::Le,
+                };
+                (*idx, val, flipped)
+            }
+            _ => return Ok(None),
+        };
+        let Some(col_type) = input.schema().column_type(col_idx) else {
+            return Ok(None);
+        };
+        let (bytes, const_type) = self.const_to_bytes_and_type(const_val);
+        if col_type != const_type {
+            return Ok(None);
+        }
+        if use_float && col_type != ScalarType::F64 {
+            return Ok(None);
+        }
+        Ok(Some(self.provider.compare_column_const_mask(
+            input,
+            col_idx,
+            effective_op as u8,
+            &bytes,
+        )?))
+    }
+
     pub(crate) fn eval_predicate_mask_gpu(
         &self,
         expr: &Expr,
@@ -494,9 +574,15 @@ impl Executor {
                         Expr::Compare { left, op, right } => {
                             let use_float = Self::expr_may_be_float(left, input.schema())
                                 || Self::expr_may_be_float(right, input.schema());
-                            tasks.push(ExpressionTask::FinishComparison { op: *op, use_float });
-                            tasks.push(ExpressionTask::Arithmetic(right));
-                            tasks.push(ExpressionTask::Arithmetic(left));
+                            if let Some(mask) = self
+                                .try_eval_scalar_const_compare(input, left, *op, right, use_float)?
+                            {
+                                values.push(ExpressionValue::Predicate(mask));
+                            } else {
+                                tasks.push(ExpressionTask::FinishComparison { op: *op, use_float });
+                                tasks.push(ExpressionTask::Arithmetic(right));
+                                tasks.push(ExpressionTask::Arithmetic(left));
+                            }
                         }
                         Expr::And(expressions) => Self::schedule_mask_fold(
                             &mut tasks,
@@ -770,15 +856,9 @@ impl Executor {
             // list of column buffers would manufacture a zero-row relation and make
             // ground negation treat every matching atom as absent.
             let projected_schema = self.project_schema(input.schema(), columns)?;
-            let rows = self.provider.device_row_count(input)?;
-            let rows = u32::try_from(rows).map_err(|_| {
-                XlogError::Execution(format!(
-                    "zero-column projection row count {rows} exceeds the GPU range"
-                ))
-            })?;
-            return self
+            return Ok(self
                 .provider
-                .create_zero_arity_buffer(projected_schema, rows);
+                .retain_zero_arity_buffer(input, projected_schema));
         }
 
         // Build result columns as single-column CudaBuffers
