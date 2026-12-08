@@ -77,6 +77,54 @@ fn test_xlog_run_rejects_overflowing_memory_budget() {
 }
 
 #[test]
+fn test_xlog_run_rejects_zero_max_iterations_before_gpu_init() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("workspace root");
+    let program = repo_root.join("examples/xlog/00-basics/01_tc_reachability.xlog");
+
+    let output = cargo_bin_cmd!("xlog")
+        .args([
+            "run",
+            program.to_str().expect("valid path"),
+            "--max-iterations",
+            "0",
+        ])
+        .output()
+        .expect("run xlog with zero max-iterations");
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("max_iterations") && stderr.contains(">= 1"),
+        "expected configuration diagnostic for --max-iterations 0, got: {stderr}"
+    );
+}
+
+#[test]
+fn test_xlog_run_help_lists_execution_quota_flags() {
+    let output = cargo_bin_cmd!("xlog")
+        .args(["run", "--help"])
+        .output()
+        .expect("run xlog run --help");
+
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for flag in [
+        "--max-iterations",
+        "--max-tuples-per-relation",
+        "--max-total-tuples",
+        "--max-eval-ms",
+    ] {
+        assert!(
+            stdout.contains(flag),
+            "expected `{flag}` in `xlog run --help`, got:\n{stdout}"
+        );
+    }
+}
+
+#[test]
 fn test_xlog_run_stats_preserve_peak_memory_json_contract() {
     let _device = match CudaDevice::new(0) {
         Ok(device) => device,

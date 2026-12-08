@@ -1545,12 +1545,19 @@ class CompiledLogicProgram:
         self,
         dlpack_inputs: Optional[dict[str, Any]] = None,
         memory_mb: Optional[int] = None,
+        max_iterations: Optional[int] = None,
+        max_tuples_per_relation: Optional[int] = None,
+        max_total_tuples: Optional[int] = None,
+        max_eval_ms: Optional[int] = None,
     ) -> LogicEvalResult:
-        """Evaluate the program, optionally supplying DLPack input relations.
+        """Evaluate the program, optionally supplying DLPack input relations and
+        fail-closed execution quotas.
 
         *dlpack_inputs* maps relation name → sequence of DLPack column capsules.
-        Returns a :class:`LogicEvalResult` containing one :class:`LogicQueryResult`
-        per query atom in the program.
+        Optional execution quotas enforce per-call memory, fixpoint iteration,
+        per-relation tuple, total live-store tuple, and host-boundary wall-clock
+        time limits. Returns a :class:`LogicEvalResult` containing one
+        :class:`LogicQueryResult` per query atom in the program.
         """
         ...
 
@@ -1700,8 +1707,17 @@ class LogicRelationSession:
         """Return deterministic evidence; a missing named relation raises KeyError."""
         ...
 
-    def evaluate(self, memory_mb: Optional[int] = None) -> LogicEvalResult:
-        """Evaluate the program against all currently stored relations."""
+    def evaluate(
+        self,
+        memory_mb: Optional[int] = None,
+        max_iterations: Optional[int] = None,
+        max_tuples_per_relation: Optional[int] = None,
+        max_total_tuples: Optional[int] = None,
+        max_eval_ms: Optional[int] = None,
+    ) -> LogicEvalResult:
+        """Evaluate the program against all currently stored relations,
+        optionally enforcing per-call memory, fixpoint iteration, tuple
+        cardinality, and host-boundary wall-clock timeout quotas."""
         ...
 
     def insert_relation(

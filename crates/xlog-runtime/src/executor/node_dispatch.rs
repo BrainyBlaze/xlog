@@ -125,6 +125,13 @@ impl Executor {
     }
 
     fn execute_node_uncached(&mut self, node: &RirNode) -> Result<CudaBuffer> {
+        self.check_eval_timeout("operator dispatch")?;
+        let result = self.execute_node_uncached_inner(node)?;
+        self.check_buffer_tuple_quota("intermediate operator", &result)?;
+        Ok(result)
+    }
+
+    fn execute_node_uncached_inner(&mut self, node: &RirNode) -> Result<CudaBuffer> {
         match node {
             RirNode::Unit => self.get_or_create_unit_buffer(),
 

@@ -1,6 +1,8 @@
 //! Configuration types for XLOG runtime
 
-use crate::{resolve_bool, Result};
+use std::time::{Duration, Instant};
+
+use crate::{resolve_bool, Result, XlogError};
 
 /// GPU memory budget configuration.
 ///
@@ -67,6 +69,15 @@ pub struct RuntimeConfig {
     pub profile: bool,
     /// Maximum fixpoint iterations before abort
     pub max_iterations: u32,
+    /// Maximum materialized tuples permitted in any single relation or
+    /// intermediate operator output (`None` = unlimited).
+    pub max_tuples_per_relation: Option<u64>,
+    /// Maximum total materialized tuples across all live non-scratch relations
+    /// in the runtime store (`None` = unlimited).
+    pub max_total_tuples: Option<u64>,
+    /// Maximum wall-clock evaluation time in milliseconds, checked fail-closed
+    /// on host operator, stratum, and fixpoint boundaries (`None` = unlimited).
+    pub max_eval_ms: Option<u64>,
     /// Opt-in: enforce the strict deterministic-Datalog D2H gate during
     /// `Executor::execute_plan`. When `true`, any data-plane device-to-host
     /// transfer (column downloads, internal `dtoh_sync_copy_into_tracked`
@@ -164,6 +175,9 @@ impl Default for RuntimeConfig {
             deterministic: true,
             profile: false,
             max_iterations: 1_000_000,
+            max_tuples_per_relation: None,
+            max_total_tuples: None,
+            max_eval_ms: None,
             strict_deterministic_d2h: false,
             wcoj_triangle_dispatch: None,
             wcoj_triangle_dispatch_adaptive: None,
@@ -192,6 +206,105 @@ impl RuntimeConfig {
     pub fn with_memory(mut self, memory: MemoryBudget) -> Self {
         self.memory = memory;
         self
+    }
+
+    /// Set the maximum fixpoint iteration limit.
+    pub fn with_max_iterations(mut self, max_iterations: u32) -> Self {
+        self.max_iterations = max_iterations;
+        self
+    }
+
+    /// Set the per-relation materialized tuple quota (`None` = unlimited).
+    pub fn with_max_tuples_per_relation(mut self, max_tuples: Option<u64>) -> Self {
+        self.max_tuples_per_relation = max_tuples;
+        self
+    }
+
+    /// Set the total materialized tuple quota across live store relations (`None` = unlimited).
+    pub fn with_max_total_tuples(mut self, max_tuples: Option<u64>) -> Self {
+        self.max_total_tuples = max_tuples;
+        self
+    }
+
+    /// Set the wall-clock evaluation time limit in milliseconds (`None` = unlimited).
+    pub fn with_max_eval_ms(mut self, max_eval_ms: Option<u64>) -> Self {
+        self.max_eval_ms = max_eval_ms;
+        self
+    }
+
+    /// Returns `true` when any host-boundary tuple or wall-clock quota is configured.
+    pub fn has_host_execution_quotas(&self) -> bool {
+        self.max_tuples_per_relation.is_some()
+            || self.max_total_tuples.is_some()
+            || self.max_eval_ms.is_some()
+    }
+
+    /// Validate configured execution quotas before running an evaluation.
+    pub fn validate_execution_quotas(&self) -> Result<()> {
+        if self.max_iterations == 0 {
+            return Err(XlogError::Configuration {
+                name: "max_iterations".to_string(),
+                value: "0".to_string(),
+                expected: "an integer >= 1",
+            });
+        }
+        Ok(())
+    }
+
+    /// Enforce `max_eval_ms` against an elapsed wall-clock duration.
+    pub fn check_eval_timeout_elapsed(&self, elapsed: Duration, context: &str) -> Result<()> {
+        let Some(limit_ms) = self.max_eval_ms else {
+            return Ok(());
+        };
+        if elapsed >= Duration::from_millis(limit_ms) {
+            let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+            return Err(XlogError::Timeout {
+                context: context.to_string(),
+                elapsed_ms,
+                limit_ms,
+            });
+        }
+        Ok(())
+    }
+
+    /// Enforce `max_eval_ms` against an evaluation start timestamp.
+    pub fn check_eval_timeout(&self, started_at: Instant, context: &str) -> Result<()> {
+        if self.max_eval_ms.is_none() {
+            return Ok(());
+        }
+        self.check_eval_timeout_elapsed(started_at.elapsed(), context)
+    }
+
+    /// Enforce `max_tuples_per_relation` for a single relation or operator output.
+    pub fn check_per_relation_tuples(&self, relation: &str, rows: u64) -> Result<()> {
+        let Some(limit) = self.max_tuples_per_relation else {
+            return Ok(());
+        };
+        if rows > limit {
+            return Err(XlogError::CapacityExceeded {
+                context: format!("relation `{relation}` exceeded max_tuples_per_relation"),
+                required: rows,
+                limit,
+                unit: "tuples".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Enforce `max_total_tuples` across all live non-scratch relations.
+    pub fn check_total_tuples(&self, total_rows: u64, context: &str) -> Result<()> {
+        let Some(limit) = self.max_total_tuples else {
+            return Ok(());
+        };
+        if total_rows > limit {
+            return Err(XlogError::CapacityExceeded {
+                context: format!("{context} exceeded max_total_tuples"),
+                required: total_rows,
+                limit,
+                unit: "tuples".to_string(),
+            });
+        }
+        Ok(())
     }
 
     /// Enable the strict deterministic-Datalog D2H gate for this runtime.
@@ -433,5 +546,85 @@ mod tests {
     fn test_memory_budget_from_device() {
         let budget = MemoryBudget::from_device_memory(10_000_000_000);
         assert_eq!(budget.device_bytes, 8_000_000_000);
+    }
+
+    #[test]
+    fn execution_quotas_default_to_unbounded_and_valid() {
+        let config = RuntimeConfig::default();
+        assert_eq!(config.max_iterations, 1_000_000);
+        assert_eq!(config.max_tuples_per_relation, None);
+        assert_eq!(config.max_total_tuples, None);
+        assert_eq!(config.max_eval_ms, None);
+        assert!(!config.has_host_execution_quotas());
+        config.validate_execution_quotas().unwrap();
+        config.check_per_relation_tuples("edge", u64::MAX).unwrap();
+        config.check_total_tuples(u64::MAX, "store").unwrap();
+        config
+            .check_eval_timeout_elapsed(Duration::from_secs(3600), "stratum 0")
+            .unwrap();
+    }
+
+    #[test]
+    fn execution_quota_validation_rejects_zero_max_iterations() {
+        let config = RuntimeConfig::default().with_max_iterations(0);
+        assert!(matches!(
+            config.validate_execution_quotas(),
+            Err(XlogError::Configuration { ref name, ref value, .. })
+                if name == "max_iterations" && value == "0"
+        ));
+    }
+
+    #[test]
+    fn execution_quota_tuple_limits_fail_closed_at_boundary() {
+        let config = RuntimeConfig::default()
+            .with_max_tuples_per_relation(Some(10))
+            .with_max_total_tuples(Some(25));
+        assert!(config.has_host_execution_quotas());
+
+        config.check_per_relation_tuples("reach", 10).unwrap();
+        assert!(matches!(
+            config.check_per_relation_tuples("reach", 11),
+            Err(XlogError::CapacityExceeded {
+                required: 11,
+                limit: 10,
+                ref unit,
+                ..
+            }) if unit == "tuples"
+        ));
+
+        config.check_total_tuples(25, "relation store").unwrap();
+        assert!(matches!(
+            config.check_total_tuples(26, "relation store"),
+            Err(XlogError::CapacityExceeded {
+                required: 26,
+                limit: 25,
+                ref unit,
+                ..
+            }) if unit == "tuples"
+        ));
+    }
+
+    #[test]
+    fn execution_quota_timeout_fails_closed_at_deadline() {
+        let config = RuntimeConfig::default().with_max_eval_ms(Some(50));
+        assert!(config.has_host_execution_quotas());
+
+        config
+            .check_eval_timeout_elapsed(Duration::from_millis(49), "operator dispatch")
+            .unwrap();
+        assert!(matches!(
+            config.check_eval_timeout_elapsed(Duration::from_millis(50), "operator dispatch"),
+            Err(XlogError::Timeout {
+                ref context,
+                elapsed_ms: 50,
+                limit_ms: 50,
+            }) if context == "operator dispatch"
+        ));
+
+        let immediate = RuntimeConfig::default().with_max_eval_ms(Some(0));
+        assert!(matches!(
+            immediate.check_eval_timeout(Instant::now(), "initial relation store"),
+            Err(XlogError::Timeout { limit_ms: 0, .. })
+        ));
     }
 }

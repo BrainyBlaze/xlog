@@ -549,7 +549,7 @@ impl Executor {
                                 } else {
                                     self.provider.union_gpu(old_buf, &added)?
                                 };
-                                self.store_put(pred, merged);
+                                self.store_put_checked(pred, merged)?;
                             }
                         }
                     }
@@ -660,6 +660,7 @@ impl Executor {
                     let max_iterations = self.config.max_iterations as usize;
                     let mut iter_count = 0usize;
                     loop {
+                        self.check_eval_timeout("DRed over-deletion")?;
                         let mut active_map: HashMap<String, RelId> = HashMap::new();
                         for pred in &scc_preds {
                             let f_buf = frontier.get(pred).expect("frontier populated");
@@ -778,7 +779,7 @@ impl Executor {
                     let added = new_derived.get(pred).expect("new_derived populated");
                     if self.buffer_row_count(added)? > 0 {
                         let merged = self.provider.union_gpu(cur, added)?;
-                        self.store_put(pred, merged);
+                        self.store_put_checked(pred, merged)?;
                     }
                 }
             } else if is_recursive {

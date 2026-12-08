@@ -304,6 +304,8 @@ pub struct Executor {
     adaptive_join_observations: Vec<AdaptiveJoinObservation>,
     /// Runtime configuration
     config: RuntimeConfig,
+    /// Host wall-clock start timestamp for the active evaluation (`None` outside evaluation).
+    eval_started_at: Option<std::time::Instant>,
     /// Performance profiler for --stats output
     profiler: Profiler,
     /// ILP tensor mask registry
@@ -496,6 +498,7 @@ impl Executor {
             adaptive_reoptimization_stats: AdaptiveReoptimizationStats::default(),
             adaptive_join_observations: Vec::new(),
             config,
+            eval_started_at: None,
             profiler: Profiler::default(),
             ilp_registry: IlpRegistry::new(),
             ilp_last_result: None,
@@ -561,6 +564,24 @@ impl Executor {
     /// Check if profiling is enabled
     pub fn is_profiling(&self) -> bool {
         self.profiler.is_enabled()
+    }
+
+    /// Borrow the active runtime configuration.
+    pub fn config(&self) -> &RuntimeConfig {
+        &self.config
+    }
+
+    /// Replace the active runtime configuration.
+    pub fn set_config(&mut self, config: RuntimeConfig) {
+        self.config = config;
+    }
+
+    /// Override the wall-clock start timestamp used to enforce `max_eval_ms`.
+    ///
+    /// Multi-pass callers (such as iterative epistemic evaluators) can pass a
+    /// shared start timestamp so a single timeout covers all inner passes.
+    pub fn set_eval_started_at(&mut self, started_at: Option<std::time::Instant>) {
+        self.eval_started_at = started_at;
     }
 
     /// Get execution statistics
@@ -1322,6 +1343,75 @@ impl Executor {
         }
     }
 
+    pub(super) fn is_transient_scratch_relation(name: &str) -> bool {
+        name.starts_with("__delta_") || name.starts_with("__dred_")
+    }
+
+    pub(super) fn check_eval_timeout(&self, context: &str) -> Result<()> {
+        if self.config.max_eval_ms.is_none() {
+            return Ok(());
+        }
+        if let Some(started_at) = self.eval_started_at {
+            self.config.check_eval_timeout(started_at, context)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_buffer_tuple_quota(&self, label: &str, buffer: &CudaBuffer) -> Result<()> {
+        if self.config.max_tuples_per_relation.is_none() {
+            return Ok(());
+        }
+        let rows = u64::from(self.buffer_row_count(buffer)?);
+        self.config.check_per_relation_tuples(label, rows)
+    }
+
+    pub(super) fn check_all_store_quotas(&self, context: &str) -> Result<()> {
+        if !self.config.has_host_execution_quotas() {
+            return Ok(());
+        }
+        self.check_eval_timeout(context)?;
+        if self.config.max_tuples_per_relation.is_none() && self.config.max_total_tuples.is_none() {
+            return Ok(());
+        }
+        let mut total_rows = 0u64;
+        for name in self.store.names() {
+            if Self::is_transient_scratch_relation(name) {
+                continue;
+            }
+            if let Some(buf) = self.store.get(name) {
+                let rows = u64::from(self.buffer_row_count(buf)?);
+                self.config.check_per_relation_tuples(name, rows)?;
+                total_rows = total_rows.saturating_add(rows);
+            }
+        }
+        self.config.check_total_tuples(total_rows, context)
+    }
+
+    pub(super) fn store_put_checked(&mut self, name: &str, buffer: CudaBuffer) -> Result<()> {
+        if (self.config.max_tuples_per_relation.is_some() || self.config.max_total_tuples.is_some())
+            && !Self::is_transient_scratch_relation(name)
+        {
+            let new_rows = u64::from(self.buffer_row_count(&buffer)?);
+            self.config.check_per_relation_tuples(name, new_rows)?;
+            if self.config.max_total_tuples.is_some() {
+                let mut total_rows = new_rows;
+                for existing_name in self.store.names() {
+                    if existing_name == name || Self::is_transient_scratch_relation(existing_name) {
+                        continue;
+                    }
+                    if let Some(existing_buf) = self.store.get(existing_name) {
+                        total_rows = total_rows
+                            .saturating_add(u64::from(self.buffer_row_count(existing_buf)?));
+                    }
+                }
+                self.config
+                    .check_total_tuples(total_rows, &format!("materializing relation `{name}`"))?;
+            }
+        }
+        self.store_put(name, buffer);
+        Ok(())
+    }
+
     fn store_put(&mut self, name: &str, buffer: CudaBuffer) {
         self.small_u64_set_cache.remove(name);
         self.store.put(name, buffer);
@@ -1537,6 +1627,24 @@ impl Executor {
         plan: &ExecutionPlan,
         clear_cse_caches: bool,
     ) -> Result<CudaBuffer> {
+        self.config.validate_execution_quotas()?;
+        let owns_timer = self.eval_started_at.is_none();
+        if owns_timer {
+            self.eval_started_at = Some(std::time::Instant::now());
+        }
+        let result = self.execute_plan_body(plan, clear_cse_caches);
+        if owns_timer {
+            self.eval_started_at = None;
+        }
+        result
+    }
+
+    fn execute_plan_body(
+        &mut self,
+        plan: &ExecutionPlan,
+        clear_cse_caches: bool,
+    ) -> Result<CudaBuffer> {
+        self.check_all_store_quotas("initial relation store")?;
         self.adaptive_join_observations.clear();
         if clear_cse_caches {
             self.common_subexpression_cache.clear();
@@ -1568,6 +1676,7 @@ impl Executor {
 
         // Execute strata in order
         for (idx, stratum) in plan.strata.iter().enumerate() {
+            self.check_eval_timeout(&format!("stratum {idx}"))?;
             // Count rules and check if recursive
             let (num_rules, is_recursive) = stratum
                 .sccs

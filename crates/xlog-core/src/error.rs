@@ -123,6 +123,17 @@ pub enum XlogError {
         unit: String,
     },
 
+    /// Execution exceeded its configured wall-clock time budget.
+    #[error("Execution timed out: {context}, elapsed {elapsed_ms} ms, limit {limit_ms} ms")]
+    Timeout {
+        /// Execution stage or operation where the timeout tripped.
+        context: String,
+        /// Elapsed wall-clock time in milliseconds.
+        elapsed_ms: u64,
+        /// Configured wall-clock time limit in milliseconds.
+        limit_ms: u64,
+    },
+
     /// A bounded iterative computation failed to reach its required fixpoint.
     #[error(
         "Convergence failed: {context}, {unconverged_worlds} of {total_worlds} worlds did not converge within {iteration_limit} iterations"
@@ -303,6 +314,19 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "Capacity exceeded: resident sparse rows, required 65 rows per world, limit 64 rows per world"
+        );
+    }
+
+    #[test]
+    fn test_timeout_display() {
+        let err = XlogError::Timeout {
+            context: "recursive fixpoint iteration 4".to_string(),
+            elapsed_ms: 251,
+            limit_ms: 250,
+        };
+        assert_eq!(
+            err.to_string(),
+            "Execution timed out: recursive fixpoint iteration 4, elapsed 251 ms, limit 250 ms"
         );
     }
 

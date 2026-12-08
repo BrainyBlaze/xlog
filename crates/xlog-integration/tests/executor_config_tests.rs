@@ -646,3 +646,217 @@ fn strict_deterministic_device_to_host_inner_join_materialize_clean() {
     let expected = vec![(1u32, 4), (2, 5), (3, 5)];
     assert_eq!(got, expected);
 }
+
+#[test]
+fn test_executor_respects_max_tuples_per_relation() {
+    let source = r#"
+        edge(1, 2).
+        edge(2, 3).
+        edge(3, 4).
+        reach(X, Y) :- edge(X, Y).
+        reach(X, Z) :- reach(X, Y), edge(Y, Z).
+    "#;
+    let mut compiler = Compiler::new();
+    let plan = compiler.compile(source).expect("Compilation failed");
+
+    let tight = RuntimeConfig::default().with_max_tuples_per_relation(Some(5));
+    let (mut executor, provider) = match create_executor_with_config(tight) {
+        Some(e) => e,
+        None => {
+            eprintln!("Skipping test: no CUDA device available");
+            return;
+        }
+    };
+    let edge_buffer = create_edge_buffer(&provider, &[(1, 2), (2, 3), (3, 4)]);
+    setup_executor_with_facts(&mut executor, &compiler, vec![("edge", edge_buffer)]);
+
+    let err = match executor.execute_plan(&plan) {
+        Ok(_) => panic!("expected per-relation tuple quota failure"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            err,
+            xlog_core::XlogError::CapacityExceeded {
+                required,
+                limit: 5,
+                ref unit,
+                ..
+            } if required > 5 && unit == "tuples"
+        ),
+        "unexpected error: {err:?}"
+    );
+
+    // Exact bound (6 reachable pairs) must succeed.
+    let exact = RuntimeConfig::default().with_max_tuples_per_relation(Some(6));
+    let mut exact_executor = Executor::new_with_config(Arc::clone(&provider), exact);
+    let edge_buffer = create_edge_buffer(&provider, &[(1, 2), (2, 3), (3, 4)]);
+    setup_executor_with_facts(&mut exact_executor, &compiler, vec![("edge", edge_buffer)]);
+    exact_executor
+        .execute_plan(&plan)
+        .expect("exact per-relation tuple bound should pass");
+}
+
+#[test]
+fn test_executor_respects_max_total_tuples() {
+    let source = r#"
+        edge(1, 2).
+        edge(2, 3).
+        edge(3, 4).
+        reach(X, Y) :- edge(X, Y).
+        reach(X, Z) :- reach(X, Y), edge(Y, Z).
+    "#;
+    let mut compiler = Compiler::new();
+    let plan = compiler.compile(source).expect("Compilation failed");
+
+    // 3 edge rows + 6 reach rows = 9 total live tuples.
+    let tight = RuntimeConfig::default().with_max_total_tuples(Some(8));
+    let (mut executor, provider) = match create_executor_with_config(tight) {
+        Some(e) => e,
+        None => {
+            eprintln!("Skipping test: no CUDA device available");
+            return;
+        }
+    };
+    let edge_buffer = create_edge_buffer(&provider, &[(1, 2), (2, 3), (3, 4)]);
+    setup_executor_with_facts(&mut executor, &compiler, vec![("edge", edge_buffer)]);
+
+    let err = match executor.execute_plan(&plan) {
+        Ok(_) => panic!("expected total tuple quota failure"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            err,
+            xlog_core::XlogError::CapacityExceeded {
+                required: 9,
+                limit: 8,
+                ref unit,
+                ..
+            } if unit == "tuples"
+        ),
+        "unexpected error: {err:?}"
+    );
+
+    let exact = RuntimeConfig::default().with_max_total_tuples(Some(9));
+    let mut exact_executor = Executor::new_with_config(Arc::clone(&provider), exact);
+    let edge_buffer = create_edge_buffer(&provider, &[(1, 2), (2, 3), (3, 4)]);
+    setup_executor_with_facts(&mut exact_executor, &compiler, vec![("edge", edge_buffer)]);
+    exact_executor
+        .execute_plan(&plan)
+        .expect("exact total tuple bound should pass");
+}
+
+#[test]
+fn test_executor_respects_max_eval_ms() {
+    let config = RuntimeConfig::default().with_max_eval_ms(Some(0));
+    let (mut executor, provider) = match create_executor_with_config(config) {
+        Some(e) => e,
+        None => {
+            eprintln!("Skipping test: no CUDA device available");
+            return;
+        }
+    };
+
+    let source = r#"
+        edge(1, 2).
+        reach(X, Y) :- edge(X, Y).
+    "#;
+    let mut compiler = Compiler::new();
+    let plan = compiler.compile(source).expect("Compilation failed");
+    let edge_buffer = create_edge_buffer(&provider, &[(1, 2)]);
+    setup_executor_with_facts(&mut executor, &compiler, vec![("edge", edge_buffer)]);
+
+    let err = match executor.execute_plan(&plan) {
+        Ok(_) => panic!("expected wall-clock timeout"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(err, xlog_core::XlogError::Timeout { limit_ms: 0, .. }),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn test_logic_program_evaluate_with_config_enforces_quotas() {
+    let budget = MemoryBudget::with_limit(1024 * 1024 * 1024);
+    let provider = match CudaProviderBuilder::new(0, budget).build() {
+        Ok(p) => Arc::new(p),
+        Err(_) => {
+            eprintln!("Skipping test: no CUDA device available");
+            return;
+        }
+    };
+
+    let source = r#"
+        edge(1, 2).
+        edge(2, 3).
+        edge(3, 4).
+        reach(X, Y) :- edge(X, Y).
+        reach(X, Z) :- reach(X, Y), edge(Y, Z).
+        ?- reach(X, Y).
+    "#;
+    let program = xlog_gpu::logic::LogicProgram::compile(source).expect("compile program");
+
+    let err_per_rel = match program.evaluate_with_config(
+        Arc::clone(&provider),
+        std::collections::HashMap::new(),
+        RuntimeConfig::default().with_max_tuples_per_relation(Some(5)),
+    ) {
+        Ok(_) => panic!("expected per-relation quota error"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            err_per_rel,
+            xlog_core::XlogError::CapacityExceeded {
+                limit: 5,
+                ref unit,
+                ..
+            } if unit == "tuples"
+        ),
+        "unexpected error: {err_per_rel:?}"
+    );
+
+    let err_timeout = match program.evaluate_with_config(
+        Arc::clone(&provider),
+        std::collections::HashMap::new(),
+        RuntimeConfig::default().with_max_eval_ms(Some(0)),
+    ) {
+        Ok(_) => panic!("expected timeout error"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            err_timeout,
+            xlog_core::XlogError::Timeout { limit_ms: 0, .. }
+        ),
+        "unexpected error: {err_timeout:?}"
+    );
+
+    let err_iter = match program.evaluate_with_config(
+        Arc::clone(&provider),
+        std::collections::HashMap::new(),
+        RuntimeConfig::default().with_max_iterations(1),
+    ) {
+        Ok(_) => panic!("expected max_iterations error"),
+        Err(err) => err,
+    };
+    assert!(
+        err_iter.to_string().contains("iteration limit (1)"),
+        "unexpected error: {err_iter}"
+    );
+
+    // 3 edge + 6 reach + 6 __xlog_query_0 = 15 live tuples at query completion.
+    program
+        .evaluate_with_config(
+            Arc::clone(&provider),
+            std::collections::HashMap::new(),
+            RuntimeConfig::default()
+                .with_max_iterations(16)
+                .with_max_tuples_per_relation(Some(6))
+                .with_max_total_tuples(Some(15))
+                .with_max_eval_ms(Some(60_000)),
+        )
+        .expect("evaluation within quotas must succeed");
+}

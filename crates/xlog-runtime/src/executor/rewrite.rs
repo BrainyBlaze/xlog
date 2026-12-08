@@ -246,9 +246,27 @@ impl Executor {
         plan: &ExecutionPlan,
         deltas: &HashMap<String, RelationDelta>,
     ) -> Result<DeltaRecomputeStats> {
+        self.config.validate_execution_quotas()?;
+        let owns_timer = self.eval_started_at.is_none();
+        if owns_timer {
+            self.eval_started_at = Some(std::time::Instant::now());
+        }
+        let result = self.apply_deltas_and_recompute_body(plan, deltas);
+        if owns_timer {
+            self.eval_started_at = None;
+        }
+        result
+    }
+
+    fn apply_deltas_and_recompute_body(
+        &mut self,
+        plan: &ExecutionPlan,
+        deltas: &HashMap<String, RelationDelta>,
+    ) -> Result<DeltaRecomputeStats> {
         if deltas.is_empty() {
             return Ok(DeltaRecomputeStats::default());
         }
+        self.check_eval_timeout("delta recompute")?;
 
         let has_deletes = deltas
             .values()
@@ -378,7 +396,7 @@ impl Executor {
                 actually_changed_preds.insert(name.clone());
             }
 
-            self.store_put(name, updated);
+            self.store_put_checked(name, updated)?;
             if let Some(vals) = new_small_vals {
                 if let Some(version) = self.store.version(name) {
                     self.small_u64_set_cache
@@ -415,6 +433,7 @@ impl Executor {
                 if !affected.contains(&scc_id) {
                     continue;
                 }
+                self.check_eval_timeout(&format!("delta recompute scc {scc_id}"))?;
                 let rules = plan.rules_by_scc.get(scc_id as usize).ok_or_else(|| {
                     XlogError::Execution(format!("Missing rules for SCC {}", scc_id))
                 })?;
