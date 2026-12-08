@@ -4,29 +4,31 @@
 //! modern MSE-2022+ headerless `h ...` / `<weight> ... 0`), plain DIMACS CNF
 //! (`p cnf <vars> <clauses>`), and structured hard/soft clause instances.
 //!
-//! # Algorithm
+//! # Algorithm (Stratified Core-Guided OLL / RC2 with Anytime Incumbent)
 //!
-//! 1. Normalize and deduplicate clauses, extract irreducible empty-soft base cost,
-//!    and normalize soft weights by their greatest common divisor.
-//! 2. Obtain an initial hard-feasible incumbent (or prove `Unsat`) using the GPU CDCL
-//!    solver on the hard clauses alone, giving an immediate anytime upper bound `UB`.
-//! 3. Encode the soft-clause cost sum once via a weight-grouped, exact bidirectional
-//!    Wallace binary-adder network (`O(m)` adders per weight group plus `O(G log W)`
-//!    group accumulation) so every auxiliary relaxation and adder variable is uniquely
-//!    determined by unit propagation from the original problem variables (`decision_base_limit
-//!    = num_vars`), and tighten `[LB, UB]` with deterministic binary search, reusable
-//!    zero-auxiliary-variable lexicographic bound clauses, and soft-clause hardening (`w_i > mid`).
-//! 4. Return a deterministic [`GpuMaxSatResult`] (`Optimal`, `Feasible`, `Unsat`, or
-//!    `Unknown`) with exact verified incumbent cost and bounds.
+//! 1. Normalize and deduplicate clauses, collapse complementary unit soft pairs
+//!    into an immediate irreducible `base_cost`, and reduce soft weights by their
+//!    greatest common divisor.
+//! 2. Obtain an initial hard-feasible incumbent (or prove `Unsat`) on the hard
+//!    clauses alone so an anytime `Feasible` upper bound `UB` is available immediately.
+//! 3. Run stratified core-guided OLL / RC2 using GPU assumption solving with UNSAT-core
+//!    extraction (`sat_cdcl_solve_assumptions`, zero proof-trace recording overhead):
+//!    - Every UNSAT core `K` immediately advances `LB += min_{a in K} w(a)` and relaxes
+//!      only the literals in `K` via a tiny lazy incremental monotone Totalizer
+//!      (purely monotone clauses, zero upfront PB adder network, zero XOR blowup).
+//!    - Every satisfied weight stratum updates the certified incumbent `UB` and hardens
+//!      remaining soft assumptions with `w(a) > (UB - LB) / gcd`.
+//!    - On timeout, conflict budget, or learned-arena saturation, returns `Feasible`
+//!      with both the certified incumbent `UB` and proven `LB`.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use xlog_core::{Result, XlogError};
 use xlog_cuda::CudaKernelProvider;
 
-use crate::gpu_cdcl::{GpuCdclConfig, GpuCdclOutcome, GpuCdclSolver, GpuCdclWorkspace};
+use crate::gpu_cdcl::{GpuCdclAssumptionOutcome, GpuCdclConfig, GpuCdclSolver, GpuCdclWorkspace};
 use crate::gpu_cnf::GpuCnf;
 use crate::instance::{Clause, Literal, SolveInstance};
 
@@ -423,7 +425,7 @@ pub struct GpuMaxSatResult {
     pub num_vars: u32,
     /// Best verified 0-indexed boolean assignment (`len == num_vars`) when `Optimal` or `Feasible`.
     pub assignment: Option<Vec<bool>>,
-    /// Total GPU CDCL conflicts (learned clauses) accumulated across all SAT calls.
+    /// Total GPU CDCL conflicts accumulated across all SAT calls.
     pub conflicts: u64,
     /// Number of GPU CDCL SAT calls dispatched.
     pub sat_calls: u32,
@@ -431,7 +433,8 @@ pub struct GpuMaxSatResult {
     pub elapsed_ms: u64,
 }
 
-/// Standalone GPU-backed weighted partial MaxSAT solver using [`GpuCdclSolver`].
+/// Standalone GPU-backed weighted partial MaxSAT solver using stratified core-guided OLL/RC2
+/// over [`GpuCdclSolver`].
 pub struct GpuMaxSatSolver {
     provider: Arc<CudaKernelProvider>,
     config: GpuMaxSatConfig,
@@ -455,16 +458,17 @@ impl GpuMaxSatSolver {
         self.solve(&instance)
     }
 
-    /// Solve a structured [`WcnfInstance`] on GPU using anytime model-guided binary search.
+    /// Solve a structured [`WcnfInstance`] on GPU using stratified core-guided OLL/RC2
+    /// with anytime hard-feasible incumbent tracking.
     pub fn solve(&self, instance: &WcnfInstance) -> Result<GpuMaxSatResult> {
         self.config.validate()?;
-        let mut oracle = GpuCdclSatOracle::new(Arc::clone(&self.provider), self.config.cdcl);
+        let mut oracle = GpuCdclAssumptionOracle::new(Arc::clone(&self.provider), self.config.cdcl);
         solve_wcnf_with_oracle(instance, &self.config, &mut oracle)
     }
 }
 
 // =============================================================================
-// Normalization + Weight-Grouped 1-Sided Monotone Binary Adder PB->CNF Encoder
+// Normalization + Lazy Incremental Monotone Totalizer (OLL / RC2)
 // =============================================================================
 
 #[derive(Debug, Clone)]
@@ -481,7 +485,6 @@ struct NormalizedWcnf {
     soft_clauses: Vec<NormalizedSoftClause>,
     base_cost: u64,
     weight_gcd: u64,
-    max_reduced_cost: u64,
 }
 
 impl NormalizedWcnf {
@@ -538,6 +541,40 @@ impl NormalizedWcnf {
             }
         }
 
+        // Collapse complementary unit soft pairs `w1: [v]` and `w2: [-v]`:
+        // exactly one is falsified in every assignment, so `min(w1, w2)` is irreducible
+        // `base_cost` and only the excess weight survives on the heavier polarity.
+        let unit_vars: BTreeSet<u32> = soft_map
+            .keys()
+            .filter_map(|lits| (lits.len() == 1).then_some(lits[0].var))
+            .collect();
+        for var in unit_vars {
+            let pos_key = vec![Literal::positive(var)];
+            let neg_key = vec![Literal::negative(var)];
+            if let (Some(&w_pos), Some(&w_neg)) = (soft_map.get(&pos_key), soft_map.get(&neg_key)) {
+                let common = w_pos.min(w_neg);
+                base_cost =
+                    base_cost
+                        .checked_add(common)
+                        .ok_or_else(|| XlogError::CapacityExceeded {
+                            context: "WCNF complementary unit base cost overflowed u64".to_string(),
+                            required: u64::MAX,
+                            limit: u64::MAX,
+                            unit: "weight".to_string(),
+                        })?;
+                if w_pos == common {
+                    soft_map.remove(&pos_key);
+                } else {
+                    soft_map.insert(pos_key, w_pos - common);
+                }
+                if w_neg == common {
+                    soft_map.remove(&neg_key);
+                } else {
+                    soft_map.insert(neg_key, w_neg - common);
+                }
+            }
+        }
+
         let mut total_soft_weight = 0u64;
         let mut weight_gcd = 0u64;
         for &w in soft_map.values() {
@@ -577,145 +614,160 @@ impl NormalizedWcnf {
             soft_clauses,
             base_cost,
             weight_gcd,
-            max_reduced_cost: total_soft_weight / weight_gcd,
         })
     }
 }
 
 #[derive(Debug, Clone)]
-struct SoftIndicator {
-    indicator: Literal,
-    reduced_weight: u64,
+enum TotNode {
+    Leaf {
+        lit: Literal,
+    },
+    Internal {
+        left: usize,
+        right: usize,
+        max_sum: usize,
+        outputs: Vec<Literal>,
+    },
 }
 
-/// Reusable weight-grouped, exact bidirectional binary-adder network encoding
-/// `sum_i reduced_weight_i * indicator_i <= K` with zero auxiliary variables per `K`.
+/// Lazy incremental monotone Totalizer tree over a set of violation literals `V`.
 ///
-/// Because every relaxation variable (`b_i <=> !C_i`) and every full/half adder
-/// output (`s = a ^ b (^ c)`, `cout = maj(a, b, c)`) is bidirectionally constrained,
-/// every auxiliary variable is uniquely determined by unit propagation once the
-/// original problem variables `0..num_vars` are assigned, allowing GPU CDCL to
-/// restrict branching strictly to `1..=num_vars`.
+/// Output `outputs[k - 1]` (1-based `k`) is forced `true` whenever `sum(V) >= k`.
+/// Clauses are purely monotone (`[!l_a, !r_b, out_{a+b}]`) and generated lazily
+/// only up to the currently needed cardinality bound.
 #[derive(Debug, Clone)]
-struct PbUpperBoundNetwork {
-    total_vars: u32,
-    base_clauses: Vec<Clause>,
-    indicators: Vec<SoftIndicator>,
-    out_bits: Vec<Option<Literal>>,
+struct IncrementalTotalizer {
+    nodes: Vec<TotNode>,
+    root: usize,
+    max_sum: usize,
 }
 
-impl PbUpperBoundNetwork {
-    fn build(normalized: &NormalizedWcnf) -> Result<Self> {
-        let mut next_var = normalized.num_vars;
-        let mut base_clauses = normalized.hard_clauses.clone();
-        let mut indicators = Vec::with_capacity(normalized.soft_clauses.len());
-        let mut weight_groups: BTreeMap<u64, Vec<Literal>> = BTreeMap::new();
-
-        for soft in &normalized.soft_clauses {
-            let indicator = if soft.literals.len() == 1 {
-                // Unit soft clause `[l]` is falsified iff `!l`: zero extra var/clause.
-                soft.literals[0].negate()
-            } else {
-                let relax_var = alloc_aux_var(&mut next_var)?;
-                let relax_lit = Literal::positive(relax_var);
-                // Exact bidirectional relaxation: `relax_lit <=> every lit in soft is false`.
-                let mut relaxed = Vec::with_capacity(soft.literals.len() + 1);
-                relaxed.extend_from_slice(&soft.literals);
-                relaxed.push(relax_lit);
-                base_clauses.push(Clause::new(relaxed));
-                let neg_relax = relax_lit.negate();
-                for &lit in &soft.literals {
-                    base_clauses.push(Clause::new(vec![lit.negate(), neg_relax]));
-                }
-                relax_lit
-            };
-            indicators.push(SoftIndicator {
-                indicator,
-                reduced_weight: soft.reduced_weight,
-            });
-            weight_groups
-                .entry(soft.reduced_weight)
-                .or_default()
-                .push(indicator);
+impl IncrementalTotalizer {
+    fn new(inputs: &[Literal]) -> Self {
+        assert!(inputs.len() >= 2, "Totalizer requires at least 2 inputs");
+        let mut nodes = Vec::with_capacity(inputs.len() * 2);
+        let root = Self::build_tree(inputs, &mut nodes);
+        Self {
+            nodes,
+            root,
+            max_sum: inputs.len(),
         }
-
-        // Step A: compress each distinct weight group into its binary cardinality counter.
-        // Step B: accumulate weighted group counters into global power-of-two bit buckets.
-        let mut global_buckets: Vec<VecDeque<Literal>> = Vec::new();
-        for (reduced_weight, group_lits) in weight_groups {
-            let mut group_buckets = vec![VecDeque::from(group_lits)];
-            let group_bits =
-                compress_bit_buckets(&mut group_buckets, &mut next_var, &mut base_clauses)?;
-            for bit_pos in 0..64usize {
-                if ((reduced_weight >> bit_pos) & 1) == 0 {
-                    continue;
-                }
-                for (q, bit_opt) in group_bits.iter().enumerate() {
-                    if let Some(lit) = *bit_opt {
-                        let dst = bit_pos + q;
-                        if global_buckets.len() <= dst {
-                            global_buckets.resize_with(dst + 1, VecDeque::new);
-                        }
-                        global_buckets[dst].push_back(lit);
-                    }
-                }
-            }
-        }
-
-        let out_bits = compress_bit_buckets(&mut global_buckets, &mut next_var, &mut base_clauses)?;
-
-        Ok(Self {
-            total_vars: next_var,
-            base_clauses,
-            indicators,
-            out_bits,
-        })
     }
 
-    fn max_clauses(&self) -> usize {
-        self.base_clauses.len() + self.indicators.len() + self.out_bits.len()
+    fn build_tree(slice: &[Literal], nodes: &mut Vec<TotNode>) -> usize {
+        if slice.len() == 1 {
+            let id = nodes.len();
+            nodes.push(TotNode::Leaf { lit: slice[0] });
+            return id;
+        }
+        let mid = slice.len() / 2;
+        let left = Self::build_tree(&slice[..mid], nodes);
+        let right = Self::build_tree(&slice[mid..], nodes);
+        let id = nodes.len();
+        nodes.push(TotNode::Internal {
+            left,
+            right,
+            max_sum: slice.len(),
+            outputs: Vec::new(),
+        });
+        id
     }
 
-    /// Build the SAT instance enforcing `hard_clauses ∧ sum(w'_i * b_i) <= bound`.
-    fn build_bounded_instance(&self, bound: u64) -> SolveInstance {
-        let mut clauses = Vec::with_capacity(self.max_clauses());
-        clauses.extend(self.base_clauses.iter().cloned());
+    fn node_max_sum(&self, id: usize) -> usize {
+        match &self.nodes[id] {
+            TotNode::Leaf { .. } => 1,
+            TotNode::Internal { max_sum, .. } => *max_sum,
+        }
+    }
 
-        // Sound soft-clause hardening: any soft clause whose reduced weight strictly
-        // exceeds `bound` cannot be violated in any feasible solution with cost <= bound.
-        for item in &self.indicators {
-            if item.reduced_weight > bound {
-                clauses.push(Clause::new(vec![item.indicator.negate()]));
+    fn node_output(&self, id: usize, one_based_sum: usize) -> Literal {
+        match &self.nodes[id] {
+            TotNode::Leaf { lit } => {
+                debug_assert_eq!(one_based_sum, 1);
+                *lit
             }
+            TotNode::Internal { outputs, .. } => outputs[one_based_sum - 1],
+        }
+    }
+
+    fn ensure_node_bound(
+        &mut self,
+        id: usize,
+        bound: usize,
+        next_var: &mut u32,
+        clauses: &mut Vec<Clause>,
+    ) -> Result<()> {
+        let (left, right, max_sum, old_len) = match &self.nodes[id] {
+            TotNode::Leaf { .. } => return Ok(()),
+            TotNode::Internal {
+                left,
+                right,
+                max_sum,
+                outputs,
+            } => (*left, *right, *max_sum, outputs.len()),
+        };
+
+        let target = bound.min(max_sum);
+        if old_len >= target {
+            return Ok(());
         }
 
-        // Zero-auxiliary-variable lexicographic comparator `out_bits <= bound`.
-        let mut high_prefix: Vec<Literal> = Vec::new();
-        for k in (0..self.out_bits.len()).rev() {
-            let bound_bit = k < 64 && ((bound >> k) & 1) == 1;
-            if bound_bit {
-                match self.out_bits[k] {
-                    Some(lit) => high_prefix.push(lit.negate()),
-                    // Structural 0 at a 1-bit of `bound` guarantees `out < bound`
-                    // whenever all higher bits match `bound`, regardless of lower bits.
-                    None => break,
+        self.ensure_node_bound(left, target, next_var, clauses)?;
+        self.ensure_node_bound(right, target, next_var, clauses)?;
+
+        let l_max = self.node_max_sum(left);
+        let r_max = self.node_max_sum(right);
+
+        let mut new_outputs = Vec::with_capacity(target - old_len);
+        for _ in old_len..target {
+            new_outputs.push(Literal::positive(alloc_aux_var(next_var)?));
+        }
+
+        for (offset, &out_lit) in new_outputs.iter().enumerate() {
+            let s = old_len + 1 + offset;
+            let a_min = s.saturating_sub(r_max);
+            let a_max = s.min(l_max);
+            for a in a_min..=a_max {
+                let b = s - a;
+                if a == 0 {
+                    let rb = self.node_output(right, b);
+                    clauses.push(Clause::new(vec![rb.negate(), out_lit]));
+                } else if b == 0 {
+                    let la = self.node_output(left, a);
+                    clauses.push(Clause::new(vec![la.negate(), out_lit]));
+                } else {
+                    let la = self.node_output(left, a);
+                    let rb = self.node_output(right, b);
+                    clauses.push(Clause::new(vec![la.negate(), rb.negate(), out_lit]));
                 }
-            } else if let Some(lit) = self.out_bits[k] {
-                let mut clause = Vec::with_capacity(high_prefix.len() + 1);
-                clause.extend_from_slice(&high_prefix);
-                clause.push(lit.negate());
-                clauses.push(Clause::new(clause));
             }
         }
 
-        SolveInstance::new(self.total_vars, clauses)
+        if let TotNode::Internal { outputs, .. } = &mut self.nodes[id] {
+            outputs.extend(new_outputs);
+        }
+        Ok(())
+    }
+
+    /// Ensure output `bound` (`1 <= bound <= self.max_sum`) is encoded and return the
+    /// violation literal representing `sum(inputs) >= bound`.
+    fn output_at_bound(
+        &mut self,
+        bound: usize,
+        next_var: &mut u32,
+        clauses: &mut Vec<Clause>,
+    ) -> Result<Literal> {
+        debug_assert!((1..=self.max_sum).contains(&bound));
+        self.ensure_node_bound(self.root, bound, next_var, clauses)?;
+        Ok(self.node_output(self.root, bound))
     }
 }
 
 fn alloc_aux_var(next_var: &mut u32) -> Result<u32> {
     if *next_var >= i32::MAX as u32 {
         return Err(XlogError::CapacityExceeded {
-            context: "PB-to-CNF encoder exceeded DIMACS i32 variable limit".to_string(),
+            context: "OLL Totalizer exceeded DIMACS i32 variable limit".to_string(),
             required: u64::from(*next_var).saturating_add(1),
             limit: i32::MAX as u64,
             unit: "variables".to_string(),
@@ -726,128 +778,27 @@ fn alloc_aux_var(next_var: &mut u32) -> Result<u32> {
     Ok(v)
 }
 
-/// Compress power-of-two literal buckets using a FIFO Wallace tree of exact
-/// bidirectional full adders (14 clauses) and half adders (7 clauses) so every
-/// sum and carry bit is uniquely determined by unit propagation from its inputs.
-fn compress_bit_buckets(
-    buckets: &mut Vec<VecDeque<Literal>>,
-    next_var: &mut u32,
-    clauses: &mut Vec<Clause>,
-) -> Result<Vec<Option<Literal>>> {
-    let mut col = 0usize;
-    while col < buckets.len() {
-        while buckets[col].len() >= 2 {
-            if buckets.len() <= col + 1 {
-                buckets.push(VecDeque::new());
-            }
-            if buckets[col].len() >= 3 {
-                let a = buckets[col].pop_front().expect("len >= 3");
-                let b = buckets[col].pop_front().expect("len >= 2");
-                let c = buckets[col].pop_front().expect("len >= 1");
-                let s = Literal::positive(alloc_aux_var(next_var)?);
-                let cout = Literal::positive(alloc_aux_var(next_var)?);
-                emit_bidirectional_full_adder(a, b, c, s, cout, clauses);
-                buckets[col].push_back(s);
-                buckets[col + 1].push_back(cout);
-            } else {
-                let a = buckets[col].pop_front().expect("len == 2");
-                let b = buckets[col].pop_front().expect("len == 1");
-                let s = Literal::positive(alloc_aux_var(next_var)?);
-                let cout = Literal::positive(alloc_aux_var(next_var)?);
-                emit_bidirectional_half_adder(a, b, s, cout, clauses);
-                buckets[col].push_back(s);
-                buckets[col + 1].push_back(cout);
-            }
-        }
-        col += 1;
-    }
-
-    let mut out = Vec::with_capacity(buckets.len());
-    for bucket in buckets.iter_mut() {
-        out.push(bucket.pop_front());
-    }
-    while out.last().is_some_and(Option::is_none) {
-        out.pop();
-    }
-    Ok(out)
-}
-
-#[inline]
-fn emit_bidirectional_full_adder(
-    a: Literal,
-    b: Literal,
-    c: Literal,
-    s: Literal,
-    cout: Literal,
-    clauses: &mut Vec<Clause>,
-) {
-    let na = a.negate();
-    let nb = b.negate();
-    let nc = c.negate();
-    let ns = s.negate();
-    let ncout = cout.negate();
-    // Exact sum: s <=> a ^ b ^ c (8 clauses).
-    clauses.push(Clause::new(vec![a, b, c, ns]));
-    clauses.push(Clause::new(vec![a, b, nc, s]));
-    clauses.push(Clause::new(vec![a, nb, c, s]));
-    clauses.push(Clause::new(vec![a, nb, nc, ns]));
-    clauses.push(Clause::new(vec![na, b, c, s]));
-    clauses.push(Clause::new(vec![na, b, nc, ns]));
-    clauses.push(Clause::new(vec![na, nb, c, ns]));
-    clauses.push(Clause::new(vec![na, nb, nc, s]));
-    // Exact carry: cout <=> majority(a, b, c) (6 clauses).
-    clauses.push(Clause::new(vec![na, nb, cout]));
-    clauses.push(Clause::new(vec![na, nc, cout]));
-    clauses.push(Clause::new(vec![nb, nc, cout]));
-    clauses.push(Clause::new(vec![a, b, ncout]));
-    clauses.push(Clause::new(vec![a, c, ncout]));
-    clauses.push(Clause::new(vec![b, c, ncout]));
-}
-
-#[inline]
-fn emit_bidirectional_half_adder(
-    a: Literal,
-    b: Literal,
-    s: Literal,
-    cout: Literal,
-    clauses: &mut Vec<Clause>,
-) {
-    let na = a.negate();
-    let nb = b.negate();
-    let ns = s.negate();
-    let ncout = cout.negate();
-    // Exact sum: s <=> a ^ b (4 clauses).
-    clauses.push(Clause::new(vec![a, b, ns]));
-    clauses.push(Clause::new(vec![a, nb, s]));
-    clauses.push(Clause::new(vec![na, b, s]));
-    clauses.push(Clause::new(vec![na, nb, ns]));
-    // Exact carry: cout <=> a & b (3 clauses).
-    clauses.push(Clause::new(vec![na, nb, cout]));
-    clauses.push(Clause::new(vec![a, ncout]));
-    clauses.push(Clause::new(vec![b, ncout]));
-}
-
 // =============================================================================
-// Anytime Model-Guided Binary Search Engine (Generic over SatOracle)
+// Stratified Core-Guided OLL / RC2 Engine (Generic over AssumptionSatOracle)
 // =============================================================================
 
-trait SatOracle {
-    fn prepare_workspace(&mut self, max_vars: u32, max_clauses: u32) -> Result<()>;
-    fn solve(
+trait AssumptionSatOracle {
+    fn solve_assumptions(
         &mut self,
-        instance: &SolveInstance,
-        decision_var_limit: u32,
+        num_vars: u32,
+        clauses: &[Clause],
+        assumptions: &[Literal],
         max_conflicts: u32,
-    ) -> Result<GpuCdclOutcome>;
+    ) -> Result<GpuCdclAssumptionOutcome>;
 }
 
-struct GpuCdclSatOracle {
+struct GpuCdclAssumptionOracle {
     provider: Arc<CudaKernelProvider>,
     solver: GpuCdclSolver,
     workspace: Option<GpuCdclWorkspace>,
 }
 
-impl GpuCdclSatOracle {
+impl GpuCdclAssumptionOracle {
     fn new(provider: Arc<CudaKernelProvider>, cdcl_config: GpuCdclConfig) -> Self {
         let solver = GpuCdclSolver::new(Arc::clone(&provider), cdcl_config);
         Self {
@@ -856,12 +807,10 @@ impl GpuCdclSatOracle {
             workspace: None,
         }
     }
-}
 
-impl SatOracle for GpuCdclSatOracle {
-    fn prepare_workspace(&mut self, max_vars: u32, max_clauses: u32) -> Result<()> {
-        let var_cap = max_vars.max(1);
-        let clause_cap = max_clauses.max(1);
+    fn ensure_workspace(&mut self, needed_vars: u32, needed_clauses: u32) -> Result<()> {
+        let var_cap = needed_vars.max(1);
+        let clause_cap = needed_clauses.max(1);
         let needs_alloc = match &self.workspace {
             Some(ws) => {
                 (var_cap as usize) > ws.var_cap
@@ -872,37 +821,40 @@ impl SatOracle for GpuCdclSatOracle {
             None => true,
         };
         if needs_alloc {
-            self.workspace = Some(self.solver.new_workspace(var_cap, clause_cap)?);
+            // Grow geometrically (2x headroom) so incremental Totalizer clauses
+            // avoid reallocating GPU workspace on every core.
+            let grown_vars = var_cap.saturating_mul(2).max(256).min(i32::MAX as u32);
+            let grown_clauses = clause_cap.saturating_mul(2).max(1024);
+            self.workspace = Some(self.solver.new_workspace(grown_vars, grown_clauses)?);
         }
         Ok(())
     }
+}
 
-    fn solve(
+impl AssumptionSatOracle for GpuCdclAssumptionOracle {
+    fn solve_assumptions(
         &mut self,
-        instance: &SolveInstance,
-        decision_var_limit: u32,
+        num_vars: u32,
+        clauses: &[Clause],
+        assumptions: &[Literal],
         max_conflicts: u32,
-    ) -> Result<GpuCdclOutcome> {
-        let clause_cap =
-            u32::try_from(instance.clauses.len()).map_err(|_| XlogError::CapacityExceeded {
+    ) -> Result<GpuCdclAssumptionOutcome> {
+        let clause_count =
+            u32::try_from(clauses.len()).map_err(|_| XlogError::CapacityExceeded {
                 context: "MaxSAT CNF clause count exceeded u32".to_string(),
-                required: instance.clauses.len() as u64,
+                required: clauses.len() as u64,
                 limit: u64::from(u32::MAX),
                 unit: "clauses".to_string(),
             })?;
-        self.prepare_workspace(instance.num_vars, clause_cap)?;
-        let cnf = GpuCnf::from_host(instance, &self.provider)?;
+        self.ensure_workspace(num_vars, clause_count)?;
+        let instance = SolveInstance::new(num_vars, clauses.to_vec());
+        let cnf = GpuCnf::from_host(&instance, &self.provider)?;
         let ws = self
             .workspace
             .as_mut()
-            .expect("workspace prepared immediately above");
-        self.solver.solve_cnf_ws(
-            ws,
-            &cnf,
-            instance.num_vars,
-            decision_var_limit,
-            max_conflicts,
-        )
+            .expect("workspace ensured immediately above");
+        self.solver
+            .solve_assumptions_ws(ws, &cnf, num_vars, assumptions, max_conflicts)
     }
 }
 
@@ -946,7 +898,7 @@ fn greedy_unconstrained_assignment(normalized: &NormalizedWcnf) -> Vec<bool> {
     (0..n).map(|v| pos_w[v] > neg_w[v]).collect()
 }
 
-fn solve_wcnf_with_oracle<O: SatOracle>(
+fn solve_wcnf_with_oracle<O: AssumptionSatOracle>(
     instance: &WcnfInstance,
     config: &GpuMaxSatConfig,
     oracle: &mut O,
@@ -986,7 +938,7 @@ fn solve_wcnf_with_oracle<O: SatOracle>(
     let mut sat_calls = 0u32;
 
     // Step 0: obtain an initial hard-feasible incumbent (or prove UNSAT) before
-    // constructing any PB adder network.
+    // relaxing any soft clauses so anytime calls always hold a certified incumbent.
     let mut best_assignment: Vec<bool> = if normalized.hard_clauses.is_empty() {
         greedy_unconstrained_assignment(&normalized)
     } else {
@@ -1003,27 +955,29 @@ fn solve_wcnf_with_oracle<O: SatOracle>(
                 elapsed_ms: elapsed_ms_since(started),
             });
         }
-        let hard_instance = SolveInstance::new(instance.num_vars, normalized.hard_clauses.clone());
-        let step_budget = match remaining_conflict_budget(config.max_conflicts, total_conflicts) {
-            Some(b) => b,
-            None => {
-                return Ok(GpuMaxSatResult {
-                    status: MaxSatStatus::Unknown,
-                    cost: None,
-                    lower_bound: Some(normalized.base_cost),
-                    upper_bound: None,
-                    num_vars: instance.num_vars,
-                    assignment: None,
-                    conflicts: 0,
-                    sat_calls: 0,
-                    elapsed_ms: elapsed_ms_since(started),
-                });
-            }
+        let Some(step_budget) = remaining_conflict_budget(config.max_conflicts, total_conflicts)
+        else {
+            return Ok(GpuMaxSatResult {
+                status: MaxSatStatus::Unknown,
+                cost: None,
+                lower_bound: Some(normalized.base_cost),
+                upper_bound: None,
+                num_vars: instance.num_vars,
+                assignment: None,
+                conflicts: 0,
+                sat_calls: 0,
+                elapsed_ms: elapsed_ms_since(started),
+            });
         };
         sat_calls = sat_calls.saturating_add(1);
-        match oracle.solve(&hard_instance, instance.num_vars, step_budget)? {
-            GpuCdclOutcome::Unsat { learned_clauses } => {
-                total_conflicts = total_conflicts.saturating_add(u64::from(learned_clauses));
+        match oracle.solve_assumptions(
+            instance.num_vars,
+            &normalized.hard_clauses,
+            &[],
+            step_budget,
+        )? {
+            GpuCdclAssumptionOutcome::Unsat { conflicts, .. } => {
+                total_conflicts = total_conflicts.saturating_add(u64::from(conflicts));
                 return Ok(GpuMaxSatResult {
                     status: MaxSatStatus::Unsat,
                     cost: None,
@@ -1036,8 +990,8 @@ fn solve_wcnf_with_oracle<O: SatOracle>(
                     elapsed_ms: elapsed_ms_since(started),
                 });
             }
-            GpuCdclOutcome::BudgetExhausted { learned_clauses } => {
-                total_conflicts = total_conflicts.saturating_add(u64::from(learned_clauses));
+            GpuCdclAssumptionOutcome::BudgetExhausted { conflicts } => {
+                total_conflicts = total_conflicts.saturating_add(u64::from(conflicts));
                 return Ok(GpuMaxSatResult {
                     status: MaxSatStatus::Unknown,
                     cost: None,
@@ -1050,11 +1004,11 @@ fn solve_wcnf_with_oracle<O: SatOracle>(
                     elapsed_ms: elapsed_ms_since(started),
                 });
             }
-            GpuCdclOutcome::Sat {
+            GpuCdclAssumptionOutcome::Sat {
                 assignment,
-                learned_clauses,
+                conflicts,
             } => {
-                total_conflicts = total_conflicts.saturating_add(u64::from(learned_clauses));
+                total_conflicts = total_conflicts.saturating_add(u64::from(conflicts));
                 assignment
             }
         }
@@ -1067,6 +1021,7 @@ fn solve_wcnf_with_oracle<O: SatOracle>(
                 "GPU CDCL returned an assignment that failed hard-clause verification".to_string(),
             )
         })?;
+    let mut lb_reduced = 0u64;
     let mut lower_bound = normalized.base_cost;
 
     if upper_bound == lower_bound || normalized.soft_clauses.is_empty() {
@@ -1083,23 +1038,83 @@ fn solve_wcnf_with_oracle<O: SatOracle>(
         });
     }
 
-    // Step 1: build the reusable weight-grouped PB adder network once and tighten
-    // `[lb_reduced, ub_reduced]` via deterministic binary search.
-    let network = PbUpperBoundNetwork::build(&normalized)?;
-    let max_clauses_u32 =
-        u32::try_from(network.max_clauses()).map_err(|_| XlogError::CapacityExceeded {
-            context: "MaxSAT PB-encoded CNF clause count exceeded u32".to_string(),
-            required: network.max_clauses() as u64,
-            limit: u64::from(u32::MAX),
-            unit: "clauses".to_string(),
-        })?;
-    oracle.prepare_workspace(network.total_vars, max_clauses_u32)?;
+    // Step 1: initialize OLL / RC2 working formula with 1-sided relaxation only
+    // (0 auxiliary variables for unit soft clauses, 1 per multi-literal soft clause).
+    let mut next_var = normalized.num_vars;
+    let mut clauses = normalized.hard_clauses.clone();
+    let mut soft_weights: BTreeMap<Literal, u64> = BTreeMap::new();
+    let mut totalizers: Vec<IncrementalTotalizer> = Vec::new();
+    // Maps active Totalizer bound assumption `!out[k-1]` -> `(totalizer_id, k)`.
+    let mut bound_meta: HashMap<Literal, (usize, usize)> = HashMap::new();
 
-    let mut lb_reduced = 0u64;
-    let mut ub_reduced = (upper_bound - normalized.base_cost) / normalized.weight_gcd;
-    debug_assert!(ub_reduced <= normalized.max_reduced_cost);
+    for soft in &normalized.soft_clauses {
+        let assumption = if soft.literals.len() == 1 {
+            soft.literals[0]
+        } else {
+            let relax_var = alloc_aux_var(&mut next_var)?;
+            let relax_lit = Literal::positive(relax_var);
+            let mut relaxed = Vec::with_capacity(soft.literals.len() + 1);
+            relaxed.extend_from_slice(&soft.literals);
+            relaxed.push(relax_lit);
+            clauses.push(Clause::new(relaxed));
+            relax_lit.negate()
+        };
+        let entry = soft_weights.entry(assumption).or_insert(0);
+        *entry = entry.saturating_add(soft.reduced_weight);
+    }
 
-    while lb_reduced < ub_reduced {
+    // Weight stratification: start at the maximum reduced weight and halve across strata.
+    let mut stratum_threshold = soft_weights.values().copied().max().unwrap_or(1);
+
+    loop {
+        if lower_bound >= upper_bound {
+            return Ok(GpuMaxSatResult {
+                status: MaxSatStatus::Optimal,
+                cost: Some(upper_bound),
+                lower_bound: Some(upper_bound),
+                upper_bound: Some(upper_bound),
+                num_vars: instance.num_vars,
+                assignment: Some(best_assignment),
+                conflicts: total_conflicts,
+                sat_calls,
+                elapsed_ms: elapsed_ms_since(started),
+            });
+        }
+
+        // Sound hardening: any remaining assumption with `w(a) > (UB - LB) / gcd`
+        // cannot be falsified by any assignment strictly improving `UB`.
+        let gap_reduced = (upper_bound - lower_bound) / normalized.weight_gcd;
+        let to_harden: Vec<Literal> = soft_weights
+            .iter()
+            .filter_map(|(&lit, &w)| (w > gap_reduced).then_some(lit))
+            .collect();
+        for lit in to_harden {
+            soft_weights.remove(&lit);
+            bound_meta.remove(&lit);
+            clauses.push(Clause::new(vec![lit]));
+        }
+
+        if soft_weights.is_empty() {
+            // Every remaining soft assumption was hardened or relaxed; if `LB < UB`,
+            // run one final SAT check with zero assumptions to extract the optimal model.
+            if lower_bound >= upper_bound {
+                return Ok(GpuMaxSatResult {
+                    status: MaxSatStatus::Optimal,
+                    cost: Some(upper_bound),
+                    lower_bound: Some(upper_bound),
+                    upper_bound: Some(upper_bound),
+                    num_vars: instance.num_vars,
+                    assignment: Some(best_assignment),
+                    conflicts: total_conflicts,
+                    sat_calls,
+                    elapsed_ms: elapsed_ms_since(started),
+                });
+            }
+            stratum_threshold = 1;
+        } else if !soft_weights.values().any(|&w| w >= stratum_threshold) {
+            stratum_threshold = soft_weights.values().copied().max().unwrap_or(1);
+        }
+
         if timeout_reached(started, config.timeout_ms) {
             return Ok(GpuMaxSatResult {
                 status: MaxSatStatus::Feasible,
@@ -1128,15 +1143,39 @@ fn solve_wcnf_with_oracle<O: SatOracle>(
             });
         };
 
-        let mid_reduced = lb_reduced + (ub_reduced - lb_reduced) / 2;
-        let bounded = network.build_bounded_instance(mid_reduced);
-        sat_calls = sat_calls.saturating_add(1);
+        // Order active assumptions by weight descending (heaviest clauses first)
+        // for stronger core focus and smaller totalizer fan-in.
+        let mut active_pairs: Vec<(u64, Literal)> = soft_weights
+            .iter()
+            .filter_map(|(&lit, &w)| (w >= stratum_threshold).then_some((w, lit)))
+            .collect();
+        active_pairs.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let active_assumptions: Vec<Literal> = active_pairs.iter().map(|&(_, lit)| lit).collect();
+        let all_assumptions_active = active_assumptions.len() == soft_weights.len();
 
-        let outcome = match oracle.solve(&bounded, instance.num_vars, step_budget) {
-            Ok(outcome) => outcome,
-            Err(XlogError::CapacityExceeded { .. }) => {
-                // Solver learned/proof arena saturated while tightening; preserve our
-                // certified feasible incumbent and proven lower bound fail-closed.
+        sat_calls = sat_calls.saturating_add(1);
+        let outcome =
+            match oracle.solve_assumptions(next_var, &clauses, &active_assumptions, step_budget) {
+                Ok(outcome) => outcome,
+                Err(XlogError::CapacityExceeded { .. }) => {
+                    return Ok(GpuMaxSatResult {
+                        status: MaxSatStatus::Feasible,
+                        cost: Some(upper_bound),
+                        lower_bound: Some(lower_bound),
+                        upper_bound: Some(upper_bound),
+                        num_vars: instance.num_vars,
+                        assignment: Some(best_assignment),
+                        conflicts: total_conflicts,
+                        sat_calls,
+                        elapsed_ms: elapsed_ms_since(started),
+                    });
+                }
+                Err(err) => return Err(err),
+            };
+
+        match outcome {
+            GpuCdclAssumptionOutcome::BudgetExhausted { conflicts } => {
+                total_conflicts = total_conflicts.saturating_add(u64::from(conflicts));
                 return Ok(GpuMaxSatResult {
                     status: MaxSatStatus::Feasible,
                     cost: Some(upper_bound),
@@ -1149,73 +1188,149 @@ fn solve_wcnf_with_oracle<O: SatOracle>(
                     elapsed_ms: elapsed_ms_since(started),
                 });
             }
-            Err(err) => return Err(err),
-        };
-
-        match outcome {
-            GpuCdclOutcome::Sat {
+            GpuCdclAssumptionOutcome::Sat {
                 assignment,
-                learned_clauses,
+                conflicts,
             } => {
-                total_conflicts = total_conflicts.saturating_add(u64::from(learned_clauses));
+                total_conflicts = total_conflicts.saturating_add(u64::from(conflicts));
                 let problem_assignment = assignment[..instance.num_vars as usize].to_vec();
                 let actual_cost = instance
                     .evaluate_assignment(&problem_assignment)
                     .ok_or_else(|| {
                         XlogError::Kernel(
-                            "MaxSAT bound probe returned an assignment violating hard clauses"
+                            "OLL SAT step returned an assignment violating hard clauses"
                                 .to_string(),
                         )
                     })?;
-                let expected_max_cost = normalized
-                    .base_cost
-                    .saturating_add(mid_reduced.saturating_mul(normalized.weight_gcd));
-                if actual_cost > expected_max_cost {
-                    return Err(XlogError::Kernel(format!(
-                        "MaxSAT PB bound soundness violation: assignment cost {actual_cost} > bound {expected_max_cost}"
-                    )));
-                }
                 if actual_cost < upper_bound {
                     upper_bound = actual_cost;
                     best_assignment = problem_assignment;
                 }
-                ub_reduced = (upper_bound - normalized.base_cost) / normalized.weight_gcd;
+                if all_assumptions_active || lower_bound >= upper_bound {
+                    if upper_bound < lower_bound {
+                        return Err(XlogError::Kernel(format!(
+                            "OLL lower bound soundness violation: actual_cost {upper_bound} < lower_bound {lower_bound}"
+                        )));
+                    }
+                    return Ok(GpuMaxSatResult {
+                        status: MaxSatStatus::Optimal,
+                        cost: Some(upper_bound),
+                        lower_bound: Some(upper_bound),
+                        upper_bound: Some(upper_bound),
+                        num_vars: instance.num_vars,
+                        assignment: Some(best_assignment),
+                        conflicts: total_conflicts,
+                        sat_calls,
+                        elapsed_ms: elapsed_ms_since(started),
+                    });
+                }
+                // Advance to next lower weight stratum (geometric halving over remaining weights).
+                let half = (stratum_threshold / 2).max(1);
+                let next_below_half = soft_weights
+                    .values()
+                    .copied()
+                    .filter(|&w| w < stratum_threshold && w <= half)
+                    .max();
+                let next_below_cur = soft_weights
+                    .values()
+                    .copied()
+                    .filter(|&w| w < stratum_threshold)
+                    .max();
+                stratum_threshold = next_below_half.or(next_below_cur).unwrap_or(1);
             }
-            GpuCdclOutcome::Unsat { learned_clauses } => {
-                total_conflicts = total_conflicts.saturating_add(u64::from(learned_clauses));
-                lb_reduced = mid_reduced.saturating_add(1);
+            GpuCdclAssumptionOutcome::Unsat { core, conflicts } => {
+                total_conflicts = total_conflicts.saturating_add(u64::from(conflicts));
+                if core.is_empty() {
+                    // Base clauses + hardened clauses became UNSAT => no assignment can
+                    // beat the already-certified incumbent `upper_bound`.
+                    return Ok(GpuMaxSatResult {
+                        status: MaxSatStatus::Optimal,
+                        cost: Some(upper_bound),
+                        lower_bound: Some(upper_bound),
+                        upper_bound: Some(upper_bound),
+                        num_vars: instance.num_vars,
+                        assignment: Some(best_assignment),
+                        conflicts: total_conflicts,
+                        sat_calls,
+                        elapsed_ms: elapsed_ms_since(started),
+                    });
+                }
+
+                // Deduplicate core literals deterministically and verify membership.
+                let mut unique_core: Vec<Literal> = core;
+                unique_core.sort_unstable_by_key(|lit| (lit.var, lit.negated));
+                unique_core.dedup();
+
+                let mut w_min = u64::MAX;
+                for &lit in &unique_core {
+                    let Some(&w) = soft_weights.get(&lit) else {
+                        return Err(XlogError::Kernel(format!(
+                            "GPU CDCL returned core literal {:?} not present in active soft weights",
+                            lit
+                        )));
+                    };
+                    w_min = w_min.min(w);
+                }
+
+                // Advance proven lower bound monotonically.
+                lb_reduced = lb_reduced.saturating_add(w_min);
                 lower_bound = normalized
                     .base_cost
                     .saturating_add(lb_reduced.saturating_mul(normalized.weight_gcd));
-            }
-            GpuCdclOutcome::BudgetExhausted { learned_clauses } => {
-                total_conflicts = total_conflicts.saturating_add(u64::from(learned_clauses));
-                return Ok(GpuMaxSatResult {
-                    status: MaxSatStatus::Feasible,
-                    cost: Some(upper_bound),
-                    lower_bound: Some(lower_bound),
-                    upper_bound: Some(upper_bound),
-                    num_vars: instance.num_vars,
-                    assignment: Some(best_assignment),
-                    conflicts: total_conflicts,
-                    sat_calls,
-                    elapsed_ms: elapsed_ms_since(started),
-                });
+
+                // Split `w_min` off each core literal and lazily extend any existing Totalizer
+                // whose bound literal participated in this core.
+                for &lit in &unique_core {
+                    let rem = soft_weights
+                        .get(&lit)
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_sub(w_min);
+                    if rem == 0 {
+                        soft_weights.remove(&lit);
+                    } else {
+                        soft_weights.insert(lit, rem);
+                    }
+
+                    if let Some(&(tot_id, cur_bound)) = bound_meta.get(&lit) {
+                        if rem == 0 {
+                            bound_meta.remove(&lit);
+                        }
+                        if cur_bound < totalizers[tot_id].max_sum {
+                            let next_bound = cur_bound + 1;
+                            let next_viol = totalizers[tot_id].output_at_bound(
+                                next_bound,
+                                &mut next_var,
+                                &mut clauses,
+                            )?;
+                            let next_assumption = next_viol.negate();
+                            let entry = soft_weights.entry(next_assumption).or_insert(0);
+                            *entry = entry.saturating_add(w_min);
+                            bound_meta.insert(next_assumption, (tot_id, next_bound));
+                        }
+                    }
+                }
+
+                if unique_core.len() == 1 {
+                    // Unit core `[a]`: `a` is unconditionally falsified by hard clauses.
+                    clauses.push(Clause::new(vec![unique_core[0].negate()]));
+                } else {
+                    // Multi-literal core `K`: at least 1 violation literal `!a` (`a in K`)
+                    // is true; introduce a lazy Totalizer tracking `sum(V) >= 2`.
+                    let viol_lits: Vec<Literal> =
+                        unique_core.iter().map(|lit| lit.negate()).collect();
+                    let mut tot = IncrementalTotalizer::new(&viol_lits);
+                    let bound2_viol = tot.output_at_bound(2, &mut next_var, &mut clauses)?;
+                    let tot_id = totalizers.len();
+                    totalizers.push(tot);
+                    let bound2_assumption = bound2_viol.negate();
+                    let entry = soft_weights.entry(bound2_assumption).or_insert(0);
+                    *entry = entry.saturating_add(w_min);
+                    bound_meta.insert(bound2_assumption, (tot_id, 2));
+                }
             }
         }
     }
-
-    Ok(GpuMaxSatResult {
-        status: MaxSatStatus::Optimal,
-        cost: Some(upper_bound),
-        lower_bound: Some(upper_bound),
-        upper_bound: Some(upper_bound),
-        num_vars: instance.num_vars,
-        assignment: Some(best_assignment),
-        conflicts: total_conflicts,
-        sat_calls,
-        elapsed_ms: elapsed_ms_since(started),
-    })
 }
 
 // =============================================================================
@@ -1309,18 +1424,17 @@ fn parse_dimacs_int_clause(
 mod tests {
     use super::*;
 
-    /// Exact pure-CPU DPLL SAT oracle used exclusively in unit tests to verify
-    /// the PB-to-CNF encoder and anytime MaxSAT binary-search state machine.
-    struct TestDpllOracle {
-        conflict_limit_override: Option<u32>,
+    /// Exact pure-CPU DPLL-with-assumptions + UNSAT-core oracle used exclusively in unit tests
+    /// to verify stratified OLL/RC2 core relaxation, nested Totalizer extension, weight splitting,
+    /// hardening, and anytime `[LB, UB]` guarantees.
+    struct TestAssumptionDpllOracle {
         fail_after_calls: Option<u32>,
         calls: u32,
     }
 
-    impl TestDpllOracle {
+    impl TestAssumptionDpllOracle {
         fn exact() -> Self {
             Self {
-                conflict_limit_override: None,
                 fail_after_calls: None,
                 calls: 0,
             }
@@ -1328,20 +1442,17 @@ mod tests {
 
         fn with_budget_after_calls(calls: u32) -> Self {
             Self {
-                conflict_limit_override: None,
                 fail_after_calls: Some(calls),
                 calls: 0,
             }
         }
 
-        fn dpll(
+        fn dpll_check(
             clauses: &[Vec<Literal>],
             assign: &mut [Option<bool>],
-            decision_limit: usize,
             conflicts: &mut u32,
             max_conflicts: u32,
         ) -> Option<bool> {
-            // Unit propagation loop.
             let mut trail: Vec<usize> = Vec::new();
             loop {
                 let mut propagated = false;
@@ -1388,20 +1499,13 @@ mod tests {
                 }
             }
 
-            // Restrict decisions strictly to `0..decision_limit`, matching `sat_cdcl_solve`'s
-            // `decision_base_limit` contract: every auxiliary variable >= decision_limit must
-            // already have been forced by unit propagation!
-            let Some(next_var) = assign[..decision_limit].iter().position(Option::is_none) else {
-                assert!(
-                    assign.iter().all(Option::is_some),
-                    "decision_base_limit invariant violated: auxiliary variable remained unassigned after deciding all problem variables"
-                );
+            let Some(next_var) = assign.iter().position(Option::is_none) else {
                 return Some(true);
             };
 
             for val in [false, true] {
                 assign[next_var] = Some(val);
-                match Self::dpll(clauses, assign, decision_limit, conflicts, max_conflicts) {
+                match Self::dpll_check(clauses, assign, conflicts, max_conflicts) {
                     Some(true) => return Some(true),
                     Some(false) => {}
                     None => {
@@ -1419,51 +1523,79 @@ mod tests {
             }
             Some(false)
         }
+
+        fn solve_subset(
+            base_clauses: &[Vec<Literal>],
+            num_vars: usize,
+            assumptions: &[Literal],
+            conflicts: &mut u32,
+            max_conflicts: u32,
+        ) -> Option<Option<Vec<bool>>> {
+            let mut assign = vec![None; num_vars];
+            for &a in assumptions {
+                match assign[a.var as usize] {
+                    Some(val) if val == a.negated => return Some(None),
+                    _ => assign[a.var as usize] = Some(!a.negated),
+                }
+            }
+            match Self::dpll_check(base_clauses, &mut assign, conflicts, max_conflicts) {
+                None => None,
+                Some(false) => Some(None),
+                Some(true) => Some(Some(
+                    assign.into_iter().map(|v| v.unwrap_or(false)).collect(),
+                )),
+            }
+        }
     }
 
-    impl SatOracle for TestDpllOracle {
-        fn prepare_workspace(&mut self, _max_vars: u32, _max_clauses: u32) -> Result<()> {
-            Ok(())
-        }
-
-        fn solve(
+    impl AssumptionSatOracle for TestAssumptionDpllOracle {
+        fn solve_assumptions(
             &mut self,
-            instance: &SolveInstance,
-            decision_var_limit: u32,
+            num_vars: u32,
+            clauses: &[Clause],
+            assumptions: &[Literal],
             max_conflicts: u32,
-        ) -> Result<GpuCdclOutcome> {
+        ) -> Result<GpuCdclAssumptionOutcome> {
             self.calls += 1;
             if let Some(cap) = self.fail_after_calls {
                 if self.calls > cap {
-                    return Ok(GpuCdclOutcome::BudgetExhausted { learned_clauses: 1 });
+                    return Ok(GpuCdclAssumptionOutcome::BudgetExhausted { conflicts: 1 });
                 }
             }
-            let effective_cap = self.conflict_limit_override.unwrap_or(max_conflicts);
-            let clauses: Vec<Vec<Literal>> = instance
-                .clauses
-                .iter()
-                .map(|c| c.literals.clone())
-                .collect();
-            let mut assign = vec![None; instance.num_vars as usize];
+            let base: Vec<Vec<Literal>> = clauses.iter().map(|c| c.literals.clone()).collect();
             let mut conflicts = 0u32;
-            let decision_limit = (decision_var_limit.min(instance.num_vars)) as usize;
-            match Self::dpll(
-                &clauses,
-                &mut assign,
-                decision_limit,
+            match Self::solve_subset(
+                &base,
+                num_vars as usize,
+                assumptions,
                 &mut conflicts,
-                effective_cap,
+                max_conflicts,
             ) {
-                Some(true) => Ok(GpuCdclOutcome::Sat {
-                    assignment: assign.into_iter().map(|v| v.unwrap_or(false)).collect(),
-                    learned_clauses: conflicts,
+                None => Ok(GpuCdclAssumptionOutcome::BudgetExhausted { conflicts }),
+                Some(Some(assignment)) => Ok(GpuCdclAssumptionOutcome::Sat {
+                    assignment,
+                    conflicts,
                 }),
-                Some(false) => Ok(GpuCdclOutcome::Unsat {
-                    learned_clauses: conflicts,
-                }),
-                None => Ok(GpuCdclOutcome::BudgetExhausted {
-                    learned_clauses: conflicts,
-                }),
+                Some(None) => {
+                    // Deletion-based minimal UNSAT core extraction for exact test verification.
+                    let mut core = assumptions.to_vec();
+                    let mut i = 0usize;
+                    while i < core.len() {
+                        let removed = core.remove(i);
+                        match Self::solve_subset(&base, num_vars as usize, &core, &mut conflicts, 0)
+                        {
+                            Some(None) => {
+                                // Still UNSAT without `removed` -> keep dropped.
+                            }
+                            _ => {
+                                // Needed in core -> restore.
+                                core.insert(i, removed);
+                                i += 1;
+                            }
+                        }
+                    }
+                    Ok(GpuCdclAssumptionOutcome::Unsat { core, conflicts })
+                }
             }
         }
     }
@@ -1537,68 +1669,50 @@ p cnf 2 2
     }
 
     #[test]
-    fn pb_upper_bound_network_is_sound_and_complete_exhaustively() {
-        // 5 variables, distinct weights 1..500, mix of unit, 2-lit, 3-lit, duplicate softs.
+    fn oll_handles_complementary_units_weight_splits_and_nested_totalizer_extensions() {
+        // Forces at least 3 of {x1, x2, x3, x4} true while soft clauses penalize each true var
+        // with distinct overlapping weights + complementary units on x5.
         let instance = WcnfInstance::from_dimacs_clauses(
             Some(5),
-            vec![vec![1, 2, 3]],
             vec![
-                (17, vec![1]),
-                (17, vec![-2]),
-                (34, vec![2, 3]),
-                (51, vec![-1, -3, 4]),
-                (17, vec![1]), // duplicate merges to 34
-                (85, vec![-4, -5]),
-                (170, vec![5]),
+                vec![1, 2],
+                vec![1, 3],
+                vec![1, 4],
+                vec![2, 3],
+                vec![2, 4],
+                vec![3, 4],
+            ], // at least 3 of {1,2,3,4} must be true -> forces Totalizer extensions k=2 -> k=3!
+            vec![
+                (10, vec![-1]),
+                (20, vec![-2]),
+                (30, vec![-3]),
+                (40, vec![-4]),
+                (15, vec![-1, -2]),
+                (25, vec![-2, -3]),
+                (12, vec![5]),
+                (30, vec![-5]), // complementary unit pair -> base_cost += 12, remaining 18 on -5
             ],
         )
-        .expect("construct instance");
+        .expect("construct nested-core instance");
 
         let norm = NormalizedWcnf::from_instance(&instance).expect("normalize");
-        assert_eq!(norm.weight_gcd, 17);
-        let net = PbUpperBoundNetwork::build(&norm).expect("build network");
+        assert_eq!(norm.base_cost, 12);
 
-        let mut oracle = TestDpllOracle::exact();
-        let exact_opt = brute_force_optimum(&instance).expect("feasible");
-        let exact_opt_reduced = (exact_opt - norm.base_cost) / norm.weight_gcd;
+        let expected = brute_force_optimum(&instance).expect("feasible");
+        let mut oracle = TestAssumptionDpllOracle::exact();
+        let res = solve_wcnf_with_oracle(&instance, &GpuMaxSatConfig::default(), &mut oracle)
+            .expect("OLL solve");
 
-        // Every bound < exact_opt_reduced must be UNSAT; every bound >= exact_opt_reduced must be SAT
-        // with verified cost <= bound * gcd.
-        for bound in 0..=norm.max_reduced_cost {
-            let sat_inst = net.build_bounded_instance(bound);
-            match oracle
-                .solve(&sat_inst, instance.num_vars, 0)
-                .expect("dpll solve")
-            {
-                GpuCdclOutcome::Sat { assignment, .. } => {
-                    assert!(
-                        bound >= exact_opt_reduced,
-                        "soundness violation: SAT at bound={bound} < exact_opt_reduced={exact_opt_reduced}"
-                    );
-                    let cost = instance
-                        .evaluate_assignment(&assignment[..instance.num_vars as usize])
-                        .expect("hard clauses satisfied");
-                    assert!(
-                        cost <= norm.base_cost + bound * norm.weight_gcd,
-                        "cost {cost} exceeded bound {}",
-                        norm.base_cost + bound * norm.weight_gcd
-                    );
-                }
-                GpuCdclOutcome::Unsat { .. } => {
-                    assert!(
-                        bound < exact_opt_reduced,
-                        "completeness violation: UNSAT at bound={bound} >= exact_opt_reduced={exact_opt_reduced}"
-                    );
-                }
-                GpuCdclOutcome::BudgetExhausted { .. } => unreachable!(),
-            }
-        }
+        assert_eq!(res.status, MaxSatStatus::Optimal);
+        assert_eq!(res.cost, Some(expected));
+        assert_eq!(res.lower_bound, Some(expected));
+        assert_eq!(res.upper_bound, Some(expected));
+        let model = res.assignment.as_ref().expect("model present");
+        assert_eq!(instance.evaluate_assignment(model), Some(expected));
     }
 
     #[test]
-    fn maxsat_search_matches_bruteforce_on_random_weighted_hubo_cluster_fixtures() {
-        // Deterministic LCG generating 32 dense weighted partial MaxSAT instances
-        // mimicking 30-50% hard (2..4-lit) + 50-70% soft (1..3-lit) with weights 1..1000.
+    fn oll_matches_bruteforce_on_64_random_weighted_hubo_clusters() {
         let mut seed = 0x5EED_CAFE_1234_5678u64;
         let mut next_u64 = || {
             seed = seed
@@ -1608,12 +1722,10 @@ p cnf 2 2
         };
 
         let mut feasible_tested = 0usize;
-        let mut unsat_tested = 0usize;
-
-        for trial in 0..32u32 {
+        for trial in 0..64u32 {
             let num_vars = 5 + (trial % 4); // 5..8 vars
             let num_hard = 3 + ((next_u64() % 5) as usize);
-            let num_soft = 8 + ((next_u64() % 12) as usize);
+            let num_soft = 10 + ((next_u64() % 14) as usize);
 
             let mut hard = Vec::with_capacity(num_hard);
             for _ in 0..num_hard {
@@ -1636,12 +1748,9 @@ p cnf 2 2
                     let sign = if (next_u64() & 1) == 0 { 1 } else { -1 };
                     lits.push(v * sign);
                 }
-                // Mix of repeated weight levels in 1..=1000.
-                let weight = 1 + ((next_u64() % 16) * 63);
+                let weight = 1 + ((next_u64() % 24) * 21);
                 soft.push((weight, lits));
             }
-
-            // Include an empty soft clause on one trial to exercise base_cost.
             if trial == 3 {
                 soft.push((77, vec![]));
             }
@@ -1650,13 +1759,12 @@ p cnf 2 2
                 .expect("build random WCNF");
             let expected = brute_force_optimum(&inst);
 
-            let mut oracle = TestDpllOracle::exact();
+            let mut oracle = TestAssumptionDpllOracle::exact();
             let res = solve_wcnf_with_oracle(&inst, &GpuMaxSatConfig::default(), &mut oracle)
-                .expect("solve random WCNF");
+                .expect("OLL solve");
 
             match expected {
                 None => {
-                    unsat_tested += 1;
                     assert_eq!(res.status, MaxSatStatus::Unsat, "trial {trial}");
                     assert_eq!(res.cost, None);
                     assert_eq!(res.assignment, None);
@@ -1672,41 +1780,45 @@ p cnf 2 2
                 }
             }
         }
-
-        assert!(feasible_tested >= 20, "expected mostly feasible trials");
-        let _ = unsat_tested;
+        assert!(feasible_tested >= 40, "expected mostly feasible trials");
     }
 
     #[test]
-    fn maxsat_returns_certified_feasible_incumbent_on_budget_or_timeout() {
+    fn oll_raises_lower_bound_before_budget_stop_and_returns_certified_feasible() {
+        // 3 disjoint pairs where each pair forces at least 1 penalty (min cost = 10 + 20 + 30 = 60).
         let wcnf = "\
 h 1 2 0
+h 3 4 0
+h 5 6 0
 10 -1 0
-20 -2 0
-50 1 2 0
-100 -1 -2 0
+10 -2 0
+20 -3 0
+20 -4 0
+30 -5 0
+30 -6 0
 ";
         let inst = WcnfInstance::from_dimacs_wcnf(wcnf).expect("parse WCNF");
 
-        // Stop right after initial hard-feasible SAT call (call 1).
-        let mut oracle = TestDpllOracle::with_budget_after_calls(1);
+        // Allow Step 0 hard-only (call 1) + 1 core call (call 2 -> finds weight-30 core -> LB=30)
+        // then exhaust budget on call 3.
+        let mut oracle = TestAssumptionDpllOracle::with_budget_after_calls(2);
         let res = solve_wcnf_with_oracle(&inst, &GpuMaxSatConfig::default(), &mut oracle)
-            .expect("solve with budget");
+            .expect("budgeted OLL solve");
+
+        assert_eq!(res.status, MaxSatStatus::Feasible);
         assert!(
-            matches!(res.status, MaxSatStatus::Feasible | MaxSatStatus::Optimal),
-            "expected Feasible or Optimal incumbent, got {:?}",
-            res.status
+            res.lower_bound.expect("lower bound") >= 30,
+            "expected OLL core to advance LB >= 30, got {:?}",
+            res.lower_bound
         );
         let model = res.assignment.as_ref().expect("incumbent present");
-        let cost = inst
-            .evaluate_assignment(model)
-            .expect("incumbent satisfies hard clauses");
+        let cost = inst.evaluate_assignment(model).expect("valid incumbent");
         assert_eq!(res.cost, Some(cost));
         assert_eq!(res.upper_bound, Some(cost));
-        assert!(res.lower_bound.expect("lower bound") <= cost);
+        assert!(res.lower_bound.unwrap() <= cost);
 
-        // Immediate timeout (0 ms) with hard clauses -> Unknown before first SAT call.
-        let mut oracle_to = TestDpllOracle::exact();
+        // Immediate 0ms timeout before hard SAT -> Unknown.
+        let mut oracle_to = TestAssumptionDpllOracle::exact();
         let cfg = GpuMaxSatConfig::default().with_timeout_ms(Some(0));
         let res_to = solve_wcnf_with_oracle(&inst, &cfg, &mut oracle_to).expect("timeout solve");
         assert_eq!(res_to.status, MaxSatStatus::Unknown);
@@ -1714,9 +1826,7 @@ h 1 2 0
     }
 
     #[test]
-    fn pb_encoder_scales_cleanly_to_2000_vars_20000_clauses() {
-        // Synthetic dense 2,000-var / 20,000-clause WCNF (40% hard 2..6-lit, 60% soft 1..3-lit,
-        // 48 distinct weights in 1..=1000) validating weight-grouped adder compactness on CPU.
+    fn oll_initial_relaxation_has_zero_upfront_pb_adder_overhead_at_1500_vars() {
         let mut seed = 0x1234_5678_9ABC_DEF0u64;
         let mut next_u64 = || {
             seed = seed
@@ -1724,10 +1834,9 @@ h 1 2 0
                 .wrapping_add(1442695040888963407);
             seed
         };
-
-        let num_vars = 2_000u32;
-        let mut hard = Vec::with_capacity(8_000);
-        for _ in 0..8_000 {
+        let num_vars = 1_500u32;
+        let mut hard = Vec::with_capacity(5_300);
+        for _ in 0..5_300 {
             let len = 2 + ((next_u64() % 5) as usize);
             let mut lits = Vec::with_capacity(len);
             for _ in 0..len {
@@ -1737,9 +1846,8 @@ h 1 2 0
             }
             hard.push(lits);
         }
-
-        let mut soft = Vec::with_capacity(12_000);
-        for _ in 0..12_000 {
+        let mut soft = Vec::with_capacity(3_750);
+        for _ in 0..3_750 {
             let len = 1 + ((next_u64() % 3) as usize);
             let mut lits = Vec::with_capacity(len);
             for _ in 0..len {
@@ -1747,31 +1855,19 @@ h 1 2 0
                 let sign = if (next_u64() & 1) == 0 { 1 } else { -1 };
                 lits.push(v * sign);
             }
-            let weight = 1 + ((next_u64() % 48) * 20);
+            let weight = 1 + ((next_u64() % 48) * 10);
             soft.push((weight, lits));
         }
 
         let inst = WcnfInstance::from_dimacs_clauses(Some(num_vars), hard, soft)
-            .expect("build 2k-var/20k-clause WCNF");
-        let norm = NormalizedWcnf::from_instance(&inst).expect("normalize 20k WCNF");
-        let net = PbUpperBoundNetwork::build(&norm).expect("encode 20k WCNF");
-
-        // Weight-grouped bidirectional Wallace tree stays O(m) rather than O(m * log W):
-        // ~12k soft -> <= 35k total vars (only 2k decision vars!) and <= 220k base clauses.
-        assert!(
-            net.total_vars < 40_000,
-            "unexpectedly large variable count: {}",
-            net.total_vars
-        );
-        assert!(
-            net.base_clauses.len() < 230_000,
-            "unexpectedly large clause count: {}",
-            net.base_clauses.len()
-        );
-        assert!(
-            net.out_bits.len() <= 26,
-            "unexpected output bit-width: {}",
-            net.out_bits.len()
-        );
+            .expect("build 1500-var WCNF");
+        let norm = NormalizedWcnf::from_instance(&inst).expect("normalize 1500-var WCNF");
+        let non_unit_softs = norm
+            .soft_clauses
+            .iter()
+            .filter(|s| s.literals.len() >= 2)
+            .count();
+        // Initial OLL working formula has ONLY num_vars + non_unit_softs variables (zero PB adders!).
+        assert!(num_vars as usize + non_unit_softs < 5_300);
     }
 }

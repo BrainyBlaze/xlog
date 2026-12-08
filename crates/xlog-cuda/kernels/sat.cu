@@ -2025,6 +2025,728 @@ iter_done:
 }
 
 // ---------------------------------------------------------------------------
+// Assumption UNSAT-core analysis (MiniSat analyzeFinal)
+// ---------------------------------------------------------------------------
+
+__device__ bool sat_analyze_final(
+    int32_t conflicting_assumption,
+    const uint32_t* __restrict__ base_offsets,
+    const int32_t* __restrict__ base_lits,
+    uint32_t num_base_clauses,
+    const uint32_t* __restrict__ learned_offsets,
+    const int32_t* __restrict__ learned_lits,
+    const uint8_t* __restrict__ learned_deleted,
+    uint32_t learned_count,
+    const uint32_t* __restrict__ level,
+    const int32_t* __restrict__ reason,
+    const int32_t* __restrict__ trail,
+    uint32_t trail_len,
+    uint8_t* __restrict__ seen,
+    int32_t* __restrict__ out_core,
+    uint32_t* __restrict__ out_core_len
+) {
+    uint32_t core_len = 0;
+    out_core[core_len++] = conflicting_assumption;
+    uint32_t pv = sat_var(conflicting_assumption);
+    if (level[pv] == 0u) {
+        *out_core_len = core_len;
+        return true;
+    }
+
+    seen[pv] = 1;
+    uint32_t max_clause_id = num_base_clauses + learned_count;
+    for (int32_t i = static_cast<int32_t>(trail_len) - 1; i >= 0; i--) {
+        int32_t tlit = trail[i];
+        uint32_t x = sat_var(tlit);
+        if (level[x] == 0u) {
+            break;
+        }
+        if (!seen[x]) {
+            continue;
+        }
+        seen[x] = 0;
+        int32_t rc = reason[x];
+        if (rc == SAT_REASON_NONE) {
+            // Assumption decision literal on the trail.
+            out_core[core_len++] = tlit;
+        } else {
+            if (rc < 0 || static_cast<uint32_t>(rc) >= max_clause_id) {
+                seen[pv] = 0;
+                return false;
+            }
+            if (rc >= static_cast<int32_t>(num_base_clauses)) {
+                uint32_t lid = static_cast<uint32_t>(rc) - num_base_clauses;
+                if (lid >= learned_count || learned_deleted[lid] != 0) {
+                    seen[pv] = 0;
+                    return false;
+                }
+            }
+            SatClauseView cv = sat_get_clause(
+                rc, base_offsets, base_lits, num_base_clauses, learned_offsets, learned_lits);
+            for (uint32_t j = 0; j < cv.len; j++) {
+                uint32_t qv = sat_var(cv.lits[j]);
+                if (qv != x && level[qv] > 0u) {
+                    seen[qv] = 1;
+                }
+            }
+        }
+    }
+    seen[pv] = 0;
+    *out_core_len = core_len;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Kernel: sat_cdcl_solve_assumptions (CDCL with assumptions + UNSAT core)
+// ---------------------------------------------------------------------------
+
+extern "C" __global__ void sat_cdcl_solve_assumptions(
+    const uint32_t* __restrict__ compile_needed,
+    // Base CNF (CSR)
+    const uint32_t* __restrict__ clause_offsets,
+    const int32_t* __restrict__ clause_lits,
+    const uint32_t* __restrict__ num_vars,
+    const uint32_t* __restrict__ num_clauses,
+    const uint32_t* __restrict__ decision_base_limit,
+    // Assumptions (distinct variables, 1-based signed DIMACS literals)
+    const int32_t* __restrict__ assumptions,
+    const uint32_t* __restrict__ num_assumptions,
+    // Capacities / config
+    uint32_t max_vars_cap,
+    uint32_t max_clauses_cap,
+    uint32_t max_learned_clauses,
+    uint32_t max_learned_lits,
+    uint32_t restart_base,
+    uint32_t reduce_interval,
+    uint32_t max_conflicts,
+    // Workspace buffers (sized by max_vars_cap / max_clauses_cap + max_learned_clauses)
+    int8_t* __restrict__ assign,
+    uint32_t* __restrict__ level,
+    int32_t* __restrict__ reason,
+    uint32_t* __restrict__ var_activity,
+    int8_t* __restrict__ var_phase,
+    uint32_t* __restrict__ decision_heap,
+    uint32_t* __restrict__ decision_heap_pos,
+    int32_t* __restrict__ trail,
+    uint32_t* __restrict__ trail_lim,
+    uint8_t* __restrict__ seen,
+    int32_t* __restrict__ learnt_tmp,
+    uint32_t* __restrict__ proof_vars_tmp,
+    uint32_t* __restrict__ proof_reason_tmp,
+    uint32_t* __restrict__ watch0_pos,
+    uint32_t* __restrict__ watch1_pos,
+    int32_t* __restrict__ watch_head,
+    int32_t* __restrict__ watch_next,
+    int32_t* __restrict__ watch_prev,
+    // Learned clause arena (no resolution proof logging)
+    uint32_t* __restrict__ learned_offsets,
+    int32_t* __restrict__ learned_lits,
+    uint8_t* __restrict__ learned_deleted,
+    uint32_t* __restrict__ learned_lbd,
+    uint32_t* __restrict__ learned_activity,
+    uint8_t* __restrict__ learned_locked,
+    // Outputs
+    int32_t* __restrict__ out_status,
+    int32_t* __restrict__ out_error,
+    uint32_t* __restrict__ out_conflicts,
+    int32_t* __restrict__ out_core,
+    uint32_t* __restrict__ out_core_len
+) {
+    if (blockIdx.x != 0) {
+        return;
+    }
+
+    __shared__ uint32_t sh_nv;
+    __shared__ uint32_t sh_nc;
+    __shared__ uint32_t sh_na;
+    __shared__ uint32_t sh_decision_base;
+    __shared__ uint32_t sh_done;
+    __shared__ int32_t sh_final_status;
+    __shared__ int32_t sh_final_error;
+    __shared__ uint32_t sh_final_conflicts;
+    __shared__ uint32_t sh_final_core_len;
+
+    if (threadIdx.x == 0) {
+        if (compile_needed[0] == 0u) {
+            sh_done = 2u;
+        } else {
+            sh_nv = num_vars[0];
+            sh_nc = num_clauses[0];
+            sh_na = num_assumptions[0];
+            uint32_t db = decision_base_limit[0];
+            if (db == 0u || db > sh_nv) {
+                db = sh_nv;
+            }
+            sh_decision_base = db;
+            sh_done = 0u;
+            sh_final_status = SAT_STATUS_ERROR;
+            sh_final_error = SAT_ERR_OK;
+            sh_final_conflicts = 0u;
+            sh_final_core_len = 0u;
+
+            if (sh_nv == 0u || sh_nv > max_vars_cap || sh_nc > max_clauses_cap || sh_na > sh_nv) {
+                sh_done = 1u;
+                sh_final_status = SAT_STATUS_ERROR;
+                sh_final_error = SAT_ERR_INVALID_INPUT;
+            }
+        }
+    }
+    __syncthreads();
+    if (sh_done == 2u) {
+        return;
+    }
+    if (sh_done == 1u) {
+        if (threadIdx.x == 0) {
+            out_status[0] = sh_final_status;
+            out_error[0] = sh_final_error;
+            out_conflicts[0] = 0u;
+            out_core_len[0] = 0u;
+        }
+        return;
+    }
+
+    uint32_t nv = sh_nv;
+    uint32_t nc = sh_nc;
+    uint32_t na = sh_na;
+    uint32_t decision_base = sh_decision_base;
+
+    if (threadIdx.x == 0) {
+        out_status[0] = SAT_STATUS_ERROR;
+        out_error[0] = SAT_ERR_OK;
+        out_conflicts[0] = 0u;
+        out_core_len[0] = 0u;
+    }
+
+    // Initialize per-variable arrays (block-parallel, deterministic).
+    for (uint32_t v = static_cast<uint32_t>(threadIdx.x); v <= nv; v += static_cast<uint32_t>(blockDim.x)) {
+        assign[v] = SAT_VAL_UNASSIGNED;
+        level[v] = 0u;
+        reason[v] = SAT_REASON_UNASSIGNED;
+        var_activity[v] = 0u;
+        var_phase[v] = SAT_VAL_FALSE;
+        seen[v] = 0u;
+        trail_lim[v] = 0u;
+    }
+    __syncthreads();
+
+    // Validate assumptions have valid, pairwise-distinct variable ids.
+    if (threadIdx.x == 0) {
+        for (uint32_t i = 0; i < na; i++) {
+            int32_t a = assumptions[i];
+            if (a == 0) {
+                sh_done = 1u;
+                sh_final_status = SAT_STATUS_ERROR;
+                sh_final_error = SAT_ERR_INVALID_INPUT;
+                break;
+            }
+            uint32_t v = sat_var(a);
+            if (v == 0u || v > nv || seen[v] != 0u) {
+                sh_done = 1u;
+                sh_final_status = SAT_STATUS_ERROR;
+                sh_final_error = SAT_ERR_INVALID_INPUT;
+                break;
+            }
+            seen[v] = 1u;
+        }
+        for (uint32_t i = 0; i < na; i++) {
+            int32_t a = assumptions[i];
+            if (a != 0) {
+                uint32_t v = sat_var(a);
+                if (v >= 1u && v <= nv) {
+                    seen[v] = 0u;
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if (sh_done) {
+        if (threadIdx.x == 0) {
+            out_status[0] = sh_final_status;
+            out_error[0] = sh_final_error;
+            out_conflicts[0] = 0u;
+            out_core_len[0] = 0u;
+        }
+        return;
+    }
+
+    // Seed variable activity and majority polarity from base clauses.
+    if (threadIdx.x == 0) {
+        for (uint32_t c = 0; c < nc; c++) {
+            uint32_t s = clause_offsets[c];
+            uint32_t e = clause_offsets[c + 1u];
+            for (uint32_t i = s; i < e; i++) {
+                int32_t lit = clause_lits[i];
+                uint32_t v = sat_var(lit);
+                if (v == 0u || v > nv) {
+                    continue;
+                }
+                if (var_activity[v] != 0xFFFFFFFFu) {
+                    var_activity[v] += 1u;
+                }
+                if (lit < 0 && level[v] != 0xFFFFFFFFu) {
+                    level[v] += 1u;
+                }
+            }
+        }
+    }
+    __syncthreads();
+    for (uint32_t v = static_cast<uint32_t>(threadIdx.x); v <= nv; v += static_cast<uint32_t>(blockDim.x)) {
+        if (v == 0u) {
+            level[v] = 0u;
+            var_phase[v] = SAT_VAL_FALSE;
+            continue;
+        }
+        uint32_t total = var_activity[v];
+        uint32_t neg = level[v];
+        var_phase[v] = (total >= (neg << 1)) ? SAT_VAL_TRUE : SAT_VAL_FALSE;
+        level[v] = 0u;
+    }
+    __syncthreads();
+
+    uint32_t trail_len = 0u;
+    uint32_t qhead = 0u;
+    uint32_t decision_level = 0u;
+    uint32_t assigned_count = 0u;
+    uint32_t decision_heap_size = 0u;
+
+    if (threadIdx.x == 0) {
+        decision_heap_pos[0] = SAT_HEAP_NONE;
+        for (uint32_t v = 1u; v <= nv; v++) {
+            if (sat_is_decision_var(v, decision_base, 0u, 0u)) {
+                decision_heap[decision_heap_size] = v;
+                decision_heap_pos[v] = decision_heap_size;
+                decision_heap_size++;
+            } else {
+                decision_heap_pos[v] = SAT_HEAP_NONE;
+            }
+        }
+        for (int32_t i = (static_cast<int32_t>(decision_heap_size) >> 1) - 1; i >= 0; i--) {
+            sat_heap_sift_down(
+                static_cast<uint32_t>(i),
+                decision_heap_size,
+                decision_heap,
+                decision_heap_pos,
+                var_activity);
+        }
+    }
+    __syncthreads();
+
+    uint32_t learned_count = 0u;
+    uint32_t learned_lit_count = 0u;
+    if (threadIdx.x == 0) {
+        learned_offsets[0] = 0u;
+    }
+    for (uint32_t i = static_cast<uint32_t>(threadIdx.x); i < max_learned_clauses; i += static_cast<uint32_t>(blockDim.x)) {
+        learned_deleted[i] = 0u;
+        learned_lbd[i] = 0u;
+        learned_activity[i] = 0u;
+        learned_locked[i] = 0u;
+    }
+    for (uint32_t i = static_cast<uint32_t>(threadIdx.x); i < 2u * nv; i += static_cast<uint32_t>(blockDim.x)) {
+        watch_head[i] = -1;
+    }
+    uint32_t max_total_clauses = nc + max_learned_clauses;
+    for (uint32_t i = static_cast<uint32_t>(threadIdx.x); i < 2u * max_total_clauses; i += static_cast<uint32_t>(blockDim.x)) {
+        watch_next[i] = -1;
+        watch_prev[i] = -1;
+    }
+    __syncthreads();
+
+    // Base clause watches and level-0 unit clauses.
+    if (threadIdx.x == 0) {
+        for (uint32_t c = 0; c < nc; c++) {
+            uint32_t s = clause_offsets[c];
+            uint32_t e = clause_offsets[c + 1u];
+            uint32_t len = e - s;
+            if (len == 0u) {
+                sh_done = 1u;
+                sh_final_status = SAT_STATUS_UNSAT;
+                sh_final_error = SAT_ERR_OK;
+                sh_final_conflicts = 0u;
+                sh_final_core_len = 0u;
+                break;
+            }
+            uint32_t w0 = 0u;
+            uint32_t w1 = (len > 1u) ? 1u : 0u;
+            watch0_pos[c] = w0;
+            watch1_pos[c] = w1;
+            int32_t lit0 = clause_lits[s + w0];
+            int32_t lit1 = clause_lits[s + w1];
+            sat_watch_insert_head(static_cast<int32_t>(c * 2u), watch_head, watch_next, watch_prev, sat_lit_index(lit0));
+            sat_watch_insert_head(static_cast<int32_t>(c * 2u + 1u), watch_head, watch_next, watch_prev, sat_lit_index(lit1));
+            if (len == 1u) {
+                if (!sat_enqueue(lit0, static_cast<int32_t>(c), 0u, assign, level, reason, trail, &trail_len,
+                                 &assigned_count, var_phase,
+                                 decision_base, 0u, 0u,
+                                 decision_heap, decision_heap_pos, &decision_heap_size, var_activity)) {
+                    sh_done = 1u;
+                    sh_final_status = SAT_STATUS_UNSAT;
+                    sh_final_error = SAT_ERR_OK;
+                    sh_final_conflicts = 0u;
+                    sh_final_core_len = 0u;
+                    break;
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if (sh_done) {
+        if (threadIdx.x == 0) {
+            out_status[0] = sh_final_status;
+            out_error[0] = sh_final_error;
+            out_conflicts[0] = sh_final_conflicts;
+            out_core_len[0] = sh_final_core_len;
+        }
+        return;
+    }
+
+    // Initial level-0 propagation.
+    int32_t confl = sat_propagate(
+        clause_offsets, clause_lits, nv, nc,
+        learned_offsets, learned_lits, learned_deleted, learned_activity,
+        watch0_pos, watch1_pos,
+        watch_head, watch_next, watch_prev,
+        &qhead, decision_level,
+        assign, level, reason,
+        trail, &trail_len, &assigned_count,
+        var_phase,
+        decision_base, 0u, 0u,
+        &decision_heap_size, decision_heap, decision_heap_pos, var_activity);
+    if (threadIdx.x == 0 && confl >= 0) {
+        sh_done = 1u;
+        sh_final_status = SAT_STATUS_UNSAT;
+        sh_final_error = SAT_ERR_OK;
+        sh_final_conflicts = 0u;
+        sh_final_core_len = 0u;
+    }
+    __syncthreads();
+    if (sh_done) {
+        if (threadIdx.x == 0) {
+            out_status[0] = sh_final_status;
+            out_error[0] = sh_final_error;
+            out_conflicts[0] = sh_final_conflicts;
+            out_core_len[0] = sh_final_core_len;
+        }
+        return;
+    }
+
+    // Main CDCL loop with assumptions.
+    uint32_t conflicts = 0u;
+    uint32_t next_reduce = reduce_interval;
+    uint32_t restart_iter = 1u;
+    uint32_t next_restart = (restart_base > 0u) ? (restart_base * sat_luby(restart_iter)) : 0u;
+    uint32_t var_bump = 1u;
+
+    for (;;) {
+        confl = sat_propagate(
+            clause_offsets, clause_lits, nv, nc,
+            learned_offsets, learned_lits, learned_deleted, learned_activity,
+            watch0_pos, watch1_pos,
+            watch_head, watch_next, watch_prev,
+            &qhead, decision_level,
+            assign, level, reason,
+            trail, &trail_len, &assigned_count,
+            var_phase,
+            decision_base, 0u, 0u,
+            &decision_heap_size, decision_heap, decision_heap_pos, var_activity);
+
+        if (threadIdx.x == 0) {
+            if (confl >= 0) {
+                conflicts++;
+                if (decision_level == 0u) {
+                    sh_done = 1u;
+                    sh_final_status = SAT_STATUS_UNSAT;
+                    sh_final_error = SAT_ERR_OK;
+                    sh_final_conflicts = conflicts;
+                    sh_final_core_len = 0u;
+                    goto asum_iter_done;
+                }
+                if (max_conflicts != 0u && conflicts >= max_conflicts) {
+                    sh_done = 1u;
+                    sh_final_status = SAT_STATUS_BUDGET_EXHAUSTED;
+                    sh_final_error = SAT_ERR_OK;
+                    sh_final_conflicts = conflicts;
+                    sh_final_core_len = 0u;
+                    goto asum_iter_done;
+                }
+
+                uint32_t learnt_len = 0u;
+                uint32_t bt = 0u;
+                uint32_t proof_steps = 0u;
+                bool ok = sat_analyze(
+                    confl,
+                    clause_offsets, clause_lits, nc,
+                    learned_offsets, learned_lits, learned_deleted,
+                    learned_count,
+                    decision_level,
+                    assign, level, reason,
+                    trail, trail_len,
+                    seen, learnt_tmp,
+                    &learnt_len, &bt,
+                    proof_vars_tmp, proof_reason_tmp, &proof_steps);
+                if (!ok) {
+                    sh_done = 1u;
+                    sh_final_status = SAT_STATUS_ERROR;
+                    sh_final_error = SAT_ERR_INVALID_PROOF;
+                    sh_final_conflicts = conflicts;
+                    goto asum_iter_done;
+                }
+
+                if (confl >= static_cast<int32_t>(nc)) {
+                    uint32_t lid = static_cast<uint32_t>(confl) - nc;
+                    if (lid < learned_count) {
+                        learned_activity[lid] += 1u;
+                    }
+                }
+                for (uint32_t i = 0; i < proof_steps; i++) {
+                    uint32_t rc = proof_reason_tmp[i];
+                    if (rc >= nc) {
+                        uint32_t lid = rc - nc;
+                        if (lid < learned_count) {
+                            learned_activity[lid] += 1u;
+                        }
+                    }
+                }
+                for (uint32_t i = 0; i < learnt_len; i++) {
+                    uint32_t v = sat_var(learnt_tmp[i]);
+                    (void)sat_bump_var(v, var_activity, var_bump);
+                    uint32_t pos = decision_heap_pos[v];
+                    if (pos != SAT_HEAP_NONE && pos < decision_heap_size) {
+                        sat_heap_sift_up(pos, decision_heap, decision_heap_pos, var_activity);
+                    }
+                }
+
+                // Place a literal at level `bt` into position 1 so the 2-watched-literal
+                // invariant holds across subsequent backtracks.
+                if (learnt_len > 1u) {
+                    for (uint32_t i = 1u; i < learnt_len; i++) {
+                        if (level[sat_var(learnt_tmp[i])] == bt) {
+                            int32_t tmp = learnt_tmp[1];
+                            learnt_tmp[1] = learnt_tmp[i];
+                            learnt_tmp[i] = tmp;
+                            break;
+                        }
+                    }
+                }
+
+                sat_backtrack(bt, &decision_level, nv + 1u, trail_lim, &qhead,
+                              trail, &trail_len, &assigned_count, assign, level, reason,
+                              decision_base, 0u, 0u,
+                              &decision_heap_size, decision_heap, decision_heap_pos, var_activity);
+
+                if (learned_count >= max_learned_clauses) {
+                    sh_done = 1u;
+                    sh_final_status = SAT_STATUS_ERROR;
+                    sh_final_error = SAT_ERR_LEARNED_CLAUSES_OVERFLOW;
+                    sh_final_conflicts = conflicts;
+                    goto asum_iter_done;
+                }
+                if (learned_lit_count + learnt_len > max_learned_lits) {
+                    sh_done = 1u;
+                    sh_final_status = SAT_STATUS_ERROR;
+                    sh_final_error = SAT_ERR_LEARNED_LITS_OVERFLOW;
+                    sh_final_conflicts = conflicts;
+                    goto asum_iter_done;
+                }
+                uint32_t lid = learned_count;
+                uint32_t clause_id = nc + lid;
+                learned_offsets[lid] = learned_lit_count;
+                for (uint32_t i = 0; i < learnt_len; i++) {
+                    learned_lits[learned_lit_count + i] = learnt_tmp[i];
+                }
+                learned_lit_count += learnt_len;
+                learned_offsets[lid + 1u] = learned_lit_count;
+                learned_deleted[lid] = 0u;
+                learned_lbd[lid] = sat_compute_lbd(learnt_tmp, learnt_len, level);
+                learned_activity[lid] = 0u;
+                learned_locked[lid] = 0u;
+                learned_count++;
+
+                uint32_t w0 = 0u;
+                uint32_t w1 = (learnt_len > 1u) ? 1u : 0u;
+                watch0_pos[clause_id] = w0;
+                watch1_pos[clause_id] = w1;
+                sat_watch_insert_head(static_cast<int32_t>(clause_id * 2u), watch_head, watch_next, watch_prev, sat_lit_index(learnt_tmp[w0]));
+                sat_watch_insert_head(static_cast<int32_t>(clause_id * 2u + 1u), watch_head, watch_next, watch_prev, sat_lit_index(learnt_tmp[w1]));
+
+                (void)sat_enqueue(learnt_tmp[0], static_cast<int32_t>(clause_id), decision_level, assign, level, reason,
+                                 trail, &trail_len, &assigned_count, var_phase,
+                                 decision_base, 0u, 0u,
+                                 decision_heap, decision_heap_pos, &decision_heap_size, var_activity);
+            } else {
+                // Step 1: enforce all assumptions before checking SAT or branching freely.
+                bool assumption_decided = false;
+                while (decision_level < na) {
+                    int32_t a = assumptions[decision_level];
+                    int8_t aval = sat_eval_lit(a, assign);
+                    if (aval == SAT_VAL_TRUE) {
+                        decision_level++;
+                        trail_lim[decision_level] = trail_len;
+                        qhead = trail_len;
+                        continue;
+                    }
+                    if (aval == SAT_VAL_FALSE) {
+                        uint32_t core_len = 0u;
+                        bool ok = sat_analyze_final(
+                            a,
+                            clause_offsets, clause_lits, nc,
+                            learned_offsets, learned_lits, learned_deleted,
+                            learned_count,
+                            level, reason, trail, trail_len,
+                            seen, out_core, &core_len);
+                        if (!ok) {
+                            sh_done = 1u;
+                            sh_final_status = SAT_STATUS_ERROR;
+                            sh_final_error = SAT_ERR_INVALID_PROOF;
+                            sh_final_conflicts = conflicts;
+                        } else {
+                            sh_done = 1u;
+                            sh_final_status = SAT_STATUS_UNSAT;
+                            sh_final_error = SAT_ERR_OK;
+                            sh_final_conflicts = conflicts;
+                            sh_final_core_len = core_len;
+                        }
+                        goto asum_iter_done;
+                    }
+                    decision_level++;
+                    trail_lim[decision_level] = trail_len;
+                    qhead = trail_len;
+                    if (!sat_enqueue(a, SAT_REASON_NONE, decision_level, assign, level, reason,
+                                     trail, &trail_len, &assigned_count, var_phase,
+                                     decision_base, 0u, 0u,
+                                     decision_heap, decision_heap_pos, &decision_heap_size, var_activity)) {
+                        sh_done = 1u;
+                        sh_final_status = SAT_STATUS_ERROR;
+                        sh_final_error = SAT_ERR_INVALID_MODEL;
+                        sh_final_conflicts = conflicts;
+                        goto asum_iter_done;
+                    }
+                    assumption_decided = true;
+                    break;
+                }
+                if (assumption_decided) {
+                    goto asum_iter_done;
+                }
+
+                // All assumptions are satisfied. Check SAT.
+                if (assigned_count == nv) {
+                    sh_done = 1u;
+                    sh_final_status = SAT_STATUS_SAT;
+                    sh_final_error = SAT_ERR_OK;
+                    sh_final_conflicts = conflicts;
+                    sh_final_core_len = 0u;
+                    goto asum_iter_done;
+                }
+
+                // Geometric Luby restart back to assumption boundary `na`.
+                if (restart_base > 0u && conflicts >= next_restart && decision_level > na) {
+                    sat_backtrack(na, &decision_level, nv + 1u, trail_lim, &qhead,
+                                  trail, &trail_len, &assigned_count, assign, level, reason,
+                                  decision_base, 0u, 0u,
+                                  &decision_heap_size, decision_heap, decision_heap_pos, var_activity);
+                    restart_iter++;
+                    next_restart = conflicts + restart_base * sat_luby(restart_iter);
+                }
+
+                // Periodic learned-clause DB reduction.
+                if (reduce_interval != 0u && conflicts >= next_reduce && learned_count > 0u) {
+                    uint64_t sum = 0;
+                    uint32_t cnt = 0;
+                    for (uint32_t i = 0; i < learned_count; i++) {
+                        if (learned_deleted[i] != 0u || learned_lbd[i] <= 2u) {
+                            continue;
+                        }
+                        sum += static_cast<uint64_t>(learned_activity[i]);
+                        cnt++;
+                    }
+                    uint32_t thr = (cnt > 0u) ? static_cast<uint32_t>(sum / cnt) : 0u;
+                    for (uint32_t i = 0; i < learned_count; i++) {
+                        learned_locked[i] = 0u;
+                    }
+                    for (uint32_t v = 1u; v <= nv; v++) {
+                        int32_t r = reason[v];
+                        if (r >= static_cast<int32_t>(nc)) {
+                            uint32_t lid = static_cast<uint32_t>(r) - nc;
+                            if (lid < learned_count) {
+                                learned_locked[lid] = 1u;
+                            }
+                        }
+                    }
+                    for (uint32_t i = 0; i < learned_count; i++) {
+                        if (learned_deleted[i] != 0u || learned_lbd[i] <= 2u || learned_locked[i] != 0u) {
+                            continue;
+                        }
+                        if (learned_activity[i] < thr) {
+                            learned_deleted[i] = 1u;
+                            uint32_t clause_id = nc + i;
+                            SatClauseView cv = sat_get_clause(
+                                static_cast<int32_t>(clause_id), clause_offsets, clause_lits, nc,
+                                learned_offsets, learned_lits);
+                            if (cv.len > 0u) {
+                                int32_t l0 = cv.lits[watch0_pos[clause_id]];
+                                int32_t l1 = cv.lits[watch1_pos[clause_id]];
+                                sat_watch_remove(static_cast<int32_t>(clause_id * 2u), watch_head, watch_next, watch_prev, sat_lit_index(l0));
+                                sat_watch_remove(static_cast<int32_t>(clause_id * 2u + 1u), watch_head, watch_next, watch_prev, sat_lit_index(l1));
+                            }
+                        }
+                    }
+                    next_reduce = conflicts + reduce_interval;
+                }
+
+                // Decide next unassigned variable from VSIDS heap.
+                uint32_t next_v = 0u;
+                while (decision_heap_size > 0u) {
+                    uint32_t v = decision_heap[0];
+                    if (v >= 1u && v <= nv && assign[v] == SAT_VAL_UNASSIGNED) {
+                        next_v = v;
+                        break;
+                    }
+                    sat_heap_remove(v, &decision_heap_size, decision_heap, decision_heap_pos, var_activity);
+                }
+                if (next_v == 0u) {
+                    sh_done = 1u;
+                    sh_final_status = SAT_STATUS_ERROR;
+                    sh_final_error = SAT_ERR_DECISION_EXHAUSTED;
+                    sh_final_conflicts = conflicts;
+                    goto asum_iter_done;
+                }
+                decision_level++;
+                trail_lim[decision_level] = trail_len;
+                qhead = trail_len;
+                int8_t ph = var_phase[next_v];
+                int32_t decision_lit = (ph == SAT_VAL_TRUE) ? static_cast<int32_t>(next_v) : -static_cast<int32_t>(next_v);
+                if (!sat_enqueue(decision_lit, SAT_REASON_NONE, decision_level, assign, level, reason,
+                                 trail, &trail_len, &assigned_count, var_phase,
+                                 decision_base, 0u, 0u,
+                                 decision_heap, decision_heap_pos, &decision_heap_size, var_activity)) {
+                    sh_done = 1u;
+                    sh_final_status = SAT_STATUS_ERROR;
+                    sh_final_error = SAT_ERR_INVALID_MODEL;
+                    sh_final_conflicts = conflicts;
+                    goto asum_iter_done;
+                }
+            }
+
+asum_iter_done:
+            ;
+        }
+
+        __syncthreads();
+        if (sh_done) {
+            break;
+        }
+    }
+
+    if (threadIdx.x == 0) {
+        out_status[0] = sh_final_status;
+        out_error[0] = sh_final_error;
+        out_conflicts[0] = sh_final_conflicts;
+        out_core_len[0] = sh_final_core_len;
+    }
+    return;
+}
+
+// ---------------------------------------------------------------------------
 // Kernel: sat_check_model (CNF satisfaction check)
 // ---------------------------------------------------------------------------
 

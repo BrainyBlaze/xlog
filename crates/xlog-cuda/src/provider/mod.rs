@@ -943,6 +943,7 @@ pub mod cache_kernels {
 /// Kernel function names in the SAT module
 pub mod sat_kernels {
     pub const SAT_CDCL_SOLVE: &str = "sat_cdcl_solve";
+    pub const SAT_CDCL_SOLVE_ASSUMPTIONS: &str = "sat_cdcl_solve_assumptions";
     pub const SAT_CHECK_MODEL: &str = "sat_check_model";
     pub const SAT_PROOF_MARK_NEEDED: &str = "sat_proof_mark_needed";
     pub const SAT_PROOF_CHECK: &str = "sat_proof_check";
