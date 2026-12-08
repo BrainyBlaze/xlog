@@ -125,6 +125,75 @@ fn test_xlog_run_help_lists_execution_quota_flags() {
 }
 
 #[test]
+fn test_xlog_solve_help_lists_maxsat_flags() {
+    let output = cargo_bin_cmd!("xlog")
+        .args(["solve", "--help"])
+        .output()
+        .expect("run xlog solve --help");
+
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for flag in [
+        "--device",
+        "--memory-mb",
+        "--timeout-ms",
+        "--max-conflicts",
+        "--max-learned-clauses",
+        "--max-learned-lits",
+        "--max-proof-u32",
+        "--output",
+    ] {
+        assert!(
+            stdout.contains(flag),
+            "expected `{flag}` in `xlog solve --help`, got:\n{stdout}"
+        );
+    }
+}
+
+#[test]
+fn test_xlog_solve_rejects_malformed_wcnf_before_gpu_init() {
+    let temp = TempDir::new().expect("temp dir");
+    let bad_wcnf = temp.path().join("bad.wcnf");
+    std::fs::write(&bad_wcnf, "p wcnf 2 1 10\n0 1 0\n").expect("write malformed WCNF");
+
+    let output = cargo_bin_cmd!("xlog")
+        .args(["solve", bad_wcnf.to_str().expect("valid path")])
+        .output()
+        .expect("run xlog solve with malformed WCNF");
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("weight must be > 0"),
+        "expected parse diagnostic for zero weight, got: {stderr}"
+    );
+}
+
+#[test]
+fn test_xlog_solve_rejects_zero_learned_clauses_before_gpu_init() {
+    let temp = TempDir::new().expect("temp dir");
+    let wcnf = temp.path().join("ok.wcnf");
+    std::fs::write(&wcnf, "h 1 2 0\n5 -1 0\n").expect("write WCNF");
+
+    let output = cargo_bin_cmd!("xlog")
+        .args([
+            "solve",
+            wcnf.to_str().expect("valid path"),
+            "--max-learned-clauses",
+            "0",
+        ])
+        .output()
+        .expect("run xlog solve with zero learned clauses");
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("max_learned_clauses") && stderr.contains(">= 1"),
+        "expected configuration diagnostic for --max-learned-clauses 0, got: {stderr}"
+    );
+}
+
+#[test]
 fn test_xlog_run_stats_preserve_peak_memory_json_contract() {
     let _device = match CudaDevice::new(0) {
         Ok(device) => device,

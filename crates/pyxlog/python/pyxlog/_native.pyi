@@ -3005,6 +3005,50 @@ def resolve_symbols(symbol_ids: list[int]) -> list[str]:
     """Resolve canonical symbol IDs, rejecting any unknown identifier."""
     ...
 
+# ---------------------------------------------------------------------------
+# Standalone GPU MaxSAT solver
+# ---------------------------------------------------------------------------
+
+def solve_wcnf(
+    source: str,
+    *,
+    device: int = 0,
+    memory_mb: int = 1024,
+    timeout_ms: Optional[int] = None,
+    max_conflicts: int = 0,
+    max_learned_clauses: int = 65536,
+    max_learned_lits: int = 524288,
+    max_proof_u32: int = 2097152,
+) -> dict[str, Any]:
+    """Parse and solve a DIMACS WCNF or CNF string on GPU using ``xlog-solve``.
+
+    Returns a dictionary with keys ``status`` (``"optimal"``, ``"feasible"``,
+    ``"unsat"``, or ``"unknown"``), ``cost``, ``lower_bound``, ``upper_bound``,
+    ``num_vars``, ``assignment``, ``conflicts``, ``sat_calls``, and ``elapsed_ms``.
+    """
+    ...
+
+def solve_maxsat(
+    instance: dict[str, Any],
+    *,
+    device: int = 0,
+    memory_mb: int = 1024,
+    timeout_ms: Optional[int] = None,
+    max_conflicts: int = 0,
+    max_learned_clauses: int = 65536,
+    max_learned_lits: int = 524288,
+    max_proof_u32: int = 2097152,
+) -> dict[str, Any]:
+    """Solve a structured weighted partial MaxSAT dictionary on GPU using ``xlog-solve``.
+
+    *instance* expects ``{"hard": [[int, ...], ...], "soft": [{"weight": int, "lits": [int, ...]}, ...]}``
+    with optional ``"num_vars": int`` (soft entries also accept ``(weight, lits)`` tuples).
+    Returns a dictionary with keys ``status``, ``cost``, ``lower_bound``,
+    ``upper_bound``, ``num_vars``, ``assignment``, ``conflicts``, ``sat_calls``,
+    and ``elapsed_ms``.
+    """
+    ...
+
 # The following two functions are only present when pyxlog is compiled with
 # ``--features arrow-device-import``.  They are included here unconditionally
 # so that type checkers can reference them; at runtime they may be absent.

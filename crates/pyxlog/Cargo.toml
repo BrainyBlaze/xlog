@@ -29,6 +29,7 @@ xlog-prob.workspace = true
 xlog-logic.workspace = true
 xlog-neural = { workspace = true, features = ["python"] }
 xlog-runtime.workspace = true
+xlog-solve.workspace = true
 xlog-ir.workspace = true
 xlog-induce.workspace = true
 xlog-world-model = { workspace = true, optional = true }

@@ -27,6 +27,7 @@ use xlog_prob::exact::GpuConfig;
 #[cfg(feature = "host-io")]
 use xlog_prob::mc::{McEvalConfig, McEvalOverrides, McProgram, McSamplingMethod};
 use xlog_prob::provenance::{AggregateLiftReport, Value};
+use xlog_solve::{GpuCdclConfig, GpuMaxSatConfig, GpuMaxSatResult, GpuMaxSatSolver, WcnfInstance};
 
 mod generated_rule_diagnostics;
 
@@ -49,6 +50,7 @@ enum Command {
     Explain(ExplainArgs),
     Extract(ResolvedProgramArgs),
     Manifest(ResolvedProgramArgs),
+    Solve(SolveArgs),
     Repl(ReplArgs),
     Watch(WatchArgs),
 }
@@ -191,6 +193,40 @@ struct WatchArgs {
     module_path: Vec<PathBuf>,
 }
 
+#[derive(Parser)]
+struct SolveArgs {
+    /// Input DIMACS WCNF or CNF file path, or `-` to read from stdin.
+    source: PathBuf,
+    #[arg(long, default_value = "0")]
+    device: usize,
+    #[arg(long, default_value = "1024")]
+    memory_mb: u64,
+    /// Optional host wall-clock timeout in milliseconds checked between GPU CDCL steps.
+    #[arg(long)]
+    timeout_ms: Option<u64>,
+    /// Total GPU CDCL conflict budget across all SAT calls (0 = unlimited).
+    #[arg(long, default_value = "0")]
+    max_conflicts: u32,
+    /// GPU CDCL learned-clause arena capacity.
+    #[arg(long, default_value = "65536")]
+    max_learned_clauses: u32,
+    /// GPU CDCL learned-literal arena capacity.
+    #[arg(long, default_value = "524288")]
+    max_learned_lits: u32,
+    /// GPU CDCL resolution-proof arena capacity (in u32 words).
+    #[arg(long, default_value = "2097152")]
+    max_proof_u32: u32,
+    #[arg(long, value_enum, default_value = "pretty")]
+    output: SolveOutputFormat,
+}
+
+#[derive(Copy, Clone, ValueEnum, Default)]
+enum SolveOutputFormat {
+    #[default]
+    Pretty,
+    Json,
+}
+
 #[derive(Copy, Clone, ValueEnum)]
 enum ExplainFormat {
     Text,
@@ -236,9 +272,97 @@ fn main() -> Result<()> {
         Command::Explain(args) => explain(args),
         Command::Extract(args) => extract(args),
         Command::Manifest(args) => manifest(args),
+        Command::Solve(args) => run_solve(args),
         Command::Repl(args) => repl(args),
         Command::Watch(args) => watch(args),
     }
+}
+
+fn maxsat_config_from_solve_args(args: &SolveArgs) -> Result<GpuMaxSatConfig> {
+    let mut cdcl = GpuCdclConfig::default();
+    cdcl.max_learned_clauses = args.max_learned_clauses;
+    cdcl.max_learned_lits = args.max_learned_lits;
+    cdcl.max_proof_u32 = args.max_proof_u32;
+    let config = GpuMaxSatConfig::default()
+        .with_timeout_ms(args.timeout_ms)
+        .with_max_conflicts(args.max_conflicts)
+        .with_cdcl(cdcl);
+    config.validate()?;
+    Ok(config)
+}
+
+fn run_solve(args: SolveArgs) -> Result<()> {
+    let config = maxsat_config_from_solve_args(&args)?;
+    let raw = if args.source == Path::new("-") {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| XlogError::Execution(format!("Failed to read WCNF from stdin: {e}")))?;
+        buf
+    } else {
+        std::fs::read_to_string(&args.source).map_err(|e| {
+            XlogError::Execution(format!("Failed to read {}: {e}", args.source.display()))
+        })?
+    };
+    let instance = WcnfInstance::from_dimacs_wcnf(&raw)?;
+    let provider = make_provider(args.device, args.memory_mb)?;
+    let solver = GpuMaxSatSolver::new(provider, config);
+    let result = solver.solve(&instance)?;
+    emit_solve_result(&result, args.output)
+}
+
+fn emit_solve_result(result: &GpuMaxSatResult, format: SolveOutputFormat) -> Result<()> {
+    match format {
+        SolveOutputFormat::Json => {
+            let payload = serde_json::json!({
+                "status": result.status.as_str(),
+                "cost": result.cost,
+                "lower_bound": result.lower_bound,
+                "upper_bound": result.upper_bound,
+                "num_vars": result.num_vars,
+                "assignment": result.assignment,
+                "conflicts": result.conflicts,
+                "sat_calls": result.sat_calls,
+                "elapsed_ms": result.elapsed_ms,
+            });
+            let text = serde_json::to_string_pretty(&payload).map_err(|e| {
+                XlogError::Execution(format!("Failed to serialize solve result JSON: {e}"))
+            })?;
+            println!("{text}");
+        }
+        SolveOutputFormat::Pretty => {
+            println!("status: {}", result.status.as_str());
+            if let Some(cost) = result.cost {
+                println!("cost: {cost}");
+            }
+            if let Some(lb) = result.lower_bound {
+                println!("lower_bound: {lb}");
+            }
+            if let Some(ub) = result.upper_bound {
+                println!("upper_bound: {ub}");
+            }
+            println!(
+                "vars: {}  sat_calls: {}  conflicts: {}  elapsed_ms: {}",
+                result.num_vars, result.sat_calls, result.conflicts, result.elapsed_ms
+            );
+            if let Some(assignment) = &result.assignment {
+                let model_lits: Vec<String> = assignment
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, &val)| {
+                        let var = idx + 1;
+                        if val {
+                            format!("{var}")
+                        } else {
+                            format!("-{var}")
+                        }
+                    })
+                    .collect();
+                println!("v {}", model_lits.join(" "));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn extract(args: ResolvedProgramArgs) -> Result<()> {
@@ -1960,6 +2084,57 @@ mod tests {
             runtime_config_from_run_args(&args),
             Err(XlogError::Configuration { ref name, ref value, .. })
                 if name == "max_iterations" && value == "0"
+        ));
+    }
+
+    #[test]
+    fn cli_solve_parses_maxsat_flags_and_validates_arenas() {
+        let cli = Cli::try_parse_from([
+            "xlog",
+            "solve",
+            "cluster.wcnf",
+            "--device",
+            "0",
+            "--memory-mb",
+            "2048",
+            "--timeout-ms",
+            "10000",
+            "--max-conflicts",
+            "50000",
+            "--max-learned-clauses",
+            "131072",
+            "--max-learned-lits",
+            "1048576",
+            "--max-proof-u32",
+            "4194304",
+            "--output",
+            "json",
+        ])
+        .expect("parse xlog solve flags");
+        let Command::Solve(args) = cli.command else {
+            panic!("expected Solve command");
+        };
+        let cfg = maxsat_config_from_solve_args(&args).expect("valid MaxSAT config");
+        assert_eq!(cfg.timeout_ms, Some(10_000));
+        assert_eq!(cfg.max_conflicts, 50_000);
+        assert_eq!(cfg.cdcl.max_learned_clauses, 131_072);
+        assert_eq!(cfg.cdcl.max_learned_lits, 1_048_576);
+        assert_eq!(cfg.cdcl.max_proof_u32, 4_194_304);
+
+        let bad_cli = Cli::try_parse_from([
+            "xlog",
+            "solve",
+            "cluster.wcnf",
+            "--max-learned-clauses",
+            "0",
+        ])
+        .expect("parse zero learned clauses");
+        let Command::Solve(bad_args) = bad_cli.command else {
+            panic!("expected Solve command");
+        };
+        assert!(matches!(
+            maxsat_config_from_solve_args(&bad_args),
+            Err(XlogError::Configuration { ref name, .. }) if name == "max_learned_clauses"
         ));
     }
 }

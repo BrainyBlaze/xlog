@@ -38,6 +38,7 @@ mod neural;
 mod program;
 mod relation_metadata;
 mod semantic_transition;
+mod solve;
 mod training;
 mod types;
 pub(crate) use diagnostic_serialization::{pack_query_proof_traces, pack_rule_provenance};
@@ -1364,6 +1365,8 @@ fn pyxlog(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(dlpack_is_cuda, m)?)?;
     m.add_function(wrap_pyfunction!(intern_symbols, m)?)?;
     m.add_function(wrap_pyfunction!(resolve_symbols, m)?)?;
+    m.add_function(wrap_pyfunction!(solve::solve_wcnf, m)?)?;
+    m.add_function(wrap_pyfunction!(solve::solve_maxsat, m)?)?;
     m.add_function(wrap_pyfunction!(
         semantic_transition::learning_phase::register_process_resource_observer,
         m

@@ -1611,6 +1611,7 @@ dependencies = [
  "xlog-neural",
  "xlog-prob",
  "xlog-runtime",
+ "xlog-solve",
  "xlog-world-model",
 ]
 
