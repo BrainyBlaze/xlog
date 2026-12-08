@@ -3449,11 +3449,9 @@ impl LogicProgram {
             empty_schemas.push(schema.clone());
         }
         runtime.executor.reset_for_mc_relations(preserve_edb, &[])?;
-        for (name, buffer) in empty_names
-            .into_iter()
-            .zip(provider.create_empty_buffers(&empty_schemas)?)
-        {
-            runtime.executor.store_mut().put(name, buffer);
+        for (name, schema) in empty_names.into_iter().zip(empty_schemas) {
+            let empty = runtime.executor.create_cached_empty_buffer(schema)?;
+            runtime.executor.store_mut().put(name, empty);
         }
         for (name, buffer) in updated_edb {
             runtime.executor.store_mut().put(&name, buffer);

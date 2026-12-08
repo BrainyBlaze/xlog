@@ -1671,7 +1671,7 @@ impl super::CudaKernelProvider {
         // normalization; signed integers use sign-flipped unsigned compare.
         // Relations up to `SMALL_FULL_ROW_SORT_MAX_ROWS` sort in a single
         // shared-memory block rather than dispatching multi-pass radix sort.
-        let sorted = if row_count <= SMALL_FULL_ROW_SORT_MAX_ROWS {
+        let mut sorted = if row_count <= SMALL_FULL_ROW_SORT_MAX_ROWS {
             self.small_sort_full_row_deterministic(input, row_count)?
         } else {
             let all_cols: Vec<usize> = (0..arity).collect();
@@ -1762,14 +1762,24 @@ impl super::CudaKernelProvider {
                 }
             };
 
-        // Step 4: gather the kept rows using the existing column-wise
-        // compaction helper. This reuses the same machinery the
-        // existing GPU dedup_sorted typed-columnar path uses.
-        let mut result = self.compact_buffer_by_device_mask_device_count(
+        // Step 4: read unique count once (syncs the FIFO stream before `d_meta`
+        // drops). If every sorted row is already unique and `sorted` has tight
+        // row capacity, certify and return `sorted` directly without compacting.
+        let unique_rows = self.dtoh_scalar_untracked(&d_out_count, 0)?;
+        if unique_rows == n
+            && sorted.cached_row_count() == Some(n)
+            && sorted.num_rows() == u64::from(n)
+        {
+            sorted.certify_canonical_full_row_set();
+            return Ok(sorted);
+        }
+
+        let mut result = self.compact_buffer_by_device_mask_device_count_known(
             &sorted,
             &d_unique_mask,
             &d_prefix_sum,
             d_out_count,
+            Some(u64::from(unique_rows)),
         )?;
         result.certify_canonical_full_row_set();
         Ok(result)
@@ -2100,7 +2110,9 @@ impl super::CudaKernelProvider {
                 )));
             }
         }
-        self.device.synchronize()?;
+        if !self.memory.uses_stream_ordered_async_mempool() {
+            self.device.synchronize()?;
+        }
         drop(scan_scratch);
 
         let d_out_count = self.capture_compact_count(&d_prefix_sum, d_mask, n)?;

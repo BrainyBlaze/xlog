@@ -232,6 +232,13 @@ impl Executor {
                             }
                         }
                         let right_buf = self.execute_node(neg_node)?;
+                        let right_cse_key = if self.config.resolved_persistent_hash_indexes()?
+                            && self.common_subexpression_enabled()?
+                        {
+                            self.common_subexpression_key(neg_node)
+                        } else {
+                            None
+                        };
                         let input_rows = left_buf.num_rows() + right_buf.num_rows();
                         let start = self.profiler.start_op();
                         let result = self.execute_join(
@@ -242,6 +249,7 @@ impl Executor {
                             JoinType::Anti,
                             left_rel,
                             right_rel,
+                            right_cse_key,
                         )?;
                         if let Some(start) = start {
                             let mem = self.provider.memory().allocated_bytes();
@@ -293,10 +301,24 @@ impl Executor {
                     }
                 }
                 let right_buf = self.execute_node(right)?;
+                let right_cse_key = if self.config.resolved_persistent_hash_indexes()?
+                    && self.common_subexpression_enabled()?
+                {
+                    self.common_subexpression_key(right)
+                } else {
+                    None
+                };
                 let input_rows = left_buf.num_rows() + right_buf.num_rows();
                 let start = self.profiler.start_op();
                 let result = self.execute_join(
-                    &left_buf, &right_buf, left_keys, right_keys, *join_type, left_rel, right_rel,
+                    &left_buf,
+                    &right_buf,
+                    left_keys,
+                    right_keys,
+                    *join_type,
+                    left_rel,
+                    right_rel,
+                    right_cse_key,
                 )?;
                 if let Some(start) = start {
                     let mem = self.provider.memory().allocated_bytes();
@@ -885,6 +907,7 @@ impl Executor {
         join_type: JoinType,
         left_rel: Option<RelId>,
         right_rel: Option<RelId>,
+        right_cse_key: Option<super::CommonSubexpressionKey>,
     ) -> Result<CudaBuffer> {
         // Convert IR JoinType to CUDA JoinType (used by adaptive
         // indexing and the hash fallback below).
@@ -1034,6 +1057,63 @@ impl Executor {
                                 }
                                 Err(_) => {
                                     // If indexing fails (e.g., memory pressure), fall back to normal join.
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if out.is_none() {
+                if let Some(cse_key) = right_cse_key {
+                    const CSE_JOIN_INDEX_MIN_ROWS: u32 = 256;
+                    const CSE_JOIN_INDEX_MAX_ENTRIES: usize = 32;
+                    let right_rows = self.buffer_row_count(right)?;
+                    if right_rows >= CSE_JOIN_INDEX_MIN_ROWS {
+                        let cache_key = (cse_key, right_keys.to_vec());
+                        let cached_res = self.cse_join_index_cache.get(&cache_key).map(|index| {
+                            self.provider.hash_join_v2_with_index(
+                                left,
+                                right,
+                                left_keys,
+                                right_keys,
+                                cuda_join_type,
+                                index,
+                                None,
+                            )
+                        });
+                        if let Some(res) = cached_res {
+                            match res {
+                                Ok(joined) => out = Some(joined),
+                                Err(err) if is_join_index_mismatch(&err) => {
+                                    self.cse_join_index_cache.remove(&cache_key);
+                                }
+                                Err(err) => return Err(err),
+                            }
+                        } else if self.cse_join_index_cache.len() < CSE_JOIN_INDEX_MAX_ENTRIES {
+                            let est_index_bytes = estimate_join_index_bytes(right, right_keys);
+                            let budget_bytes = self.provider.memory().budget().device_bytes;
+                            let remaining_bytes = self.provider.memory().remaining_bytes();
+                            if remaining_bytes >= est_index_bytes.saturating_add(budget_bytes / 10)
+                            {
+                                if let Ok(index) =
+                                    self.provider.build_join_index_v2(right, right_keys)
+                                {
+                                    match self.provider.hash_join_v2_with_index(
+                                        left,
+                                        right,
+                                        left_keys,
+                                        right_keys,
+                                        cuda_join_type,
+                                        &index,
+                                        None,
+                                    ) {
+                                        Ok(joined) => {
+                                            self.cse_join_index_cache.insert(cache_key, index);
+                                            out = Some(joined);
+                                        }
+                                        Err(err) if is_join_index_mismatch(&err) => {}
+                                        Err(err) => return Err(err),
+                                    }
                                 }
                             }
                         }

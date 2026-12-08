@@ -280,6 +280,9 @@ pub struct Executor {
     join_index_cache: JoinIndexCache,
     /// Per-execution CSE cache for safe deterministic subplans.
     common_subexpression_cache: HashMap<CommonSubexpressionKey, CudaBuffer>,
+    /// Persistent build-side hash indexes keyed by CSE subplan + key columns
+    /// (e.g. `Filter(Scan(cell), col3 == 0)` reused across multiple rules/actions).
+    cse_join_index_cache: HashMap<(CommonSubexpressionKey, Vec<usize>), xlog_cuda::JoinIndexV2>,
     /// Version-keyed host cache for tiny (<= 64 row) single-column u64 sets used
     /// by zero-arity ground existence guards (e.g. rule gates and singleton action
     /// selectors), avoiding repeated GPU filter/compaction launches.
@@ -484,6 +487,7 @@ impl Executor {
             stats: StatsManager::new(),
             join_index_cache: JoinIndexCache::new(max_index_cache_bytes),
             common_subexpression_cache: HashMap::new(),
+            cse_join_index_cache: HashMap::new(),
             small_u64_set_cache: HashMap::new(),
             unit_buffer_cache: None,
             empty_unit_buffer_cache: None,
@@ -630,6 +634,7 @@ impl Executor {
         self.store.clear();
         self.join_index_cache.clear();
         self.common_subexpression_cache.clear();
+        self.cse_join_index_cache.clear();
         self.small_u64_set_cache.clear();
         self.unit_buffer_cache = None;
         self.empty_unit_buffer_cache = None;
@@ -670,6 +675,7 @@ impl Executor {
 
         self.join_index_cache.clear();
         self.common_subexpression_cache.clear();
+        self.cse_join_index_cache.clear();
         self.small_u64_set_cache.clear();
         self.adaptive_join_observations.clear();
         Ok(())
@@ -687,6 +693,7 @@ impl Executor {
         self.store.clear();
         self.join_index_cache.clear();
         self.common_subexpression_cache.clear();
+        self.cse_join_index_cache.clear();
         self.small_u64_set_cache.clear();
         self.unit_buffer_cache = None;
         self.empty_unit_buffer_cache = None;
@@ -719,6 +726,7 @@ impl Executor {
         self.config.common_subexpression_elimination = Some(enabled);
         if !enabled {
             self.common_subexpression_cache.clear();
+            self.cse_join_index_cache.clear();
         }
     }
 
@@ -727,6 +735,7 @@ impl Executor {
         self.config.persistent_hash_indexes = Some(enabled);
         if !enabled {
             self.join_index_cache.clear();
+            self.cse_join_index_cache.clear();
         }
     }
 
@@ -1271,9 +1280,12 @@ impl Executor {
         if let Some(&rel_id) = self.name_to_rel.get(name) {
             self.common_subexpression_cache
                 .retain(|key, _| !key.references_rel(rel_id));
+            self.cse_join_index_cache
+                .retain(|(key, _), _| !key.references_rel(rel_id));
             self.join_index_cache.invalidate_rel(rel_id);
         } else {
             self.common_subexpression_cache.clear();
+            self.cse_join_index_cache.clear();
         }
     }
 
@@ -1282,9 +1294,12 @@ impl Executor {
         if let Some(&rel_id) = self.name_to_rel.get(name) {
             self.common_subexpression_cache
                 .retain(|key, _| !key.references_rel(rel_id));
+            self.cse_join_index_cache
+                .retain(|(key, _), _| !key.references_rel(rel_id));
             self.join_index_cache.invalidate_rel(rel_id);
         } else {
             self.common_subexpression_cache.clear();
+            self.cse_join_index_cache.clear();
         }
         self.store.remove(name)
     }
@@ -1462,6 +1477,7 @@ impl Executor {
     pub fn execute_plan(&mut self, plan: &ExecutionPlan) -> Result<CudaBuffer> {
         self.adaptive_join_observations.clear();
         self.common_subexpression_cache.clear();
+        self.cse_join_index_cache.clear();
         // Opt-in deterministic-Datalog D2H gate. Enabled only for the
         // duration of this call; the provider is shared so we restore the
         // prior state on every exit path (including errors). This PR ships
@@ -1910,6 +1926,12 @@ impl Executor {
     }
 
     // ============== Helper methods ==============
+
+    /// Create an immutable empty buffer with the given schema, reusing cached
+    /// zero row-count and zero-length column storage without H2D syncs.
+    pub fn create_cached_empty_buffer(&self, schema: Schema) -> Result<CudaBuffer> {
+        self.create_empty_buffer(schema)
+    }
 
     /// Create an immutable empty buffer with the given schema, reusing cached
     /// zero row-count and zero-length column storage without H2D syncs.
