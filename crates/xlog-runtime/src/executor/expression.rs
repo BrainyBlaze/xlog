@@ -100,7 +100,7 @@ impl Executor {
 
     /// Execute a Filter node using GPU predicate evaluation.
     pub fn execute_filter(&self, input: &CudaBuffer, predicate: &Expr) -> Result<CudaBuffer> {
-        if input.is_empty() {
+        if input.is_empty() || self.buffer_row_count(input)? == 0 {
             return self.create_empty_buffer(input.schema().clone());
         }
 
@@ -323,31 +323,9 @@ impl Executor {
             return self.create_empty_buffer(schema);
         }
 
-        let num_rows = buffer.num_rows();
-        let bytes = (num_rows as usize)
-            .checked_mul(col_type.size_bytes())
-            .ok_or_else(|| XlogError::Execution("Column size overflow".into()))?;
-
-        let src_col = buffer
-            .column(col_idx)
-            .ok_or_else(|| XlogError::Execution(format!("Column {} not found", col_idx)))?;
-        let mut dst_col = self.provider.memory().alloc::<u8>(bytes)?;
-        if bytes > 0 {
-            self.provider
-                .device()
-                .inner()
-                .dtod_copy(src_col, &mut dst_col)
-                .map_err(|e| XlogError::execution_ctx("wrap_single_column", "copy column", &e))?;
-        }
-
-        let d_num_rows = self.clone_device_row_count(buffer)?;
-        self.provider.device().synchronize()?;
-        Ok(CudaBuffer::from_columns(
-            vec![dst_col.into()],
-            num_rows,
-            d_num_rows,
-            schema,
-        ))
+        let mut extracted = self.provider.extract_column(buffer, col_idx)?;
+        extracted.set_schema(schema);
+        Ok(extracted)
     }
 
     /// Evaluate an arithmetic expression on a buffer, producing a single-column result.
@@ -781,7 +759,7 @@ impl Executor {
         input: &CudaBuffer,
         columns: &[ProjectExpr],
     ) -> Result<CudaBuffer> {
-        if input.is_empty() {
+        if input.is_empty() || self.buffer_row_count(input)? == 0 {
             // Build projected schema
             let projected_schema = self.project_schema(input.schema(), columns)?;
             return self.create_empty_buffer(projected_schema);

@@ -443,10 +443,11 @@ __device__ __forceinline__ int32_t xlog_small_sort_cmp_index(
 }
 
 // Sort a small full-row relation by typed lexicographic order and return the
-// row permutation. This is intentionally capped at 1024 rows: it replaces the
-// many-launch radix multi-column path for graph-mode small recursive
-// set-maintenance buffers without changing large-relation behavior.
-extern "C" __global__ void small_sort_full_row_indices_typed(
+// row permutation. Supports up to 4096 rows in a single block (16 KiB shared
+// memory) using exact power-of-two bitonic sorting with disjoint pair updates,
+// replacing the multi-pass radix sort for small/medium tables of any arity and
+// scalar types.
+extern "C" __global__ __launch_bounds__(1024, 1) void small_sort_full_row_indices_typed(
     const uint64_t* __restrict__ col_ptrs,
     const uint32_t* __restrict__ col_sizes,
     const uint8_t* __restrict__ col_types,
@@ -455,37 +456,48 @@ extern "C" __global__ void small_sort_full_row_indices_typed(
     uint32_t row_cap,
     uint32_t* __restrict__ out_indices
 ) {
-    __shared__ uint32_t indices[1024];
+    __shared__ uint32_t indices[4096];
     const uint32_t sentinel = 0xffffffffu;
     uint32_t tid = threadIdx.x;
+    uint32_t bdim = blockDim.x;
     uint32_t n = *num_rows_device;
     if (n > row_cap) n = row_cap;
-    if (n > 1024u) n = 1024u;
+    if (n > 4096u) n = 4096u;
 
-    indices[tid] = (tid < n) ? tid : sentinel;
+    uint32_t n_pad = 2u;
+    while (n_pad < n && n_pad < 4096u) {
+        n_pad <<= 1;
+    }
+
+    for (uint32_t idx = tid; idx < n_pad; idx += bdim) {
+        indices[idx] = (idx < n) ? idx : sentinel;
+    }
     __syncthreads();
 
-    for (uint32_t k = 2; k <= 1024u; k <<= 1) {
-        for (uint32_t j = k >> 1; j > 0; j >>= 1) {
-            uint32_t partner = tid ^ j;
-            if (partner > tid) {
-                bool ascending = ((tid & k) == 0);
-                uint32_t lhs = indices[tid];
-                uint32_t rhs = indices[partner];
+    uint32_t half_pad = n_pad >> 1;
+    for (uint32_t k = 2u; k <= n_pad; k <<= 1) {
+        for (uint32_t j = k >> 1; j > 0u; j >>= 1) {
+            uint32_t low_mask = j - 1u;
+            for (uint32_t pair_idx = tid; pair_idx < half_pad; pair_idx += bdim) {
+                uint32_t a = ((pair_idx & ~low_mask) << 1) | (pair_idx & low_mask);
+                uint32_t b = a | j;
+                bool ascending = ((a & k) == 0u);
+                uint32_t lhs = indices[a];
+                uint32_t rhs = indices[b];
                 int32_t cmp = xlog_small_sort_cmp_index(
                     lhs, rhs, col_ptrs, col_sizes, col_types, num_cols);
                 bool swap = ascending ? (cmp > 0) : (cmp < 0);
                 if (swap) {
-                    indices[tid] = rhs;
-                    indices[partner] = lhs;
+                    indices[a] = rhs;
+                    indices[b] = lhs;
                 }
             }
             __syncthreads();
         }
     }
 
-    if (tid < n) {
-        out_indices[tid] = indices[tid];
+    for (uint32_t idx = tid; idx < n; idx += bdim) {
+        out_indices[idx] = indices[idx];
     }
 }
 

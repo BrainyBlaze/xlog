@@ -2708,6 +2708,25 @@ impl CudaDeviceInner {
         )
     }
 
+    /// Enqueue a zero-fill on the device stream without synchronizing the host.
+    ///
+    /// Callers must ensure subsequent readers run on the same stream or synchronize
+    /// before observing the destination from the host or another stream.
+    pub fn memset_zeros_async<T: DeviceRepr + ValidAsZeroBits, Dst: DeviceWrite<T>>(
+        &self,
+        dst: &mut Dst,
+    ) -> ResourceResult<()> {
+        let dst = dst.device_view();
+        with_memory_access(
+            Arc::clone(&self.stream),
+            vec![dst.access(Access::Write)?],
+            |proof| {
+                self.stream.memset_zeros(&mut proof.write(&dst)?)?;
+                Ok(())
+            },
+        )
+    }
+
     pub fn htod_sync_copy_into<T: DeviceRepr, Dst: DeviceWrite<T>, Src: HostSlice<T> + ?Sized>(
         &self,
         src: &Src,

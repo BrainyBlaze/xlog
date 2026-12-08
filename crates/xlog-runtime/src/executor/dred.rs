@@ -58,6 +58,80 @@ pub(crate) fn contains_non_monotonic_ops(node: &RirNode) -> bool {
     }
 }
 
+/// Returns `true` when every derivation produced by positive monotone `node`
+/// strictly requires at least one tuple from `fully_deleted`, meaning that if
+/// every predicate in `fully_deleted` lost 100% of its pre-update extension,
+/// Phase 1 of DRed is guaranteed to over-delete 100% of `node`'s outputs.
+pub(crate) fn body_strictly_requires_any_rel(
+    node: &RirNode,
+    fully_deleted: &HashSet<&str>,
+    rel_names: &HashMap<RelId, String>,
+) -> bool {
+    if fully_deleted.is_empty() {
+        return false;
+    }
+    match node {
+        RirNode::Scan { rel } => rel_names
+            .get(rel)
+            .is_some_and(|name| fully_deleted.contains(name.as_str())),
+        RirNode::Unit => false,
+        RirNode::Filter { input, .. }
+        | RirNode::Project { input, .. }
+        | RirNode::Distinct { input, .. } => {
+            body_strictly_requires_any_rel(input, fully_deleted, rel_names)
+        }
+        RirNode::Join {
+            left,
+            right,
+            join_type,
+            ..
+        } => match join_type {
+            JoinType::Inner | JoinType::Semi => {
+                body_strictly_requires_any_rel(left, fully_deleted, rel_names)
+                    || body_strictly_requires_any_rel(right, fully_deleted, rel_names)
+            }
+            JoinType::Anti | JoinType::LeftOuter => false,
+        },
+        RirNode::Union { inputs } => {
+            !inputs.is_empty()
+                && inputs
+                    .iter()
+                    .all(|input| body_strictly_requires_any_rel(input, fully_deleted, rel_names))
+        }
+        RirNode::MultiWayJoin { fallback, .. } | RirNode::ChainJoin { fallback, .. } => {
+            body_strictly_requires_any_rel(fallback, fully_deleted, rel_names)
+        }
+        RirNode::GroupBy { .. }
+        | RirNode::Diff { .. }
+        | RirNode::Fixpoint { .. }
+        | RirNode::TensorMaskedJoin { .. } => false,
+    }
+}
+
+/// Returns `true` when a non-recursive positive monotone SCC can bypass DRed
+/// Phase 1 (over-deletion) and Phase 2 (subtraction) and re-evaluate its rules
+/// once from empty heads because every rule strictly depends on a lower-stratum
+/// relation whose entire pre-update extension was deleted.
+///
+/// Rejects any SCC whose rules scan one of its own head predicates (e.g., EDB
+/// carry rules `h :- h`), preserving base facts unconditionally.
+pub(crate) fn can_bypass_non_recursive_dred_phases(
+    rules: &[CompiledRule],
+    is_recursive: bool,
+    pred_set: &BTreeSet<String>,
+    scanned_names: &BTreeSet<String>,
+    fully_deleted_deps: &HashSet<&str>,
+    rel_names: &HashMap<RelId, String>,
+) -> bool {
+    !is_recursive
+        && !rules.is_empty()
+        && !fully_deleted_deps.is_empty()
+        && scanned_names.is_disjoint(pred_set)
+        && rules
+            .iter()
+            .all(|rule| body_strictly_requires_any_rel(&rule.body, fully_deleted_deps, rel_names))
+}
+
 /// Returns `true` when every rule in `rules` is a bare identity carry rule
 /// (`head :- Scan(head)`) whose head belongs to `changed_preds`.
 pub(crate) fn is_pure_changed_edb_carry_scc(
@@ -391,19 +465,29 @@ impl Executor {
 
         // Snapshot `R_old[p]` for every SCC head before modifying the store.
         let mut r_old: HashMap<String, CudaBuffer> = HashMap::with_capacity(scc_preds.len());
+        let mut all_r_old_empty = true;
         for pred in &scc_preds {
             let cur = self
                 .store
                 .get(pred)
                 .ok_or_else(|| XlogError::Execution(format!("Missing relation {pred}")))?;
+            if self.buffer_row_count(cur)? > 0 {
+                all_r_old_empty = false;
+            }
             r_old.insert(pred.clone(), self.clone_buffer(cur)?);
         }
 
         let mut scratch = DredScratchRegistry::new(self);
 
         let body_result: Result<bool> = (|| {
-            // Fast path when ZERO deletions reach this SCC: pure insert-delta propagation!
-            if active_lower_dels.is_empty() {
+            // Fast path 1: when every SCC head was already empty before this
+            // update (`R_old == ∅`), Phase 1 over-deletion (`O ⊆ R_old = ∅`)
+            // and Phase 2 subtraction are strictly no-ops; only insertions can
+            // derive new tuples.
+            if active_lower_dels.is_empty() || all_r_old_empty {
+                if active_lower_ins.is_empty() {
+                    return Ok(false);
+                }
                 if !is_recursive {
                     let mut ins_rel_map: HashMap<String, RelId> = HashMap::new();
                     for dep in &active_lower_ins {
@@ -414,16 +498,20 @@ impl Executor {
                         self.store_put(&tmp_name, buf);
                         ins_rel_map.insert(dep.clone(), rel_id);
                     }
-                    let new_derived = self.eval_rules_with_single_delta_substitutions(
+                    let mut new_derived = self.eval_rules_with_single_delta_substitutions(
                         rules,
                         &ins_rel_map,
                         &schema_by_pred,
                     )?;
                     for pred in &scc_preds {
                         let old_buf = r_old.get(pred).expect("r_old populated");
-                        let added = new_derived.get(pred).expect("new_derived populated");
-                        if self.buffer_row_count(added)? > 0 {
-                            let merged = self.provider.union_gpu(old_buf, added)?;
+                        let added = new_derived.remove(pred).expect("new_derived populated");
+                        if self.buffer_row_count(&added)? > 0 {
+                            let merged = if self.buffer_row_count(old_buf)? == 0 {
+                                added
+                            } else {
+                                self.provider.union_gpu(old_buf, &added)?
+                            };
                             self.store_put(pred, merged);
                         }
                     }
@@ -433,6 +521,43 @@ impl Executor {
                     self.execute_recursive_scc(rules)?;
                 }
                 return Ok(false);
+            }
+
+            // Fast path 2: for a non-recursive pure-IDB SCC where every rule
+            // strictly requires a lower-stratum relation whose entire pre-update
+            // extension was deleted (e.g., a switched singleton action or a
+            // fully cleared upstream relation), Phase 1+2 are guaranteed to clear
+            // every head to empty; clear heads and evaluate rules once against `R_new`.
+            if !is_recursive {
+                let mut fully_deleted_deps: HashSet<&str> = HashSet::new();
+                for dep in &active_lower_dels {
+                    if let (Some(del_buf), Some(old_snap)) =
+                        (del_deltas.get(dep), old_snapshots.get(dep))
+                    {
+                        let old_rows = self.buffer_row_count(old_snap)?;
+                        if old_rows > 0 && self.buffer_row_count(del_buf)? == old_rows {
+                            fully_deleted_deps.insert(dep.as_str());
+                        }
+                    }
+                }
+                if can_bypass_non_recursive_dred_phases(
+                    rules,
+                    is_recursive,
+                    &pred_set,
+                    &scanned_names,
+                    &fully_deleted_deps,
+                    &self.rel_names,
+                ) {
+                    for pred in &scc_preds {
+                        let schema = schema_by_pred.get(pred).cloned().ok_or_else(|| {
+                            XlogError::Execution(format!("Missing schema for {pred}"))
+                        })?;
+                        let empty = self.create_empty_buffer(schema)?;
+                        self.store_put(pred, empty);
+                    }
+                    self.execute_non_recursive_scc(rules)?;
+                    return Ok(true);
+                }
             }
 
             // -----------------------------------------------------------------
@@ -1085,5 +1210,193 @@ mod tests {
         let without_dred = classify_affected_sccs(&plan, &changed, &rel_names, true, false);
         assert_eq!(without_dred.affected, HashSet::from([0, 1, 2]));
         assert_eq!(without_dred.recompute, HashSet::from([0, 1, 2]));
+    }
+
+    #[test]
+    fn non_recursive_full_invalidation_classification_and_equivalence() {
+        let mut rel_names = HashMap::new();
+        rel_names.insert(RelId(1), "cell".to_string());
+        rel_names.insert(RelId(2), "selected_action".to_string());
+        rel_names.insert(RelId(3), "aux".to_string());
+        rel_names.insert(RelId(4), "other".to_string());
+
+        let join_rule = CompiledRule {
+            head: "aux".into(),
+            body: RirNode::Join {
+                left: Box::new(RirNode::Scan { rel: RelId(2) }),
+                right: Box::new(RirNode::Scan { rel: RelId(1) }),
+                left_keys: vec![],
+                right_keys: vec![],
+                join_type: JoinType::Inner,
+            },
+            meta: RirMeta::default(),
+        };
+        let pred_set = BTreeSet::from(["aux".to_string()]);
+        let scanned_names = BTreeSet::from(["cell".to_string(), "selected_action".to_string()]);
+        let fully_del_action = HashSet::from(["selected_action"]);
+
+        // Pure IDB non-recursive join requiring a fully-deleted relation bypasses Phase 1+2.
+        assert!(can_bypass_non_recursive_dred_phases(
+            std::slice::from_ref(&join_rule),
+            false,
+            &pred_set,
+            &scanned_names,
+            &fully_del_action,
+            &rel_names,
+        ));
+        // Recursive SCC must never bypass.
+        assert!(!can_bypass_non_recursive_dred_phases(
+            std::slice::from_ref(&join_rule),
+            true,
+            &pred_set,
+            &scanned_names,
+            &fully_del_action,
+            &rel_names,
+        ));
+        // Partial delete (no fully-deleted dependency) preserves incremental DRed.
+        assert!(!can_bypass_non_recursive_dred_phases(
+            std::slice::from_ref(&join_rule),
+            false,
+            &pred_set,
+            &scanned_names,
+            &HashSet::new(),
+            &rel_names,
+        ));
+        // Self-carry rule scanning own head rejects bypass to preserve base EDB facts.
+        let scanned_with_self = BTreeSet::from([
+            "aux".to_string(),
+            "cell".to_string(),
+            "selected_action".to_string(),
+        ]);
+        assert!(!can_bypass_non_recursive_dred_phases(
+            std::slice::from_ref(&join_rule),
+            false,
+            &pred_set,
+            &scanned_with_self,
+            &fully_del_action,
+            &rel_names,
+        ));
+        // Multi-rule SCC where one rule does NOT require a fully-deleted relation rejects bypass.
+        let independent_rule = CompiledRule {
+            head: "aux".into(),
+            body: RirNode::Scan { rel: RelId(4) },
+            meta: RirMeta::default(),
+        };
+        assert!(!can_bypass_non_recursive_dred_phases(
+            &[join_rule.clone(), independent_rule],
+            false,
+            &pred_set,
+            &BTreeSet::from([
+                "cell".to_string(),
+                "selected_action".to_string(),
+                "other".to_string(),
+            ]),
+            &fully_del_action,
+            &rel_names,
+        ));
+        // Union requires ALL branches to depend on a fully-deleted relation.
+        let partial_union = RirNode::Union {
+            inputs: vec![
+                RirNode::Scan { rel: RelId(2) },
+                RirNode::Scan { rel: RelId(4) },
+            ],
+        };
+        assert!(!body_strictly_requires_any_rel(
+            &partial_union,
+            &fully_del_action,
+            &rel_names
+        ));
+        let full_union = RirNode::Union {
+            inputs: vec![
+                RirNode::Scan { rel: RelId(2) },
+                RirNode::Filter {
+                    input: Box::new(RirNode::Scan { rel: RelId(2) }),
+                    predicate: Expr::Compare {
+                        left: Box::new(Expr::Column(0)),
+                        op: CompareOp::Eq,
+                        right: Box::new(Expr::Const(ConstValue::U32(2))),
+                    },
+                },
+            ],
+        };
+        assert!(body_strictly_requires_any_rel(
+            &full_union,
+            &fully_del_action,
+            &rel_names
+        ));
+        // Anti-join and LeftOuter reject bypass.
+        let anti = RirNode::Join {
+            left: Box::new(RirNode::Scan { rel: RelId(1) }),
+            right: Box::new(RirNode::Scan { rel: RelId(2) }),
+            left_keys: vec![0],
+            right_keys: vec![0],
+            join_type: JoinType::Anti,
+        };
+        assert!(!body_strictly_requires_any_rel(
+            &anti,
+            &fully_del_action,
+            &rel_names
+        ));
+
+        // Verify exact equivalence of switched singleton action & ablation updates on RefDredProgram.
+        let menu_prog = RefDredProgram {
+            rules: vec![
+                RefRule {
+                    head: "aux".into(),
+                    head_vars: vec![0, 1],
+                    body: vec![
+                        RefAtom::Pred("gate".into(), vec![1]),
+                        RefAtom::Pred("act".into(), vec![2]),
+                        RefAtom::Pred("cell".into(), vec![0, 2]),
+                    ],
+                },
+                RefRule {
+                    head: "out".into(),
+                    head_vars: vec![0],
+                    body: vec![RefAtom::Pred("aux".into(), vec![0, 1])],
+                },
+            ],
+            idb_preds: BTreeSet::from(["aux".to_string(), "out".to_string()]),
+        };
+        let edb0 = BTreeMap::from([
+            ("gate".to_string(), BTreeSet::from([vec![0], vec![1]])),
+            ("act".to_string(), BTreeSet::from([vec![2]])),
+            (
+                "cell".to_string(),
+                BTreeSet::from([vec![10, 2], vec![20, 2], vec![30, 3]]),
+            ),
+        ]);
+        let s0 = menu_prog.eval_from_scratch(&edb0);
+        // Switch action {2} -> {3} (full delete of act).
+        let s1 = menu_prog.apply_dred(
+            &s0,
+            &BTreeMap::from([("act".to_string(), BTreeSet::from([vec![2]]))]),
+            &BTreeMap::from([("act".to_string(), BTreeSet::from([vec![3]]))]),
+        );
+        let mut edb1 = edb0.clone();
+        edb1.insert("act".to_string(), BTreeSet::from([vec![3]]));
+        assert_eq!(s1, menu_prog.eval_from_scratch(&edb1));
+        assert_eq!(s1["out"], BTreeSet::from([vec![30]]));
+
+        // Partial gate ablation {0, 1} -> {1}, followed by full ablation {1} -> {}.
+        let s2 = menu_prog.apply_dred(
+            &s1,
+            &BTreeMap::from([("gate".to_string(), BTreeSet::from([vec![0]]))]),
+            &BTreeMap::new(),
+        );
+        let mut edb2 = edb1.clone();
+        edb2.insert("gate".to_string(), BTreeSet::from([vec![1]]));
+        assert_eq!(s2, menu_prog.eval_from_scratch(&edb2));
+        assert_eq!(s2["out"], BTreeSet::from([vec![30]]));
+
+        let s3 = menu_prog.apply_dred(
+            &s2,
+            &BTreeMap::from([("gate".to_string(), BTreeSet::from([vec![1]]))]),
+            &BTreeMap::new(),
+        );
+        let mut edb3 = edb2;
+        edb3.insert("gate".to_string(), BTreeSet::new());
+        assert_eq!(s3, menu_prog.eval_from_scratch(&edb3));
+        assert!(s3["aux"].is_empty() && s3["out"].is_empty());
     }
 }

@@ -1120,6 +1120,57 @@ pub(super) fn compile_relational_program(
     defs: &[RelationalDefinition],
     action_role_width: Option<usize>,
 ) -> Result<CompiledRelationalProgram> {
+    let BuiltRelationalProgramAst {
+        merged,
+        outputs,
+        transitive_ancestors,
+        transitive_descendants,
+        derived_preds,
+        uses_selected_action,
+        uses_selected_click,
+        target_clauses,
+    } = build_merged_relational_ast(defs, action_role_width)?;
+
+    let program = LogicProgram::compile_program(merged)?;
+    let edb_relations: BTreeSet<String> = program
+        .schemas()
+        .keys()
+        .filter(|name| {
+            !derived_preds.contains(name.as_str())
+                && !name.starts_with("__xlog_query_")
+                && name.as_str() != RULE_ENABLED_PRED
+        })
+        .cloned()
+        .collect();
+
+    Ok(CompiledRelationalProgram {
+        program,
+        definitions: defs.to_vec(),
+        outputs,
+        transitive_ancestors,
+        transitive_descendants,
+        edb_relations,
+        uses_selected_action,
+        uses_selected_click,
+        target_clauses,
+    })
+}
+
+struct BuiltRelationalProgramAst {
+    merged: Program,
+    outputs: Vec<CompiledDefinitionOutput>,
+    transitive_ancestors: Vec<BTreeSet<usize>>,
+    transitive_descendants: Vec<BTreeSet<usize>>,
+    derived_preds: BTreeSet<String>,
+    uses_selected_action: bool,
+    uses_selected_click: bool,
+    target_clauses: Vec<Vec<CompiledTargetClause>>,
+}
+
+fn build_merged_relational_ast(
+    defs: &[RelationalDefinition],
+    action_role_width: Option<usize>,
+) -> Result<BuiltRelationalProgramAst> {
     if defs.is_empty() {
         return Err(invalid(
             "cannot compile empty relational definition registry",
@@ -1456,6 +1507,21 @@ pub(super) fn compile_relational_program(
             }));
         }
 
+        // Internal runtime predicate names owned exclusively by definition `idx`
+        // (never exported as cross-definition aliases and never supplied as EDB).
+        // Any rule containing a positive atom of one of these predicates already
+        // inherits definition `idx`'s activity gate inductively from its base
+        // entry rules (every rule without a positive local-private atom keeps the
+        // explicit gate, including rules with negated local-private atoms and
+        // rules referencing exported parent aliases).
+        let mut local_private_runtime_preds: BTreeSet<String> =
+            special_renames.values().cloned().collect();
+        for head in &local_heads {
+            if !special_renames.contains_key(head) && !exported_aliases.contains(head) {
+                local_private_runtime_preds.insert(aux_pred_name(idx, head));
+            }
+        }
+
         let mut def_target_clauses = Vec::new();
         for rule in parsed.rules {
             if let Some(target_head) = role_target_head.as_deref() {
@@ -1499,7 +1565,18 @@ pub(super) fn compile_relational_program(
                 }
             }
             let head = rewrite_atom(&rule.head, &rename);
-            let mut body = gate_literals.clone();
+            let inherits_gate_from_local_private = rule.body.iter().any(|lit| {
+                matches!(
+                    lit,
+                    BodyLiteral::Positive(a)
+                        if local_private_runtime_preds.contains(rename(&a.predicate).as_str())
+                )
+            });
+            let mut body = if inherits_gate_from_local_private {
+                Vec::with_capacity(rule.body.len())
+            } else {
+                gate_literals.clone()
+            };
             body.extend(
                 rule.body
                     .iter()
@@ -1510,25 +1587,12 @@ pub(super) fn compile_relational_program(
         target_clauses.push(def_target_clauses);
     }
 
-    let program = LogicProgram::compile_program(merged)?;
-    let edb_relations: BTreeSet<String> = program
-        .schemas()
-        .keys()
-        .filter(|name| {
-            !derived_preds.contains(name.as_str())
-                && !name.starts_with("__xlog_query_")
-                && name.as_str() != RULE_ENABLED_PRED
-        })
-        .cloned()
-        .collect();
-
-    Ok(CompiledRelationalProgram {
-        program,
-        definitions: defs.to_vec(),
+    Ok(BuiltRelationalProgramAst {
+        merged,
         outputs,
         transitive_ancestors,
         transitive_descendants,
-        edb_relations,
+        derived_preds,
         uses_selected_action,
         uses_selected_click,
         target_clauses,
@@ -4257,5 +4321,172 @@ mod tests {
         // Out-of-range patch index fails closed identically.
         let oob = vec![vec![(1, GRID_PATCHES as u64)], Vec::new(), Vec::new()];
         assert!(build_fired_patch_mask_only(&defs, &active, &oob).is_err());
+    }
+
+    #[test]
+    fn compile_relational_program_omits_redundant_gates_on_internal_positive_stages_only() {
+        let has_rule_enabled_gate = |rule: &Rule| -> bool {
+            rule.body.iter().any(
+                |lit| matches!(lit, BodyLiteral::Positive(a) if a.predicate == RULE_ENABLED_PRED),
+            )
+        };
+
+        // 1. Multi-stage Effect chain: only entry rule `aux` needs `__xlog_rule_enabled(0)`.
+        let eff_def = validate_new_definition(
+            &[],
+            "eff_chain",
+            "pred cell(u64, u64, u64).\n\
+             pred selected_action(u64).\n\
+             pred aux(u64, u64, u64).\n\
+             pred moved(u64, u64, u64).\n\
+             aux(X, Y, C) :- cell(X, Y, C), selected_action(2).\n\
+             moved(X, Y, C) :- aux(X, Y, C).\n\
+             relational_route(X, Y, 9000) :- moved(X, Y, _).\n\
+             relational_value(X, C, 9000) :- moved(X, _, C).",
+            None,
+            vec![],
+            RelationalDefinitionKind::Effect,
+            8000,
+            Some(2),
+        )
+        .unwrap();
+        let built_eff =
+            build_merged_relational_ast(std::slice::from_ref(&eff_def), Some(2)).unwrap();
+        let gated_heads: Vec<&str> = built_eff
+            .merged
+            .rules
+            .iter()
+            .filter(|r| has_rule_enabled_gate(r))
+            .map(|r| r.head.predicate.as_str())
+            .collect();
+        let aux_name = aux_pred_name(0, "aux");
+        let moved_name = aux_pred_name(0, "moved");
+        let route_name = eff_pred_name(0, EffectPredicateKind::RelationalRoute);
+        let value_name = eff_pred_name(0, EffectPredicateKind::RelationalValue);
+        assert_eq!(gated_heads, vec![aux_name.as_str()]);
+        // Downstream internal stages exist and carry zero `__xlog_rule_enabled` joins.
+        for head in [
+            moved_name.as_str(),
+            route_name.as_str(),
+            value_name.as_str(),
+        ] {
+            let matching: Vec<&Rule> = built_eff
+                .merged
+                .rules
+                .iter()
+                .filter(|r| r.head.predicate == head)
+                .collect();
+            assert_eq!(matching.len(), 1, "expected 1 rule for {head}");
+            assert!(
+                !has_rule_enabled_gate(matching[0]),
+                "unexpected gate on {head}"
+            );
+        }
+        assert!(compile_relational_program(std::slice::from_ref(&eff_def), Some(2)).is_ok());
+
+        // 2. Negated local-private predicate MUST retain the explicit gate so
+        //    ablation clears the head instead of making `!aux(X)` vacuously true.
+        let neg_def = validate_new_definition(
+            &[],
+            "neg_local",
+            "pred a(u64).\n\
+             pred b(u64).\n\
+             pred aux(u64).\n\
+             aux(X) :- b(X).\n\
+             fires(X) :- a(X), not aux(X).",
+            Some(0),
+            vec![],
+            RelationalDefinitionKind::Role,
+            8000,
+            Some(2),
+        )
+        .unwrap();
+        let built_neg =
+            build_merged_relational_ast(std::slice::from_ref(&neg_def), Some(2)).unwrap();
+        let def0_name = def_pred_name(0);
+        let def_rule = built_neg
+            .merged
+            .rules
+            .iter()
+            .find(|r| r.head.predicate == def0_name)
+            .expect("def rule");
+        assert!(
+            has_rule_enabled_gate(def_rule),
+            "rule with only negated local-private atom must retain __xlog_rule_enabled gate"
+        );
+        assert!(compile_relational_program(std::slice::from_ref(&neg_def), Some(2)).is_ok());
+
+        // 3. Recursive Role definition gates base clause and omits gate on recursive
+        //    clause, while a child definition referencing the parent's exported alias
+        //    still carries both parent and child gates.
+        let parent_rec = validate_new_definition(
+            &[],
+            "parent_rec",
+            "pred seed(u64).\n\
+             pred edge(u64, u64).\n\
+             fires(X) :- seed(X).\n\
+             fires(Y) :- fires(X), edge(X, Y).",
+            Some(0),
+            vec![],
+            RelationalDefinitionKind::Role,
+            8000,
+            Some(2),
+        )
+        .unwrap();
+        let child_def = validate_new_definition(
+            std::slice::from_ref(&parent_rec),
+            "child_dep",
+            "pred parent_rec(u64).\n\
+             fires(X) :- parent_rec(X).",
+            Some(1),
+            vec!["parent_rec".to_string()],
+            RelationalDefinitionKind::Role,
+            8000,
+            Some(2),
+        )
+        .unwrap();
+        let defs = vec![parent_rec, child_def];
+        let built_hier = build_merged_relational_ast(&defs, Some(2)).unwrap();
+        let parent_rules: Vec<&Rule> = built_hier
+            .merged
+            .rules
+            .iter()
+            .filter(|r| r.head.predicate == def0_name)
+            .collect();
+        assert_eq!(parent_rules.len(), 2);
+        assert_eq!(
+            parent_rules
+                .iter()
+                .filter(|r| has_rule_enabled_gate(r))
+                .count(),
+            1,
+            "only base clause of recursive definition should carry __xlog_rule_enabled gate"
+        );
+        let def1_name = def_pred_name(1);
+        let child_rule = built_hier
+            .merged
+            .rules
+            .iter()
+            .find(|r| r.head.predicate == def1_name)
+            .expect("child rule");
+        let child_gate_ids: BTreeSet<i128> = child_rule
+            .body
+            .iter()
+            .filter_map(|lit| match lit {
+                BodyLiteral::Positive(a) if a.predicate == RULE_ENABLED_PRED => {
+                    match a.terms.first() {
+                        Some(Term::Integer(id)) => Some(*id),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            child_gate_ids,
+            BTreeSet::from([0, 1]),
+            "child definition referencing exported parent alias must keep parent + child gates"
+        );
+        assert!(compile_relational_program(&defs, Some(2)).is_ok());
     }
 }

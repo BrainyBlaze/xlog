@@ -270,6 +270,7 @@ pub const KERNEL_MODULES: &[KernelModuleSpec] = &[
             "compute_ranks",
             "radix_scatter_stable",
             "compute_digit_prefix_sums",
+            "compute_digit_prefix_sums_and_block_offsets",
             "init_indices",
             "apply_permutation_u32",
             "apply_permutation_bytes",

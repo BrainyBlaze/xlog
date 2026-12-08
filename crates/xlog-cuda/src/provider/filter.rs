@@ -2069,17 +2069,31 @@ impl super::CudaKernelProvider {
         }
         .map_err(|e| XlogError::Kernel(format!("multiblock_scan_phase1 failed: {}", e)))?;
 
+        let mut scan_scratch = Vec::new();
         if num_blocks > 1 {
-            self.multiblock_scan_u32_inplace(&mut d_block_sums, num_blocks)?;
+            let mut block_sums_view = d_block_sums.slice_mut(0..num_blocks as usize);
+            if let Err(err) = self.multiblock_scan_u32_view_inplace_async_keep_scratch(
+                &mut block_sums_view,
+                num_blocks,
+                &mut scan_scratch,
+            ) {
+                let _ = self.device.synchronize();
+                return Err(err);
+            }
 
-            let phase3_fn = device
-                .get_func(SCAN_MODULE, scan_kernels::MULTIBLOCK_SCAN_PHASE3)
-                .ok_or_else(|| {
-                    XlogError::Kernel("Failed to get multiblock_scan_phase3 kernel".to_string())
-                })?;
+            let phase3_fn = match device.get_func(SCAN_MODULE, scan_kernels::MULTIBLOCK_SCAN_PHASE3)
+            {
+                Some(func) => func,
+                None => {
+                    let _ = self.device.synchronize();
+                    return Err(XlogError::Kernel(
+                        "Failed to get multiblock_scan_phase3 kernel".to_string(),
+                    ));
+                }
+            };
 
             // SAFETY: multiblock_scan_phase3(uint32_t* prefix_sum, const uint32_t* block_offsets, uint32_t n)
-            unsafe {
+            let launch_res = unsafe {
                 phase3_fn.clone().launch(
                     LaunchConfig {
                         grid_dim: (num_blocks, 1, 1),
@@ -2088,18 +2102,33 @@ impl super::CudaKernelProvider {
                     },
                     (&d_prefix_sum, &d_block_sums, n),
                 )
+            };
+            if let Err(e) = launch_res {
+                let _ = self.device.synchronize();
+                return Err(XlogError::Kernel(format!(
+                    "multiblock_scan_phase3 failed: {}",
+                    e
+                )));
             }
-            .map_err(|e| XlogError::Kernel(format!("multiblock_scan_phase3 failed: {}", e)))?;
         }
 
-        self.device.synchronize()?;
-
-        let d_out_count = self.capture_compact_count(&d_prefix_sum, &d_mask_clamped, n)?;
-        self.compact_buffer_by_device_mask_device_count(
+        let d_out_count = match self.capture_compact_count(&d_prefix_sum, &d_mask_clamped, n) {
+            Ok(count) => count,
+            Err(err) => {
+                let _ = self.device.synchronize();
+                return Err(err);
+            }
+        };
+        let compacted = self.compact_buffer_by_device_mask_device_count(
             input,
             &d_mask_clamped,
             &d_prefix_sum,
             d_out_count,
-        )
+        );
+        if compacted.is_err() {
+            let _ = self.device.synchronize();
+        }
+        drop(scan_scratch);
+        compacted
     }
 }

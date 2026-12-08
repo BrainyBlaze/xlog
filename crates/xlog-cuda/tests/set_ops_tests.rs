@@ -231,17 +231,75 @@ fn bounded_cuda_graph_small_i64_full_row_set_ops_match_baseline_and_use_small_so
     let graph_union = provider.union_gpu(&a, &b).expect("graph union");
     let graph_diff = provider.diff_gpu(&graph_union, &b).expect("graph diff");
     let after = provider.small_full_row_sort_invocations();
+    let certified_diff = provider
+        .diff_gpu(&graph_diff, &graph_union)
+        .expect("certified diff");
+    let after_certified = provider.small_full_row_sort_invocations();
 
     assert_eq!(
         read_i64_triples(&provider, &graph_union),
         baseline_union_rows
     );
     assert_eq!(read_i64_triples(&provider, &graph_diff), baseline_diff_rows);
-    assert!(
-        after >= before + 3,
-        "graph-mode union+diff should route small full-row set maintenance \
-         through the bounded CUDA Graph small-sort path; before={before} after={after}"
+    assert!(read_i64_triples(&provider, &certified_diff).is_empty());
+    // `union_gpu` sorts the uncertified concatenation (1 small sort), returns a
+    // certified canonical set, and `diff_gpu(&graph_union, &b)` reuses
+    // `graph_union` directly while sorting only uncertified `b` (1 small sort).
+    assert_eq!(
+        after,
+        before + 2,
+        "union+diff should use small-sort for uncertified inputs and reuse certified union; \
+         before={before} after={after}"
     );
+    assert_eq!(
+        after_certified, after,
+        "diff between two certified canonical sets must skip redundant sorting; \
+         after={after} after_certified={after_certified}"
+    );
+}
+
+#[test]
+fn small_sort_handles_medium_tables_up_to_4096_rows_and_fused_radix_above() {
+    let Some(provider) = setup_provider() else {
+        eprintln!("Skipping: no CUDA device");
+        return;
+    };
+
+    // 1865 rows (> 1024, <= 4096): exercises the 4096-row single-block small sort
+    // with non-power-of-two padding and multi-pair loop per thread.
+    let mut medium_rows: Vec<(i64, i64, i64)> = (0..1865i64)
+        .map(|i| ((i * 37) % 1000 - 500, (i * 17) % 251, -i))
+        .collect();
+    // Add duplicate rows to verify dedup + sort stability.
+    medium_rows[10] = medium_rows[1000];
+    medium_rows[20] = medium_rows[1500];
+    let medium_buf = buffer_i64_triples(&provider, &medium_rows);
+
+    let before = provider.small_full_row_sort_invocations();
+    let deduped_medium = provider.dedup_full_row(&medium_buf).expect("medium dedup");
+    let after = provider.small_full_row_sort_invocations();
+    assert_eq!(after, before + 1);
+
+    let mut expected_medium = medium_rows.clone();
+    expected_medium.sort();
+    expected_medium.dedup();
+    assert_eq!(
+        read_i64_triples(&provider, &deduped_medium),
+        expected_medium
+    );
+
+    // 5000 rows (> 4096, <= 65536): exercises the fused single-launch
+    // `compute_digit_prefix_sums_and_block_offsets` radix-sort pass.
+    let large_rows: Vec<(i64, i64, i64)> = (0..5000i64)
+        .map(|i| ((i * 7919) % 4099 - 2000, (i * 101) % 300, i % 17))
+        .collect();
+    let large_buf = buffer_i64_triples(&provider, &large_rows);
+    let deduped_large = provider.dedup_full_row(&large_buf).expect("large dedup");
+
+    let mut expected_large = large_rows;
+    expected_large.sort();
+    expected_large.dedup();
+    assert_eq!(read_i64_triples(&provider, &deduped_large), expected_large);
 }
 
 #[test]

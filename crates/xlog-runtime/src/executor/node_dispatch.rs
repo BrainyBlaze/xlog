@@ -134,11 +134,12 @@ impl Executor {
                     .map_err(|e| {
                         XlogError::Kernel(format!("Failed to create unit row count: {}", e))
                     })?;
-                Ok(CudaBuffer::from_columns(
+                Ok(CudaBuffer::from_columns_with_host_count(
                     Vec::new(),
                     1,
                     d_num_rows,
                     Schema::new(vec![]),
+                    1,
                 ))
             }
 
@@ -186,6 +187,31 @@ impl Executor {
                     _ => None,
                 };
                 let left_buf = self.execute_node(left)?;
+                if self.buffer_row_count(&left_buf)? == 0 {
+                    if let Some(right_schema) = self.infer_rir_schema(right) {
+                        if Self::join_keys_compatible(
+                            left_buf.schema(),
+                            &right_schema,
+                            left_keys,
+                            right_keys,
+                        ) {
+                            let out_schema = match join_type {
+                                JoinType::Semi | JoinType::Anti => left_buf.schema().clone(),
+                                JoinType::Inner | JoinType::LeftOuter => {
+                                    Self::combine_join_schemas(left_buf.schema(), &right_schema)
+                                }
+                            };
+                            let start = self.profiler.start_op();
+                            let result = self.create_empty_buffer(out_schema)?;
+                            if let Some(start) = start {
+                                let mem = self.provider.memory().allocated_bytes();
+                                self.profiler.record_op("join", 0, 0, start, mem);
+                                self.profiler.record_peak_memory(mem);
+                            }
+                            return Ok(result);
+                        }
+                    }
+                }
                 let right_buf = self.execute_node(right)?;
                 let input_rows = left_buf.num_rows() + right_buf.num_rows();
                 let start = self.profiler.start_op();
@@ -264,6 +290,20 @@ impl Executor {
 
             RirNode::Diff { left, right } => {
                 let left_buf = self.execute_node(left)?;
+                if self.buffer_row_count(&left_buf)? == 0 {
+                    if let Some(right_schema) = self.infer_rir_schema(right) {
+                        if Self::schemas_type_compatible(left_buf.schema(), &right_schema) {
+                            let start = self.profiler.start_op();
+                            let result = self.create_empty_buffer(left_buf.schema().clone())?;
+                            if let Some(start) = start {
+                                let mem = self.provider.memory().allocated_bytes();
+                                self.profiler.record_op("diff", 0, 0, start, mem);
+                                self.profiler.record_peak_memory(mem);
+                            }
+                            return Ok(result);
+                        }
+                    }
+                }
                 let right_buf = self.execute_node(right)?;
                 let input_rows = left_buf.num_rows() + right_buf.num_rows();
                 let start = self.profiler.start_op();
@@ -317,6 +357,89 @@ impl Executor {
                 self.record_wcoj_body_fallback(node);
                 self.execute_node(fallback)
             }
+        }
+    }
+
+    fn combine_join_schemas(left: &Schema, right: &Schema) -> Schema {
+        let mut columns = left.columns.clone();
+        columns.extend(right.columns.iter().cloned());
+        let mut sort_labels = left.sort_labels().to_vec();
+        sort_labels.extend(right.sort_labels().iter().cloned());
+        Schema::new(columns)
+            .with_sort_labels(sort_labels)
+            .expect("combined schema sort labels match column arity")
+    }
+
+    fn schemas_type_compatible(a: &Schema, b: &Schema) -> bool {
+        a.arity() == b.arity() && (0..a.arity()).all(|idx| a.column_type(idx) == b.column_type(idx))
+    }
+
+    fn join_keys_compatible(
+        left: &Schema,
+        right: &Schema,
+        left_keys: &[usize],
+        right_keys: &[usize],
+    ) -> bool {
+        left_keys.len() == right_keys.len()
+            && left_keys.iter().zip(right_keys.iter()).all(|(&lk, &rk)| {
+                matches!(
+                    (left.column_type(lk), right.column_type(rk)),
+                    (Some(lt), Some(rt)) if lt == rt
+                )
+            })
+    }
+
+    /// Infer the output schema of `node` from store metadata without executing it.
+    ///
+    /// Returns `None` if any referenced relation is absent or the node requires
+    /// runtime schema computation, causing callers to fall back to normal execution.
+    pub(crate) fn infer_rir_schema(&self, node: &RirNode) -> Option<Schema> {
+        match node {
+            RirNode::Unit => Some(Schema::new(vec![])),
+            RirNode::Scan { rel } => self
+                .get_rel_name(*rel)
+                .and_then(|name| self.store.get(name))
+                .map(|buf| buf.schema().clone()),
+            RirNode::Filter { input, .. } | RirNode::Distinct { input, .. } => {
+                self.infer_rir_schema(input)
+            }
+            RirNode::Project { input, columns } => {
+                let input_schema = self.infer_rir_schema(input)?;
+                self.project_schema(&input_schema, columns).ok()
+            }
+            RirNode::Join {
+                left,
+                right,
+                join_type,
+                ..
+            } => {
+                let left_schema = self.infer_rir_schema(left)?;
+                let right_schema = self.infer_rir_schema(right)?;
+                match join_type {
+                    JoinType::Semi | JoinType::Anti => Some(left_schema),
+                    JoinType::Inner | JoinType::LeftOuter => {
+                        Some(Self::combine_join_schemas(&left_schema, &right_schema))
+                    }
+                }
+            }
+            RirNode::Diff { left, right } => {
+                let left_schema = self.infer_rir_schema(left)?;
+                let _ = self.infer_rir_schema(right)?;
+                Some(left_schema)
+            }
+            RirNode::Union { inputs } => {
+                let first = self.infer_rir_schema(inputs.first()?)?;
+                for other in &inputs[1..] {
+                    let _ = self.infer_rir_schema(other)?;
+                }
+                Some(first)
+            }
+            RirNode::MultiWayJoin { fallback, .. } | RirNode::ChainJoin { fallback, .. } => {
+                self.infer_rir_schema(fallback)
+            }
+            RirNode::GroupBy { .. }
+            | RirNode::Fixpoint { .. }
+            | RirNode::TensorMaskedJoin { .. } => None,
         }
     }
 
