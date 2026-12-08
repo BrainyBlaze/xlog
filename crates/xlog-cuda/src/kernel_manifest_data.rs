@@ -518,6 +518,7 @@ pub const KERNEL_MODULES: &[KernelModuleSpec] = &[
         module_name: "xlog_sat",
         kernels: &[
             "sat_cdcl_solve",
+            "sat_cdcl_solve_assumptions",
             "sat_check_model",
             "sat_proof_mark_needed",
             "sat_proof_check",

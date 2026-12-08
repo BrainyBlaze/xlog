@@ -47,7 +47,8 @@ mod service;
 mod solver;
 
 pub use gpu_cdcl::{
-    GpuCdclConfig, GpuCdclOutcome, GpuCdclRawOutput, GpuCdclSolver, GpuCdclWorkspace,
+    GpuCdclAssumptionOutcome, GpuCdclConfig, GpuCdclOutcome, GpuCdclRawOutput, GpuCdclSolver,
+    GpuCdclWorkspace,
 };
 pub use gpu_cnf::GpuCnf;
 pub use instance::{Clause, Literal, Objective, SolveInstance};

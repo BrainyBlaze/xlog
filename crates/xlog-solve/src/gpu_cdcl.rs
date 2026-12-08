@@ -47,6 +47,32 @@ pub enum GpuCdclOutcome {
     },
 }
 
+/// Terminal outcome of an assumption-driven GPU CDCL SAT solve.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GpuCdclAssumptionOutcome {
+    /// Satisfiable under all supplied assumptions, with 0-indexed boolean assignment.
+    Sat {
+        /// Boolean assignment for variables `0..num_vars`.
+        assignment: Vec<bool>,
+        /// Conflicts incurred during this solve.
+        conflicts: u32,
+    },
+    /// Unsatisfiable under the supplied assumptions, with a certified UNSAT core
+    /// (subset of the input assumptions whose conjunction conflicts with the base CNF;
+    /// empty when the base CNF itself is unsatisfiable).
+    Unsat {
+        /// Subset of input assumptions (0-indexed [`crate::Literal`]s) forming an UNSAT core.
+        core: Vec<crate::Literal>,
+        /// Conflicts incurred during this solve.
+        conflicts: u32,
+    },
+    /// Conflict budget reached before terminating (indeterminate).
+    BudgetExhausted {
+        /// Conflicts incurred before stopping.
+        conflicts: u32,
+    },
+}
+
 struct GpuCdclRun {
     assignment: TrackedCudaSlice<i8>,
     // Every buffer passed to the asynchronous sat_cdcl_solve launch must remain
@@ -1017,6 +1043,269 @@ impl GpuCdclSolver {
             }
             other => Err(XlogError::Kernel(format!(
                 "GPU CDCL solver returned unknown status {other}"
+            ))),
+        }
+    }
+
+    /// Solve a GPU-resident CNF under a set of assumptions and extract a certified
+    /// UNSAT core on unsatisfiability, reusing a pre-allocated [`GpuCdclWorkspace`].
+    ///
+    /// Deduplicates repeated assumptions on host and short-circuits complementary
+    /// assumptions (`+v` and `-v`) immediately into a 2-literal UNSAT core.
+    /// `max_conflicts == 0` disables the per-call conflict cap. Fixed-capacity
+    /// learned-arena overflows surface as typed [`XlogError::CapacityExceeded`].
+    pub fn solve_assumptions_ws(
+        &self,
+        ws: &mut GpuCdclWorkspace,
+        cnf: &GpuCnf,
+        num_vars: u32,
+        assumptions: &[crate::Literal],
+        max_conflicts: u32,
+    ) -> Result<GpuCdclAssumptionOutcome> {
+        cnf.require_provider_memory(
+            &self.provider,
+            "GPU CDCL assumption solver provider boundary",
+        )?;
+        self.require_workspace_on_provider(ws)?;
+        self.require_workspace_capacity_for_cnf(ws, cnf.var_cap, cnf.clause_cap)?;
+
+        // Canonicalize assumptions to pairwise-distinct variables (required by kernel trail_lim).
+        let mut seen_var: std::collections::HashMap<u32, bool> =
+            std::collections::HashMap::with_capacity(assumptions.len());
+        let mut dimacs_assumptions: Vec<i32> = Vec::with_capacity(assumptions.len());
+        for &lit in assumptions {
+            if lit.var >= num_vars {
+                return Err(XlogError::Compilation(format!(
+                    "assumption variable {} out of range for num_vars={num_vars}",
+                    lit.var
+                )));
+            }
+            if let Some(&prev_neg) = seen_var.get(&lit.var) {
+                if prev_neg != lit.negated {
+                    return Ok(GpuCdclAssumptionOutcome::Unsat {
+                        core: vec![crate::Literal::new(lit.var, prev_neg), lit],
+                        conflicts: 0,
+                    });
+                }
+                continue;
+            }
+            seen_var.insert(lit.var, lit.negated);
+            dimacs_assumptions.push(lit.to_dimacs());
+        }
+
+        let num_assumptions =
+            u32::try_from(dimacs_assumptions.len()).map_err(|_| XlogError::CapacityExceeded {
+                context: "GPU CDCL assumption count exceeded u32".to_string(),
+                required: dimacs_assumptions.len() as u64,
+                limit: u64::from(u32::MAX),
+                unit: "assumptions".to_string(),
+            })?;
+
+        let compile_needed = self.alloc_u32_scalar(1)?;
+        let d_num_assumptions = self.alloc_u32_scalar(num_assumptions)?;
+        let alloc_len = dimacs_assumptions.len().max(1);
+        let mut d_assumptions = self.provider.memory().alloc::<i32>(alloc_len)?;
+        if !dimacs_assumptions.is_empty() {
+            self.provider
+                .htod_sync_copy_into_tracked(&dimacs_assumptions, &mut d_assumptions)
+                .map_err(|e| {
+                    XlogError::Kernel(format!("Failed to upload GPU CDCL assumptions: {e}"))
+                })?;
+        }
+        let d_out_core = self.provider.memory().alloc::<i32>(alloc_len)?;
+        let d_out_core_len = self.alloc_u32_scalar(0)?;
+
+        let sat_fn = self
+            .provider
+            .device()
+            .inner()
+            .get_func(SAT_MODULE, sat_kernels::SAT_CDCL_SOLVE_ASSUMPTIONS)
+            .ok_or_else(|| {
+                XlogError::Kernel("sat_cdcl_solve_assumptions kernel not found".to_string())
+            })?;
+
+        let cnf_var_cap = cnf.var_cap;
+        let cnf_clause_cap = cnf.clause_cap;
+        let cfg_max_learned_clauses = self.config.max_learned_clauses;
+        let cfg_max_learned_lits = self.config.max_learned_lits;
+        let cfg_restart_base = self.config.restart_base;
+        let cfg_reduce_interval = self.config.reduce_interval;
+        let cfg_max_conflicts = max_conflicts;
+
+        let mut params: Vec<*mut c_void> = vec![
+            (&compile_needed).as_kernel_param(),
+            (&cnf.clause_offsets).as_kernel_param(),
+            (&cnf.literals).as_kernel_param(),
+            (&cnf.num_vars).as_kernel_param(),
+            (&cnf.num_clauses).as_kernel_param(),
+            (&cnf.num_vars).as_kernel_param(), // decision_base_limit = all vars
+            (&d_assumptions).as_kernel_param(),
+            (&d_num_assumptions).as_kernel_param(),
+            cnf_var_cap.as_kernel_param(),
+            cnf_clause_cap.as_kernel_param(),
+            cfg_max_learned_clauses.as_kernel_param(),
+            cfg_max_learned_lits.as_kernel_param(),
+            cfg_restart_base.as_kernel_param(),
+            cfg_reduce_interval.as_kernel_param(),
+            cfg_max_conflicts.as_kernel_param(),
+            (&ws.assign).as_kernel_param(),
+            (&ws.level).as_kernel_param(),
+            (&ws.reason).as_kernel_param(),
+            (&ws.var_activity).as_kernel_param(),
+            (&ws.var_phase).as_kernel_param(),
+            (&ws.decision_heap).as_kernel_param(),
+            (&ws.decision_heap_pos).as_kernel_param(),
+            (&ws.trail).as_kernel_param(),
+            (&ws.trail_lim).as_kernel_param(),
+            (&ws.seen).as_kernel_param(),
+            (&ws.learnt_tmp).as_kernel_param(),
+            (&ws.proof_vars_tmp).as_kernel_param(),
+            (&ws.proof_reason_tmp).as_kernel_param(),
+            (&ws.watch0_pos).as_kernel_param(),
+            (&ws.watch1_pos).as_kernel_param(),
+            (&ws.watch_head).as_kernel_param(),
+            (&ws.watch_next).as_kernel_param(),
+            (&ws.watch_prev).as_kernel_param(),
+            (&ws.learned_offsets).as_kernel_param(),
+            (&ws.learned_lits).as_kernel_param(),
+            (&ws.learned_deleted).as_kernel_param(),
+            (&ws.learned_lbd).as_kernel_param(),
+            (&ws.learned_activity).as_kernel_param(),
+            (&ws.learned_locked).as_kernel_param(),
+            (&ws.out_status).as_kernel_param(),
+            (&ws.out_error).as_kernel_param(),
+            (&ws.out_learned_count).as_kernel_param(),
+            (&d_out_core).as_kernel_param(),
+            (&d_out_core_len).as_kernel_param(),
+        ];
+
+        // SAFETY: parameter list matches `sat_cdcl_solve_assumptions` in kernels/sat.cu
+        // and all device buffers remain live until synchronization completes below.
+        unsafe {
+            sat_fn.clone().launch(
+                LaunchConfig {
+                    grid_dim: (1, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                &mut params,
+            )
+        }
+        .map_err(|e| {
+            XlogError::Kernel(format!(
+                "Failed to launch sat_cdcl_solve_assumptions kernel: {e}"
+            ))
+        })?;
+
+        self.provider.device().synchronize()?;
+
+        let status = self
+            .provider
+            .dtoh_scalar_untracked(&ws.out_status, 0)
+            .map_err(|e| XlogError::Kernel(format!("Failed to read GPU CDCL status: {e}")))?;
+        let error = self
+            .provider
+            .dtoh_scalar_untracked(&ws.out_error, 0)
+            .map_err(|e| XlogError::Kernel(format!("Failed to read GPU CDCL error: {e}")))?;
+        let conflicts = self
+            .provider
+            .dtoh_scalar_untracked(&ws.out_learned_count, 0)
+            .map_err(|e| XlogError::Kernel(format!("Failed to read GPU CDCL conflicts: {e}")))?;
+
+        if error != SAT_ERR_OK {
+            return match error {
+                SAT_ERR_LEARNED_CLAUSES_OVERFLOW => Err(XlogError::CapacityExceeded {
+                    context: "GPU CDCL assumption learned clause arena overflow".to_string(),
+                    required: u64::from(self.config.max_learned_clauses).saturating_add(1),
+                    limit: u64::from(self.config.max_learned_clauses),
+                    unit: "learned clauses".to_string(),
+                }),
+                SAT_ERR_LEARNED_LITS_OVERFLOW => Err(XlogError::CapacityExceeded {
+                    context: "GPU CDCL assumption learned literal arena overflow".to_string(),
+                    required: u64::from(self.config.max_learned_lits).saturating_add(1),
+                    limit: u64::from(self.config.max_learned_lits),
+                    unit: "learned literals".to_string(),
+                }),
+                SAT_ERR_WATCH_OVERFLOW => Err(XlogError::CapacityExceeded {
+                    context: "GPU CDCL assumption watch-list arena overflow".to_string(),
+                    required: (ws.clause_total_cap as u64).saturating_add(1),
+                    limit: ws.clause_total_cap as u64,
+                    unit: "clauses".to_string(),
+                }),
+                other => Err(XlogError::Kernel(format!(
+                    "GPU CDCL assumption kernel failed with status={status} error={other}"
+                ))),
+            };
+        }
+
+        match status {
+            SAT_STATUS_BUDGET_EXHAUSTED => {
+                Ok(GpuCdclAssumptionOutcome::BudgetExhausted { conflicts })
+            }
+            SAT_STATUS_UNSAT => {
+                let core_len = self
+                    .provider
+                    .dtoh_scalar_untracked(&d_out_core_len, 0)
+                    .map_err(|e| {
+                        XlogError::Kernel(format!("Failed to read GPU CDCL core length: {e}"))
+                    })? as usize;
+                if core_len == 0 {
+                    return Ok(GpuCdclAssumptionOutcome::Unsat {
+                        core: Vec::new(),
+                        conflicts,
+                    });
+                }
+                if core_len > alloc_len {
+                    return Err(XlogError::Kernel(format!(
+                        "GPU CDCL returned core_len={core_len} exceeding buffer len={alloc_len}"
+                    )));
+                }
+                let mut host_core = vec![0i32; alloc_len];
+                self.provider
+                    .device()
+                    .inner()
+                    .dtoh_sync_copy_into_slice(&d_out_core, &mut host_core)
+                    .map_err(|e| {
+                        XlogError::Kernel(format!("Failed to copy GPU CDCL UNSAT core: {e}"))
+                    })?;
+                let mut core = Vec::with_capacity(core_len);
+                for &dimacs in &host_core[..core_len] {
+                    if dimacs == 0 || dimacs == i32::MIN {
+                        return Err(XlogError::Kernel(format!(
+                            "GPU CDCL returned invalid core literal {dimacs}"
+                        )));
+                    }
+                    core.push(crate::Literal::from_dimacs(dimacs));
+                }
+                Ok(GpuCdclAssumptionOutcome::Unsat { core, conflicts })
+            }
+            SAT_STATUS_SAT => {
+                let expected_vars = num_vars as usize;
+                let mut host_assign = vec![0i8; ws.assign.len()];
+                self.provider
+                    .device()
+                    .inner()
+                    .dtoh_sync_copy_into_slice(&ws.assign, &mut host_assign)
+                    .map_err(|e| {
+                        XlogError::Kernel(format!("Failed to copy GPU CDCL assignment: {e}"))
+                    })?;
+                if host_assign.len() <= expected_vars {
+                    return Err(XlogError::Kernel(format!(
+                        "GPU CDCL assignment buffer too small: len={} num_vars={expected_vars}",
+                        host_assign.len()
+                    )));
+                }
+                let mut assignment = Vec::with_capacity(expected_vars);
+                for &val in &host_assign[1..=expected_vars] {
+                    assignment.push(val > 0);
+                }
+                Ok(GpuCdclAssumptionOutcome::Sat {
+                    assignment,
+                    conflicts,
+                })
+            }
+            other => Err(XlogError::Kernel(format!(
+                "GPU CDCL assumption solver returned unknown status {other}"
             ))),
         }
     }
