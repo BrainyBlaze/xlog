@@ -2814,6 +2814,18 @@ impl CudaKernelProvider {
         self.buffer_from_columns(Vec::new(), u64::from(rows), schema)
     }
 
+    /// Create a zero-arity buffer retaining `src`'s device row count and host
+    /// row-count cache without allocating or synchronizing.
+    pub fn retain_zero_arity_buffer(&self, src: &CudaBuffer, schema: Schema) -> CudaBuffer {
+        debug_assert_eq!(
+            schema.arity(),
+            0,
+            "retain_zero_arity_buffer requires arity 0"
+        );
+        let d_num_rows = src.num_rows_device().retain();
+        Self::wrap_columns_with_device_count(Vec::new(), src.num_rows(), d_num_rows, schema, src)
+    }
+
     pub(crate) fn buffer_from_columns(
         &self,
         columns: Vec<CudaColumn>,

@@ -166,17 +166,29 @@ impl Executor {
                 })?;
 
             let old_buf = if let Some(buf) = existing {
-                self.clone_buffer(buf)?
+                self.provider.retain_buffer_shallow(buf)?
             } else {
                 self.create_empty_buffer(base_schema)?
             };
 
-            let mut updated = self.clone_buffer(&old_buf)?;
+            let mut updated = self.provider.retain_buffer_shallow(&old_buf)?;
             if let Some(delete_buf) = &delta.delete {
-                updated = self.provider.diff_gpu(&updated, delete_buf)?;
+                if self.buffer_row_count(&updated)? > 0 && self.buffer_row_count(delete_buf)? > 0 {
+                    updated = self.provider.diff_gpu(&updated, delete_buf)?;
+                }
             }
             if let Some(insert_buf) = &delta.insert {
-                updated = self.provider.union_gpu(&updated, insert_buf)?;
+                if self.buffer_row_count(insert_buf)? > 0 {
+                    if self.buffer_row_count(&updated)? == 0 {
+                        updated = if insert_buf.canonical_full_row_set_certified() {
+                            self.provider.retain_buffer_shallow(insert_buf)?
+                        } else {
+                            self.provider.dedup_full_row(insert_buf)?
+                        };
+                    } else {
+                        updated = self.provider.union_gpu(&updated, insert_buf)?;
+                    }
+                }
             }
 
             if use_dred {
@@ -184,18 +196,19 @@ impl Executor {
                 let new_rows = self.buffer_row_count(&updated)?;
                 if old_rows > 0 {
                     let net_del = if new_rows == 0 {
-                        self.clone_buffer(&old_buf)?
+                        self.provider.retain_buffer_shallow(&old_buf)?
                     } else {
                         self.provider.diff_gpu(&old_buf, &updated)?
                     };
                     if self.buffer_row_count(&net_del)? > 0 {
                         del_deltas.insert(name.clone(), net_del);
-                        old_snapshots.insert(name.clone(), self.clone_buffer(&old_buf)?);
+                        old_snapshots
+                            .insert(name.clone(), self.provider.retain_buffer_shallow(&old_buf)?);
                     }
                 }
                 if new_rows > 0 {
                     let net_ins = if old_rows == 0 {
-                        self.clone_buffer(&updated)?
+                        self.provider.retain_buffer_shallow(&updated)?
                     } else {
                         self.provider.diff_gpu(&updated, &old_buf)?
                     };

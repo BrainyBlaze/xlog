@@ -20,7 +20,7 @@ use xlog_runtime::RelationDelta;
 
 use super::super::grid::GridAction;
 use super::edits::spatial_digest;
-use super::{encoding, invalid};
+use super::{encoding, invalid, GridWorldFrame};
 
 /// Number of spatial 2-by-2 patches on the 64-by-64 grid (tokens `1..=1024`).
 pub const GRID_PATCHES: usize = GRID_TOKENS - 1;
@@ -34,6 +34,7 @@ const RULE_ENABLED_PRED: &str = "__xlog_rule_enabled";
 const OBJ_PATCH_PRED: &str = "obj_patch";
 pub(super) const SELECTED_ACTION_PRED: &str = "selected_action";
 pub(super) const SELECTED_CLICK_PRED: &str = "selected_click";
+pub(super) const CELL_PRED: &str = "cell";
 const RESERVED_PREFIX: &str = "__xlog_";
 
 pub(super) const RELATIONAL_ROUTE_PRED: &str = "relational_route";
@@ -517,6 +518,10 @@ pub(super) struct CompiledRelationalProgram {
     pub uses_selected_action: bool,
     /// True when any compiled definition references built-in `selected_click(u64, u64)`.
     pub uses_selected_click: bool,
+    /// True when `cell` is an EDB relation with 4-column `(u64|i64)^4` grid-cell schema
+    /// `(Id, X, Y, Color)` that can be synthesized directly from `frames[2]` when omitted
+    /// from `scene_facts`.
+    pub uses_builtin_cell: bool,
     /// Per-definition target-head clauses for grounded runtime proof-trace extraction.
     pub target_clauses: Vec<Vec<CompiledTargetClause>>,
 }
@@ -529,11 +534,28 @@ pub(super) struct RelationalRuntime {
     /// Exact host-side row cache for static `SceneRelationData::Rows` EDB relations
     /// currently resident in `session_runtime`. DLPack inputs are excluded so they always refresh.
     cached_static_edb_rows: BTreeMap<String, Vec<Vec<i128>>>,
+    /// Cached GPU template for built-in `cell(Id, X, Y, Color)` holding static coordinate
+    /// columns `Id (0..4096)`, `X (id % 64)`, `Y (id / 64)` so board updates upload only the
+    /// 32 KiB `Color` column.
+    cached_cell_template: Option<CudaBuffer>,
+    /// Last board frame materialized into built-in `cell` on GPU.
+    last_frame_cell: Option<GridWorldFrame>,
+    last_caller_owned_cell: bool,
     enabled_ids: BTreeSet<u64>,
     last_selected_action: Option<u64>,
     last_selected_click: Option<(u64, u64)>,
     last_caller_owned_action: bool,
     last_caller_owned_click: bool,
+}
+
+pub(super) fn schema_matches_builtin_cell(schema: &Schema) -> bool {
+    schema.arity() == 4
+        && (0..4).all(|idx| {
+            matches!(
+                schema.column_type(idx),
+                Some(ScalarType::U64 | ScalarType::I64)
+            )
+        })
 }
 
 fn def_pred_name(idx: usize) -> String {
@@ -1143,6 +1165,12 @@ pub(super) fn compile_relational_program(
         .cloned()
         .collect();
 
+    let uses_builtin_cell = edb_relations.contains(CELL_PRED)
+        && program
+            .schemas()
+            .get(CELL_PRED)
+            .is_some_and(schema_matches_builtin_cell);
+
     Ok(CompiledRelationalProgram {
         program,
         definitions: defs.to_vec(),
@@ -1152,6 +1180,7 @@ pub(super) fn compile_relational_program(
         edb_relations,
         uses_selected_action,
         uses_selected_click,
+        uses_builtin_cell,
         target_clauses,
     })
 }
@@ -2098,8 +2127,13 @@ pub(super) fn pack_rows_for_schema(
             }
         }
     }
-    let slices: Vec<&[u8]> = col_bytes.iter().map(Vec::as_slice).collect();
-    provider.create_buffer_from_slices(&slices, schema.clone())
+    let mut bufs =
+        provider.create_buffers_from_host_columns(&[(schema.clone(), col_bytes, rows.len())])?;
+    bufs.pop().ok_or_else(|| {
+        invalid(format!(
+            "missing uploaded buffer for relation {relation_name:?}"
+        ))
+    })
 }
 
 fn upload_u64_set(provider: &CudaKernelProvider, values: &BTreeSet<u64>) -> Result<CudaBuffer> {
@@ -2108,7 +2142,10 @@ fn upload_u64_set(provider: &CudaKernelProvider, values: &BTreeSet<u64>) -> Resu
         return provider.create_empty_buffer(schema);
     }
     let slice: Vec<u64> = values.iter().copied().collect();
-    provider.create_buffer_from_slice::<u64>(&slice, schema)
+    let mut buf = provider.create_buffer_from_slice::<u64>(&slice, schema)?;
+    // `BTreeSet<u64>` yields strictly ascending unique values, matching canonical u64 order.
+    buf.certify_canonical_full_row_set();
+    Ok(buf)
 }
 
 fn upload_u64_pair_single(
@@ -2119,17 +2156,28 @@ fn upload_u64_pair_single(
     let Some((a, b)) = pair else {
         return provider.create_empty_buffer(schema.clone());
     };
-    let c0 = a.to_le_bytes();
-    let c1 = b.to_le_bytes();
-    provider.create_buffer_from_slices(&[&c0[..], &c1[..]], schema.clone())
+    let c0 = a.to_le_bytes().to_vec();
+    let c1 = b.to_le_bytes().to_vec();
+    let mut bufs =
+        provider.create_buffers_from_host_columns(&[(schema.clone(), vec![c0, c1], 1)])?;
+    let mut buf = bufs
+        .pop()
+        .ok_or_else(|| invalid("missing uploaded pair buffer"))?;
+    buf.certify_canonical_full_row_set();
+    Ok(buf)
 }
 
 fn download_u64_pair(provider: &CudaKernelProvider, buf: &CudaBuffer) -> Result<Vec<(u64, u64)>> {
+    if provider.device_row_count(buf)? == 0 {
+        return Ok(Vec::new());
+    }
     let c0 = provider.download_column::<u64>(buf, 0)?;
     let c1 = provider.download_column::<u64>(buf, 1)?;
     let mut rows: Vec<(u64, u64)> = c0.into_iter().zip(c1).collect();
-    rows.sort_unstable();
-    rows.dedup();
+    if !buf.canonical_full_row_set_certified() {
+        rows.sort_unstable();
+        rows.dedup();
+    }
     Ok(rows)
 }
 
@@ -2137,6 +2185,9 @@ fn download_u64_triple(
     provider: &CudaKernelProvider,
     buf: &CudaBuffer,
 ) -> Result<Vec<(u64, u64, u64)>> {
+    if provider.device_row_count(buf)? == 0 {
+        return Ok(Vec::new());
+    }
     let c0 = provider.download_column::<u64>(buf, 0)?;
     let c1 = provider.download_column::<u64>(buf, 1)?;
     let c2 = provider.download_column::<u64>(buf, 2)?;
@@ -2146,8 +2197,10 @@ fn download_u64_triple(
         .zip(c2)
         .map(|((a, b), c)| (a, b, c))
         .collect();
-    rows.sort_unstable();
-    rows.dedup();
+    if !buf.canonical_full_row_set_certified() {
+        rows.sort_unstable();
+        rows.dedup();
+    }
     Ok(rows)
 }
 
@@ -2310,6 +2363,9 @@ impl RelationalRuntime {
             provider,
             session_runtime: None,
             cached_static_edb_rows: BTreeMap::new(),
+            cached_cell_template: None,
+            last_frame_cell: None,
+            last_caller_owned_cell: false,
             enabled_ids: BTreeSet::new(),
             last_selected_action: None,
             last_selected_click: None,
@@ -2321,11 +2377,60 @@ impl RelationalRuntime {
     fn reset_session_state(&mut self) {
         self.session_runtime = None;
         self.cached_static_edb_rows.clear();
+        self.last_frame_cell = None;
+        self.last_caller_owned_cell = false;
         self.enabled_ids.clear();
         self.last_selected_action = None;
         self.last_selected_click = None;
         self.last_caller_owned_action = false;
         self.last_caller_owned_click = false;
+    }
+
+    fn build_builtin_cell_buffer(&mut self, frame: &GridWorldFrame) -> Result<CudaBuffer> {
+        let schema = self
+            .compiled
+            .program
+            .schemas()
+            .get(CELL_PRED)
+            .cloned()
+            .ok_or_else(|| invalid("missing schema for built-in cell relation"))?;
+        if self.cached_cell_template.is_none() {
+            let mut id_bytes = Vec::with_capacity(GRID_CELLS * 8);
+            let mut x_bytes = Vec::with_capacity(GRID_CELLS * 8);
+            let mut y_bytes = Vec::with_capacity(GRID_CELLS * 8);
+            let zero_colors = vec![0u8; GRID_CELLS * 8];
+            for idx in 0..GRID_CELLS {
+                let id = idx as u64;
+                let x = (idx % GRID_SIDE) as u64;
+                let y = (idx / GRID_SIDE) as u64;
+                id_bytes.extend_from_slice(&id.to_le_bytes());
+                x_bytes.extend_from_slice(&x.to_le_bytes());
+                y_bytes.extend_from_slice(&y.to_le_bytes());
+            }
+            let mut bufs = self.provider.create_buffers_from_host_columns(&[(
+                schema,
+                vec![id_bytes, x_bytes, y_bytes, zero_colors],
+                GRID_CELLS,
+            )])?;
+            let template = bufs
+                .pop()
+                .ok_or_else(|| invalid("missing built-in cell template buffer"))?;
+            self.cached_cell_template = Some(template);
+        }
+        let template = self
+            .cached_cell_template
+            .as_ref()
+            .expect("cached_cell_template initialized above");
+        let mut color_bytes = Vec::with_capacity(GRID_CELLS * 8);
+        for &c in frame.iter() {
+            color_bytes.extend_from_slice(&u64::from(c).to_le_bytes());
+        }
+        let mut buf = self
+            .provider
+            .replace_column_from_bytes(template, 3, &color_bytes)?;
+        // Column 0 is strictly ascending 0..4096, so rows are canonical sorted unique.
+        buf.certify_canonical_full_row_set();
+        Ok(buf)
     }
 
     fn upload_edb_relation(
@@ -2449,6 +2554,7 @@ impl RelationalRuntime {
         &mut self,
         scene_facts: &SceneFacts,
         action: Option<GridAction>,
+        current_frame: Option<&GridWorldFrame>,
         enabled_target: &BTreeSet<u64>,
     ) -> Result<(bool, bool)> {
         // Reject caller attempts to inject internal reserved predicates.
@@ -2462,6 +2568,19 @@ impl RelationalRuntime {
 
         let caller_owns_action = scene_facts.relations.contains_key(SELECTED_ACTION_PRED);
         let caller_owns_click = scene_facts.relations.contains_key(SELECTED_CLICK_PRED);
+        let caller_owns_cell = scene_facts.relations.contains_key(CELL_PRED);
+        let builtin_cell_active =
+            self.compiled.uses_builtin_cell && !caller_owns_cell && current_frame.is_some();
+        let cell_ownership_flipped =
+            self.compiled.uses_builtin_cell && (self.last_caller_owned_cell != caller_owns_cell);
+        let builtin_cell_matched = builtin_cell_active
+            && self.session_runtime.is_some()
+            && !cell_ownership_flipped
+            && self
+                .last_frame_cell
+                .as_ref()
+                .zip(current_frame)
+                .is_some_and(|(prev, cur)| prev == cur);
         let desired_action = if !caller_owns_action && self.compiled.uses_selected_action {
             action.map(|a| a.id as u64)
         } else {
@@ -2473,7 +2592,7 @@ impl RelationalRuntime {
             None
         };
 
-        let cache_plan = plan_static_edb_cache(
+        let mut cache_plan = plan_static_edb_cache(
             &self.compiled.edb_relations,
             scene_facts,
             &self.cached_static_edb_rows,
@@ -2485,6 +2604,32 @@ impl RelationalRuntime {
             self.last_caller_owned_action,
             self.last_caller_owned_click,
         );
+        if builtin_cell_active {
+            cache_plan.preserved_static.retain(|name| name != CELL_PRED);
+            cache_plan.changed_static.retain(|name| name != CELL_PRED);
+            if builtin_cell_matched {
+                cache_plan.preserved_static.push(CELL_PRED.to_string());
+            } else {
+                cache_plan.changed_static.push(CELL_PRED.to_string());
+            }
+            cache_plan.all_static_matched = self.session_runtime.is_some()
+                && !cell_ownership_flipped
+                && !(self.compiled.uses_selected_action
+                    && self.last_caller_owned_action != caller_owns_action)
+                && !(self.compiled.uses_selected_click
+                    && self.last_caller_owned_click != caller_owns_click)
+                && cache_plan.changed_static.is_empty();
+        } else if cell_ownership_flipped {
+            cache_plan.preserved_static.retain(|name| name != CELL_PRED);
+            if !cache_plan
+                .changed_static
+                .iter()
+                .any(|name| name == CELL_PRED)
+            {
+                cache_plan.changed_static.push(CELL_PRED.to_string());
+            }
+            cache_plan.all_static_matched = false;
+        }
 
         // Fast path 1: identical static scene already resident on GPU — skip all static uploads
         // and apply at most 1-row in-place DRed deltas on rule-enable / selected_action / click.
@@ -2584,9 +2729,18 @@ impl RelationalRuntime {
                 Vec::with_capacity(cache_plan.changed_static.len());
 
             for edb_name in &cache_plan.changed_static {
-                let (buf, maybe_rows) = self.upload_edb_relation(edb_name, scene_facts, action)?;
-                updated_edb.insert(edb_name.clone(), buf);
-                next_cache_updates.push((edb_name.clone(), maybe_rows));
+                if edb_name == CELL_PRED && builtin_cell_active {
+                    let buf = self.build_builtin_cell_buffer(
+                        current_frame.expect("builtin_cell_active implies current_frame.is_some()"),
+                    )?;
+                    updated_edb.insert(edb_name.clone(), buf);
+                    next_cache_updates.push((edb_name.clone(), None));
+                } else {
+                    let (buf, maybe_rows) =
+                        self.upload_edb_relation(edb_name, scene_facts, action)?;
+                    updated_edb.insert(edb_name.clone(), buf);
+                    next_cache_updates.push((edb_name.clone(), maybe_rows));
+                }
             }
             if self.enabled_ids == *enabled_target {
                 preserve_names.push(RULE_ENABLED_PRED.to_string());
@@ -2656,6 +2810,12 @@ impl RelationalRuntime {
             self.last_selected_click = desired_click;
             self.last_caller_owned_action = caller_owns_action;
             self.last_caller_owned_click = caller_owns_click;
+            self.last_caller_owned_cell = caller_owns_cell;
+            self.last_frame_cell = if builtin_cell_active {
+                current_frame.copied()
+            } else {
+                None
+            };
             return Ok((caller_owns_action, caller_owns_click));
         }
 
@@ -2668,14 +2828,22 @@ impl RelationalRuntime {
             RULE_ENABLED_PRED.to_string(),
             upload_u64_set(&self.provider, enabled_target)?,
         );
-        for edb_name in &self.compiled.edb_relations {
-            let (buf, maybe_rows) = self.upload_edb_relation(edb_name, scene_facts, action)?;
-            initial_edb.insert(edb_name.clone(), buf);
-            let is_managed_action = edb_name == SELECTED_ACTION_PRED && !caller_owns_action;
-            let is_managed_click = edb_name == SELECTED_CLICK_PRED && !caller_owns_click;
-            if !is_managed_action && !is_managed_click {
-                if let Some(rows) = maybe_rows {
-                    next_cached_rows.insert(edb_name.clone(), rows);
+        let edb_names: Vec<String> = self.compiled.edb_relations.iter().cloned().collect();
+        for edb_name in &edb_names {
+            if edb_name == CELL_PRED && builtin_cell_active {
+                let buf = self.build_builtin_cell_buffer(
+                    current_frame.expect("builtin_cell_active implies current_frame.is_some()"),
+                )?;
+                initial_edb.insert(edb_name.clone(), buf);
+            } else {
+                let (buf, maybe_rows) = self.upload_edb_relation(edb_name, scene_facts, action)?;
+                initial_edb.insert(edb_name.clone(), buf);
+                let is_managed_action = edb_name == SELECTED_ACTION_PRED && !caller_owns_action;
+                let is_managed_click = edb_name == SELECTED_CLICK_PRED && !caller_owns_click;
+                if !is_managed_action && !is_managed_click {
+                    if let Some(rows) = maybe_rows {
+                        next_cached_rows.insert(edb_name.clone(), rows);
+                    }
                 }
             }
         }
@@ -2684,6 +2852,7 @@ impl RelationalRuntime {
             initial_edb,
             false,
         )?;
+        runtime.set_common_subexpression_elimination(true);
         self.compiled
             .program
             .evaluate_in_place_session_runtime(&self.provider, &mut runtime)?;
@@ -2694,6 +2863,12 @@ impl RelationalRuntime {
         self.last_selected_click = desired_click;
         self.last_caller_owned_action = caller_owns_action;
         self.last_caller_owned_click = caller_owns_click;
+        self.last_caller_owned_cell = caller_owns_cell;
+        self.last_frame_cell = if builtin_cell_active {
+            current_frame.copied()
+        } else {
+            None
+        };
         Ok((caller_owns_action, caller_owns_click))
     }
 
@@ -2837,6 +3012,7 @@ impl RelationalRuntime {
         &mut self,
         scene_facts: &SceneFacts,
         action: Option<GridAction>,
+        current_frame: Option<&GridWorldFrame>,
         action_role_width: Option<usize>,
         base_action_role_features: Option<&[u8]>,
         disabled_rule_id: Option<&str>,
@@ -2845,7 +3021,7 @@ impl RelationalRuntime {
     ) -> Result<RelationalEvaluationPair> {
         let enabled_target = self.compiled.effective_enabled_indices(None)?;
         let caller_supplied_obj_patch = scene_facts.relations.contains_key(OBJ_PATCH_PRED);
-        let _ = self.sync_scene_edb(scene_facts, action, &enabled_target)?;
+        let _ = self.sync_scene_edb(scene_facts, action, current_frame, &enabled_target)?;
         self.read_enabled_and_ablated(
             action_role_width,
             base_action_role_features,
@@ -2864,6 +3040,7 @@ impl RelationalRuntime {
         &mut self,
         scene_facts: &SceneFacts,
         actions: &[GridAction],
+        current_frame: Option<&GridWorldFrame>,
         action_role_width: Option<usize>,
         base_action_role_features: Option<&[u8]>,
         disabled_rule_id: Option<&str>,
@@ -2875,8 +3052,12 @@ impl RelationalRuntime {
         }
         let enabled_target = self.compiled.effective_enabled_indices(None)?;
         let caller_supplied_obj_patch = scene_facts.relations.contains_key(OBJ_PATCH_PRED);
-        let (caller_owns_action, caller_owns_click) =
-            self.sync_scene_edb(scene_facts, Some(actions[0]), &enabled_target)?;
+        let (caller_owns_action, caller_owns_click) = self.sync_scene_edb(
+            scene_facts,
+            Some(actions[0]),
+            current_frame,
+            &enabled_target,
+        )?;
         let action_dependent = (self.compiled.uses_selected_action && !caller_owns_action)
             || (self.compiled.uses_selected_click && !caller_owns_click);
 
@@ -4488,5 +4669,90 @@ mod tests {
             "child definition referencing exported parent alias must keep parent + child gates"
         );
         assert!(compile_relational_program(&defs, Some(2)).is_ok());
+    }
+
+    #[test]
+    fn builtin_cell_schema_detection_and_eligibility() {
+        let u64_i64_schema = Schema::new(vec![
+            ("c0".to_string(), ScalarType::U64),
+            ("c1".to_string(), ScalarType::I64),
+            ("c2".to_string(), ScalarType::I64),
+            ("c3".to_string(), ScalarType::U64),
+        ]);
+        let all_u64_schema = Schema::new(vec![
+            ("c0".to_string(), ScalarType::U64),
+            ("c1".to_string(), ScalarType::U64),
+            ("c2".to_string(), ScalarType::U64),
+            ("c3".to_string(), ScalarType::U64),
+        ]);
+        let u32_schema = Schema::new(vec![
+            ("c0".to_string(), ScalarType::U32),
+            ("c1".to_string(), ScalarType::U32),
+            ("c2".to_string(), ScalarType::U32),
+            ("c3".to_string(), ScalarType::U32),
+        ]);
+        let three_col_schema = Schema::new(vec![
+            ("c0".to_string(), ScalarType::U64),
+            ("c1".to_string(), ScalarType::U64),
+            ("c2".to_string(), ScalarType::U64),
+        ]);
+        assert!(schema_matches_builtin_cell(&u64_i64_schema));
+        assert!(schema_matches_builtin_cell(&all_u64_schema));
+        assert!(!schema_matches_builtin_cell(&u32_schema));
+        assert!(!schema_matches_builtin_cell(&three_col_schema));
+
+        // 4-column (u64, i64, i64, u64) cell EDB enables built-in frame synthesis.
+        let def_builtin = validate_new_definition(
+            &[],
+            "builtin_cell_effect",
+            "pred cell(u64, i64, i64, u64).\n\
+             pred selected_action(u64).\n\
+             relational_value(Src, 5, 10000) :- selected_action(1), cell(Src, X, Y, 10), X >= 0, Y >= 0.",
+            None,
+            vec![],
+            RelationalDefinitionKind::Effect,
+            8000,
+            None,
+        )
+        .unwrap();
+        let compiled_builtin =
+            compile_relational_program(std::slice::from_ref(&def_builtin), None).unwrap();
+        assert!(compiled_builtin.uses_builtin_cell);
+        assert!(compiled_builtin.uses_selected_action);
+
+        // 3-column cell EDB must NOT claim built-in 4-column synthesis.
+        let def_three_col = validate_new_definition(
+            &[],
+            "three_col_cell_effect",
+            "pred cell(u64, u64, u64).\n\
+             relational_value(Src, 5, 10000) :- cell(Src, _, 10).",
+            None,
+            vec![],
+            RelationalDefinitionKind::Effect,
+            8000,
+            None,
+        )
+        .unwrap();
+        let compiled_three_col =
+            compile_relational_program(std::slice::from_ref(&def_three_col), None).unwrap();
+        assert!(!compiled_three_col.uses_builtin_cell);
+
+        // Non-EDB (derived) cell predicate must NOT claim built-in synthesis.
+        let def_derived_cell = validate_new_definition(
+            &[],
+            "derived_cell_effect",
+            "pred raw(u64, i64, i64, u64).\n\
+             cell(Src, X, Y, C) :- raw(Src, X, Y, C).\n\
+             relational_value(Src, 5, 10000) :- cell(Src, _, _, 10).",
+            None,
+            vec![],
+            RelationalDefinitionKind::Effect,
+            8000,
+            None,
+        )
+        .unwrap();
+        let compiled_derived =
+            compile_relational_program(std::slice::from_ref(&def_derived_cell), None).unwrap();
+        assert!(!compiled_derived.uses_builtin_cell);
     }
 }

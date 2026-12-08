@@ -1060,6 +1060,7 @@ impl NativeGridWorldModel {
         &self,
         scene_facts: &SceneFacts,
         action: Option<GridAction>,
+        current_frame: Option<&GridWorldFrame>,
         base_action_role_features: Option<&[u8]>,
         disabled_rule_id: Option<&str>,
         collect_provenance: bool,
@@ -1073,6 +1074,7 @@ impl NativeGridWorldModel {
         runtime.evaluate_scene(
             scene_facts,
             action,
+            current_frame,
             self.config.action_role_width,
             base_action_role_features,
             disabled_rule_id,
@@ -1085,6 +1087,7 @@ impl NativeGridWorldModel {
         &self,
         scene_facts: &SceneFacts,
         actions: &[GridAction],
+        current_frame: Option<&GridWorldFrame>,
         disabled_rule_id: Option<&str>,
         collect_provenance: bool,
         need_role_bytes: bool,
@@ -1097,6 +1100,7 @@ impl NativeGridWorldModel {
         runtime.evaluate_menu_shared_scene(
             scene_facts,
             actions,
+            current_frame,
             self.config.action_role_width,
             None,
             disabled_rule_id,
@@ -1602,6 +1606,7 @@ impl NativeGridWorldModel {
             Some(self.evaluate_relational_menu_shared(
                 shared_scene_facts.expect("checked is_some"),
                 raw_actions,
+                Some(current),
                 relational_disabled,
                 true,
                 true,
@@ -1693,6 +1698,7 @@ impl NativeGridWorldModel {
                         Some(self.evaluate_relational_scene(
                             facts,
                             Some(raw_actions[index]),
+                            Some(current),
                             inputs.action_role_features.as_deref(),
                             relational_disabled,
                             true,
@@ -2095,6 +2101,7 @@ impl NativeGridWorldModel {
             Some(self.evaluate_relational_menu_shared(
                 shared_scene_facts.expect("checked is_some"),
                 actions,
+                Some(current),
                 disabled_definition,
                 collect_provenance,
                 false,
@@ -2115,6 +2122,7 @@ impl NativeGridWorldModel {
                     Some(self.evaluate_relational_scene(
                         facts,
                         Some(action),
+                        Some(current),
                         None,
                         disabled_definition,
                         collect_provenance,
@@ -2332,6 +2340,7 @@ impl NativeGridWorldModel {
             let pair = self.evaluate_relational_scene(
                 facts,
                 Some(action),
+                Some(current),
                 action_inputs.action_role_features.as_deref(),
                 relational_disabled,
                 false,
@@ -2735,6 +2744,7 @@ impl NativeGridWorldModel {
                 Some(self.evaluate_relational_scene(
                     facts,
                     Some(example.action),
+                    Some(current),
                     example.action_inputs.action_role_features.as_deref(),
                     None,
                     false,

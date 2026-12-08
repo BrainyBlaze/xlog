@@ -227,6 +227,21 @@ enum CommonSubexpressionKey {
     },
 }
 
+impl CommonSubexpressionKey {
+    fn references_rel(&self, target: RelId) -> bool {
+        match self {
+            Self::Scan { rel, .. } => *rel == target,
+            Self::Filter { input, .. }
+            | Self::ProjectChain { input, .. }
+            | Self::Distinct { input, .. } => input.references_rel(target),
+            Self::Join { left, right, .. } => {
+                left.references_rel(target) || right.references_rel(target)
+            }
+            Self::Union { inputs } => inputs.iter().any(|input| input.references_rel(target)),
+        }
+    }
+}
+
 /// Query executor that interprets RIR nodes using GPU kernels
 ///
 /// The executor processes execution plans by iterating through strata and
@@ -265,6 +280,16 @@ pub struct Executor {
     join_index_cache: JoinIndexCache,
     /// Per-execution CSE cache for safe deterministic subplans.
     common_subexpression_cache: HashMap<CommonSubexpressionKey, CudaBuffer>,
+    /// Version-keyed host cache for tiny (<= 64 row) single-column u64 sets used
+    /// by zero-arity ground existence guards (e.g. rule gates and singleton action
+    /// selectors), avoiding repeated GPU filter/compaction launches.
+    small_u64_set_cache: HashMap<String, (u64, Vec<u64>)>,
+    /// Lazily allocated immutable 0-arity 1-row unit relation `{()}` reused across
+    /// `RirNode::Unit` and true ground existence guards via shallow retain.
+    unit_buffer_cache: Option<CudaBuffer>,
+    /// Lazily allocated immutable 0-arity 0-row relation reused across false
+    /// ground existence guards via shallow retain.
+    empty_unit_buffer_cache: Option<CudaBuffer>,
     /// Runtime CSE telemetry for evidence and diagnostics.
     common_subexpression_stats: CommonSubexpressionStats,
     /// Runtime adaptive re-optimization telemetry for adoption/rollback evidence.
@@ -456,6 +481,9 @@ impl Executor {
             stats: StatsManager::new(),
             join_index_cache: JoinIndexCache::new(max_index_cache_bytes),
             common_subexpression_cache: HashMap::new(),
+            small_u64_set_cache: HashMap::new(),
+            unit_buffer_cache: None,
+            empty_unit_buffer_cache: None,
             common_subexpression_stats: CommonSubexpressionStats::default(),
             adaptive_reoptimization_stats: AdaptiveReoptimizationStats::default(),
             adaptive_join_observations: Vec::new(),
@@ -598,6 +626,7 @@ impl Executor {
         self.store.clear();
         self.join_index_cache.clear();
         self.common_subexpression_cache.clear();
+        self.small_u64_set_cache.clear();
         self.adaptive_join_observations.clear();
     }
 
@@ -634,6 +663,7 @@ impl Executor {
 
         self.join_index_cache.clear();
         self.common_subexpression_cache.clear();
+        self.small_u64_set_cache.clear();
         self.adaptive_join_observations.clear();
         Ok(())
     }
@@ -650,6 +680,7 @@ impl Executor {
         self.store.clear();
         self.join_index_cache.clear();
         self.common_subexpression_cache.clear();
+        self.small_u64_set_cache.clear();
         self.adaptive_join_observations.clear();
         self.stats = StatsManager::new();
         self.profiler = Profiler::default();
@@ -671,6 +702,14 @@ impl Executor {
             .map(|(id, name)| (*id, name.clone()))
             .collect();
         snapshot
+    }
+
+    /// Enable or disable runtime common-subexpression elimination on this executor.
+    pub fn set_common_subexpression_elimination(&mut self, enabled: bool) {
+        self.config.common_subexpression_elimination = Some(enabled);
+        if !enabled {
+            self.common_subexpression_cache.clear();
+        }
     }
 
     /// Return runtime CSE telemetry for evidence and diagnostics.
@@ -1209,17 +1248,25 @@ impl Executor {
     }
 
     fn store_put(&mut self, name: &str, buffer: CudaBuffer) {
-        self.common_subexpression_cache.clear();
+        self.small_u64_set_cache.remove(name);
         self.store.put(name, buffer);
         if let Some(&rel_id) = self.name_to_rel.get(name) {
+            self.common_subexpression_cache
+                .retain(|key, _| !key.references_rel(rel_id));
             self.join_index_cache.invalidate_rel(rel_id);
+        } else {
+            self.common_subexpression_cache.clear();
         }
     }
 
     fn store_remove(&mut self, name: &str) -> Option<CudaBuffer> {
-        self.common_subexpression_cache.clear();
+        self.small_u64_set_cache.remove(name);
         if let Some(&rel_id) = self.name_to_rel.get(name) {
+            self.common_subexpression_cache
+                .retain(|key, _| !key.references_rel(rel_id));
             self.join_index_cache.invalidate_rel(rel_id);
+        } else {
+            self.common_subexpression_cache.clear();
         }
         self.store.remove(name)
     }
@@ -4325,5 +4372,81 @@ mod tests {
             buffer_row_count(&executor, executor.store().get("dyn_rel").unwrap()),
             0
         );
+    }
+
+    #[test]
+    fn test_extract_fused_anti_join_matches_lowered_negation_idiom() {
+        let left_scan = RirNode::Scan { rel: RelId(1) };
+        let neg_scan = RirNode::Scan { rel: RelId(2) };
+
+        // Standard lowered pattern: Semi(L, Diff(Project(L, [1]), Project(R, [0])))
+        let lowered_right = RirNode::Diff {
+            left: Box::new(RirNode::Project {
+                input: Box::new(left_scan.clone()),
+                columns: vec![ProjectExpr::Column(1)],
+            }),
+            right: Box::new(RirNode::Project {
+                input: Box::new(neg_scan.clone()),
+                columns: vec![ProjectExpr::Column(0)],
+            }),
+        };
+        let fused = Executor::extract_fused_anti_join_right(&left_scan, &lowered_right, &[1], &[0])
+            .expect("standard lowered negation must fuse to anti-join");
+        assert!(matches!(fused.0, RirNode::Scan { rel } if *rel == RelId(2)));
+        assert_eq!(fused.1, vec![0]);
+
+        // Unprojected right relation (`neg_cols.len() == neg_atom.terms.len()`).
+        let direct_right = RirNode::Diff {
+            left: Box::new(left_scan.clone()),
+            right: Box::new(neg_scan.clone()),
+        };
+        let fused_direct =
+            Executor::extract_fused_anti_join_right(&left_scan, &direct_right, &[0, 1], &[0, 1])
+                .expect("identity-key unprojected negation must fuse");
+        assert!(matches!(fused_direct.0, RirNode::Scan { rel } if *rel == RelId(2)));
+        assert_eq!(fused_direct.1, vec![0, 1]);
+
+        // Mismatched left subtree must not fuse.
+        let other_left = RirNode::Scan { rel: RelId(99) };
+        assert!(
+            Executor::extract_fused_anti_join_right(&other_left, &lowered_right, &[1], &[0])
+                .is_none()
+        );
+
+        // Non-identity right keys must not fuse.
+        assert!(
+            Executor::extract_fused_anti_join_right(&left_scan, &lowered_right, &[1], &[1])
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_common_subexpression_key_references_rel_selective_eviction() {
+        let cell_scan = CommonSubexpressionKey::Scan {
+            rel: RelId(1),
+            generation: 1,
+        };
+        let action_scan = CommonSubexpressionKey::Scan {
+            rel: RelId(2),
+            generation: 1,
+        };
+        let filtered_cell = CommonSubexpressionKey::Filter {
+            input: Box::new(cell_scan.clone()),
+            predicate: "col3 == 10".to_string(),
+        };
+        let joined = CommonSubexpressionKey::Join {
+            left: Box::new(filtered_cell.clone()),
+            right: Box::new(action_scan.clone()),
+            left_keys: vec![],
+            right_keys: vec![],
+        };
+
+        assert!(cell_scan.references_rel(RelId(1)));
+        assert!(!cell_scan.references_rel(RelId(2)));
+        assert!(filtered_cell.references_rel(RelId(1)));
+        assert!(!filtered_cell.references_rel(RelId(2)));
+        assert!(joined.references_rel(RelId(1)));
+        assert!(joined.references_rel(RelId(2)));
+        assert!(!joined.references_rel(RelId(3)));
     }
 }

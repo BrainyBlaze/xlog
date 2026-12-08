@@ -3044,6 +3044,7 @@ impl ObservedResidentGraphReceipt {
             .try_reserve_relations(additional)
             .map_err(runtime_error)?;
         executor.common_subexpression_cache.clear();
+        executor.small_u64_set_cache.clear();
         for output in self.outputs.drain(..) {
             if let Some(&rel) = executor.name_to_rel.get(&output.name) {
                 executor.join_index_cache.invalidate_rel(rel);

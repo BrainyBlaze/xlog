@@ -709,6 +709,11 @@ impl LogicSessionRuntime {
         self.executor.store()
     }
 
+    /// Enable or disable runtime common-subexpression elimination on this session executor.
+    pub fn set_common_subexpression_elimination(&mut self, enabled: bool) {
+        self.executor.set_common_subexpression_elimination(enabled);
+    }
+
     /// Return persistent hash-index cache telemetry for the retained executor.
     pub fn join_index_cache_stats(&self) -> JoinIndexCacheStats {
         self.executor.join_index_cache_stats()

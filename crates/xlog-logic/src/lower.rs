@@ -2866,16 +2866,63 @@ impl Lowerer {
             }
         }
 
-        // Plan positive atoms (join tree shape + leaf order).
+        // Partition positive atoms into pure ground existence guards (atoms
+        // that bind zero variables) and variable-binding atoms. Ground guards
+        // such as rule-enable gates and singleton action filters evaluate
+        // strictly first as zero-arity left-hand guards, enabling immediate
+        // short-circuiting before scanning larger relations and avoiding
+        // synthetic Cartesian-key joins and dead constant columns.
+        let has_agg = rule.has_aggregation();
+        let mut ground_guards: Vec<&Atom> = Vec::new();
+        let mut non_ground_atoms: Vec<&Atom> = Vec::new();
+        for &atom in &positive_atoms {
+            if Self::is_liftable_ground_guard(atom, has_agg) {
+                ground_guards.push(atom);
+            } else {
+                non_ground_atoms.push(atom);
+            }
+        }
+
+        // Plan variable-binding positive atoms (join tree shape + leaf order).
         //
         // Rules with no positive atoms are legal for nullary/ground heads in our
         // probabilistic profiles (e.g. `q() :- not p().`). Lower them by seeding
         // the body with a unit relation ({()}) and applying filters/negations.
-        let (positive_root, leaf_order) = if positive_atoms.is_empty() {
+        let (mut positive_root, leaf_order) = if non_ground_atoms.is_empty() {
             (RirNode::Unit, Vec::new())
         } else {
-            self.plan_positive_atoms(&positive_atoms, allocations)?
+            self.plan_positive_atoms(&non_ground_atoms, allocations)?
         };
+
+        if !ground_guards.is_empty() {
+            let mut guard_nodes: Vec<RirNode> = Vec::with_capacity(ground_guards.len());
+            for (g_idx, &guard_atom) in ground_guards.iter().enumerate() {
+                let leaf = self.make_leaf_plan(guard_atom, g_idx, allocations)?.node;
+                let guard_0col = if guard_atom.terms.is_empty() {
+                    leaf
+                } else {
+                    allocations.acquire(std::mem::size_of::<RirNode>() as u64)?;
+                    RirNode::Project {
+                        input: Box::new(leaf),
+                        columns: Vec::new(),
+                    }
+                };
+                guard_nodes.push(guard_0col);
+            }
+            if non_ground_atoms.is_empty() {
+                positive_root = guard_nodes.pop().expect("ground_guards checked non-empty");
+            }
+            for guard_node in guard_nodes.into_iter().rev() {
+                allocations.acquire(std::mem::size_of::<RirNode>() as u64)?;
+                positive_root = RirNode::Join {
+                    left: Box::new(guard_node),
+                    right: Box::new(positive_root),
+                    left_keys: Vec::new(),
+                    right_keys: Vec::new(),
+                    join_type: JoinType::Inner,
+                };
+            }
+        }
 
         // Build variable environment from the planned leaf order (matches join output layout:
         // left subtree columns then right subtree columns).
@@ -2992,6 +3039,20 @@ impl Lowerer {
             .filter(|name| *name != "_")
             .map(ToOwned::to_owned)
             .collect()
+    }
+
+    fn is_liftable_ground_guard(atom: &Atom, has_aggregation: bool) -> bool {
+        if !Self::atom_vars(atom).is_empty() {
+            return false;
+        }
+        if has_aggregation {
+            !atom
+                .terms
+                .iter()
+                .any(|t| matches!(t, Term::Variable(name) if name == "_"))
+        } else {
+            true
+        }
     }
 
     fn estimate_atom_rows(&self, atom: &Atom) -> f64 {
@@ -6529,5 +6590,124 @@ out(A) :- count(A), label(A).
             matches!(err, xlog_core::XlogError::Compilation(_)),
             "expected a compilation error, got: {err}"
         );
+    }
+
+    #[test]
+    fn ground_guards_lift_before_non_ground_atoms_without_dead_columns() {
+        let source = r#"
+pred gate(u64).
+pred selected_action(u64).
+pred cell(u64, i64, i64, u64).
+pred aux(u64, i64, i64).
+
+aux(Src, Nx, Ny) :-
+    gate(0),
+    cell(Src, X, Y, 10),
+    selected_action(4),
+    Nx is X + 1,
+    Ny is Y + 0.
+
+?- aux(S, X, Y).
+"#;
+        let program = crate::parse_program(source).expect("program parses");
+        let mut lowerer = Lowerer::new();
+        let plan = lowerer.lower_program(&program).expect("program lowers");
+
+        let gate_rel = *lowerer.rel_ids.get("gate").expect("gate rel");
+        let action_rel = *lowerer
+            .rel_ids
+            .get("selected_action")
+            .expect("selected_action rel");
+        let cell_rel = *lowerer.rel_ids.get("cell").expect("cell rel");
+
+        let aux_rule = plan
+            .rules_by_scc
+            .iter()
+            .flat_map(|rules| rules.iter())
+            .find(|r| r.head == "aux")
+            .expect("aux rule lowered");
+
+        // Unwrap final head projection and check the two outer left 0-arity guards.
+        let body = match &aux_rule.body {
+            RirNode::Project { input, .. } => input.as_ref(),
+            other => other,
+        };
+        // Strip arithmetic projections (`Nx is X + 1`, `Ny is Y + 0`) around the join root.
+        let mut cur = body;
+        while let RirNode::Project { input, .. } = cur {
+            cur = input.as_ref();
+        }
+        // Outer guard must be `gate(0)` joined via 0-key Inner join on the left.
+        let (outer_left, outer_right) = match cur {
+            RirNode::Join {
+                left,
+                right,
+                left_keys,
+                right_keys,
+                join_type: JoinType::Inner,
+            } => {
+                assert!(left_keys.is_empty() && right_keys.is_empty());
+                (left.as_ref(), right.as_ref())
+            }
+            other => panic!("expected outer 0-key guard join, got {other:?}"),
+        };
+        assert!(matches!(
+            outer_left,
+            RirNode::Project { input, columns }
+                if columns.is_empty()
+                    && matches!(
+                        input.as_ref(),
+                        RirNode::Filter { input: inner, .. }
+                            if matches!(inner.as_ref(), RirNode::Scan { rel } if *rel == gate_rel)
+                    )
+        ));
+
+        // Second guard must be `selected_action(4)` before `cell(Src, X, Y, 10)`.
+        let (inner_left, inner_right) = match outer_right {
+            RirNode::Join {
+                left,
+                right,
+                left_keys,
+                right_keys,
+                join_type: JoinType::Inner,
+            } => {
+                assert!(left_keys.is_empty() && right_keys.is_empty());
+                (left.as_ref(), right.as_ref())
+            }
+            other => panic!("expected second 0-key guard join, got {other:?}"),
+        };
+        assert!(matches!(
+            inner_left,
+            RirNode::Project { input, columns }
+                if columns.is_empty()
+                    && matches!(
+                        input.as_ref(),
+                        RirNode::Filter { input: inner, .. }
+                            if matches!(inner.as_ref(), RirNode::Scan { rel } if *rel == action_rel)
+                    )
+        ));
+        assert!(matches!(
+            inner_right,
+            RirNode::Filter { input, .. }
+                if matches!(input.as_ref(), RirNode::Scan { rel } if *rel == cell_rel)
+        ));
+    }
+
+    #[test]
+    fn wildcard_ground_atom_is_not_lifted_for_aggregation_rules() {
+        let wildcard_atom = Atom {
+            predicate: "witness".to_string(),
+            terms: vec![
+                Term::Variable("_".to_string()),
+                Term::Variable("_".to_string()),
+            ],
+        };
+        let exact_ground_atom = Atom {
+            predicate: "gate".to_string(),
+            terms: vec![Term::Integer(0)],
+        };
+        assert!(Lowerer::is_liftable_ground_guard(&wildcard_atom, false));
+        assert!(!Lowerer::is_liftable_ground_guard(&wildcard_atom, true));
+        assert!(Lowerer::is_liftable_ground_guard(&exact_ground_atom, true));
     }
 }
