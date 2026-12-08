@@ -33,7 +33,12 @@ const XLOG_TY_F32: u8 = 4;
 const XLOG_TY_F64: u8 = 5;
 const XLOG_TY_BOOL: u8 = 6;
 const XLOG_TY_SYMBOL: u8 = 7;
-const SMALL_FULL_ROW_SORT_MAX_ROWS: usize = 1024;
+const SMALL_FULL_ROW_SORT_MAX_ROWS: usize = 4096;
+
+#[inline]
+pub(super) fn small_sort_block_dim(row_count: usize) -> u32 {
+    (row_count.max(2).next_power_of_two() / 2).clamp(32, 1024) as u32
+}
 // Input-grouping byte target for the multiway union fold, not a peak-memory
 // ceiling: borrowed inputs remain live, the accumulator and sort workspace add
 // storage, and each group must consume at least one input even above the target.
@@ -258,7 +263,15 @@ impl super::CudaKernelProvider {
             ));
         }
 
-        if Self::is_full_row_key(key_cols, input.arity()) && input.arity() > 1 {
+        // Single-column float `dedup` preserves IEEE `==` (+0/-0 collapse);
+        // every other full-row dedup uses the deterministic totalOrder pipeline
+        // so small tables use the single-block sort and certified sets skip work.
+        let single_col_float = input.arity() == 1
+            && matches!(
+                input.schema().column_type(0),
+                Some(ScalarType::F32 | ScalarType::F64)
+            );
+        if Self::is_full_row_key(key_cols, input.arity()) && !single_col_float {
             let mut result = self.dedup_full_row_deterministic(input)?;
             result.certify_canonical_full_row_set();
             return Ok(result);
@@ -1152,15 +1165,26 @@ impl super::CudaKernelProvider {
             return self.diff_via_deterministic_set(a, b);
         }
 
-        // Step 1: Sort and dedup both inputs (sorted, so use dedup_sorted)
-        let sorted_a = self.sort(a, &[0])?;
-        let deduped_a = self.dedup_sorted(&sorted_a, &[0])?;
+        // Step 1: Reuse certified canonical sets directly; otherwise sort and
+        // dedup on-device.
+        let owned_a = if a.canonical_full_row_set_certified() {
+            None
+        } else {
+            let sorted_a = self.sort(a, &[0])?;
+            Some(self.dedup_sorted(&sorted_a, &[0])?)
+        };
+        let deduped_a = owned_a.as_ref().unwrap_or(a);
 
-        let sorted_b = self.sort(b, &[0])?;
-        let deduped_b = self.dedup_sorted(&sorted_b, &[0])?;
+        let owned_b = if b.canonical_full_row_set_certified() {
+            None
+        } else {
+            let sorted_b = self.sort(b, &[0])?;
+            Some(self.dedup_sorted(&sorted_b, &[0])?)
+        };
+        let deduped_b = owned_b.as_ref().unwrap_or(b);
 
-        let num_a = self.device_row_count(&deduped_a)?;
-        let num_b = self.device_row_count(&deduped_b)?;
+        let num_a = self.device_row_count(deduped_a)?;
+        let num_b = self.device_row_count(deduped_b)?;
         if num_a > u32::MAX as usize || num_b > u32::MAX as usize {
             return Err(XlogError::Kernel(format!(
                 "Diff supports at most {} rows per side (a={}, b={})",
@@ -1251,17 +1275,31 @@ impl super::CudaKernelProvider {
         }
         .map_err(|e| XlogError::Kernel(format!("multiblock_scan_phase1 failed: {}", e)))?;
 
+        let mut scan_scratch = Vec::new();
         if num_blocks > 1 {
-            self.multiblock_scan_u32_inplace(&mut d_block_sums, num_blocks)?;
+            let mut block_sums_view = d_block_sums.slice_mut(0..num_blocks as usize);
+            if let Err(err) = self.multiblock_scan_u32_view_inplace_async_keep_scratch(
+                &mut block_sums_view,
+                num_blocks,
+                &mut scan_scratch,
+            ) {
+                let _ = self.device.synchronize();
+                return Err(err);
+            }
 
-            let phase3_fn = device
-                .get_func(SCAN_MODULE, scan_kernels::MULTIBLOCK_SCAN_PHASE3)
-                .ok_or_else(|| {
-                    XlogError::Kernel("Failed to get multiblock_scan_phase3 kernel".to_string())
-                })?;
+            let phase3_fn = match device.get_func(SCAN_MODULE, scan_kernels::MULTIBLOCK_SCAN_PHASE3)
+            {
+                Some(func) => func,
+                None => {
+                    let _ = self.device.synchronize();
+                    return Err(XlogError::Kernel(
+                        "Failed to get multiblock_scan_phase3 kernel".to_string(),
+                    ));
+                }
+            };
 
             // SAFETY: multiblock_scan_phase3(uint32_t* prefix_sum, const uint32_t* block_offsets, uint32_t n)
-            unsafe {
+            let launch_res = unsafe {
                 phase3_fn.clone().launch(
                     LaunchConfig {
                         grid_dim: (num_blocks, 1, 1),
@@ -1270,19 +1308,28 @@ impl super::CudaKernelProvider {
                     },
                     (&d_prefix_sum, &d_block_sums, num_a),
                 )
+            };
+            if let Err(e) = launch_res {
+                let _ = self.device.synchronize();
+                return Err(XlogError::Kernel(format!(
+                    "multiblock_scan_phase3 failed: {}",
+                    e
+                )));
             }
-            .map_err(|e| XlogError::Kernel(format!("multiblock_scan_phase3 failed: {}", e)))?;
         }
 
         self.device.synchronize()?;
+        drop(scan_scratch);
 
         let d_out_count = self.capture_compact_count(&d_prefix_sum, &diff_mask, num_a)?;
-        self.compact_buffer_by_device_mask_device_count(
-            &deduped_a,
+        let mut result = self.compact_buffer_by_device_mask_device_count(
+            deduped_a,
             &diff_mask,
             &d_prefix_sum,
             d_out_count,
-        )
+        )?;
+        result.certify_canonical_full_row_set();
+        Ok(result)
     }
 
     /// General-arity deterministic full-row set difference (a \ b) on the GPU.
@@ -1308,23 +1355,35 @@ impl super::CudaKernelProvider {
     /// anti-join (whose unordered parallel probe path can leak
     /// nondeterminism into recursive fixed-point convergence).
     fn diff_via_deterministic_set(&self, a: &CudaBuffer, b: &CudaBuffer) -> Result<CudaBuffer> {
-        // Step 1: dedup both inputs to set semantics. Route through
-        // `dedup_full_row_deterministic` regardless of arity so the
-        // dedup step and the diff-probe typed comparator agree on
-        // equality even for single-column float buffers — the legacy
-        // `dedup` single-column kernel uses IEEE `==` (collapses
-        // +0/-0), which would mismatch the totalOrder-key probe and
-        // could drop one of {+0, -0} silently from the result.
-        let deduped_a = self.dedup_full_row_deterministic(a)?;
-        let deduped_b = self.dedup_full_row_deterministic(b)?;
+        // Step 1: dedup both inputs to set semantics. Borrow already-certified
+        // canonical sets directly to avoid redundant sorts and copies; otherwise
+        // route through `dedup_full_row_deterministic` regardless of arity so
+        // the dedup step and the diff-probe typed comparator agree on equality
+        // even for single-column float buffers.
+        let owned_a = if a.canonical_full_row_set_certified() {
+            None
+        } else {
+            Some(self.dedup_full_row_deterministic(a)?)
+        };
+        let deduped_a = owned_a.as_ref().unwrap_or(a);
 
-        let a_rows = self.device_row_count(&deduped_a)? as u32;
-        let b_rows = self.device_row_count(&deduped_b)? as u32;
+        let owned_b = if b.canonical_full_row_set_certified() {
+            None
+        } else {
+            Some(self.dedup_full_row_deterministic(b)?)
+        };
+        let sorted_b = owned_b.as_ref().unwrap_or(b);
+
+        let a_rows = self.device_row_count(deduped_a)? as u32;
+        let b_rows = self.device_row_count(sorted_b)? as u32;
         if a_rows == 0 {
             return self.create_empty_buffer(a.schema().clone());
         }
         if b_rows == 0 {
-            return Ok(deduped_a);
+            return match owned_a {
+                Some(buf) => Ok(buf),
+                None => self.clone_buffer(a),
+            };
         }
         let arity = deduped_a.arity();
         if arity == 0 {
@@ -1332,12 +1391,8 @@ impl super::CudaKernelProvider {
             return self.create_empty_buffer(a.schema().clone());
         }
 
-        // Step 2: `dedup_full_row_deterministic` already returns `b`
-        // sorted by the same typed multi-column sort the diff probe's
-        // comparator agrees with, so reuse the deduplicated buffer
-        // directly — re-sorting would double the cost on a hot path
-        // (negation / delta subtraction).
-        let sorted_b = deduped_b;
+        // Step 2: both inputs are now certified sorted unique under the same
+        // typed comparator the diff probe uses — no extra sort is needed.
 
         // Step 3: build the typed per-column descriptor arrays for the
         // diff kernel — ptrs and sizes per column for both a and b, plus
@@ -1412,18 +1467,27 @@ impl super::CudaKernelProvider {
             )
         }
         .map_err(|e| XlogError::Kernel(format!("mark_diff_full_row_typed_sorted launch: {}", e)))?;
-        self.device.synchronize()?;
 
-        // Step 4 + 5: scan + column-wise gather of kept a rows.
+        // Step 4 + 5: scan + column-wise gather of kept a rows. The scan runs
+        // on the same FIFO stream and synchronizes before `d_a_ptrs`/`d_b_ptrs`
+        // drop; synchronize on early error to protect in-flight raw launches.
         let (d_prefix_sum, d_out_count) =
-            self.scan_mask_to_prefix_with_count(&d_keep_mask, a_rows)?;
+            match self.scan_mask_to_prefix_with_count(&d_keep_mask, a_rows) {
+                Ok(scanned) => scanned,
+                Err(err) => {
+                    let _ = self.device.synchronize();
+                    return Err(err);
+                }
+            };
 
-        self.compact_buffer_by_device_mask_device_count(
-            &deduped_a,
+        let mut result = self.compact_buffer_by_device_mask_device_count(
+            deduped_a,
             &d_keep_mask,
             &d_prefix_sum,
             d_out_count,
-        )
+        )?;
+        result.certify_canonical_full_row_set();
+        Ok(result)
     }
 
     /// Public deterministic full-row dedup with totalOrder-bytewise
@@ -1567,8 +1631,13 @@ impl super::CudaKernelProvider {
         if row_count == 0 {
             return self.create_empty_buffer(input.schema().clone());
         }
-        if row_count == 1 {
+        if input.canonical_full_row_set_certified() {
             return self.clone_buffer(input);
+        }
+        if row_count == 1 {
+            let mut cloned = self.clone_buffer(input)?;
+            cloned.certify_canonical_full_row_set();
+            return Ok(cloned);
         }
         if row_count > u32::MAX as usize {
             return Err(XlogError::Kernel(format!(
@@ -1580,13 +1649,16 @@ impl super::CudaKernelProvider {
         let arity = input.arity();
         if arity == 0 {
             // 0-arity, non-empty: collapse to {()}.
-            return self.buffer_from_columns(Vec::new(), 1, input.schema().clone());
+            let mut result = self.buffer_from_columns(Vec::new(), 1, input.schema().clone())?;
+            result.certify_canonical_full_row_set();
+            return Ok(result);
         }
 
         // Step 1: typed multi-column sort. Float columns use total-order
         // normalization; signed integers use sign-flipped unsigned compare.
-        let sorted = if Self::use_csm_cuda_graph_env()? && row_count <= SMALL_FULL_ROW_SORT_MAX_ROWS
-        {
+        // Relations up to `SMALL_FULL_ROW_SORT_MAX_ROWS` sort in a single
+        // shared-memory block rather than dispatching multi-pass radix sort.
+        let sorted = if row_count <= SMALL_FULL_ROW_SORT_MAX_ROWS {
             self.small_sort_full_row_deterministic(input, row_count)?
         } else {
             let all_cols: Vec<usize> = (0..arity).collect();
@@ -1657,10 +1729,17 @@ impl super::CudaKernelProvider {
                 e
             ))
         })?;
-        self.device.synchronize()?;
 
-        // Step 3: exclusive prefix scan over the mask.
-        let (d_prefix_sum, d_out_count) = self.scan_mask_to_prefix_with_count(&d_unique_mask, n)?;
+        // Step 3: exclusive prefix scan over the mask. Runs on the same FIFO
+        // stream and synchronizes before `d_col_ptrs`/`d_col_sizes` drop.
+        let (d_prefix_sum, d_out_count) =
+            match self.scan_mask_to_prefix_with_count(&d_unique_mask, n) {
+                Ok(scanned) => scanned,
+                Err(err) => {
+                    let _ = self.device.synchronize();
+                    return Err(err);
+                }
+            };
 
         // Step 4: gather the kept rows using the existing column-wise
         // compaction helper. This reuses the same machinery the
@@ -1758,7 +1837,7 @@ impl super::CudaKernelProvider {
             })?;
         let cfg = LaunchConfig {
             grid_dim: (1, 1, 1),
-            block_dim: (SMALL_FULL_ROW_SORT_MAX_ROWS as u32, 1, 1),
+            block_dim: (small_sort_block_dim(row_count), 1, 1),
             shared_mem_bytes: 0,
         };
 
@@ -1785,11 +1864,131 @@ impl super::CudaKernelProvider {
                 e
             ))
         })?;
-        self.device.synchronize()?;
         self.small_full_row_sort_invocations
             .fetch_add(1, Ordering::Relaxed);
 
-        self.gather_buffer_by_indices(input, &d_indices, row_count as u32)
+        let gathered = self.gather_buffer_by_indices(input, &d_indices, row_count as u32);
+        if gathered.is_err() {
+            let _ = self.device.synchronize();
+        }
+        gathered
+    }
+
+    /// Stable single-block GPU sort by an arbitrary subset of key columns for
+    /// buffers up to `SMALL_FULL_ROW_SORT_MAX_ROWS` rows.
+    ///
+    /// Reuses `small_sort_full_row_indices_typed` (whose row-index tie-breaker
+    /// guarantees stability) and applies the resulting permutation via
+    /// `apply_permutation_gpu`, avoiding multi-pass radix-sort launches without
+    /// downloading the device row count.
+    fn small_sort_by_key_cols(&self, input: &CudaBuffer, key_cols: &[usize]) -> Result<CudaBuffer> {
+        let row_cap = input.num_rows() as u32;
+        if (row_cap as usize) > SMALL_FULL_ROW_SORT_MAX_ROWS {
+            return Err(XlogError::Kernel(format!(
+                "small key sort supports at most {} rows, got {}",
+                SMALL_FULL_ROW_SORT_MAX_ROWS, row_cap
+            )));
+        }
+        if row_cap == 0 {
+            return self.create_empty_buffer(input.schema().clone());
+        }
+        if row_cap == 1 {
+            return self.clone_buffer(input);
+        }
+
+        let num_keys = key_cols.len();
+        let device = self.device.inner();
+        let mut col_ptrs_host: Vec<u64> = Vec::with_capacity(num_keys);
+        let mut col_sizes_host: Vec<u32> = Vec::with_capacity(num_keys);
+        let mut col_types_host: Vec<u8> = Vec::with_capacity(num_keys);
+        for &col_idx in key_cols {
+            let col = input.column(col_idx).ok_or_else(|| {
+                XlogError::Kernel(format!("small key sort: column {} missing", col_idx))
+            })?;
+            let ty = input.schema().column_type(col_idx).ok_or_else(|| {
+                XlogError::Kernel(format!("small key sort: column {} type missing", col_idx))
+            })?;
+            let elem_size = ty.size_bytes();
+            let expected_bytes_u64 =
+                input
+                    .num_rows()
+                    .checked_mul(elem_size as u64)
+                    .ok_or_else(|| {
+                        XlogError::Kernel("small key sort: column byte-size overflow".to_string())
+                    })?;
+            let expected_bytes = usize::try_from(expected_bytes_u64).map_err(|_| {
+                XlogError::Kernel(format!(
+                    "small key sort: expected byte size {} exceeds usize::MAX",
+                    expected_bytes_u64
+                ))
+            })?;
+            if col.num_bytes() != expected_bytes {
+                return Err(XlogError::Kernel(format!(
+                    "small key sort: column {} has {} bytes but expected {}",
+                    col_idx,
+                    col.num_bytes(),
+                    expected_bytes
+                )));
+            }
+            col_ptrs_host.push(*col.device_ptr());
+            col_sizes_host.push(elem_size as u32);
+            col_types_host.push(scalar_type_code_dedup(ty));
+        }
+
+        let mut d_col_ptrs = self.memory.alloc::<u64>(num_keys)?;
+        let mut d_col_sizes = self.memory.alloc::<u32>(num_keys)?;
+        let mut d_col_types = self.memory.alloc::<u8>(num_keys)?;
+        self.htod_launch_metadata_sync_copy_into(&col_ptrs_host, &mut d_col_ptrs)
+            .map_err(|e| XlogError::Kernel(format!("small key sort ptr upload: {}", e)))?;
+        self.htod_launch_metadata_sync_copy_into(&col_sizes_host, &mut d_col_sizes)
+            .map_err(|e| XlogError::Kernel(format!("small key sort size upload: {}", e)))?;
+        self.htod_launch_metadata_sync_copy_into(&col_types_host, &mut d_col_types)
+            .map_err(|e| XlogError::Kernel(format!("small key sort type upload: {}", e)))?;
+
+        let mut d_indices = self.memory.alloc::<u32>(row_cap as usize)?;
+        let sort_fn = device
+            .get_func(
+                DEDUP_MODULE,
+                dedup_kernels::SMALL_SORT_FULL_ROW_INDICES_TYPED,
+            )
+            .ok_or_else(|| {
+                XlogError::Kernel("small_sort_full_row_indices_typed kernel not found".to_string())
+            })?;
+        let cfg = LaunchConfig {
+            grid_dim: (1, 1, 1),
+            block_dim: (small_sort_block_dim(row_cap as usize), 1, 1),
+            shared_mem_bytes: 0,
+        };
+
+        // SAFETY: kernel signature matches:
+        //   small_sort_full_row_indices_typed(col_ptrs, col_sizes, col_types,
+        //       num_cols, num_rows_device, row_cap, out_indices)
+        unsafe {
+            sort_fn.clone().launch(
+                cfg,
+                (
+                    &d_col_ptrs,
+                    &d_col_sizes,
+                    &d_col_types,
+                    num_keys as u32,
+                    input.num_rows_device(),
+                    row_cap,
+                    &mut d_indices,
+                ),
+            )
+        }
+        .map_err(|e| {
+            XlogError::Kernel(format!(
+                "small_sort_full_row_indices_typed launch failed: {}",
+                e
+            ))
+        })?;
+
+        let permuted = self.apply_permutation_gpu(input, &d_indices);
+        if permuted.is_err() {
+            let _ = self.device.synchronize();
+        }
+        permuted
     }
 
     /// Run the multi-block exclusive-scan pipeline on a u8 mask of length
@@ -1830,16 +2029,30 @@ impl super::CudaKernelProvider {
         }
         .map_err(|e| XlogError::Kernel(format!("multiblock_scan_phase1 failed: {}", e)))?;
 
+        let mut scan_scratch = Vec::new();
         if num_blocks > 1 {
-            self.multiblock_scan_u32_inplace(&mut d_block_sums, num_blocks)?;
+            let mut block_sums_view = d_block_sums.slice_mut(0..num_blocks as usize);
+            if let Err(err) = self.multiblock_scan_u32_view_inplace_async_keep_scratch(
+                &mut block_sums_view,
+                num_blocks,
+                &mut scan_scratch,
+            ) {
+                let _ = self.device.synchronize();
+                return Err(err);
+            }
 
-            let phase3_fn = device
-                .get_func(SCAN_MODULE, scan_kernels::MULTIBLOCK_SCAN_PHASE3)
-                .ok_or_else(|| {
-                    XlogError::Kernel("Failed to get multiblock_scan_phase3 kernel".to_string())
-                })?;
+            let phase3_fn = match device.get_func(SCAN_MODULE, scan_kernels::MULTIBLOCK_SCAN_PHASE3)
+            {
+                Some(func) => func,
+                None => {
+                    let _ = self.device.synchronize();
+                    return Err(XlogError::Kernel(
+                        "Failed to get multiblock_scan_phase3 kernel".to_string(),
+                    ));
+                }
+            };
             // SAFETY: kernel signature matches multiblock_scan_phase3.
-            unsafe {
+            let launch_res = unsafe {
                 phase3_fn.clone().launch(
                     LaunchConfig {
                         grid_dim: (num_blocks, 1, 1),
@@ -1848,10 +2061,17 @@ impl super::CudaKernelProvider {
                     },
                     (&d_prefix_sum, &d_block_sums, n),
                 )
+            };
+            if let Err(e) = launch_res {
+                let _ = self.device.synchronize();
+                return Err(XlogError::Kernel(format!(
+                    "multiblock_scan_phase3 failed: {}",
+                    e
+                )));
             }
-            .map_err(|e| XlogError::Kernel(format!("multiblock_scan_phase3 failed: {}", e)))?;
         }
         self.device.synchronize()?;
+        drop(scan_scratch);
 
         let d_out_count = self.capture_compact_count(&d_prefix_sum, d_mask, n)?;
         Ok((d_prefix_sum, d_out_count))
@@ -1932,6 +2152,12 @@ impl super::CudaKernelProvider {
         }
 
         let n = input.num_rows() as u32;
+        if n == 1 {
+            return self.clone_buffer(input);
+        }
+        if (n as usize) <= SMALL_FULL_ROW_SORT_MAX_ROWS {
+            return self.small_sort_by_key_cols(input, key_cols);
+        }
         let d_num_rows = input.num_rows_device();
         let device = self.device.inner();
 
@@ -1958,7 +2184,6 @@ impl super::CudaKernelProvider {
                 .launch(launch_config, (&mut indices_a, d_num_rows, n))
         }
         .map_err(|e| XlogError::Kernel(format!("init_indices failed: {}", e)))?;
-        self.device.synchronize()?;
 
         // Working key buffers (u32 words).
         let mut keys_a = self.memory.alloc::<u32>(n as usize)?;
@@ -2252,11 +2477,35 @@ impl super::CudaKernelProvider {
         let histogram_fn = device
             .get_func(SORT_MODULE, sort_kernels::RADIX_HISTOGRAM)
             .ok_or_else(|| XlogError::Kernel("radix_histogram kernel not found".to_string()))?;
-        let prefix_fn = device
-            .get_func(SORT_MODULE, sort_kernels::COMPUTE_DIGIT_PREFIX_SUMS)
-            .ok_or_else(|| {
-                XlogError::Kernel("compute_digit_prefix_sums kernel not found".to_string())
-            })?;
+        let use_fused_prefix = grid_size <= 256;
+        let fused_prefix_fn = if use_fused_prefix {
+            Some(
+                device
+                    .get_func(
+                        SORT_MODULE,
+                        sort_kernels::COMPUTE_DIGIT_PREFIX_SUMS_AND_BLOCK_OFFSETS,
+                    )
+                    .ok_or_else(|| {
+                        XlogError::Kernel(
+                            "compute_digit_prefix_sums_and_block_offsets kernel not found"
+                                .to_string(),
+                        )
+                    })?,
+            )
+        } else {
+            None
+        };
+        let prefix_fn = if use_fused_prefix {
+            None
+        } else {
+            Some(
+                device
+                    .get_func(SORT_MODULE, sort_kernels::COMPUTE_DIGIT_PREFIX_SUMS)
+                    .ok_or_else(|| {
+                        XlogError::Kernel("compute_digit_prefix_sums kernel not found".to_string())
+                    })?,
+            )
+        };
         let ranks_fn = device
             .get_func(SORT_MODULE, sort_kernels::COMPUTE_RANKS)
             .ok_or_else(|| XlogError::Kernel("compute_ranks kernel not found".to_string()))?;
@@ -2272,6 +2521,7 @@ impl super::CudaKernelProvider {
             shared_mem_bytes: 0,
         };
 
+        let mut scan_scratch = Vec::new();
         let mut in_a = true;
         for pass in 0..8u32 {
             let shift = pass * 4;
@@ -2295,36 +2545,65 @@ impl super::CudaKernelProvider {
             }
             .map_err(|e| XlogError::Kernel(format!("radix_histogram failed: {}", e)))?;
 
-            // Compute global digit prefix sums.
-            // SAFETY: compute_digit_prefix_sums(histograms, grid_size, prefix_sums)
-            unsafe {
-                prefix_fn
-                    .clone()
-                    .launch(prefix_config, (&*hist, grid_size, &mut *prefix))
-            }
-            .map_err(|e| XlogError::Kernel(format!("compute_digit_prefix_sums failed: {}", e)))?;
+            if let Some(fused_fn) = fused_prefix_fn.as_ref() {
+                // Compute global digit prefix sums and in-place per-block
+                // exclusive offsets for all 16 digits in one launch.
+                // SAFETY: compute_digit_prefix_sums_and_block_offsets(histograms, grid_size, prefix_sums)
+                unsafe {
+                    fused_fn
+                        .clone()
+                        .launch(prefix_config, (&mut *hist, grid_size, &mut *prefix))
+                }
+                .map_err(|e| {
+                    XlogError::Kernel(format!(
+                        "compute_digit_prefix_sums_and_block_offsets failed: {}",
+                        e
+                    ))
+                })?;
+            } else {
+                let prefix_fn = prefix_fn.as_ref().expect("checked when grid_size > 256");
+                // Compute global digit prefix sums.
+                // SAFETY: compute_digit_prefix_sums(histograms, grid_size, prefix_sums)
+                unsafe {
+                    prefix_fn
+                        .clone()
+                        .launch(prefix_config, (&*hist, grid_size, &mut *prefix))
+                }
+                .map_err(|e| {
+                    XlogError::Kernel(format!("compute_digit_prefix_sums failed: {}", e))
+                })?;
 
-            // Convert per-block histograms to per-block exclusive offsets (in-place scan per digit).
-            for digit in 0..16u32 {
-                let start = (digit * grid_size) as usize;
-                let end = start + (grid_size as usize);
-                let mut digit_slice = hist.slice_mut(start..end);
-                self.multiblock_scan_u32_view_inplace_async(&mut digit_slice, grid_size)?;
+                // Convert per-block histograms to per-block exclusive offsets (in-place scan per digit).
+                for digit in 0..16u32 {
+                    let start = (digit * grid_size) as usize;
+                    let end = start + (grid_size as usize);
+                    let mut digit_slice = hist.slice_mut(start..end);
+                    if let Err(err) = self.multiblock_scan_u32_view_inplace_async_keep_scratch(
+                        &mut digit_slice,
+                        grid_size,
+                        &mut scan_scratch,
+                    ) {
+                        let _ = self.device.synchronize();
+                        return Err(err);
+                    }
+                }
             }
 
             // Compute per-element ranks for stability.
             // SAFETY: compute_ranks(keys, num_rows_device, row_cap, ranks, shift)
-            unsafe {
+            if let Err(e) = unsafe {
                 ranks_fn.clone().launch(
                     sort_config,
                     (keys_in, num_rows_device, row_cap, &mut *ranks, shift),
                 )
+            } {
+                let _ = self.device.synchronize();
+                return Err(XlogError::Kernel(format!("compute_ranks failed: {}", e)));
             }
-            .map_err(|e| XlogError::Kernel(format!("compute_ranks failed: {}", e)))?;
 
             // Stable scatter using digit prefix + per-block offsets + ranks.
             // SAFETY: radix_scatter_stable(keys_in, indices_in, ranks, keys_out, indices_out, prefix_sums, block_offsets, num_rows_device, row_cap, shift)
-            unsafe {
+            if let Err(e) = unsafe {
                 scatter_fn.clone().launch(
                     sort_config,
                     (
@@ -2340,12 +2619,18 @@ impl super::CudaKernelProvider {
                         shift,
                     ),
                 )
+            } {
+                let _ = self.device.synchronize();
+                return Err(XlogError::Kernel(format!(
+                    "radix_scatter_stable failed: {}",
+                    e
+                )));
             }
-            .map_err(|e| XlogError::Kernel(format!("radix_scatter_stable failed: {}", e)))?;
 
             in_a = !in_a;
         }
         self.device.synchronize()?;
+        drop(scan_scratch);
 
         // 8 passes (32b/4b) => even number of swaps => sorted data ends in A.
         if !in_a {
@@ -2807,14 +3092,16 @@ impl super::CudaKernelProvider {
             new_columns.push(dst_col.into());
         }
 
+        let d_num_rows_copy = self.clone_device_row_count_async(input)?;
         self.device.synchronize()?;
 
-        self.buffer_from_columns_with_device_count(
+        Ok(Self::wrap_columns_with_device_count(
             new_columns,
             input.num_rows(),
+            d_num_rows_copy,
             input.schema.clone(),
             input,
-        )
+        ))
     }
 
     /// Gather rows by explicit indices on GPU: output[i] = input[indices[i]].
@@ -2906,11 +3193,12 @@ impl super::CudaKernelProvider {
 
         self.device.synchronize()?;
 
-        Ok(CudaBuffer::from_columns(
+        Ok(CudaBuffer::from_columns_with_host_count(
             new_columns,
             output_rows as u64,
             d_output_rows,
             input.schema.clone(),
+            output_rows,
         ))
     }
     // ============== Hash Join V2 Implementation ==============
@@ -4140,9 +4428,8 @@ impl super::CudaKernelProvider {
         let mut bucket_counts = self.memory.alloc::<u32>(num_buckets as usize)?;
         if num_buckets > 0 {
             device
-                .memset_zeros(&mut bucket_counts)
+                .memset_zeros_async(&mut bucket_counts)
                 .map_err(|e| XlogError::Kernel(format!("Failed to zero bucket_counts: {}", e)))?;
-            self.device.synchronize()?;
         }
 
         let block_size = 256u32;
@@ -4168,56 +4455,78 @@ impl super::CudaKernelProvider {
                     XlogError::Kernel(format!("hash_join_bucket_count_v2 failed: {}", e))
                 })?;
         }
-        self.device.synchronize()?;
 
         // bucket_offsets = exclusive scan(bucket_counts)
         let mut bucket_offsets = self.memory.alloc::<u32>(num_buckets as usize)?;
+        let mut scan_scratch = Vec::new();
         if num_buckets > 0 {
-            device
-                .dtod_copy(&bucket_counts, &mut bucket_offsets)
-                .map_err(|e| XlogError::Kernel(format!("Failed to copy bucket_counts: {}", e)))?;
-            self.device.synchronize()?;
-            self.multiblock_scan_u32_inplace(&mut bucket_offsets, num_buckets)?;
-            self.device.synchronize()?;
+            if let Err(e) = device.dtod_copy_async(&bucket_counts, &mut bucket_offsets) {
+                let _ = self.device.synchronize();
+                return Err(XlogError::Kernel(format!(
+                    "Failed to copy bucket_counts: {}",
+                    e
+                )));
+            }
+            let mut offsets_view = bucket_offsets.slice_mut(0..num_buckets as usize);
+            if let Err(err) = self.multiblock_scan_u32_view_inplace_async_keep_scratch(
+                &mut offsets_view,
+                num_buckets,
+                &mut scan_scratch,
+            ) {
+                let _ = self.device.synchronize();
+                return Err(err);
+            }
         }
 
         // bucket_cursors = bucket_offsets (then atomically incremented during scatter)
         let mut bucket_cursors = self.memory.alloc::<u32>(num_buckets as usize)?;
         if num_buckets > 0 {
-            device
-                .dtod_copy(&bucket_offsets, &mut bucket_cursors)
-                .map_err(|e| XlogError::Kernel(format!("Failed to copy bucket_offsets: {}", e)))?;
-            self.device.synchronize()?;
+            if let Err(e) = device.dtod_copy_async(&bucket_offsets, &mut bucket_cursors) {
+                let _ = self.device.synchronize();
+                return Err(XlogError::Kernel(format!(
+                    "Failed to copy bucket_offsets: {}",
+                    e
+                )));
+            }
         }
 
         let bucket_entries = self.memory.alloc::<u32>(num_rows as usize)?;
         let bucket_entry_hashes = self.memory.alloc::<u64>(num_rows as usize)?;
 
-        let scatter_fn = device
-            .get_func(JOIN_MODULE, join_kernels::HASH_JOIN_SCATTER_V2)
-            .ok_or_else(|| {
-                XlogError::Kernel("hash_join_scatter_v2 kernel not found".to_string())
-            })?;
+        let scatter_fn = match device.get_func(JOIN_MODULE, join_kernels::HASH_JOIN_SCATTER_V2) {
+            Some(func) => func,
+            None => {
+                let _ = self.device.synchronize();
+                return Err(XlogError::Kernel(
+                    "hash_join_scatter_v2 kernel not found".to_string(),
+                ));
+            }
+        };
 
         // SAFETY: hash_join_scatter_v2(hashes, num_rows, bucket_cursors, bucket_mask, bucket_entries, bucket_entry_hashes)
-        unsafe {
-            scatter_fn
-                .clone()
-                .launch(
-                    config,
-                    (
-                        hashes,
-                        num_rows,
-                        &bucket_cursors,
-                        bucket_mask,
-                        &bucket_entries,
-                        &bucket_entry_hashes,
-                    ),
-                )
-                .map_err(|e| XlogError::Kernel(format!("hash_join_scatter_v2 failed: {}", e)))?;
+        let scatter_res = unsafe {
+            scatter_fn.clone().launch(
+                config,
+                (
+                    hashes,
+                    num_rows,
+                    &bucket_cursors,
+                    bucket_mask,
+                    &bucket_entries,
+                    &bucket_entry_hashes,
+                ),
+            )
+        };
+        if let Err(e) = scatter_res {
+            let _ = self.device.synchronize();
+            return Err(XlogError::Kernel(format!(
+                "hash_join_scatter_v2 failed: {}",
+                e
+            )));
         }
 
         self.device.synchronize()?;
+        drop(scan_scratch);
         Ok(JoinHashTableV2 {
             bucket_counts,
             bucket_offsets,
@@ -4330,9 +4639,8 @@ impl super::CudaKernelProvider {
         let mut d_count_only = self.memory.alloc::<u32>(1)?;
         self.device
             .inner()
-            .memset_zeros(&mut d_count_only)
+            .memset_zeros_async(&mut d_count_only)
             .map_err(|e| XlogError::Kernel(format!("Failed to zero output count: {}", e)))?;
-        self.device.synchronize()?;
         let d_dummy_left = self.memory.alloc::<u32>(1)?;
         let d_dummy_right = self.memory.alloc::<u32>(1)?;
         let max_output_count_only = 0u32;
@@ -4368,10 +4676,9 @@ impl super::CudaKernelProvider {
                 })?;
         }
 
-        self.device.synchronize()?;
-
         // Metadata read: this u32 is the join's count-only result, used to
-        // size the next allocation. See `read_join_output_count_metadata`
+        // size the next allocation. `dtoh_scalar_untracked` synchronizes the
+        // stream before returning. See `read_join_output_count_metadata`
         // for the metadata-vs-data-plane rationale.
         let full_count = self.read_join_output_count_metadata(&d_count_only)? as u64;
         let requested = max_output
@@ -4397,9 +4704,8 @@ impl super::CudaKernelProvider {
         let mut d_output_count = self.memory.alloc::<u32>(1)?;
         self.device
             .inner()
-            .memset_zeros(&mut d_output_count)
+            .memset_zeros_async(&mut d_output_count)
             .map_err(|e| XlogError::Kernel(format!("Failed to zero output count: {}", e)))?;
-        self.device.synchronize()?;
 
         // SAFETY: hash_join_probe_v2(probe_hashes, num_probe,
         //                            bucket_offsets, bucket_counts, bucket_entries, bucket_entry_hashes, bucket_mask,
@@ -4430,9 +4736,8 @@ impl super::CudaKernelProvider {
                 .map_err(|e| XlogError::Kernel(format!("hash_join_probe_v2 failed: {}", e)))?;
         }
 
-        self.device.synchronize()?;
-
         // Metadata read: post-materialize device-side atomic count.
+        // `dtoh_scalar_untracked` synchronizes the stream before returning.
         // Used as the result buffer's logical row count after clamping
         // to the host-allocated upper bound. See
         // `read_join_output_count_metadata` for the rationale.
@@ -4515,9 +4820,8 @@ impl super::CudaKernelProvider {
         let mut d_count_only = self.memory.alloc::<u32>(1)?;
         self.device
             .inner()
-            .memset_zeros(&mut d_count_only)
+            .memset_zeros_async(&mut d_count_only)
             .map_err(|e| XlogError::Kernel(format!("Failed to zero output count: {}", e)))?;
-        self.device.synchronize()?;
         let d_dummy_left = self.memory.alloc::<u32>(1)?;
         let d_dummy_right = self.memory.alloc::<u32>(1)?;
         let max_output_count_only = 0u32;
@@ -4548,10 +4852,9 @@ impl super::CudaKernelProvider {
                 })?;
         }
 
-        self.device.synchronize()?;
-
         // Metadata read: this u32 is the join's count-only result, used to
-        // size the next allocation. See `read_join_output_count_metadata`
+        // size the next allocation. `dtoh_scalar_untracked` synchronizes the
+        // stream before returning. See `read_join_output_count_metadata`
         // for the metadata-vs-data-plane rationale.
         let full_count = self.read_join_output_count_metadata(&d_count_only)? as u64;
         let requested = max_output
@@ -4577,9 +4880,8 @@ impl super::CudaKernelProvider {
         let mut d_output_count = self.memory.alloc::<u32>(1)?;
         self.device
             .inner()
-            .memset_zeros(&mut d_output_count)
+            .memset_zeros_async(&mut d_output_count)
             .map_err(|e| XlogError::Kernel(format!("Failed to zero output count: {}", e)))?;
-        self.device.synchronize()?;
 
         // SAFETY: kernel arguments match the PTX signature; device buffers were allocated with sufficient size
         unsafe {
@@ -4605,10 +4907,9 @@ impl super::CudaKernelProvider {
                 .map_err(|e| XlogError::Kernel(format!("hash_join_probe_v2 failed: {}", e)))?;
         }
 
-        self.device.synchronize()?;
-
         // Metadata read: post-materialize device-side atomic count, used
         // as the result buffer's logical row count after clamping.
+        // `dtoh_scalar_untracked` synchronizes the stream before returning.
         let result_count =
             (self.read_join_output_count_metadata(&d_output_count)? as u64).min(max_output as u64);
 
@@ -5968,7 +6269,7 @@ impl super::CudaKernelProvider {
             let mut dst_col = self.memory.alloc::<u8>(src_col.len())?;
             if !src_col.is_empty() {
                 device
-                    .dtod_copy(src_col, &mut dst_col)
+                    .dtod_copy_async(src_col, &mut dst_col)
                     .map_err(|e| XlogError::Kernel(format!("Failed to clone column: {}", e)))?;
             }
             if verify && !src_col.is_empty() {
@@ -6000,8 +6301,9 @@ impl super::CudaKernelProvider {
 
         let mut d_num_rows = self.memory.alloc::<u32>(1)?;
         device
-            .dtod_copy(buffer.num_rows_device(), &mut d_num_rows)
+            .dtod_copy_async(buffer.num_rows_device(), &mut d_num_rows)
             .map_err(|e| XlogError::Kernel(format!("Failed to clone row count: {}", e)))?;
+        self.device.synchronize()?;
 
         let mut cloned = CudaBuffer::from_columns(
             result_columns,
@@ -6030,42 +6332,48 @@ impl super::CudaKernelProvider {
     /// # Returns
     /// A new single-column CudaBuffer containing just the specified column
     pub fn extract_column(&self, buffer: &CudaBuffer, col_idx: usize) -> Result<CudaBuffer> {
-        if buffer.is_empty() {
-            let col_type = buffer
-                .schema()
-                .column_type(col_idx)
-                .ok_or_else(|| XlogError::Kernel(format!("Column {} not found", col_idx)))?;
-            let schema = Schema::new(vec![("col".to_string(), col_type)]);
-            return self.create_empty_buffer(schema);
-        }
-
         let col_type = buffer
             .schema()
             .column_type(col_idx)
             .ok_or_else(|| XlogError::Kernel(format!("Column {} not found", col_idx)))?;
+        let schema = Schema::new(vec![("col".to_string(), col_type)]);
+        if buffer.is_empty() {
+            return self.create_empty_buffer(schema);
+        }
+
         let src_col = buffer
             .column(col_idx)
             .ok_or_else(|| XlogError::Kernel(format!("Column {} not found in buffer", col_idx)))?;
+
+        if let CudaColumn::Owned(slice) = src_col {
+            let retained_col = CudaColumn::Owned(slice.retain());
+            let d_num_rows = buffer.num_rows_device().retain();
+            return Ok(Self::wrap_columns_with_device_count(
+                vec![retained_col],
+                buffer.row_cap,
+                d_num_rows,
+                schema,
+                buffer,
+            ));
+        }
+
         let mut dst_col = self.memory.alloc::<u8>(src_col.len())?;
         let device = self.device.inner();
         if !src_col.is_empty() {
             device
-                .dtod_copy(src_col, &mut dst_col)
+                .dtod_copy_async(src_col, &mut dst_col)
                 .map_err(|e| XlogError::Kernel(format!("Failed to copy column: {}", e)))?;
         }
 
-        let mut d_num_rows = self.memory.alloc::<u32>(1)?;
-        device
-            .dtod_copy(buffer.num_rows_device(), &mut d_num_rows)
-            .map_err(|e| XlogError::Kernel(format!("Failed to copy row count: {}", e)))?;
+        let d_num_rows = self.clone_device_row_count_async(buffer)?;
         self.device.synchronize()?;
 
-        let schema = Schema::new(vec![("col".to_string(), col_type)]);
-        Ok(CudaBuffer::from_columns(
+        Ok(Self::wrap_columns_with_device_count(
             vec![dst_col.into()],
             buffer.row_cap,
             d_num_rows,
             schema,
+            buffer,
         ))
     }
 

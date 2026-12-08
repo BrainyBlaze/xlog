@@ -128,6 +128,41 @@ extern "C" __global__ void compute_digit_prefix_sums(
 }
 
 /**
+ * Fused global digit prefix sums AND in-place per-digit exclusive block offset
+ * scan for grids up to 256 blocks (<= 65,536 rows). Replaces 1 prefix launch +
+ * 16 per-digit scan launches with one single-block kernel launch per pass.
+ */
+extern "C" __global__ void compute_digit_prefix_sums_and_block_offsets(
+    uint32_t* __restrict__ histograms,  // [RADIX_SIZE * grid_size] (digit-major, scanned in-place)
+    uint32_t grid_size,
+    uint32_t* __restrict__ prefix_sums  // [RADIX_SIZE]
+) {
+    __shared__ uint32_t totals[RADIX_SIZE];
+    const uint32_t tid = threadIdx.x;
+
+    if (tid < RADIX_SIZE) {
+        const uint32_t base = tid * grid_size;
+        uint32_t running = 0u;
+        for (uint32_t b = 0u; b < grid_size; b++) {
+            uint32_t count = histograms[base + b];
+            histograms[base + b] = running;
+            running += count;
+        }
+        totals[tid] = running;
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        uint32_t running = 0u;
+        for (uint32_t d = 0u; d < RADIX_SIZE; d++) {
+            uint32_t t = totals[d];
+            prefix_sums[d] = running;
+            running += t;
+        }
+    }
+}
+
+/**
  * Compute per-element stable ranks within each digit group using
  * __match_any_sync intra-warp popcount + exclusive prefix across warp
  * histograms (O(1) per thread instead of O(BLOCK_SIZE)).

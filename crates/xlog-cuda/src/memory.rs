@@ -999,7 +999,7 @@ impl RawDeviceAllocation {
         } else {
             None
         };
-        if selected_pool.is_none() {
+        if bytes != 0 && selected_pool.is_none() {
             // Direct `cuMemAlloc` is not stream-ordered on `stream`; preserve
             // the caller-prefix ordering before entering synchronous driver allocation.
             stream.synchronize()?;
@@ -1293,8 +1293,10 @@ impl RawDeviceAllocation {
                                     Ok(())
                                 })?;
                             } else {
-                                if let Some(dependencies) = &payload.dependencies {
-                                    dependencies.synchronize()?;
+                                if payload.bytes != 0 {
+                                    if let Some(dependencies) = &payload.dependencies {
+                                        dependencies.synchronize()?;
+                                    }
                                 }
                                 payload.stream.context().bind_to_thread()?;
                                 let poison = payload.manager.is_some()

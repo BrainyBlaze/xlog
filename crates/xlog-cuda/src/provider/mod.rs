@@ -782,6 +782,8 @@ pub mod sort_kernels {
     pub const COMPUTE_RANKS: &str = "compute_ranks";
     pub const RADIX_SCATTER_STABLE: &str = "radix_scatter_stable";
     pub const COMPUTE_DIGIT_PREFIX_SUMS: &str = "compute_digit_prefix_sums";
+    pub const COMPUTE_DIGIT_PREFIX_SUMS_AND_BLOCK_OFFSETS: &str =
+        "compute_digit_prefix_sums_and_block_offsets";
     pub const INIT_INDICES: &str = "init_indices";
     pub const APPLY_PERMUTATION_U32: &str = "apply_permutation_u32";
     pub const APPLY_PERMUTATION_BYTES: &str = "apply_permutation_bytes";
@@ -2388,17 +2390,24 @@ impl CudaKernelProvider {
         data: &mut DeviceMemoryView<u32>,
         n: u32,
     ) -> Result<()> {
-        self.multiblock_scan_u32_view_inplace_async(data, n)?;
+        let mut scan_scratch = Vec::new();
+        let res =
+            self.multiblock_scan_u32_view_inplace_async_keep_scratch(data, n, &mut scan_scratch);
         self.device.synchronize()?;
-        Ok(())
+        res
     }
 
     /// Enqueue an in-place exclusive prefix sum over `data[..n]` on the device
     /// default stream without inserting redundant intermediate host barriers.
-    fn multiblock_scan_u32_view_inplace_async(
+    ///
+    /// Any temporary `block_sums` allocations required when `n > 256` are pushed
+    /// into `keep_alive` so callers can keep them live until a later stream
+    /// synchronization (even when the async memory pool is disabled).
+    fn multiblock_scan_u32_view_inplace_async_keep_scratch(
         &self,
         data: &mut DeviceMemoryView<u32>,
         n: u32,
+        keep_alive: &mut Vec<TrackedCudaSlice<u32>>,
     ) -> Result<()> {
         if n == 0 {
             return Ok(());
@@ -2453,7 +2462,11 @@ impl CudaKernelProvider {
 
         if num_blocks > 1 {
             let mut block_sums_view = block_sums.slice_mut(0..num_blocks as usize);
-            self.multiblock_scan_u32_view_inplace_async(&mut block_sums_view, num_blocks)?;
+            self.multiblock_scan_u32_view_inplace_async_keep_scratch(
+                &mut block_sums_view,
+                num_blocks,
+                keep_alive,
+            )?;
         }
 
         let phase3_fn = device
@@ -2475,6 +2488,7 @@ impl CudaKernelProvider {
         }
         .map_err(|e| XlogError::Kernel(format!("multiblock_scan_phase3 failed: {}", e)))?;
 
+        keep_alive.push(block_sums);
         Ok(())
     }
 
@@ -2505,6 +2519,15 @@ impl CudaKernelProvider {
         self.device
             .inner()
             .dtod_copy(buffer.num_rows_device(), &mut d_num_rows)
+            .map_err(|e| XlogError::Kernel(format!("Failed to copy row count: {}", e)))?;
+        Ok(d_num_rows)
+    }
+
+    fn clone_device_row_count_async(&self, buffer: &CudaBuffer) -> Result<TrackedCudaSlice<u32>> {
+        let mut d_num_rows = self.memory.alloc::<u32>(1)?;
+        self.device
+            .inner()
+            .dtod_copy_async(buffer.num_rows_device(), &mut d_num_rows)
             .map_err(|e| XlogError::Kernel(format!("Failed to copy row count: {}", e)))?;
         Ok(d_num_rows)
     }
@@ -2572,12 +2595,24 @@ impl CudaKernelProvider {
         src: &CudaBuffer,
     ) -> Result<CudaBuffer> {
         let d_num_rows = self.clone_device_row_count(src)?;
-        Ok(match src.cached_row_count() {
+        Ok(Self::wrap_columns_with_device_count(
+            columns, row_cap, d_num_rows, schema, src,
+        ))
+    }
+
+    fn wrap_columns_with_device_count(
+        columns: Vec<CudaColumn>,
+        row_cap: u64,
+        d_num_rows: TrackedCudaSlice<u32>,
+        schema: Schema,
+        src: &CudaBuffer,
+    ) -> CudaBuffer {
+        match src.cached_row_count() {
             Some(row_count) => CudaBuffer::from_columns_with_host_count(
                 columns, row_cap, d_num_rows, schema, row_count,
             ),
             None => CudaBuffer::from_columns(columns, row_cap, d_num_rows, schema),
-        })
+        }
     }
 
     fn column_bytes_view(
@@ -4454,5 +4489,37 @@ mod tests {
         let max_result = provider.max_columns(&a, &b).unwrap();
         let max_values = provider.download_column::<f64>(&max_result, 0).unwrap();
         assert_eq!(max_values, vec![2.0, 5.0, 4.0]);
+    }
+
+    #[test]
+    fn small_sort_block_dim_and_fused_radix_manifest_invariants() {
+        for (rows, expected_block_dim) in [
+            (0usize, 32u32),
+            (1, 32),
+            (2, 32),
+            (64, 32),
+            (65, 64),
+            (128, 64),
+            (256, 128),
+            (1024, 512),
+            (1025, 1024),
+            (1865, 1024),
+            (2048, 1024),
+            (2049, 1024),
+            (4096, 1024),
+        ] {
+            let dim = relational::small_sort_block_dim(rows);
+            assert_eq!(dim, expected_block_dim, "rows={rows}");
+            assert!(dim.is_power_of_two());
+            assert!((32..=1024).contains(&dim));
+        }
+
+        let sort_module = crate::kernel_manifest_data::KERNEL_MODULES
+            .iter()
+            .find(|m| m.module_name == SORT_MODULE)
+            .expect("xlog_sort module registered in kernel_manifest_data");
+        assert!(sort_module
+            .kernels
+            .contains(&sort_kernels::COMPUTE_DIGIT_PREFIX_SUMS_AND_BLOCK_OFFSETS));
     }
 }

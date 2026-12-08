@@ -185,14 +185,13 @@ impl super::CudaKernelProvider {
             }
         }
 
-        self.device.synchronize()?;
-
         let schema = Schema::new(vec![("const".to_string(), col_type)]);
         let mut d_num_rows = self.memory.alloc::<u32>(1)?;
         self.device
             .inner()
-            .dtod_copy(d_num_rows_src, &mut d_num_rows)
+            .dtod_copy_async(d_num_rows_src, &mut d_num_rows)
             .map_err(|e| XlogError::Kernel(format!("Failed to copy row count: {}", e)))?;
+        self.device.synchronize()?;
 
         Ok(CudaBuffer::from_columns(
             vec![dst_col.into()],
@@ -1036,13 +1035,15 @@ impl super::CudaKernelProvider {
         unsafe { func.clone().launch(config, (col_a, col_b, n, op, &mut out)) }
             .map_err(|e| XlogError::Kernel(format!("arith binary failed: {}", e)))?;
 
+        let d_num_rows = self.clone_device_row_count_async(a)?;
         self.device.synchronize()?;
-        self.buffer_from_columns_with_device_count(
+        Ok(Self::wrap_columns_with_device_count(
             vec![out.into()],
             a.num_rows(),
+            d_num_rows,
             a.schema.clone(),
             a,
-        )
+        ))
     }
 
     /// Combine multiple single-column buffers into a multi-column buffer
@@ -1087,12 +1088,8 @@ impl super::CudaKernelProvider {
             }
         }
 
-        let device = self.device.inner();
-        let mut d_num_rows = self.memory.alloc::<u32>(1)?;
-        device
-            .dtod_copy(columns[0].num_rows_device(), &mut d_num_rows)
-            .map_err(|e| XlogError::Kernel(format!("Failed to copy row count: {}", e)))?;
-        self.device.synchronize()?;
+        let d_num_rows = columns[0].num_rows_device().retain();
+        let cached_row_count = columns[0].cached_row_count();
 
         let mut result_columns = Vec::with_capacity(columns.len());
         for (i, col_buf) in columns.into_iter().enumerate() {
@@ -1111,11 +1108,15 @@ impl super::CudaKernelProvider {
             .collect();
         let schema = Schema::new(schema_cols);
 
-        Ok(CudaBuffer::from_columns(
-            result_columns,
-            row_cap,
-            d_num_rows,
-            schema,
-        ))
+        Ok(match cached_row_count {
+            Some(row_count) => CudaBuffer::from_columns_with_host_count(
+                result_columns,
+                row_cap,
+                d_num_rows,
+                schema,
+                row_count,
+            ),
+            None => CudaBuffer::from_columns(result_columns, row_cap, d_num_rows, schema),
+        })
     }
 }
