@@ -184,6 +184,16 @@ extern "C" __global__ void semantic_publication_prepare_model_update_admissibili
        inputs.refusal_destination%alignof(SemanticTrainingCanaryRefusalRecord)) {
         semantic_content_integrity_trap();return;
     }
+    const bool has_retention_anchor=inputs.retention_anchor!=0;
+    const double anchor_lower=__longlong_as_double((long long)inputs.retention_anchor_lower_bits);
+    if(has_retention_anchor) {
+        if(!publication_pointer_span(inputs.retention_anchor,sizeof(SemanticRetentionAnchorRecord),
+                alignof(SemanticRetentionAnchorRecord)) || !isfinite(anchor_lower)) {
+            semantic_content_integrity_trap();return;
+        }
+    } else if(inputs.retention_anchor_lower_bits!=0) {
+        semantic_content_integrity_trap();return;
+    }
     if((inputs.scalar_type!=4 && inputs.scalar_type!=5 && inputs.scalar_type!=6) ||
        !inputs.row_count || !inputs.capacity || !inputs.vocabulary || !inputs.block_positions ||
        inputs.row_count>UINT64_MAX/(4*sizeof(uint64_t)) ||
@@ -348,6 +358,83 @@ extern "C" __global__ void semantic_publication_prepare_model_update_admissibili
         // memory decision belong to the complete-attempt publication gate.
         if(!reason && canary.kind!=5 && (measurement<lower || measurement>upper))reason=2;
         if(!reason && canary.kind!=5 && inputs.accounted_reserved_bytes>canary.memory_limit)reason=3;
+        if(canary.kind==2 && has_retention_anchor) {
+            if(anchor_lower>upper) {
+                semantic_content_integrity_trap();return;
+            }
+            if(!global_reason && availability==2) {
+                auto* anchor=reinterpret_cast<SemanticRetentionAnchorRecord*>(inputs.retention_anchor);
+                const auto& comp_row=comparison.rows[item];
+                semantic_graph::NativeWorkTally anchor_work{};
+                if(anchor->reserved!=0) {
+                    semantic_content_integrity_trap();return;
+                }
+                if(anchor->abi==0) {
+                    const bool zero_payload=
+                        anchor->anchor_correct==0 && anchor->anchor_denominator==0 &&
+                        anchor->anchor_model_generation==0 &&
+                        anchor->row_content_identity[0]==0 && anchor->row_content_identity[1]==0 &&
+                        anchor->row_content_identity[2]==0 && anchor->row_content_identity[3]==0 &&
+                        anchor->seal[0]==0 && anchor->seal[1]==0 &&
+                        anchor->seal[2]==0 && anchor->seal[3]==0;
+                    if(!zero_payload ||
+                       base->header.model_generation!=anchor->phase_start_generation ||
+                       !publication_identity_equal(anchor->phase_instance,base->header.original_instance,&anchor_work)) {
+                        semantic_content_integrity_trap();return;
+                    }
+                    anchor->abi=1;
+                    anchor->anchor_correct=comp_row.baseline_correct;
+                    anchor->anchor_denominator=comp_row.retention_denominator;
+                    anchor->anchor_model_generation=base->header.model_generation;
+                    for(uint32_t word=0;word<4;++word) {
+                        semantic_graph::charge_native(&anchor_work,semantic_graph::NativeWorkEvent::TableSlot,1);
+                        anchor->row_content_identity[word]=row.content_identity[word];
+                    }
+                    semantic_graph::sha256(
+                        reinterpret_cast<const uint8_t*>(anchor),
+                        sizeof(*anchor)-sizeof(anchor->seal),
+                        anchor->seal,
+                        &anchor_work);
+                    semantic_graph::charge_native(
+                        &anchor_work,
+                        semantic_graph::NativeWorkEvent::CanonicalByte,
+                        sizeof(*anchor));
+                } else if(anchor->abi==1) {
+                    uint64_t expected_seal[4]{};
+                    semantic_graph::sha256(
+                        reinterpret_cast<const uint8_t*>(anchor),
+                        sizeof(*anchor)-sizeof(anchor->seal),
+                        expected_seal,
+                        &anchor_work);
+                    semantic_graph::charge_native(
+                        &anchor_work,
+                        semantic_graph::NativeWorkEvent::CanonicalByte,
+                        sizeof(*anchor));
+                    if(!publication_identity_equal(expected_seal,anchor->seal,&anchor_work) ||
+                       !publication_identity_equal(anchor->phase_instance,base->header.original_instance,&anchor_work) ||
+                       !publication_identity_equal(anchor->row_content_identity,row.content_identity,&anchor_work) ||
+                       anchor->anchor_denominator!=comp_row.retention_denominator ||
+                       anchor->anchor_model_generation!=anchor->phase_start_generation ||
+                       anchor->anchor_model_generation>base->header.model_generation) {
+                        semantic_content_integrity_trap();return;
+                    }
+                } else {
+                    semantic_content_integrity_trap();return;
+                }
+                semantic_canary_merge(work,native_work,anchor_work);
+                semantic_canary_charge(work,native_work,1,1);
+                const double anchor_delta=__ddiv_rn(
+                    double(int64_t(comp_row.candidate_correct)-int64_t(anchor->anchor_correct)),
+                    double(comp_row.retention_denominator));
+                if(!reason && !isfinite(anchor_delta)) {
+                    reason=1;
+                    measurement=anchor_delta;
+                } else if(!reason && anchor_delta<anchor_lower) {
+                    reason=10;
+                    measurement=anchor_delta;
+                }
+            }
+        }
         semantic_canary_charge(work,native_work,3*sizeof(SemanticTrainingCanaryResultRecord),1,semantic_graph::NativeWorkEvent::CanonicalByte);
         SemanticTrainingCanaryResultRecord result{};
         result.abi=1;result.kind=canary.kind;result.row_ordinal=canary.row_ordinal;

@@ -593,6 +593,15 @@ unsafe impl DeviceRepr for SemanticTrainingCanaryResultRecord {}
 const _: () = assert!(size_of::<SemanticTrainingCanaryResultRecord>() == 96);
 
 /// Closed device reason for refusing a candidate model update canary.
+///
+/// Deterministic precedence when multiple checks fail simultaneously on the
+/// retained-behavior canary (`kind == 2`):
+/// 1. `IncompleteOperands (5)` or `ProtectedRetentionLost (6)` (evaluated during metric computation)
+/// 2. `NonFiniteMeasurement (1)`
+/// 3. `OutsideBounds (2)` (step-to-step delta outside `[lower_bound, upper_bound]`)
+/// 4. `MemoryLimitExceeded (3)`
+/// 5. `RetainedAnchorBelowFloor (10)` (cumulative delta vs phase-start anchor `< anchor_lower_bound`)
+/// 6. Whole-attempt `WorkLimitExceeded (4)` / `WorkOverflow (8)` in the final pass.
 #[repr(u64)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SemanticTrainingCanaryRefusalReason {
@@ -605,7 +614,73 @@ pub enum SemanticTrainingCanaryRefusalReason {
     GoalWitnessInvalid = 7,
     WorkOverflow = 8,
     GenerationMismatch = 9,
+    RetainedAnchorBelowFloor = 10,
 }
+
+/// GPU-sealed sidecar record pinning the phase-start retained-behavior count
+/// for dual step-jitter + cumulative anchor floor gating on `canary.kind == 2`.
+///
+/// Layout matches `SemanticRetentionAnchorRecord` in `semantic_transition_device.cuh`:
+/// 144 bytes (18 little-endian `u64` words), with `seal` holding the SHA-256 digest
+/// over the preceding 112 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SemanticRetentionAnchorRecord {
+    pub abi: u64,
+    pub anchor_correct: u64,
+    pub anchor_denominator: u64,
+    pub anchor_model_generation: u64,
+    pub phase_start_generation: u64,
+    pub reserved: u64,
+    pub row_content_identity: [u64; 4],
+    pub phase_instance: [u64; 4],
+    pub seal: [u64; 4],
+}
+
+const _: () = assert!(size_of::<SemanticRetentionAnchorRecord>() == 144);
+
+impl SemanticRetentionAnchorRecord {
+    pub fn canonical_payload_bytes(&self) -> [u8; 112] {
+        let mut out = [0u8; 112];
+        let words: [u64; 14] = [
+            self.abi,
+            self.anchor_correct,
+            self.anchor_denominator,
+            self.anchor_model_generation,
+            self.phase_start_generation,
+            self.reserved,
+            self.row_content_identity[0],
+            self.row_content_identity[1],
+            self.row_content_identity[2],
+            self.row_content_identity[3],
+            self.phase_instance[0],
+            self.phase_instance[1],
+            self.phase_instance[2],
+            self.phase_instance[3],
+        ];
+        for (i, w) in words.iter().enumerate() {
+            out[i * 8..(i + 1) * 8].copy_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+
+    pub fn expected_seal(&self) -> [u64; 4] {
+        let digest: [u8; 32] = Sha256::digest(self.canonical_payload_bytes()).into();
+        std::array::from_fn(|i| u64::from_le_bytes(digest[i * 8..(i + 1) * 8].try_into().unwrap()))
+    }
+
+    pub fn verify_sealed(&self, expected_phase_instance: [u64; 4]) -> bool {
+        self.abi == 1
+            && self.reserved == 0
+            && self.anchor_denominator > 0
+            && self.anchor_model_generation == self.phase_start_generation
+            && self.phase_instance == expected_phase_instance
+            && self.seal == self.expected_seal()
+    }
+}
+
+// SAFETY: the fixed CUDA ABI contains only u64 words.
+unsafe impl DeviceRepr for SemanticRetentionAnchorRecord {}
 
 /// Device-authored evidence for the highest-precedence failed update canary.
 ///
@@ -642,6 +717,7 @@ impl SemanticTrainingCanaryRefusalRecord {
             7 => Some(SemanticTrainingCanaryRefusalReason::GoalWitnessInvalid),
             8 => Some(SemanticTrainingCanaryRefusalReason::WorkOverflow),
             9 => Some(SemanticTrainingCanaryRefusalReason::GenerationMismatch),
+            10 => Some(SemanticTrainingCanaryRefusalReason::RetainedAnchorBelowFloor),
             _ => None,
         }
     }
@@ -3833,5 +3909,60 @@ impl SemanticTrainingViewArena {
     }
     pub(crate) fn original_source_count(&self) -> u64 {
         self.initial_row_count as u64
+    }
+}
+
+#[cfg(test)]
+mod retention_anchor_tests {
+    use super::*;
+
+    #[test]
+    fn retention_anchor_record_seal_and_refusal_reason_roundtrip() {
+        assert_eq!(size_of::<SemanticRetentionAnchorRecord>(), 144);
+        let phase_instance = [0xaaaa, 0xbbbb, 0xcccc, 0xdddd];
+        let mut rec = SemanticRetentionAnchorRecord {
+            abi: 1,
+            anchor_correct: 1500,
+            anchor_denominator: 1941,
+            anchor_model_generation: 1,
+            phase_start_generation: 1,
+            reserved: 0,
+            row_content_identity: [1, 2, 3, 4],
+            phase_instance,
+            seal: [0; 4],
+        };
+        rec.seal = rec.expected_seal();
+        assert!(rec.verify_sealed(phase_instance));
+
+        // Any tamper or phase mismatch fails verification.
+        assert!(!rec.verify_sealed([0xaaaa ^ 1, 0xbbbb, 0xcccc, 0xdddd]));
+        let mut bad_seal = rec;
+        bad_seal.seal[0] ^= 1;
+        assert!(!bad_seal.verify_sealed(phase_instance));
+
+        let mut bad_correct = rec;
+        bad_correct.anchor_correct -= 1;
+        assert!(!bad_correct.verify_sealed(phase_instance));
+
+        let mut bad_gen = rec;
+        bad_gen.anchor_model_generation = 2;
+        bad_gen.seal = bad_gen.expected_seal();
+        assert!(!bad_gen.verify_sealed(phase_instance));
+
+        let mut bad_reserved = rec;
+        bad_reserved.reserved = 1;
+        bad_reserved.seal = bad_reserved.expected_seal();
+        assert!(!bad_reserved.verify_sealed(phase_instance));
+
+        let refusal = SemanticTrainingCanaryRefusalRecord {
+            abi: 1,
+            reason: 10,
+            kind: 2,
+            ..SemanticTrainingCanaryRefusalRecord::default()
+        };
+        assert_eq!(
+            refusal.reason(),
+            Some(SemanticTrainingCanaryRefusalReason::RetainedAnchorBelowFloor)
+        );
     }
 }

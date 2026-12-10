@@ -366,6 +366,10 @@ fn stream_comparison_native_work_ceiling(
     // visits every publication query and protected position, and checks three
     // identities per canary. Its two result passes visit five rows each; final
     // refusal validation visits five results and four identity words.
+    // Optional GPU-sealed retention anchor check on canary.kind == 2 adds at most
+    // 13 TableSlots (3 identity checks + 1 bound check), 144 CanonicalBytes, and
+    // 1 SHA-256 over the 112-byte anchor payload.
+    let anchor_bytes = size_of::<crate::SemanticRetentionAnchorRecord>() as u64;
     let gate_slots = stream_work_sum(&[
         2 * 4,
         4,
@@ -376,6 +380,7 @@ fn stream_comparison_native_work_ceiling(
         5,
         5,
         5 + 4,
+        13,
     ])?;
     let word = size_of::<u64>() as u64;
     let refusal_bytes = size_of::<SemanticTrainingCanaryRefusalRecord>() as u64;
@@ -389,6 +394,7 @@ fn stream_comparison_native_work_ceiling(
         5 * word,
         refusal_bytes + size_of::<u8>() as u64 + 6 * word,
         6 * word,
+        anchor_bytes,
     ])?;
     stream_work_events(
         &mut ceiling,
@@ -421,6 +427,7 @@ fn stream_comparison_native_work_ceiling(
         size_of::<ModelForwardReceipt>() as u64 - 32,
         2,
     )?;
+    stream_work_hash(&mut ceiling, anchor_bytes - 32, 1)?;
     native_work_bound::native_work_ceiling_units(ceiling)?;
     Ok(ceiling)
 }

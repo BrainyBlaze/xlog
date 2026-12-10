@@ -150,7 +150,7 @@ impl ControlFacts {
                 || measured.row_ordinal != frozen.row_ordinal
                 || measured.identity != frozen.identity
                 || measured.availability > 2
-                || measured.reason > 9
+                || measured.reason > 10
                 || !f64::from_bits(frozen.lower_bound_bits).is_finite()
                 || !f64::from_bits(frozen.upper_bound_bits).is_finite()
                 || frozen.memory_limit == 0

@@ -28,9 +28,9 @@ pub use semantic_transition::{
     DirectCheckpointSummary, DirectEditComponentDiagnostic, DirectFeedbackIntervention,
     DirectFoldAssignment, DirectHostIoDelta, DirectOutputIntent, DirectPolicyGradients,
     DirectPolicyInputs, DirectProposalStepDiagnostics, DirectPublishedState,
-    DirectRuleLibraryInput, DirectSemanticSession, DirectStandalonePolicyRow,
-    DirectStandalonePolicyRowOutcome, DirectStepContinuationInput, DirectStepInputViews,
-    DirectStepOutcome,
+    DirectRetentionAnchorState, DirectRuleLibraryInput, DirectSemanticSession,
+    DirectStandalonePolicyRow, DirectStandalonePolicyRowOutcome, DirectStepContinuationInput,
+    DirectStepInputViews, DirectStepOutcome,
 };
 pub use semantic_transition::{
     SemanticDetachedColdTaskContext, SemanticEvaluationForkOrigin,
@@ -94,8 +94,8 @@ pub use semantic_program_image::{
 };
 pub use semantic_training_view::{
     validate_training_view_layout, SemanticCleanConditioningLaw, SemanticMaskWeightingLaw,
-    SemanticSelectedTrainingView, SemanticTrainingCanary, SemanticTrainingCanaryKind,
-    SemanticTrainingCanaryRecord, SemanticTrainingCanaryRefusalReason,
+    SemanticRetentionAnchorRecord, SemanticSelectedTrainingView, SemanticTrainingCanary,
+    SemanticTrainingCanaryKind, SemanticTrainingCanaryRecord, SemanticTrainingCanaryRefusalReason,
     SemanticTrainingCanaryRefusalRecord, SemanticTrainingCanarySource, SemanticTrainingDomain,
     SemanticTrainingManifest, SemanticTrainingObjective, SemanticTrainingObjectiveGroup,
     SemanticTrainingObjectiveGroupKind, SemanticTrainingObjectiveGroupRecord,
