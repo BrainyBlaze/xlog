@@ -464,6 +464,33 @@ static void dual_retention_anchor_barrier_seals_enforces_and_traps() {
             h.refusal_destination.reason == 6,
             "protected_lost reason=6 did not take precedence over anchor reason=10");
 
+    // 7b. Rebound anchor after DirectSemanticSession::handoff_model_context (new target
+    //     original_instance + recomputed SHA-256 seal) is accepted on target session and
+    //     continues enforcing cumulative anchor floor against original phase-start count.
+    {
+        const uint64_t next_orig[4]{0x5555, 0x6666, 0x7777, 0x8888};
+        SemanticRetentionAnchorRecord rebound = h.anchor;
+        std::copy(next_orig, next_orig + 4, rebound.phase_instance);
+        semantic_graph::sha256(reinterpret_cast<const uint8_t*>(&rebound),
+            offsetof(SemanticRetentionAnchorRecord, seal), rebound.seal, nullptr);
+        SemanticRetentionAnchorRecord saved = h.anchor;
+        h.anchor = rebound;
+        h.setup(12, 1500, 1499, 1941, 0);
+        std::copy(next_orig, next_orig + 4, h.banks[0].header.original_instance);
+        semantic_publication_prepare_model_update_admissibility(h.build_inputs(true, 0.0));
+        require(h.admissibility_destination == 0 && h.results[1].reason == 10 &&
+                h.refusal_destination.reason == 10 &&
+                __longlong_as_double((long long)h.refusal_destination.measurement_bits) == (-1.0 / 1941.0),
+                "rebound anchor on handoff target did not enforce reason=10");
+        h.setup(12, 1508, 1506, 1941, 0);
+        std::copy(next_orig, next_orig + 4, h.banks[0].header.original_instance);
+        semantic_publication_prepare_model_update_admissibility(h.build_inputs(true, 0.0));
+        require(h.admissibility_destination == 1 && h.refusal_destination.reason == 0 &&
+                h.results[1].reason == 0,
+                "rebound anchor on handoff target erroneously refused allowed jitter above anchor");
+        h.anchor = saved;
+    }
+
     // 8. Fail-closed integrity traps on tampering / phase mismatch / mid-phase reset / bad config.
     const SemanticRetentionAnchorRecord good_anchor = h.anchor;
 
