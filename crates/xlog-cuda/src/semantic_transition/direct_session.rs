@@ -1900,20 +1900,99 @@ impl DirectSemanticSession {
     }
 
     /// Zero-copy model slab handoff from source session into target session.
+    ///
+    /// Preserves the source session's phase retention anchor state across task-session
+    /// handoffs: validates any GPU-resident `SemanticRetentionAnchorRecord` against the
+    /// source `original_instance`, rebinds its `phase_instance` (and recomputes its
+    /// FIPS 180-4 SHA-256 `seal` when `abi == 1`) to the target's fresh `original_instance`,
+    /// uploads it to the target GPU sidecar buffer, and preserves `retention_anchor_lower_bound`
+    /// and `retention_anchor_phase_start_generation` verbatim.
     pub fn handoff_model_context(
         &self,
         target: &mut DirectSemanticSession,
         target_parent: SemanticParentBinding,
         allocate_candidate_slab: bool,
     ) -> Result<DirectPublishedState, SemanticTransitionError> {
+        if self.active_capture.is_some() {
+            return Err(publication_input_error(
+                "cannot hand off model context during active segment capture",
+            ));
+        }
         let active_owner = self.slab_owners[self.active_slab_index]
             .as_ref()
             .ok_or(SemanticTransitionError::NotBound)?;
-        target.bind_parent_slab_inner(
+        let src_storage = self
+            .inner
+            .publication
+            .as_ref()
+            .ok_or(SemanticTransitionError::NotBound)?;
+        self.inner
+            .stream
+            .synchronize()
+            .map_err(|e| runtime_error("sync source stream before handoff_model_context", e))?;
+        let src_ctrl = sync_dtoh_vec::<PublicationControl>(
+            &self.inner.stream,
+            src_storage.control.device_ptr_value(),
+            1,
+        )?[0];
+        let src_active_bank = (src_ctrl.word & 1) as usize;
+        let src_bank = sync_dtoh_vec::<PublicationBank>(
+            &self.inner.stream,
+            src_storage.banks[src_active_bank].device_ptr_value(),
+            1,
+        )?[0];
+        let src_orig_words = identity_words(*src_bank.header.original_instance.as_bytes());
+        let src_model_gen = src_bank.header.model_generation;
+        let src_anchor = if let Some(buf) = &self.retention_anchor_buf {
+            Some(
+                sync_dtoh_vec::<SemanticRetentionAnchorRecord>(
+                    &self.inner.stream,
+                    buf.device_ptr_value(),
+                    1,
+                )?[0],
+            )
+        } else {
+            None
+        };
+        // Pre-validate source anchor integrity before mutating target publication state.
+        let _ = rebind_retention_anchor_for_handoff(
+            self.retention_anchor_lower_bound,
+            self.retention_anchor_phase_start_generation,
+            src_anchor,
+            src_orig_words,
+            src_model_gen,
+            src_orig_words,
+            target_parent.model_generation,
+        )?;
+        let published = target.bind_parent_slab_inner(
             target_parent,
             Some(Arc::clone(active_owner)),
             allocate_candidate_slab,
-        )
+        )?;
+        let dst_orig_words = identity_words(*published.original_instance.as_bytes());
+        let (dst_lower, dst_start_gen, dst_anchor) = rebind_retention_anchor_for_handoff(
+            self.retention_anchor_lower_bound,
+            self.retention_anchor_phase_start_generation,
+            src_anchor,
+            src_orig_words,
+            src_model_gen,
+            dst_orig_words,
+            published.model_generation,
+        )?;
+        target.retention_anchor_phase_start_generation = dst_start_gen;
+        target.retention_anchor_lower_bound = dst_lower;
+        if let Some(rebound) = dst_anchor {
+            let buf = allocate_zeroed_publication::<SemanticRetentionAnchorRecord>(
+                &target.inner.provider,
+                &target.inner.stream,
+                1,
+            )?;
+            sync_htod_slice(&target.inner.stream, &[rebound], buf.device_ptr_value())?;
+            target.retention_anchor_buf = Some(buf);
+        } else {
+            target.retention_anchor_buf = None;
+        }
+        Ok(published)
     }
 
     fn bind_parent_slab_inner(
@@ -8583,6 +8662,112 @@ impl DirectSemanticSession {
             contract_model_generation,
         )
     }
+
+    #[doc(hidden)]
+    pub fn rebind_retention_anchor_for_handoff_for_test(
+        lower_bound: Option<f64>,
+        phase_start_generation: Option<u64>,
+        source_record: Option<SemanticRetentionAnchorRecord>,
+        source_original_instance: [u64; 4],
+        source_model_generation: u64,
+        target_original_instance: [u64; 4],
+        target_model_generation: u64,
+    ) -> Result<
+        (
+            Option<f64>,
+            Option<u64>,
+            Option<SemanticRetentionAnchorRecord>,
+        ),
+        SemanticTransitionError,
+    > {
+        rebind_retention_anchor_for_handoff(
+            lower_bound,
+            phase_start_generation,
+            source_record,
+            source_original_instance,
+            source_model_generation,
+            target_original_instance,
+            target_model_generation,
+        )
+    }
+}
+
+fn rebind_retention_anchor_for_handoff(
+    lower_bound: Option<f64>,
+    phase_start_generation: Option<u64>,
+    source_record: Option<SemanticRetentionAnchorRecord>,
+    source_original_instance: [u64; 4],
+    source_model_generation: u64,
+    target_original_instance: [u64; 4],
+    target_model_generation: u64,
+) -> Result<
+    (
+        Option<f64>,
+        Option<u64>,
+        Option<SemanticRetentionAnchorRecord>,
+    ),
+    SemanticTransitionError,
+> {
+    if let Some(lower) = lower_bound {
+        if !lower.is_finite() {
+            return Err(publication_input_error(
+                "non-finite retention anchor lower bound during model handoff",
+            ));
+        }
+        if source_record.is_none() {
+            return Err(publication_input_error(
+                "enabled retention anchor missing GPU record during model handoff",
+            ));
+        }
+    }
+    let rebound = if let Some(mut rec) = source_record {
+        if rec.reserved != 0 {
+            return Err(publication_input_error(
+                "invalid reserved word in source retention anchor during model handoff",
+            ));
+        }
+        if phase_start_generation != Some(rec.phase_start_generation) {
+            return Err(publication_input_error(
+                "source retention anchor phase_start_generation mismatch during model handoff",
+            ));
+        }
+        if rec.abi == 1 {
+            if !rec.verify_sealed(source_original_instance)
+                || rec.anchor_model_generation > source_model_generation
+                || rec.anchor_model_generation > target_model_generation
+            {
+                return Err(publication_input_error(
+                    "source GPU retention anchor failed seal or generation verification during model handoff",
+                ));
+            }
+            rec.phase_instance = target_original_instance;
+            rec.seal = rec.expected_seal();
+        } else if rec.abi == 0 {
+            if lower_bound.is_none()
+                || rec.anchor_correct != 0
+                || rec.anchor_denominator != 0
+                || rec.anchor_model_generation != 0
+                || rec.row_content_identity != [0; 4]
+                || rec.seal != [0; 4]
+                || rec.phase_instance != source_original_instance
+                || rec.phase_start_generation > source_model_generation
+                || rec.phase_start_generation > target_model_generation
+            {
+                return Err(publication_input_error(
+                    "invalid unsealed source retention anchor during model handoff",
+                ));
+            }
+            rec.phase_instance = target_original_instance;
+        } else {
+            return Err(publication_input_error(
+                "unsupported source retention anchor ABI during model handoff",
+            ));
+        }
+        Some(rec)
+    } else {
+        None
+    };
+    Ok((lower_bound, phase_start_generation, rebound))
 }
 
 fn encode_retention_anchor_checkpoint_trailer(

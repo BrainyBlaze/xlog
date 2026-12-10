@@ -293,3 +293,206 @@ fn checkpoint_v1_and_v2_retention_anchor_trailer_codec_and_fail_closed() {
         .is_err()
     );
 }
+
+#[cfg(feature = "semantic-policy")]
+#[test]
+fn handoff_model_context_rebinds_retention_anchor_and_fails_closed() {
+    use xlog_cuda::DirectSemanticSession;
+
+    let orig0 = [0x1111, 0x2222, 0x3333, 0x4444];
+    let mut anchor = SemanticRetentionAnchorRecord {
+        abi: 1,
+        anchor_correct: 1500,
+        anchor_denominator: 1941,
+        anchor_model_generation: 1,
+        phase_start_generation: 1,
+        reserved: 0,
+        row_content_identity: [0x801, 0x901, 0, 0],
+        phase_instance: orig0,
+        seal: [0; 4],
+    };
+    anchor.seal = anchor.expected_seal();
+
+    // 1. Multi-hop handoff chain across 25 task sessions preserves original anchor_correct,
+    //    phase_start_generation=1, and lower_bound=0.0 while rotating phase_instance + SHA-256 seal.
+    let mut cur_inst = orig0;
+    let mut cur_rec = anchor;
+    let mut cur_lower = Some(0.0);
+    let mut cur_start = Some(1);
+    for hop in 1u64..=25 {
+        let next_inst = [0x1111 + hop, 0x2222 + hop, 0x3333 + hop, 0x4444 + hop];
+        let (next_lower, next_start, next_rec) =
+            DirectSemanticSession::rebind_retention_anchor_for_handoff_for_test(
+                cur_lower,
+                cur_start,
+                Some(cur_rec),
+                cur_inst,
+                hop,
+                next_inst,
+                hop,
+            )
+            .expect("sealed anchor handoff must succeed");
+        let rec = next_rec.expect("sealed record preserved");
+        assert_eq!(next_lower, Some(0.0));
+        assert_eq!(next_start, Some(1));
+        assert_eq!(rec.anchor_correct, 1500);
+        assert_eq!(rec.anchor_denominator, 1941);
+        assert_eq!(rec.anchor_model_generation, 1);
+        assert_eq!(rec.phase_start_generation, 1);
+        assert_eq!(rec.row_content_identity, [0x801, 0x901, 0, 0]);
+        assert_eq!(rec.phase_instance, next_inst);
+        assert!(rec.verify_sealed(next_inst));
+        assert!(!rec.verify_sealed(cur_inst));
+        cur_inst = next_inst;
+        cur_rec = rec;
+        cur_lower = next_lower;
+        cur_start = next_start;
+    }
+
+    // 2. Sealed anchor temporarily disabled (lower=None) is still rebound and preserved so
+    //    re-enabling on the target session cannot reset the phase-start anchor.
+    let next_inst = [0x9001, 0x9002, 0x9003, 0x9004];
+    let (lower, start, rec) = DirectSemanticSession::rebind_retention_anchor_for_handoff_for_test(
+        None,
+        Some(1),
+        Some(cur_rec),
+        cur_inst,
+        25,
+        next_inst,
+        25,
+    )
+    .expect("disabled sealed anchor handoff");
+    assert_eq!(lower, None);
+    assert_eq!(start, Some(1));
+    let rec = rec.expect("sealed anchor retained even when disabled");
+    assert!(rec.verify_sealed(next_inst));
+
+    // 3. Unsealed anchor (abi=0) enabled before first Update rebinds phase_instance cleanly.
+    let unsealed = SemanticRetentionAnchorRecord {
+        abi: 0,
+        anchor_correct: 0,
+        anchor_denominator: 0,
+        anchor_model_generation: 0,
+        phase_start_generation: 1,
+        reserved: 0,
+        row_content_identity: [0; 4],
+        phase_instance: orig0,
+        seal: [0; 4],
+    };
+    let (lower, start, rec) = DirectSemanticSession::rebind_retention_anchor_for_handoff_for_test(
+        Some(0.0),
+        Some(1),
+        Some(unsealed),
+        orig0,
+        1,
+        next_inst,
+        1,
+    )
+    .expect("unsealed anchor handoff at phase start");
+    assert_eq!(lower, Some(0.0));
+    assert_eq!(start, Some(1));
+    let rec = rec.expect("unsealed record preserved");
+    assert_eq!(rec.abi, 0);
+    assert_eq!(rec.phase_instance, next_inst);
+    assert_eq!(rec.seal, [0; 4]);
+
+    // 4. Disabled session without anchor buffer preserves original phase_start_generation
+    //    (both mid-phase Some(1) and legacy v1 mid-phase None) — handoff never resets it to G_cur!
+    let (lower, start, rec) = DirectSemanticSession::rebind_retention_anchor_for_handoff_for_test(
+        None,
+        Some(1),
+        None,
+        orig0,
+        12,
+        next_inst,
+        12,
+    )
+    .expect("disabled mid-phase handoff");
+    assert_eq!(lower, None);
+    assert_eq!(start, Some(1));
+    assert!(rec.is_none());
+
+    let (lower, start, rec) = DirectSemanticSession::rebind_retention_anchor_for_handoff_for_test(
+        None, None, None, orig0, 12, next_inst, 12,
+    )
+    .expect("legacy v1 mid-phase handoff");
+    assert_eq!(lower, None);
+    assert_eq!(start, None);
+    assert!(rec.is_none());
+
+    // 5. Fail-closed rejections on tampering / generation rollback / invariant violations.
+    let mut tampered = anchor;
+    tampered.seal[0] ^= 1;
+    assert!(
+        DirectSemanticSession::rebind_retention_anchor_for_handoff_for_test(
+            Some(0.0),
+            Some(1),
+            Some(tampered),
+            orig0,
+            5,
+            next_inst,
+            5,
+        )
+        .is_err()
+    );
+    assert!(
+        DirectSemanticSession::rebind_retention_anchor_for_handoff_for_test(
+            Some(0.0),
+            Some(1),
+            Some(anchor),
+            [0x1111, 0x2222, 0x3333, 0x4445],
+            5,
+            next_inst,
+            5,
+        )
+        .is_err()
+    );
+    assert!(
+        DirectSemanticSession::rebind_retention_anchor_for_handoff_for_test(
+            Some(0.0),
+            Some(1),
+            Some(anchor),
+            orig0,
+            5,
+            next_inst,
+            0,
+        )
+        .is_err()
+    );
+    assert!(
+        DirectSemanticSession::rebind_retention_anchor_for_handoff_for_test(
+            Some(0.0),
+            Some(1),
+            None,
+            orig0,
+            5,
+            next_inst,
+            5,
+        )
+        .is_err()
+    );
+    assert!(
+        DirectSemanticSession::rebind_retention_anchor_for_handoff_for_test(
+            Some(0.0),
+            Some(2),
+            Some(anchor),
+            orig0,
+            5,
+            next_inst,
+            5,
+        )
+        .is_err()
+    );
+    assert!(
+        DirectSemanticSession::rebind_retention_anchor_for_handoff_for_test(
+            None,
+            Some(1),
+            Some(unsealed),
+            orig0,
+            1,
+            next_inst,
+            1,
+        )
+        .is_err()
+    );
+}
