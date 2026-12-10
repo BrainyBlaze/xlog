@@ -14,9 +14,9 @@ use crate::cuda_graph::{CapturedCudaGraph, ConditionalCudaGraphSequenceBuilder};
 use crate::dlpack::DlpackManagedTensor;
 use crate::semantic_hypergraph::{SemanticAdmissionLimits, SemanticRootMaterial};
 use crate::semantic_training_view::{
-    SemanticSelectedTrainingView, SemanticTrainingCanaryRefusalRecord,
-    SemanticTrainingCanaryResultRecord, SemanticTrainingCanarySource, SemanticTrainingObjective,
-    SemanticTrainingViewRow,
+    SemanticRetentionAnchorRecord, SemanticSelectedTrainingView,
+    SemanticTrainingCanaryRefusalRecord, SemanticTrainingCanaryResultRecord,
+    SemanticTrainingCanarySource, SemanticTrainingObjective, SemanticTrainingViewRow,
 };
 use cudarc::driver::sys;
 use sha2::{Digest, Sha256};
@@ -28,8 +28,24 @@ use std::path::Path;
 use std::sync::Arc;
 
 const DIRECT_CKPT_MAGIC: &[u8; 8] = b"XLOGDCK1";
-const DIRECT_CKPT_VERSION: u32 = 1;
+const DIRECT_CKPT_VERSION_V1: u32 = 1;
+const DIRECT_CKPT_VERSION: u32 = 2;
 const PINNED_CHUNK_BYTES: usize = 64 * 1024 * 1024;
+
+/// Host-observable snapshot of the GPU-sealed phase retention anchor sidecar
+/// used for dual step-jitter + cumulative anchor floor checks on `canary.kind == 2`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DirectRetentionAnchorState {
+    pub enabled: bool,
+    pub sealed: bool,
+    pub anchor_correct: u64,
+    pub anchor_denominator: u64,
+    pub anchor_model_generation: u64,
+    pub phase_start_generation: Option<u64>,
+    pub anchor_lower_bound: Option<f64>,
+    pub row_content_identity: [u64; 4],
+    pub phase_instance: [u64; 4],
+}
 
 /// Summary of the currently published canonical bank on GPU.
 #[derive(Clone, Debug)]
@@ -962,6 +978,9 @@ pub struct DirectSemanticSession {
     continuation_dir_full: Option<TrackedCudaSlice<PublicationRange>>,
     continuation_table_slot: Option<usize>,
     standalone_policy: Option<StandalonePolicyWork>,
+    retention_anchor_buf: Option<TrackedCudaSlice<SemanticRetentionAnchorRecord>>,
+    retention_anchor_lower_bound: Option<f64>,
+    retention_anchor_phase_start_generation: Option<u64>,
 }
 
 impl DirectSemanticSession {
@@ -1087,6 +1106,9 @@ impl DirectSemanticSession {
             continuation_dir_full: None,
             continuation_table_slot: None,
             standalone_policy: None,
+            retention_anchor_buf: None,
+            retention_anchor_lower_bound: None,
+            retention_anchor_phase_start_generation: None,
         })
     }
 
@@ -2562,7 +2584,181 @@ impl DirectSemanticSession {
         }
         self.inner.rng = Some(rng);
         self.inner.next_proposal = u64::from(rng.proposal);
+        if operation != 4 {
+            self.retention_anchor_phase_start_generation = Some(bank.header.model_generation);
+            self.retention_anchor_buf = None;
+            self.retention_anchor_lower_bound = None;
+        }
         Ok(())
+    }
+
+    /// Configure the optional dual retention canary barrier (`canary.kind == 2`).
+    ///
+    /// - `None`: disables cumulative anchor enforcement (preserves step-only behavior).
+    ///   An already-sealed GPU anchor for the current phase is retained untouched so
+    ///   re-enabling within the same phase cannot reset the anchor.
+    /// - `Some(lower_bound)`: enables cumulative anchor floor enforcement
+    ///   `(candidate_correct - anchor_correct) / retention_denominator >= lower_bound`
+    ///   alongside the existing step-to-step bounds.
+    ///   - If a valid sealed anchor already exists for the active `original_instance`
+    ///     (for example after `restore_checkpoint` on a `v2` checkpoint), it is preserved
+    ///     verbatim and only `lower_bound` is updated.
+    ///   - Otherwise, an unsealed (`abi == 0`) GPU sidecar record is initialized only when
+    ///     the session is still at `phase_start_generation` (fresh start or right after
+    ///     `transition_learning_phase`), and the first `Update` seals it on GPU with SHA-256.
+    ///   - Attempting to enable an unsealed anchor mid-phase (including after restoring a
+    ///     `v1` checkpoint with `model_generation > contract.model_generation`) fails closed.
+    pub fn configure_retention_anchor(
+        &mut self,
+        anchor_lower_bound: Option<f64>,
+    ) -> Result<DirectRetentionAnchorState, SemanticTransitionError> {
+        if self.active_capture.is_some() {
+            return Err(publication_input_error(
+                "cannot configure retention anchor during active segment capture",
+            ));
+        }
+        let storage = Arc::clone(
+            self.inner
+                .publication
+                .as_ref()
+                .ok_or(SemanticTransitionError::NotBound)?,
+        );
+        let stream = Arc::clone(&self.inner.stream);
+        stream
+            .synchronize()
+            .map_err(|e| runtime_error("sync before configure_retention_anchor", e))?;
+        let Some(lower) = anchor_lower_bound else {
+            if let Some(buf) = &self.retention_anchor_buf {
+                let rec = sync_dtoh_vec::<SemanticRetentionAnchorRecord>(
+                    &stream,
+                    buf.device_ptr_value(),
+                    1,
+                )?[0];
+                if rec.abi == 0 {
+                    self.retention_anchor_buf = None;
+                }
+            }
+            self.retention_anchor_lower_bound = None;
+            return self.retention_anchor_state();
+        };
+        if !lower.is_finite() {
+            return Err(publication_input_error(
+                "retention anchor lower bound must be finite",
+            ));
+        }
+        let ctrl =
+            sync_dtoh_vec::<PublicationControl>(&stream, storage.control.device_ptr_value(), 1)?[0];
+        let active_bank = (ctrl.word & 1) as usize;
+        let bank = sync_dtoh_vec::<PublicationBank>(
+            &stream,
+            storage.banks[active_bank].device_ptr_value(),
+            1,
+        )?[0];
+        let orig_words = identity_words(*bank.header.original_instance.as_bytes());
+
+        if let Some(buf) = &self.retention_anchor_buf {
+            let rec =
+                sync_dtoh_vec::<SemanticRetentionAnchorRecord>(&stream, buf.device_ptr_value(), 1)?
+                    [0];
+            if rec.abi == 1 {
+                if rec.verify_sealed(orig_words)
+                    && rec.anchor_model_generation <= bank.header.model_generation
+                {
+                    self.retention_anchor_lower_bound = Some(lower);
+                    return self.retention_anchor_state();
+                }
+                return Err(publication_input_error(
+                    "existing GPU retention anchor failed seal or phase-instance verification",
+                ));
+            }
+        }
+
+        let Some(start_gen) = self.retention_anchor_phase_start_generation else {
+            return Err(publication_input_error(
+                "cannot enable unsealed retention anchor mid-phase without saved v2 anchor or transition_learning_phase",
+            ));
+        };
+        if bank.header.model_generation != start_gen {
+            return Err(publication_input_error(
+                "cannot enable unsealed retention anchor mid-phase after model generation advanced",
+            ));
+        }
+        let unsealed = SemanticRetentionAnchorRecord {
+            abi: 0,
+            anchor_correct: 0,
+            anchor_denominator: 0,
+            anchor_model_generation: 0,
+            phase_start_generation: start_gen,
+            reserved: 0,
+            row_content_identity: [0; 4],
+            phase_instance: orig_words,
+            seal: [0; 4],
+        };
+        if let Some(buf) = &self.retention_anchor_buf {
+            sync_htod_slice(&stream, &[unsealed], buf.device_ptr_value())?;
+        } else {
+            let buf = allocate_zeroed_publication::<SemanticRetentionAnchorRecord>(
+                &self.inner.provider,
+                &stream,
+                1,
+            )?;
+            sync_htod_slice(&stream, &[unsealed], buf.device_ptr_value())?;
+            self.retention_anchor_buf = Some(buf);
+        }
+        self.retention_anchor_lower_bound = Some(lower);
+        self.retention_anchor_state()
+    }
+
+    /// Observe the current GPU-resident retention anchor sidecar state.
+    pub fn retention_anchor_state(
+        &self,
+    ) -> Result<DirectRetentionAnchorState, SemanticTransitionError> {
+        let storage = self
+            .inner
+            .publication
+            .as_ref()
+            .ok_or(SemanticTransitionError::NotBound)?;
+        let stream = &self.inner.stream;
+        stream
+            .synchronize()
+            .map_err(|e| runtime_error("sync before retention_anchor_state", e))?;
+        let ctrl =
+            sync_dtoh_vec::<PublicationControl>(stream, storage.control.device_ptr_value(), 1)?[0];
+        let active_bank = (ctrl.word & 1) as usize;
+        let bank = sync_dtoh_vec::<PublicationBank>(
+            stream,
+            storage.banks[active_bank].device_ptr_value(),
+            1,
+        )?[0];
+        let orig_words = identity_words(*bank.header.original_instance.as_bytes());
+        if let Some(buf) = &self.retention_anchor_buf {
+            let rec =
+                sync_dtoh_vec::<SemanticRetentionAnchorRecord>(stream, buf.device_ptr_value(), 1)?
+                    [0];
+            Ok(DirectRetentionAnchorState {
+                enabled: self.retention_anchor_lower_bound.is_some(),
+                sealed: rec.abi == 1,
+                anchor_correct: rec.anchor_correct,
+                anchor_denominator: rec.anchor_denominator,
+                anchor_model_generation: rec.anchor_model_generation,
+                phase_start_generation: self.retention_anchor_phase_start_generation,
+                anchor_lower_bound: self.retention_anchor_lower_bound,
+                row_content_identity: rec.row_content_identity,
+                phase_instance: rec.phase_instance,
+            })
+        } else {
+            Ok(DirectRetentionAnchorState {
+                enabled: false,
+                sealed: false,
+                anchor_correct: 0,
+                anchor_denominator: 0,
+                anchor_model_generation: 0,
+                phase_start_generation: self.retention_anchor_phase_start_generation,
+                anchor_lower_bound: None,
+                row_content_identity: [0; 4],
+                phase_instance: orig_words,
+            })
+        }
     }
 
     pub fn published_state(&self) -> Result<DirectPublishedState, SemanticTransitionError> {
@@ -4899,6 +5095,15 @@ impl DirectSemanticSession {
             let accounted_reserved_bytes = update
                 .accounted_external_bytes
                 .saturating_add(self.inner.provider.memory().allocated_bytes());
+            let (retention_anchor_ptr, retention_anchor_lower_bits) =
+                if let Some(lower) = self.retention_anchor_lower_bound {
+                    let buf = self.retention_anchor_buf.as_ref().ok_or_else(|| {
+                        publication_input_error("retention anchor enabled without GPU buffer")
+                    })?;
+                    (buf.device_ptr_value(), lower.to_bits())
+                } else {
+                    (0, 0)
+                };
             let canary_inputs = ModelUpdateCanaryInputs {
                 control: storage.control.device_ptr_value(),
                 lease: step.reader.device_ptr_value(),
@@ -4939,6 +5144,8 @@ impl DirectSemanticSession {
                 admissibility_destination: update.admissibility.device_ptr_value(),
                 refusal_destination: update.refusal.device_ptr_value(),
                 native_work: sink_ptr,
+                retention_anchor: retention_anchor_ptr,
+                retention_anchor_lower_bits,
             };
             let mut adm_rec = self.inner.domain.new_strict_recorder();
             storage.record(&mut adm_rec);
@@ -4964,6 +5171,11 @@ impl DirectSemanticSession {
             adm_rec.write(&update.admissibility);
             adm_rec.write(&update.refusal);
             adm_rec.read_write(&self.native_work_sink);
+            if self.retention_anchor_lower_bound.is_some() {
+                if let Some(buf) = &self.retention_anchor_buf {
+                    adm_rec.read_write(buf);
+                }
+            }
             let adm_k = self.kernels.update_admissibility.clone();
             enqueue_recorded(
                 &self.inner.domain,
@@ -6309,6 +6521,36 @@ impl DirectSemanticSession {
         if let Some(rng) = &mut self.inner.rng {
             rng.model_generation = next_model_gen as u32;
         }
+        // Every learning phase transition rotates `original_instance` and opens a fresh phase,
+        // so reset the GPU retention anchor sidecar to unsealed (`abi = 0`) at `next_model_gen`
+        // when enabled, or release any prior phase anchor buffer when disabled.
+        self.retention_anchor_phase_start_generation = Some(next_model_gen);
+        if self.retention_anchor_lower_bound.is_some() {
+            let unsealed = SemanticRetentionAnchorRecord {
+                abi: 0,
+                anchor_correct: 0,
+                anchor_denominator: 0,
+                anchor_model_generation: 0,
+                phase_start_generation: next_model_gen,
+                reserved: 0,
+                row_content_identity: [0; 4],
+                phase_instance: identity_words(*new_inst.as_bytes()),
+                seal: [0; 4],
+            };
+            if let Some(buf) = &self.retention_anchor_buf {
+                sync_htod_slice(&stream, &[unsealed], buf.device_ptr_value())?;
+            } else {
+                let buf = allocate_zeroed_publication::<SemanticRetentionAnchorRecord>(
+                    &self.inner.provider,
+                    &stream,
+                    1,
+                )?;
+                sync_htod_slice(&stream, &[unsealed], buf.device_ptr_value())?;
+                self.retention_anchor_buf = Some(buf);
+            }
+        } else {
+            self.retention_anchor_buf = None;
+        }
         self.active_slab_index = dst_idx;
         let _ = target_phase;
         self.published_state()
@@ -6412,6 +6654,21 @@ impl DirectSemanticSession {
             meta.extend_from_slice(&cap.to_le_bytes());
             push_bytes(&mut meta, data);
         }
+        // v2 trailer: optional GPU-sealed retention anchor sidecar metadata + record bytes.
+        let anchor_record = if let Some(buf) = &self.retention_anchor_buf {
+            Some(
+                sync_dtoh_vec::<SemanticRetentionAnchorRecord>(&stream, buf.device_ptr_value(), 1)?
+                    [0],
+            )
+        } else {
+            None
+        };
+        encode_retention_anchor_checkpoint_trailer(
+            &mut meta,
+            self.retention_anchor_lower_bound,
+            self.retention_anchor_phase_start_generation,
+            anchor_record.as_ref(),
+        );
 
         let tmp_path = path.with_extension("bin.tmp");
         let mut file =
@@ -6516,7 +6773,7 @@ impl DirectSemanticSession {
             ));
         }
         let version = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
-        if version != DIRECT_CKPT_VERSION {
+        if version != DIRECT_CKPT_VERSION_V1 && version != DIRECT_CKPT_VERSION {
             return Err(publication_input_error(
                 "unsupported DirectSemanticSession checkpoint version",
             ));
@@ -6627,6 +6884,19 @@ impl DirectSemanticSession {
             });
         }
         plans.sort_by_key(|p| (p.role, p.index));
+
+        // Parse optional v2 retention anchor trailer (v1 checkpoints lack anchor metadata:
+        // preserve phase_start_generation only when still at initial contract.model_generation,
+        // forcing fail-closed refusal if caller enables anchor mid-phase on a legacy v1 file).
+        let orig_words = identity_words(*bank.header.original_instance.as_bytes());
+        let (restored_anchor_lower, restored_phase_start_gen, restored_anchor_rec) =
+            decode_retention_anchor_checkpoint_trailer(
+                version,
+                &meta[cur..],
+                orig_words,
+                bank.header.model_generation,
+                contract.model_generation,
+            )?;
 
         // 1. Rebuild SemanticHypergraph from exported root material
         let limit = u32::try_from(graph_bytes.len().max(65536)).unwrap_or(u32::MAX);
@@ -6852,6 +7122,17 @@ impl DirectSemanticSession {
         session.active_slab_index = 0;
         session.saved_terminal_tokens = terminal_tokens;
         session.saved_role_counts = role_counts;
+        session.retention_anchor_phase_start_generation = restored_phase_start_gen;
+        session.retention_anchor_lower_bound = restored_anchor_lower;
+        if let Some(rec) = restored_anchor_rec {
+            let buf = allocate_zeroed_publication::<SemanticRetentionAnchorRecord>(
+                &session.inner.provider,
+                &session.inner.stream,
+                1,
+            )?;
+            sync_htod_slice(&session.inner.stream, &[rec], buf.device_ptr_value())?;
+            session.retention_anchor_buf = Some(buf);
+        }
         Ok(session)
     }
 }
@@ -8262,6 +8543,208 @@ impl DirectSemanticSession {
         let targets = learning_phase_stage0_targets(assignments);
         learning_phase_source_uses_dst(mode, source_role, source_index, &targets)
     }
+
+    #[doc(hidden)]
+    pub fn encode_retention_anchor_checkpoint_trailer_for_test(
+        lower_bound: Option<f64>,
+        phase_start_generation: Option<u64>,
+        record: Option<&SemanticRetentionAnchorRecord>,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        encode_retention_anchor_checkpoint_trailer(
+            &mut out,
+            lower_bound,
+            phase_start_generation,
+            record,
+        );
+        out
+    }
+
+    #[doc(hidden)]
+    pub fn decode_retention_anchor_checkpoint_trailer_for_test(
+        version: u32,
+        trailer: &[u8],
+        original_instance: [u64; 4],
+        bank_model_generation: u64,
+        contract_model_generation: u64,
+    ) -> Result<
+        (
+            Option<f64>,
+            Option<u64>,
+            Option<SemanticRetentionAnchorRecord>,
+        ),
+        SemanticTransitionError,
+    > {
+        decode_retention_anchor_checkpoint_trailer(
+            version,
+            trailer,
+            original_instance,
+            bank_model_generation,
+            contract_model_generation,
+        )
+    }
+}
+
+fn encode_retention_anchor_checkpoint_trailer(
+    dst: &mut Vec<u8>,
+    lower_bound: Option<f64>,
+    phase_start_generation: Option<u64>,
+    record: Option<&SemanticRetentionAnchorRecord>,
+) {
+    let anchor_enabled = u64::from(lower_bound.is_some());
+    let anchor_lower_bits = lower_bound.map(f64::to_bits).unwrap_or(0);
+    let has_phase_start = u64::from(phase_start_generation.is_some());
+    let phase_start_gen = phase_start_generation.unwrap_or(0);
+    dst.extend_from_slice(&anchor_enabled.to_le_bytes());
+    dst.extend_from_slice(&anchor_lower_bits.to_le_bytes());
+    dst.extend_from_slice(&has_phase_start.to_le_bytes());
+    dst.extend_from_slice(&phase_start_gen.to_le_bytes());
+    dst.extend_from_slice(&u64::from(record.is_some()).to_le_bytes());
+    if let Some(rec) = record {
+        let bytes = publication_abi_bytes(&[*rec]);
+        dst.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        dst.extend_from_slice(&bytes);
+    }
+}
+
+fn decode_retention_anchor_checkpoint_trailer(
+    version: u32,
+    trailer: &[u8],
+    original_instance: [u64; 4],
+    bank_model_generation: u64,
+    contract_model_generation: u64,
+) -> Result<
+    (
+        Option<f64>,
+        Option<u64>,
+        Option<SemanticRetentionAnchorRecord>,
+    ),
+    SemanticTransitionError,
+> {
+    if version == DIRECT_CKPT_VERSION_V1 {
+        let start =
+            (bank_model_generation == contract_model_generation).then_some(bank_model_generation);
+        return Ok((None, start, None));
+    }
+    if version != DIRECT_CKPT_VERSION {
+        return Err(publication_input_error(
+            "unsupported DirectSemanticSession checkpoint version",
+        ));
+    }
+    let mut cur = 0usize;
+    let read_u64 = |m: &[u8], c: &mut usize| -> Result<u64, SemanticTransitionError> {
+        if *c + 8 > m.len() {
+            return Err(publication_input_error(
+                "truncated checkpoint retention anchor trailer",
+            ));
+        }
+        let v = u64::from_le_bytes(m[*c..*c + 8].try_into().unwrap());
+        *c += 8;
+        Ok(v)
+    };
+    let anchor_enabled = read_u64(trailer, &mut cur)?;
+    let anchor_lower_bits = read_u64(trailer, &mut cur)?;
+    let has_phase_start = read_u64(trailer, &mut cur)?;
+    let phase_start_gen = read_u64(trailer, &mut cur)?;
+    let has_anchor_record = read_u64(trailer, &mut cur)?;
+    if anchor_enabled > 1 || has_phase_start > 1 || has_anchor_record > 1 {
+        return Err(publication_input_error(
+            "invalid checkpoint retention anchor flags",
+        ));
+    }
+    if has_phase_start == 0 && phase_start_gen != 0 {
+        return Err(publication_input_error(
+            "unexpected phase_start_generation when absent in checkpoint trailer",
+        ));
+    }
+    let lower = if anchor_enabled == 1 {
+        let v = f64::from_bits(anchor_lower_bits);
+        if !v.is_finite() {
+            return Err(publication_input_error(
+                "non-finite checkpoint retention anchor lower bound",
+            ));
+        }
+        Some(v)
+    } else {
+        if anchor_lower_bits != 0 {
+            return Err(publication_input_error(
+                "unexpected lower bound bits on disabled checkpoint retention anchor",
+            ));
+        }
+        None
+    };
+    let rec = if has_anchor_record == 1 {
+        let rec_len = read_u64(trailer, &mut cur)? as usize;
+        if cur + rec_len > trailer.len() {
+            return Err(publication_input_error(
+                "truncated checkpoint retention anchor record payload",
+            ));
+        }
+        let rec_bytes = &trailer[cur..cur + rec_len];
+        cur += rec_len;
+        if rec_bytes.len() != size_of::<SemanticRetentionAnchorRecord>() {
+            return Err(publication_input_error(
+                "checkpoint retention anchor record ABI size mismatch",
+            ));
+        }
+        let r: SemanticRetentionAnchorRecord =
+            unsafe { std::ptr::read_unaligned(rec_bytes.as_ptr().cast()) };
+        if r.reserved != 0 {
+            return Err(publication_input_error(
+                "invalid reserved word in checkpoint retention anchor record",
+            ));
+        }
+        if has_phase_start != 1 || phase_start_gen != r.phase_start_generation {
+            return Err(publication_input_error(
+                "checkpoint retention anchor phase_start_generation mismatch",
+            ));
+        }
+        if r.abi == 1 {
+            if !r.verify_sealed(original_instance)
+                || r.anchor_model_generation > bank_model_generation
+            {
+                return Err(publication_input_error(
+                    "checkpoint retention anchor failed SHA-256 seal or phase verification",
+                ));
+            }
+        } else if r.abi == 0 {
+            if lower.is_none()
+                || r.anchor_correct != 0
+                || r.anchor_denominator != 0
+                || r.anchor_model_generation != 0
+                || r.row_content_identity != [0; 4]
+                || r.seal != [0; 4]
+                || r.phase_instance != original_instance
+                || r.phase_start_generation > bank_model_generation
+            {
+                return Err(publication_input_error(
+                    "invalid unsealed checkpoint retention anchor record",
+                ));
+            }
+        } else {
+            return Err(publication_input_error(
+                "unsupported checkpoint retention anchor ABI",
+            ));
+        }
+        Some(r)
+    } else {
+        None
+    };
+    if lower.is_some() && rec.is_none() {
+        return Err(publication_input_error(
+            "enabled checkpoint retention anchor missing record payload",
+        ));
+    }
+    if cur != trailer.len() {
+        return Err(publication_input_error(
+            "unexpected trailing bytes in v2 checkpoint metadata",
+        ));
+    }
+    Ok((
+        lower,
+        (has_phase_start == 1).then_some(phase_start_gen),
+        rec,
+    ))
 }
 
 struct LearningPhaseRangeCopy {

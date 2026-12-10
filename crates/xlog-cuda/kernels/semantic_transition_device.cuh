@@ -854,6 +854,10 @@ struct ModelForwardReceipt {
     uint64_t block_positions,row_seals,finite,model_geometry_digest[4];
     uint64_t logits_digest[4],identity[4];
 };
+struct SemanticRetentionAnchorRecord {
+    uint64_t abi,anchor_correct,anchor_denominator,anchor_model_generation,phase_start_generation,reserved;
+    uint64_t row_content_identity[4],phase_instance[4],seal[4];
+};
 struct ModelUpdateCanaryInputs {
     uint64_t control,lease,selection,roster_rows,objective,canaries,canary_count;
     uint64_t protected_members,protected_member_count,task,task_words,evidence,evidence_count,forward_receipts;
@@ -863,6 +867,7 @@ struct ModelUpdateCanaryInputs {
     ModelWorkInput model_work;
     uint64_t accounted_reserved_bytes,copy_bytes,admissibility_source,results;
     uint64_t admissibility_destination,refusal_destination,native_work;
+    uint64_t retention_anchor,retention_anchor_lower_bits;
 };
 struct PolicyAdjointNumericalDescriptor {
     uint64_t parameter_errors,text_errors,baseline_errors;
@@ -1255,7 +1260,9 @@ static_assert(sizeof(SemanticTrainingCanaryRefusalRecord)==152,"training canary 
 static_assert(sizeof(ModelUpdateEvidenceSource)==48,"model update evidence ABI");
 static_assert(sizeof(ModelForwardReceipt)==200,"model forward receipt ABI");
 static_assert(offsetof(ModelForwardReceipt,identity)==168,"model forward receipt seal ABI");
-static_assert(sizeof(ModelUpdateCanaryInputs)==304,"training canary input ABI");
+static_assert(sizeof(SemanticRetentionAnchorRecord)==144 &&
+    offsetof(SemanticRetentionAnchorRecord,seal)==112,"retention anchor ABI");
+static_assert(sizeof(ModelUpdateCanaryInputs)==320,"training canary input ABI");
 static_assert(sizeof(PolicyAdjointNumericalDescriptor)==96,"policy adjoint numerical ABI");
 static_assert(sizeof(PolicyBackward)==296,"policy backward ABI");
 
@@ -1265,12 +1272,12 @@ __device__ bool semantic_training_canary_refusal_valid(
     const uint64_t pointer=reinterpret_cast<uint64_t>(results);
     if(!pointer || pointer%alignof(SemanticTrainingCanaryResultRecord) ||
        pointer>UINT64_MAX-5*sizeof(SemanticTrainingCanaryResultRecord) ||
-       refusal.abi!=1 || refusal.reason>9)return false;
+       refusal.abi!=1 || refusal.reason>10)return false;
     const SemanticTrainingCanaryResultRecord* winner=nullptr;
     for(uint64_t item=0;item<5;++item) {
         semantic_graph::charge_native(work,semantic_graph::NativeWorkEvent::TableSlot,1);
         const auto& result=results[item];
-        if(result.abi!=1 || result.kind!=item+1 || result.availability>2 || result.reason>9 ||
+        if(result.abi!=1 || result.kind!=item+1 || result.availability>2 || result.reason>10 ||
            (!result.reason && result.availability!=2))return false;
         if(result.reason && (!winner || result.reason<winner->reason ||
            (result.reason==winner->reason && result.kind<winner->kind)))winner=&result;
@@ -1313,6 +1320,7 @@ __device__ bool semantic_training_canary_refusal_valid(
     if(refusal.reason==7)return (availability==1 && (refusal.kind==1 || refusal.kind==4)) ||
         (availability==2 && refusal.kind==4);
     if(refusal.reason==9)return availability==0;
+    if(refusal.reason==10)return availability==2 && refusal.kind==2 && isfinite(measurement);
     return refusal.reason==8;
 }
 static_assert(sizeof(SourceSlot)==64,"source slot ABI");

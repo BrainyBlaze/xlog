@@ -5,11 +5,11 @@ use super::*;
 use std::path::PathBuf;
 use xlog_cuda::{
     DirectFeedbackIntervention, DirectFoldAssignment, DirectPolicyInputs,
-    DirectProposalStepDiagnostics, DirectPublishedState, DirectSemanticSession,
-    DirectStandalonePolicyRow, DirectStandalonePolicyRowOutcome, DirectStepContinuationInput,
-    DirectStepInputViews, DirectStepOutcome, SemanticCleanConditioningLaw,
-    SemanticEvaluationIntervention, SemanticMaskWeightingLaw, SemanticTaskPriorityGoal,
-    SemanticTaskPriorityLevel, SemanticTrainingViewOrigin,
+    DirectProposalStepDiagnostics, DirectPublishedState, DirectRetentionAnchorState,
+    DirectSemanticSession, DirectStandalonePolicyRow, DirectStandalonePolicyRowOutcome,
+    DirectStepContinuationInput, DirectStepInputViews, DirectStepOutcome,
+    SemanticCleanConditioningLaw, SemanticEvaluationIntervention, SemanticMaskWeightingLaw,
+    SemanticTaskPriorityGoal, SemanticTaskPriorityLevel, SemanticTrainingViewOrigin,
 };
 
 fn parse_evaluation_intervention(
@@ -223,6 +223,23 @@ fn published_state_to_py(py: Python<'_>, st: &DirectPublishedState) -> PyResult<
     d.set_item("active_slab_slot", st.active_slab_slot)?;
     d.set_item("candidate_slab_slot", st.candidate_slab_slot)?;
     d.set_item("slab_bytes", st.slab_bytes)?;
+    Ok(d.unbind())
+}
+
+fn retention_anchor_state_to_py(
+    py: Python<'_>,
+    st: &DirectRetentionAnchorState,
+) -> PyResult<Py<PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("enabled", st.enabled)?;
+    d.set_item("sealed", st.sealed)?;
+    d.set_item("anchor_correct", st.anchor_correct)?;
+    d.set_item("anchor_denominator", st.anchor_denominator)?;
+    d.set_item("anchor_model_generation", st.anchor_model_generation)?;
+    d.set_item("phase_start_generation", st.phase_start_generation)?;
+    d.set_item("anchor_lower_bound", st.anchor_lower_bound)?;
+    d.set_item("row_content_identity", st.row_content_identity.to_vec())?;
+    d.set_item("phase_instance", st.phase_instance.to_vec())?;
     Ok(d.unbind())
 }
 
@@ -2355,6 +2372,24 @@ impl PyDirectSemanticSession {
             .map_err(xlog_err)
         })?;
         published_state_to_py(py, &st)
+    }
+
+    #[pyo3(signature = (anchor_lower_bound = None))]
+    fn configure_retention_anchor(
+        &self,
+        py: Python<'_>,
+        anchor_lower_bound: Option<f64>,
+    ) -> PyResult<Py<PyDict>> {
+        let st = self.with_session(|s| {
+            s.configure_retention_anchor(anchor_lower_bound)
+                .map_err(xlog_err)
+        })?;
+        retention_anchor_state_to_py(py, &st)
+    }
+
+    fn retention_anchor_state(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        let st = self.with_session(|s| s.retention_anchor_state().map_err(xlog_err))?;
+        retention_anchor_state_to_py(py, &st)
     }
 
     fn save_checkpoint(&self, py: Python<'_>, path: &str) -> PyResult<Py<PyDict>> {

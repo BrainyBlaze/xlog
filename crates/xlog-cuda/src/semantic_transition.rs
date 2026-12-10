@@ -14,9 +14,9 @@ pub use direct_session::{
     DirectCheckpointSummary, DirectEditComponentDiagnostic, DirectFeedbackIntervention,
     DirectFoldAssignment, DirectHostIoDelta, DirectOutputIntent, DirectPolicyGradients,
     DirectPolicyInputs, DirectProposalStepDiagnostics, DirectPublishedState,
-    DirectRuleLibraryInput, DirectSemanticSession, DirectStandalonePolicyRow,
-    DirectStandalonePolicyRowOutcome, DirectStepContinuationInput, DirectStepInputViews,
-    DirectStepOutcome,
+    DirectRetentionAnchorState, DirectRuleLibraryInput, DirectSemanticSession,
+    DirectStandalonePolicyRow, DirectStandalonePolicyRowOutcome, DirectStepContinuationInput,
+    DirectStepInputViews, DirectStepOutcome,
 };
 mod acknowledgement_archive;
 #[cfg(feature = "semantic-policy")]
@@ -17032,6 +17032,8 @@ impl PreparedModelUpdate {
             admissibility_destination,
             refusal_destination,
             native_work: *native_work.device_ptr(),
+            retention_anchor: 0,
+            retention_anchor_lower_bits: 0,
         };
         enqueue_recorded(domain, poisoned, recorder, |enqueue| {
             // SAFETY: the producer gate was checked by the same captured
@@ -17115,9 +17117,11 @@ struct ModelUpdateCanaryInputs {
     admissibility_destination: u64,
     refusal_destination: u64,
     native_work: u64,
+    retention_anchor: u64,
+    retention_anchor_lower_bits: u64,
 }
 
-const _: () = assert!(size_of::<ModelUpdateCanaryInputs>() == 304);
+const _: () = assert!(size_of::<ModelUpdateCanaryInputs>() == 320);
 
 struct ModelUpdateCanaryInputsParam(ModelUpdateCanaryInputs);
 
@@ -21280,6 +21284,9 @@ fn decode_canary_refusal(
                     // or goal refusal, which skipped bounds and memory checks.
                     // Its original result therefore proves only this limit.
                     record.work_used <= record.work_limit
+                }
+                SemanticTrainingCanaryRefusalReason::RetainedAnchorBelowFloor => {
+                    !measurement.is_finite() || record.kind != 2
                 }
                 SemanticTrainingCanaryRefusalReason::IncompleteOperands
                 | SemanticTrainingCanaryRefusalReason::ProtectedRetentionLost
@@ -28765,6 +28772,7 @@ impl SemanticTransitionSession {
                     }
                     8 => true,
                     9 => measured.availability == 0,
+                    10 => complete && frozen.kind == 2 && value.is_finite(),
                     _ => false,
                 };
                 if frozen.evaluator_abi != 3
