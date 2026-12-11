@@ -193,6 +193,8 @@ impl TensorOperation {
             Broadcast { input }
             | LayerNorm { input, .. }
             | Tanh { input }
+            | Sigmoid { input }
+            | SoftmaxCols { input }
             | SoftplusColumn { input, .. }
             | GatherColumns { input, .. }
             | Bfloat16 { input }
@@ -252,6 +254,8 @@ impl TensorOperation {
             | Float32 { input }
             | Broadcast { input }
             | Tanh { input }
+            | Sigmoid { input }
+            | SoftmaxCols { input }
             | SoftplusColumn { input, .. }
             | GatherColumns { input, .. }
             | Bfloat16 { input }
@@ -459,9 +463,10 @@ impl TensorProgram {
                 })?;
                 fp32(rows, columns)?
             }
-            Tanh { input: id } | Finite { input: id } => {
-                related_shape("tanh", [float(*id)?], tokens, None)?
-            }
+            Tanh { input: id }
+            | Sigmoid { input: id }
+            | SoftmaxCols { input: id }
+            | Finite { input: id } => related_shape("tanh", [float(*id)?], tokens, None)?,
             SoftplusColumn { input, column } => {
                 let source = float(*input)?;
                 if *column >= source.columns {

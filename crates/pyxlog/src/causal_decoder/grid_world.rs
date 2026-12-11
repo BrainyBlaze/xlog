@@ -1094,7 +1094,7 @@ impl PyNativeGridWorldModel {
     /// Initialize four independent or tied refinements, optionally with a local cell readout.
     #[staticmethod]
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (*, device, seed, loops, prior_counts=None, symmetric_prior=false, local_residual=false, neighbor_copy=false, supervised_local=false, shared_cell_head=false, action_role_width=0, symbolic_attention_modulation=false, relational_attention_bias=false, tie_relational_attention_weights=false, zero_init_residual_head=true, insertion_depth=None, spatial_rope_2d=false, episode_state_slots=0, spatial_episode_state=false, signed_value_head=false, memory_budget_bytes=8_589_934_592))]
+    #[pyo3(signature = (*, device, seed, loops, prior_counts=None, symmetric_prior=false, local_residual=false, neighbor_copy=false, supervised_local=false, shared_cell_head=false, action_role_width=0, symbolic_attention_modulation=false, relational_attention_bias=false, tie_relational_attention_weights=false, zero_init_residual_head=true, insertion_depth=None, spatial_rope_2d=false, episode_state_slots=0, spatial_episode_state=false, gated_episode_memory=false, signed_value_head=false, memory_budget_bytes=8_589_934_592))]
     fn create(
         py: Python<'_>,
         device: usize,
@@ -1115,6 +1115,7 @@ impl PyNativeGridWorldModel {
         spatial_rope_2d: bool,
         episode_state_slots: usize,
         spatial_episode_state: bool,
+        gated_episode_memory: bool,
         signed_value_head: bool,
         memory_budget_bytes: u64,
     ) -> PyResult<Self> {
@@ -1141,6 +1142,7 @@ impl PyNativeGridWorldModel {
                     spatial_rope_2d,
                     episode_state_slots,
                     spatial_episode_state,
+                    gated_episode_memory,
                     signed_value_head,
                 },
                 supervised_local,
@@ -1405,7 +1407,7 @@ impl PyNativeGridWorldModel {
     /// Evaluate exact non-mutating reverse-mode gradients (`∂L/∂w_r`, `∂L/∂w_{head,r}^{(t)}`,
     /// `∂L/∂edge_val`, `∂L/∂val_weight`) across `P_sym` and CSR structural attention bias on one transition.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (frames, available_actions, action, next_frame, progress=None, *, value_target=None, q_target=None, role_features=None, changed_weight=None, change_loss_scale=1.0, value_loss_scale=1.0, prior_log_probs=None, action_role_features=None, scene_facts=None, relational_edges=None, relational_values=None, rule_weights=None, attention_rule_weights=None, enable_role_features=true, episode_state=None, return_dlpack_grads=false))]
+    #[pyo3(signature = (frames, available_actions, action, next_frame, progress=None, *, value_target=None, q_target=None, role_features=None, changed_weight=None, change_loss_scale=1.0, color_loss_scale=1.0, value_loss_scale=1.0, prior_log_probs=None, action_role_features=None, scene_facts=None, relational_edges=None, relational_values=None, rule_weights=None, attention_rule_weights=None, enable_role_features=true, episode_state=None, return_dlpack_grads=false))]
     fn relational_vjp<'py>(
         &self,
         py: Python<'py>,
@@ -1419,6 +1421,7 @@ impl PyNativeGridWorldModel {
         role_features: Option<Vec<Vec<f32>>>,
         changed_weight: Option<f32>,
         change_loss_scale: f32,
+        color_loss_scale: f32,
         value_loss_scale: f32,
         prior_log_probs: Option<Vec<u8>>,
         action_role_features: Option<Vec<u8>>,
@@ -1456,6 +1459,7 @@ impl PyNativeGridWorldModel {
                     GridWorldCellLoss {
                         changed_weight,
                         change_loss_scale,
+                        color_loss_scale,
                         value_loss_scale,
                     },
                     episode_state.as_deref(),
@@ -1467,7 +1471,7 @@ impl PyNativeGridWorldModel {
 
     /// Fit played transitions with one AdamW update. NLL is absent for unobserved cell groups.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (examples, *, learning_rate, changed_weight=None, change_loss_scale=1.0, value_loss_scale=1.0, weight_decay=0.01, enable_role_features=true, trainable_only=false, return_relational_grads=false, return_dlpack_grads=false))]
+    #[pyo3(signature = (examples, *, learning_rate, changed_weight=None, change_loss_scale=1.0, color_loss_scale=1.0, value_loss_scale=1.0, weight_decay=0.01, enable_role_features=true, trainable_only=false, return_relational_grads=false, return_dlpack_grads=false))]
     fn fit_batch(
         &mut self,
         py: Python<'_>,
@@ -1475,6 +1479,7 @@ impl PyNativeGridWorldModel {
         learning_rate: f32,
         changed_weight: Option<f32>,
         change_loss_scale: f32,
+        color_loss_scale: f32,
         value_loss_scale: f32,
         weight_decay: f32,
         enable_role_features: bool,
@@ -1490,6 +1495,7 @@ impl PyNativeGridWorldModel {
         let loss_cfg = GridWorldCellLoss {
             changed_weight,
             change_loss_scale,
+            color_loss_scale,
             value_loss_scale,
         };
         if !return_relational_grads {
@@ -1532,12 +1538,12 @@ impl PyNativeGridWorldModel {
             .unbind())
     }
 
-    /// Fit sequential episode chunks (1..=16 steps each) with exact checkpointed truncated-BPTT
+    /// Fit sequential episode chunks (1..=32 steps each) with exact checkpointed truncated-BPTT
     /// through carried episode state when `episode_state_slots > 0`, optionally seeded with
     /// detached `initial_episode_states` and returning `(metrics, final_episode_states)` when
     /// `return_final_states=True`.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (chunks, *, learning_rate, initial_episode_states=None, changed_weight=None, change_loss_scale=1.0, value_loss_scale=1.0, weight_decay=0.01, enable_role_features=true, trainable_only=false, return_final_states=false))]
+    #[pyo3(signature = (chunks, *, learning_rate, initial_episode_states=None, changed_weight=None, change_loss_scale=1.0, color_loss_scale=1.0, value_loss_scale=1.0, weight_decay=0.01, enable_role_features=true, trainable_only=false, return_final_states=false))]
     fn fit_sequence(
         &mut self,
         py: Python<'_>,
@@ -1546,6 +1552,7 @@ impl PyNativeGridWorldModel {
         initial_episode_states: Option<ActionBuffers>,
         changed_weight: Option<f32>,
         change_loss_scale: f32,
+        color_loss_scale: f32,
         value_loss_scale: f32,
         weight_decay: f32,
         enable_role_features: bool,
@@ -1559,6 +1566,7 @@ impl PyNativeGridWorldModel {
             initial_episode_states,
             changed_weight,
             change_loss_scale,
+            color_loss_scale,
             value_loss_scale,
             weight_decay,
             enable_role_features,
@@ -1572,7 +1580,7 @@ impl PyNativeGridWorldModel {
     /// at steps `t >= 1` with scheduled sampling and carried `episode_state`), directly training
     /// against multi-step open-loop rollout drift on GPU.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (sequences, *, learning_rate, rollout_horizon=4, scheduled_sampling_prob=1.0, seed=0, initial_episode_states=None, changed_weight=None, change_loss_scale=1.0, value_loss_scale=1.0, weight_decay=0.01, enable_role_features=true, trainable_only=false, return_final_states=false))]
+    #[pyo3(signature = (sequences, *, learning_rate, rollout_horizon=4, scheduled_sampling_prob=1.0, seed=0, initial_episode_states=None, changed_weight=None, change_loss_scale=1.0, color_loss_scale=1.0, value_loss_scale=1.0, weight_decay=0.01, enable_role_features=true, trainable_only=false, return_final_states=false))]
     fn fit_rollout(
         &mut self,
         py: Python<'_>,
@@ -1584,6 +1592,7 @@ impl PyNativeGridWorldModel {
         initial_episode_states: Option<ActionBuffers>,
         changed_weight: Option<f32>,
         change_loss_scale: f32,
+        color_loss_scale: f32,
         value_loss_scale: f32,
         weight_decay: f32,
         enable_role_features: bool,
@@ -1597,6 +1606,7 @@ impl PyNativeGridWorldModel {
             initial_episode_states,
             changed_weight,
             change_loss_scale,
+            color_loss_scale,
             value_loss_scale,
             weight_decay,
             enable_role_features,
@@ -1612,7 +1622,7 @@ impl PyNativeGridWorldModel {
 
     /// Fit one played action through the same whole-frame minibatch objective.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (frames, available_actions, action, next_frame, progress, *, learning_rate, value_target=None, q_target=None, role_features=None, changed_weight=None, change_loss_scale=1.0, value_loss_scale=1.0, weight_decay=0.01, prior_log_probs=None, action_role_features=None, scene_facts=None, relational_edges=None, relational_values=None, rule_weights=None, attention_rule_weights=None, enable_role_features=true, trainable_only=false, return_relational_grads=false, return_dlpack_grads=false))]
+    #[pyo3(signature = (frames, available_actions, action, next_frame, progress, *, learning_rate, value_target=None, q_target=None, role_features=None, changed_weight=None, change_loss_scale=1.0, color_loss_scale=1.0, value_loss_scale=1.0, weight_decay=0.01, prior_log_probs=None, action_role_features=None, scene_facts=None, relational_edges=None, relational_values=None, rule_weights=None, attention_rule_weights=None, enable_role_features=true, trainable_only=false, return_relational_grads=false, return_dlpack_grads=false))]
     fn fit(
         &mut self,
         py: Python<'_>,
@@ -1627,6 +1637,7 @@ impl PyNativeGridWorldModel {
         role_features: Option<Vec<Vec<f32>>>,
         changed_weight: Option<f32>,
         change_loss_scale: f32,
+        color_loss_scale: f32,
         value_loss_scale: f32,
         weight_decay: f32,
         prior_log_probs: Option<Vec<u8>>,
@@ -1664,6 +1675,7 @@ impl PyNativeGridWorldModel {
             learning_rate,
             changed_weight,
             change_loss_scale,
+            color_loss_scale,
             value_loss_scale,
             weight_decay,
             enable_role_features,
@@ -2147,6 +2159,7 @@ impl PyNativeGridWorldModel {
         initial_episode_states: Option<ActionBuffers>,
         changed_weight: Option<f32>,
         change_loss_scale: f32,
+        color_loss_scale: f32,
         value_loss_scale: f32,
         weight_decay: f32,
         enable_role_features: bool,
@@ -2180,6 +2193,7 @@ impl PyNativeGridWorldModel {
                     GridWorldCellLoss {
                         changed_weight,
                         change_loss_scale,
+                        color_loss_scale,
                         value_loss_scale,
                     },
                     weight_decay,

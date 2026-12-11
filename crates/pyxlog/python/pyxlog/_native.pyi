@@ -175,7 +175,8 @@ class NativeGridWorldModel:
         supervised_local: bool = False, shared_cell_head: bool = False, action_role_width: int = 0,
         symbolic_attention_modulation: bool = False, insertion_depth: Optional[int] = None,
         spatial_rope_2d: bool = False, episode_state_slots: int = 0,
-        spatial_episode_state: bool = False, signed_value_head: bool = False,
+        spatial_episode_state: bool = False, gated_episode_memory: bool = False,
+        signed_value_head: bool = False,
         memory_budget_bytes: int = 8589934592,
     ) -> NativeGridWorldModel: ...
     def predict_batch(
@@ -199,14 +200,14 @@ class NativeGridWorldModel:
     def fit_batch(
         self, examples: Sequence[_GridWorldExample], *, learning_rate: float,
         changed_weight: Optional[float] = None, change_loss_scale: float = 1.0,
-        value_loss_scale: float = 1.0, weight_decay: float = 0.01,
+        color_loss_scale: float = 1.0, value_loss_scale: float = 1.0, weight_decay: float = 0.01,
         enable_role_features: bool = True, trainable_only: bool = False,
     ) -> _GridWorldFit: ...
     def fit_sequence(
         self, chunks: Sequence[Sequence[_GridWorldExample]], *, learning_rate: float,
         initial_episode_states: Optional[Sequence[Optional[bytes]]] = None,
         changed_weight: Optional[float] = None, change_loss_scale: float = 1.0,
-        value_loss_scale: float = 1.0, weight_decay: float = 0.01,
+        color_loss_scale: float = 1.0, value_loss_scale: float = 1.0, weight_decay: float = 0.01,
         enable_role_features: bool = True, trainable_only: bool = False,
         return_final_states: bool = False,
     ) -> Union[_GridWorldFit, tuple[_GridWorldFit, list[Optional[bytes]]]]: ...
@@ -215,7 +216,7 @@ class NativeGridWorldModel:
         rollout_horizon: int = 4, scheduled_sampling_prob: float = 1.0, seed: int = 0,
         initial_episode_states: Optional[Sequence[Optional[bytes]]] = None,
         changed_weight: Optional[float] = None, change_loss_scale: float = 1.0,
-        value_loss_scale: float = 1.0, weight_decay: float = 0.01,
+        color_loss_scale: float = 1.0, value_loss_scale: float = 1.0, weight_decay: float = 0.01,
         enable_role_features: bool = True, trainable_only: bool = False,
         return_final_states: bool = False,
     ) -> Union[_GridWorldFit, tuple[_GridWorldFit, list[Optional[bytes]]]]: ...
@@ -225,7 +226,7 @@ class NativeGridWorldModel:
         value_target: Optional[float] = None, q_target: Optional[float] = None,
         role_features: Optional[Sequence[Sequence[float]]] = None,
         changed_weight: Optional[float] = None, change_loss_scale: float = 1.0,
-        value_loss_scale: float = 1.0, weight_decay: float = 0.01,
+        color_loss_scale: float = 1.0, value_loss_scale: float = 1.0, weight_decay: float = 0.01,
         prior_log_probs: Optional[bytes] = None, action_role_features: Optional[bytes] = None,
         scene_facts: Optional[_SceneFacts] = None,
         enable_role_features: bool = True, trainable_only: bool = False,

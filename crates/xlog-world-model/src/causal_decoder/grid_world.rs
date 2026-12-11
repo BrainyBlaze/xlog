@@ -67,7 +67,7 @@ pub struct RelationalVjpResult {
 }
 
 /// Maximum number of sequential transitions per chunk in `fit_sequence`.
-pub const MAX_SEQUENCE_CHUNK_LEN: usize = 16;
+pub const MAX_SEQUENCE_CHUNK_LEN: usize = 32;
 const VALUE_HUBER_DELTA: f32 = 1.0;
 
 /// Last public frame of one observation, in raster order; 16 is padding.
@@ -118,6 +118,10 @@ pub struct GridWorldReadout {
     pub episode_state_slots: usize,
     /// Use slot-routed per-patch cross-projection instead of global row-0 broadcast for episode state.
     pub spatial_episode_state: bool,
+    /// Use attentive `SoftmaxCols` write pooling, identity-initialized slot mixing, GRU forget-biased
+    /// slot updates, and direct 1-hop FP32 memory read before cell readouts. Requires
+    /// `episode_state_slots > 0` and `spatial_episode_state = true`.
+    pub gated_episode_memory: bool,
     /// Add zero-initialized signed scalar value heads (`expected_value` for `V(s)` and `action_q` for `Q(s, a)`).
     pub signed_value_head: bool,
 }
@@ -137,6 +141,7 @@ impl From<bool> for GridWorldReadout {
             spatial_rope_2d: false,
             episode_state_slots: 0,
             spatial_episode_state: false,
+            gated_episode_memory: false,
             signed_value_head: false,
         }
     }
@@ -148,6 +153,8 @@ pub struct GridWorldCellLoss {
     pub changed_weight: Option<f32>,
     /// Positive calibrated multiplier on the binary change loss under per-cell weighting.
     pub change_loss_scale: f32,
+    /// Positive calibrated multiplier on the conditional colour cross-entropy loss for changed cells.
+    pub color_loss_scale: f32,
     /// Nonnegative multiplier on the smooth Huber value loss when `value_target` is provided.
     pub value_loss_scale: f32,
 }
@@ -157,6 +164,7 @@ impl<T: Into<Option<f32>>> From<T> for GridWorldCellLoss {
         Self {
             changed_weight: changed_weight.into(),
             change_loss_scale: 1.0,
+            color_loss_scale: 1.0,
             value_loss_scale: 1.0,
         }
     }
@@ -164,6 +172,31 @@ impl<T: Into<Option<f32>>> From<T> for GridWorldCellLoss {
 
 fn invalid(message: impl std::fmt::Display) -> XlogError {
     XlogError::Compilation(format!("grid world model: {message}"))
+}
+
+fn initialize_grid_parameter(
+    executor: &TensorExecutor,
+    parameter: &TensorParameter,
+    readout: &GridWorldReadout,
+    random: &mut NumericalSeed,
+) -> Result<NativeTensor> {
+    if parameter.name == graph::EPISODE_SLOT_MIX_WEIGHT {
+        return initialize_identity_matrix(executor, parameter);
+    }
+    if parameter.name == graph::EPISODE_GATE_BIAS {
+        return initialize_constant_matrix(executor, parameter, graph::EPISODE_GATE_BIAS_INIT);
+    }
+    // Keep EPISODE_IN_WEIGHT non-zero when residual head is zero-initialized or gated memory is
+    // enabled to avoid the bilinear double-zero saddle point while keeping step-0 residuals zero.
+    let zero_episode_in = parameter.name == graph::EPISODE_IN_WEIGHT
+        && !readout.zero_init_residual_head
+        && !readout.gated_episode_memory;
+    let zero = (readout.zero_init_residual_head && parameter.name.ends_with(".outcome.weight"))
+        || parameter.name.ends_with(".bias")
+        || parameter.name == graph::ACTION_ROLE_WEIGHT
+        || zero_episode_in
+        || parameter.name.contains(".sym_");
+    initialize_matrix(executor, parameter, (!zero).then_some(random))
 }
 
 /// Public information for a single proposed action, in raster-ordered little-endian FP32.
@@ -297,7 +330,7 @@ pub struct GridWorldFit {
 /// Configuration for multi-step rollout / scheduled-sampling training on predicted frames.
 #[derive(Clone, Copy, Debug)]
 pub struct GridWorldRollout {
-    /// Maximum consecutive steps before resetting the 3-frame window to ground truth (`1..=16`).
+    /// Maximum consecutive steps before resetting the 3-frame window to ground truth (`1..=32`).
     pub rollout_horizon: usize,
     /// Probability of feeding `argmax(color_log_probs_{t-1})` at steps `t >= 1` (`0.0..=1.0`).
     pub scheduled_sampling_prob: f32,
@@ -347,6 +380,8 @@ struct Configuration {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     spatial_episode_state: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    gated_episode_memory: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     signed_value_head: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     spatial_insertions: Vec<SpatialInsertion>,
@@ -373,6 +408,7 @@ impl Configuration {
             spatial_rope_2d: self.spatial_rope_2d,
             episode_state_slots: self.episode_state_slots,
             spatial_episode_state: self.spatial_episode_state,
+            gated_episode_memory: self.gated_episode_memory,
             signed_value_head: self.signed_value_head,
         }
     }
@@ -548,6 +584,13 @@ impl NativeGridWorldModel {
                 "spatial_episode_state requires episode_state_slots > 0",
             ));
         }
+        if readout.gated_episode_memory
+            && (readout.episode_state_slots == 0 || !readout.spatial_episode_state)
+        {
+            return Err(invalid(
+                "gated_episode_memory requires episode_state_slots > 0 and spatial_episode_state=true",
+            ));
+        }
         let config = Configuration {
             seed,
             loops,
@@ -563,6 +606,7 @@ impl NativeGridWorldModel {
             spatial_rope_2d: readout.spatial_rope_2d,
             episode_state_slots: readout.episode_state_slots,
             spatial_episode_state: readout.spatial_episode_state,
+            gated_episode_memory: readout.gated_episode_memory,
             signed_value_head: readout.signed_value_head,
             spatial_insertions: Vec::new(),
             spatial_editor: None,
@@ -590,12 +634,7 @@ impl NativeGridWorldModel {
         let mut parameters = Vec::with_capacity(program.parameters.len());
         let mut optimizers = BTreeMap::new();
         for (id, p) in program.parameters.iter().enumerate() {
-            let zero = (readout.zero_init_residual_head && p.name.ends_with(".outcome.weight"))
-                || p.name.ends_with(".bias")
-                || p.name == graph::ACTION_ROLE_WEIGHT
-                || p.name == graph::EPISODE_IN_WEIGHT
-                || p.name.contains(".sym_");
-            let tensor = initialize_matrix(&executor, p, (!zero).then_some(&mut random))?;
+            let tensor = initialize_grid_parameter(&executor, p, &readout, &mut random)?;
             optimizers.insert(id, executor.optimizer(id, &tensor)?);
             parameters.push(tensor);
         }
@@ -2698,7 +2737,7 @@ impl NativeGridWorldModel {
         )
     }
 
-    /// Backpropagate across sequential episode chunks (`1..=16` steps each), carrying recurrent
+    /// Backpropagate across sequential episode chunks (`1..=32` steps each), carrying recurrent
     /// episode state through exact checkpointed truncated-BPTT when `episode_state_slots > 0`
     /// and resetting state to zero at every chunk boundary.
     pub fn fit_sequence_with_scope(
@@ -2930,10 +2969,14 @@ impl NativeGridWorldModel {
         let GridWorldCellLoss {
             changed_weight,
             change_loss_scale,
+            color_loss_scale,
             value_loss_scale,
         } = cell_loss.into();
         if !change_loss_scale.is_finite() || change_loss_scale <= 0.0 {
             return Err(invalid("change_loss_scale must be finite and positive"));
+        }
+        if !color_loss_scale.is_finite() || color_loss_scale <= 0.0 {
+            return Err(invalid("color_loss_scale must be finite and positive"));
         }
         if !value_loss_scale.is_finite() || value_loss_scale < 0.0 {
             return Err(invalid("value_loss_scale must be finite and nonnegative"));
@@ -3003,6 +3046,7 @@ impl NativeGridWorldModel {
             changed_weight: weights[0],
             kept_weight: weights[1],
             change_loss_scale,
+            color_loss_scale,
             has_signed_value_head: self.config.signed_value_head,
             value: example.value_target.unwrap_or_default(),
             value_weight: example.value_target.map_or(0.0, |_| value_loss_scale),
@@ -3060,7 +3104,7 @@ impl NativeGridWorldModel {
         Ok((out.fit, out.relational_grads))
     }
 
-    /// Backpropagate across sequential episode chunks (`1..=16` steps each) with optional
+    /// Backpropagate across sequential episode chunks (`1..=32` steps each) with optional
     /// detached `initial_episode_states`, optional `return_final_states` extraction, optional
     /// signed `value_target` supervision, and optional open-loop / scheduled-sampling `rollout`.
     #[allow(clippy::too_many_arguments)]
@@ -3104,10 +3148,14 @@ impl NativeGridWorldModel {
         let GridWorldCellLoss {
             changed_weight,
             change_loss_scale,
+            color_loss_scale,
             value_loss_scale,
         } = cell_loss.into();
         if !change_loss_scale.is_finite() || change_loss_scale <= 0.0 {
             return Err(invalid("change_loss_scale must be finite and positive"));
+        }
+        if !color_loss_scale.is_finite() || color_loss_scale <= 0.0 {
+            return Err(invalid("color_loss_scale must be finite and positive"));
         }
         if !value_loss_scale.is_finite() || value_loss_scale < 0.0 {
             return Err(invalid("value_loss_scale must be finite and nonnegative"));
@@ -3468,6 +3516,7 @@ impl NativeGridWorldModel {
                                 changed_weight: weights[0],
                                 kept_weight: weights[1],
                                 change_loss_scale,
+                                color_loss_scale,
                                 has_signed_value_head: self.config.signed_value_head,
                                 value: example.value_target.unwrap_or_default(),
                                 value_weight: example.value_target.map_or(0.0, |_| {
@@ -3556,6 +3605,7 @@ impl NativeGridWorldModel {
                         changed_weight: weights[0],
                         kept_weight: weights[1],
                         change_loss_scale,
+                        color_loss_scale,
                         has_signed_value_head: self.config.signed_value_head,
                         value: example.value_target.unwrap_or_default(),
                         value_weight: example.value_target.map_or(0.0, |_| {
@@ -3740,6 +3790,7 @@ mod config_tests {
             spatial_rope_2d: false,
             episode_state_slots: 0,
             spatial_episode_state: false,
+            gated_episode_memory: false,
             signed_value_head: false,
             spatial_insertions: Vec::new(),
             spatial_editor: None,
@@ -3758,6 +3809,7 @@ mod config_tests {
             "spatial_rope_2d",
             "episode_state_slots",
             "spatial_episode_state",
+            "gated_episode_memory",
             "signed_value_head",
             "relational_definitions",
             "relational_acquisition_rules",
@@ -3773,6 +3825,7 @@ mod config_tests {
         assert!(!decoded.spatial_rope_2d);
         assert_eq!(decoded.episode_state_slots, 0);
         assert!(!decoded.spatial_episode_state);
+        assert!(!decoded.gated_episode_memory);
         assert!(!decoded.signed_value_head);
         assert!(decoded.relational_definitions.is_empty());
         assert!(decoded.relational_acquisition_rules.is_empty());
@@ -3803,6 +3856,7 @@ mod config_tests {
             spatial_rope_2d: true,
             episode_state_slots: 8,
             spatial_episode_state: true,
+            gated_episode_memory: true,
             signed_value_head: true,
             language_version: lang_v1.clone(),
             relational_definitions: vec![RelationalDefinition {
@@ -3846,6 +3900,7 @@ mod config_tests {
                 spatial_rope_2d: true,
                 episode_state_slots: 8,
                 spatial_episode_state: true,
+                gated_episode_memory: true,
                 signed_value_head: true,
             }
         );

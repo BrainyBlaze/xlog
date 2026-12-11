@@ -106,7 +106,7 @@ impl TensorOperation {
         gather_columns: Option<usize>,
     ) -> Result<bool> {
         let (arity, equal, fp32) = match tag {
-            "tanh" | "finite" => (1, true, true),
+            "tanh" | "sigmoid" | "softmax_cols" | "finite" => (1, true, true),
             "add" => (2, true, false),
             "multiply" | "subtract" | "divide" => (2, true, true),
             "matmul" => (2, false, true),
