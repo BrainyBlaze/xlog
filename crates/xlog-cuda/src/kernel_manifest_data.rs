@@ -175,6 +175,7 @@ pub const KERNEL_MODULES: &[KernelModuleSpec] = &[
             "qwen4_moe_decode_down_bf16",
             "qwen4_moe_decode_reduce_shared_add_bf16",
             "qwen4_split_last_dim_bf16",
+            "qwen4_split4_last_dim_bf16",
             "qwen4_zero_bf16",
             "qwen4_copy_bf16",
             "qwen4_f32_to_bf16",

@@ -238,6 +238,39 @@ impl NativeTensor {
         })
     }
 
+    /// Zero-copy contiguous column slice `[1, start_col..start_col + cols]` of a
+    /// single-row tensor. Avoids split allocations and kernel launches during
+    /// single-token decode.
+    pub fn slice_row0_columns(&self, start_col: usize, cols: usize) -> Result<Self> {
+        if self.shape.rows != 1 {
+            return Err(failure("tensor row0 column slice requires rows == 1"));
+        }
+        let end_col = start_col
+            .checked_add(cols)
+            .filter(|&end| cols > 0 && end <= self.shape.columns)
+            .ok_or_else(|| failure("tensor row0 column slice out of bounds"))?;
+        let elem_bytes = if self.shape.float32 { 4 } else { 2 };
+        let byte_start = start_col
+            .checked_mul(elem_bytes)
+            .ok_or_else(|| failure("tensor column slice byte start overflow"))?;
+        let byte_end = end_col
+            .checked_mul(elem_bytes)
+            .ok_or_else(|| failure("tensor column slice byte end overflow"))?;
+        let sub = self
+            .storage
+            .try_owned_subslice(byte_start..byte_end)
+            .ok_or_else(|| failure("tensor column slice failed"))?;
+        Ok(Self {
+            storage: Arc::new(sub),
+            shape: TensorValueShape {
+                rows: 1,
+                columns: cols,
+                float32: self.shape.float32,
+            },
+            device: self.device,
+        })
+    }
+
     /// Export the actual retained producer allocation after its recorded writes.
     pub fn export(&self) -> Result<DlpackManagedTensor> {
         export_slice_managed_tensor(

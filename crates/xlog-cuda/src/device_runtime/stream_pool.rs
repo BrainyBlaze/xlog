@@ -140,6 +140,7 @@ impl StreamPool {
         }
         match self.device.inner().stream().fork() {
             Ok(handle) => {
+                let _ = crate::cuda_graph::register_stream_execution_id(&handle);
                 streams.push(handle);
                 // Index 0 is reserved for DEFAULT; non-default
                 // streams start at id 1 and correspond to
@@ -165,6 +166,7 @@ impl StreamPool {
                     .bind_to_thread()
                     .and_then(|_| stream.synchronize())
                     .map_err(|error| StreamPoolError::JoinFailed(error.to_string()))?;
+                super::resource::mark_stream_frontier_synchronized(stream);
                 let lease = Arc::new(());
                 *original = Arc::downgrade(&lease);
                 return Ok((*id, Arc::clone(stream), lease));
@@ -181,6 +183,7 @@ impl StreamPool {
             .stream()
             .fork()
             .map_err(|error| StreamPoolError::ForkFailed(error.to_string()))?;
+        let _ = crate::cuda_graph::register_stream_execution_id(&stream);
         streams.push(Arc::clone(&stream));
         let id = StreamId(streams.len() as u32);
         let lease = Arc::new(());
@@ -223,6 +226,16 @@ impl StreamPool {
     /// `XLOG_WCOJ_POOL_MB_PER_STREAM` or the 256 MiB default.
     pub fn pool_bytes_per_stream(&self) -> u64 {
         self.pool_bytes_per_stream
+    }
+}
+
+impl Drop for StreamPool {
+    fn drop(&mut self) {
+        if let Ok(streams) = self.streams.lock() {
+            for stream in streams.iter() {
+                crate::cuda_graph::unregister_stream_execution_id(stream);
+            }
+        }
     }
 }
 

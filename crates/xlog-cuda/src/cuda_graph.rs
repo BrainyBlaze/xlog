@@ -37,12 +37,12 @@
 //! Raw graph/function users must retain their exact resource owners through all
 //! uses and future replays, and establish completion before releasing them.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::{
     fmt, mem, ptr,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Condvar, Mutex, OnceLock,
+        Arc, Condvar, Mutex, OnceLock, RwLock,
     },
 };
 
@@ -158,9 +158,78 @@ struct StreamCaptureKey {
     stream: u64,
 }
 
+/// Returns true when `stream` is an explicit non-default CUDA stream rather than
+/// a raw sentinel (`0` default, `1` `CU_STREAM_LEGACY`, `2` `CU_STREAM_PER_THREAD`).
+/// Sentinel handles can map to different execution streams on different host
+/// threads, so they must never be cached by raw handle or tracked lazily.
+#[inline]
+pub(crate) fn is_explicit_non_sentinel_stream(stream: &CudaStream) -> bool {
+    (stream.cu_stream() as usize) > 2
+}
+
+fn registered_stream_ids() -> &'static RwLock<HashMap<(usize, usize), u64>> {
+    static STREAM_IDS: OnceLock<RwLock<HashMap<(usize, usize), u64>>> = OnceLock::new();
+    STREAM_IDS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Register a pool-owned non-sentinel stream so hot-path `stream_execution_id`
+/// lookups avoid `cuCtxSetCurrent` + `cuStreamGetId`. Must be paired with
+/// [`unregister_stream_execution_id`] before the stream handle is destroyed.
+pub(crate) fn register_stream_execution_id(
+    stream: &CudaStream,
+) -> std::result::Result<u64, DriverError> {
+    stream.context().bind_to_thread()?;
+    let mut id = 0;
+    unsafe { sys::cuStreamGetId(stream.cu_stream(), &mut id).result()? };
+    if is_explicit_non_sentinel_stream(stream) {
+        let key = (
+            stream.context().cu_ctx() as usize,
+            stream.cu_stream() as usize,
+        );
+        registered_stream_ids()
+            .write()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(key, id);
+        crate::device_runtime::resource::register_pooled_stream_frontier(id);
+    }
+    Ok(id)
+}
+
+/// Remove a pool-owned stream from the execution-ID cache and drop its pooled
+/// lazy frontier anchor before the underlying `CUstream` is destroyed.
+pub(crate) fn unregister_stream_execution_id(stream: &CudaStream) {
+    if !is_explicit_non_sentinel_stream(stream) {
+        return;
+    }
+    let key = (
+        stream.context().cu_ctx() as usize,
+        stream.cu_stream() as usize,
+    );
+    let removed = registered_stream_ids()
+        .write()
+        .unwrap_or_else(|err| err.into_inner())
+        .remove(&key);
+    if let Some(id) = removed {
+        crate::device_runtime::resource::unregister_pooled_stream_frontier(id);
+    }
+}
+
 /// CUDA's process-unique ID also distinguishes per-thread default streams;
 /// their raw sentinel handle is identical on every host thread.
 pub(crate) fn stream_execution_id(stream: &CudaStream) -> std::result::Result<u64, DriverError> {
+    if is_explicit_non_sentinel_stream(stream) {
+        let key = (
+            stream.context().cu_ctx() as usize,
+            stream.cu_stream() as usize,
+        );
+        if let Some(&id) = registered_stream_ids()
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(&key)
+        {
+            return Ok(id);
+        }
+    }
     stream.context().bind_to_thread()?;
     let mut id = 0;
     unsafe { sys::cuStreamGetId(stream.cu_stream(), &mut id).result()? };
@@ -893,6 +962,8 @@ impl<'a> DriverStreamCapture<'a> {
         if registry.capture_exclusions != 0 {
             return Err(CudaConditionalGraphUnavailable::StreamCaptureBusy);
         }
+        crate::device_runtime::resource::flush_lazy_stream_frontier(self.stream)
+            .map_err(CudaConditionalGraphUnavailable::body_population)?;
         conditional_driver_call(operation, begin())?;
         self.lease.driver_active = true;
         let mut status = sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;

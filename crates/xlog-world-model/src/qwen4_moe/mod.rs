@@ -1092,15 +1092,17 @@ impl Qwen4MoeEngine {
             c.hidden_size,
             c.rms_norm_eps,
         )?;
-        let down = exec.qwen4_linear_bf16(&normed, &w.mix_down)?;
+        let (down, inject) = if w.has_block_inject {
+            let combined = exec.qwen4_linear_bf16(&normed, &w.mix_down)?;
+            let (d, inj) = exec.qwen4_split_last_dim_bf16(&combined, c.hc_lowrank, c.hc_count)?;
+            (d, Some(inj))
+        } else {
+            (exec.qwen4_linear_bf16(&normed, &w.mix_down)?, None)
+        };
         let act = exec.qwen4_hc_silu_scale_bf16(&down, c.hc_count)?;
         let mix_logits = exec.qwen4_linear_bf16(&act, &w.mix_up)?;
         let mixed =
             exec.qwen4_hc_mix_streams_bf16(&normed, &mix_logits, c.hidden_size, c.hc_count)?;
-        let inject = match &w.block_inject {
-            Some(inj_w) => Some(exec.qwen4_linear_bf16(&normed, inj_w)?),
-            None => None,
-        };
         Ok((mixed, inject))
     }
 
@@ -1170,14 +1172,15 @@ impl Qwen4MoeEngine {
             }
         };
 
-        let key_proj = exec.qwen4_linear_bf16(&embeddings, &ple.key_proj)?;
+        let kv_proj = exec.qwen4_linear_bf16(&embeddings, &ple.key_value_proj)?;
+        let (key_proj, value) =
+            exec.qwen4_split_last_dim_bf16(&kv_proj, c.hc_hidden_size(), c.hidden_size)?;
         let key_normed = exec.qwen4_rms_norm_one_plus_bf16(
             &key_proj,
             &ple.norm_key,
             c.hidden_size,
             c.rms_norm_eps,
         )?;
-        let value = exec.qwen4_linear_bf16(&embeddings, &ple.value_proj)?;
         let query_normed = exec.qwen4_rms_norm_one_plus_bf16(
             hidden_states,
             &ple.norm_query,
@@ -1226,10 +1229,14 @@ impl Qwen4MoeEngine {
         let c = &self.config;
         let exec = &self.executor;
 
-        let mixed_qkv_pre = exec.qwen4_linear_bf16(hidden_states, &lin.in_proj_qkv)?;
-        let z = exec.qwen4_linear_bf16(hidden_states, &lin.in_proj_z)?;
-        let b = exec.qwen4_linear_bf16(hidden_states, &lin.in_proj_b)?;
-        let a = exec.qwen4_linear_bf16(hidden_states, &lin.in_proj_a)?;
+        let proj = exec.qwen4_linear_bf16(hidden_states, &lin.in_proj_qkvzba)?;
+        let (mixed_qkv_pre, z, b, a) = exec.qwen4_split4_last_dim_bf16(
+            &proj,
+            c.linear_conv_dim(),
+            c.linear_value_dim(),
+            c.linear_num_value_heads,
+            c.linear_num_value_heads,
+        )?;
 
         let state_entry = match cache.linear_attn.entry(cache_key) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -1291,11 +1298,20 @@ impl Qwen4MoeEngine {
         let exec = &self.executor;
         let seq_len = hidden_states.shape().rows;
 
-        let q_gate = exec.qwen4_linear_bf16(hidden_states, &full.q_proj)?;
+        let q_dim = c.num_attention_heads * c.head_dim;
+        let kv_dim = c.num_key_value_heads * c.head_dim;
+        let idx_q_width = c.indexer_n_heads * c.indexer_head_dim;
+        let idx_k_width = c.indexer_kv_heads * c.indexer_head_dim;
+        let qkv_idx = exec.qwen4_linear_bf16(hidden_states, &full.qkv_idx_proj)?;
+        let (q_gate, k_raw, v_new, idx_qk) = exec.qwen4_split4_last_dim_bf16(
+            &qkv_idx,
+            q_dim * 2,
+            kv_dim,
+            kv_dim,
+            idx_q_width + idx_k_width,
+        )?;
         let (q_raw, gate) =
             exec.qwen4_split_q_gate_bf16(&q_gate, c.num_attention_heads, c.head_dim)?;
-        let k_raw = exec.qwen4_linear_bf16(hidden_states, &full.k_proj)?;
-        let v_new = exec.qwen4_linear_bf16(hidden_states, &full.v_proj)?;
 
         let q_normed =
             exec.qwen4_rms_norm_one_plus_bf16(&q_raw, &full.q_norm, c.head_dim, c.rms_norm_eps)?;
@@ -1352,9 +1368,6 @@ impl Qwen4MoeEngine {
         state.seq_len += seq_len;
 
         // QSA Indexer key compression (always maintained in cache for seamless long-context decode).
-        let idx_qk = exec.qwen4_linear_bf16(hidden_states, &full.indexer_qk_proj)?;
-        let idx_q_width = c.indexer_n_heads * c.indexer_head_dim;
-        let idx_k_width = c.indexer_kv_heads * c.indexer_head_dim;
         let (idx_q_raw, idx_k_raw) =
             exec.qwen4_split_last_dim_bf16(&idx_qk, idx_q_width, idx_k_width)?;
 
@@ -1457,19 +1470,23 @@ impl Qwen4MoeEngine {
         let exec = &self.executor;
         let seq_len = hidden_states.shape().rows;
 
-        // Shared expert branch: sigmoid(shared_expert_gate(x)) * down(silu(gate(x)) * up(x)).
-        let sh_gate = exec.qwen4_linear_bf16(hidden_states, &mlp.shared_gate_proj)?;
-        let sh_up = exec.qwen4_linear_bf16(hidden_states, &mlp.shared_up_proj)?;
+        // Fused projection for router + shared expert (gate, up, expert_gate); shared_down stays separate.
+        let router_shared = exec.qwen4_linear_bf16(hidden_states, &mlp.router_shared_proj)?;
+        let (router_logits, sh_gate, sh_up, shared_gate_logit) = exec.qwen4_split4_last_dim_bf16(
+            &router_shared,
+            c.num_experts,
+            c.shared_expert_intermediate_size,
+            c.shared_expert_intermediate_size,
+            1,
+        )?;
         let sh_mid = exec.qwen4_silu_gate_bf16(&sh_gate, &sh_up)?;
         let down_weight = shared_down_override.unwrap_or(&mlp.shared_down_proj);
         let shared_out = exec.qwen4_linear_bf16(&sh_mid, down_weight)?;
-        let shared_gate_logit = exec.qwen4_linear_bf16(hidden_states, &mlp.shared_expert_gate)?;
 
         // Sparse routed experts branch:
         // - For single-token decode (seq_len == 1, top_k <= 64): zero-sync GPU-resident GEMV + SwiGLU
         //   + deterministic ascending-expert reduction fused with shared-expert sigmoid add.
         // - For multi-token prefill (seq_len > 1): grouped cuBLAS Tensor Core path.
-        let router_logits = exec.qwen4_linear_bf16(hidden_states, &mlp.router_gate)?;
         let combined = if seq_len == 1 && c.num_experts_per_tok <= 64 {
             let (topk_indices_dev, topk_weights_dev) = exec.qwen4_moe_topk_router_device(
                 &router_logits,

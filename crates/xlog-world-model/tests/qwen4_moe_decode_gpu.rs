@@ -283,3 +283,132 @@ fn qwen4_gpu_resident_moe_decode_matches_cublas_reference_and_select_digest_opti
         "check_nonfinite_flag must fail closed on NaN"
     );
 }
+
+#[test]
+#[ignore = "requires CUDA GPU"]
+fn qwen4_fused_projections_and_runtime_hot_path_parity_and_throughput() {
+    let exec = CudaProviderBuilder::new(0, MemoryBudget::with_limit(2 * 1024 * 1024 * 1024))
+        .build_tensor_executor()
+        .expect("executor");
+
+    // 1. Verify qwen4_split4_last_dim_bf16 & qwen4_split_last_dim_bf16 parity for both
+    //    seq_len == 1 (zero-copy slice_row0_columns) and seq_len == 5 (GPU split kernel).
+    let hidden = 512usize;
+    let widths = [256usize, 128usize, 64usize, 1usize];
+    let total_out: usize = widths.iter().sum();
+
+    let w_parts_host: Vec<Vec<f32>> = widths
+        .iter()
+        .enumerate()
+        .map(|(i, &w)| pseudo_vec(w * hidden, 100 + i as u64, 0.1))
+        .collect();
+    let mut w_fused_host = Vec::with_capacity(total_out * hidden);
+    for part in &w_parts_host {
+        w_fused_host.extend_from_slice(part);
+    }
+    let w_parts: Vec<_> = widths
+        .iter()
+        .zip(&w_parts_host)
+        .map(|(&w, host)| {
+            exec.upload_bf16_matrix(w, hidden, &bf16_bytes(host))
+                .unwrap()
+        })
+        .collect();
+    let w_fused = exec
+        .upload_bf16_matrix(total_out, hidden, &bf16_bytes(&w_fused_host))
+        .unwrap();
+
+    for seq_len in [1usize, 5usize] {
+        let x_host = pseudo_vec(seq_len * hidden, 700 + seq_len as u64, 0.5);
+        let x = exec
+            .upload_bf16_matrix(seq_len, hidden, &bf16_bytes(&x_host))
+            .unwrap();
+
+        let fused_out = exec.qwen4_linear_bf16(&x, &w_fused).unwrap();
+        let (f0, f1, f2, f3) = exec
+            .qwen4_split4_last_dim_bf16(&fused_out, widths[0], widths[1], widths[2], widths[3])
+            .unwrap();
+        let fused_parts = [&f0, &f1, &f2, &f3];
+
+        for (idx, (&w, fused_part)) in widths.iter().zip(fused_parts).enumerate() {
+            assert_eq!(fused_part.shape().rows, seq_len);
+            assert_eq!(fused_part.shape().columns, w);
+            let ref_part = exec.qwen4_linear_bf16(&x, &w_parts[idx]).unwrap();
+            let ref_vals = exec
+                .read_f32_vec(&exec.qwen4_bf16_to_f32(&ref_part).unwrap())
+                .unwrap();
+            let got_vals = exec
+                .read_f32_vec(&exec.qwen4_bf16_to_f32(fused_part).unwrap())
+                .unwrap();
+            let max_diff = ref_vals
+                .iter()
+                .zip(&got_vals)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let max_mag = ref_vals.iter().map(|v| v.abs()).fold(1.0e-6f32, f32::max);
+            assert!(
+                max_diff <= 1.5e-2 * max_mag,
+                "seq_len={seq_len} part={idx} fused projection mismatch: max_diff={max_diff} (max_mag={max_mag})"
+            );
+        }
+
+        // Verify 2-way split as well.
+        let (s0, s1) = exec
+            .qwen4_split_last_dim_bf16(&fused_out, widths[0] + widths[1], widths[2] + widths[3])
+            .unwrap();
+        assert_eq!(s0.shape().columns, widths[0] + widths[1]);
+        assert_eq!(s1.shape().columns, widths[2] + widths[3]);
+    }
+
+    // 2. Benchmark fused 1-GEMM vs 4-GEMM single-token decode under a large allocation
+    //    backdrop (one 128 MiB tensor + 400 small weight tensors) exercising the
+    //    power-of-two bucketed BlockUseRegistry and lazy single-stream frontiers.
+    let _large_backdrop = exec.allocate_parameter(8192, 8192).unwrap(); // 128 MiB
+    let _small_weights: Vec<_> = (0..400)
+        .map(|_| exec.allocate_parameter(1, 256).unwrap())
+        .collect();
+    let x1 = exec
+        .upload_bf16_matrix(1, hidden, &bf16_bytes(&pseudo_vec(hidden, 901, 0.5)))
+        .unwrap();
+    // Warmup
+    for _ in 0..10 {
+        let out = exec.qwen4_linear_bf16(&x1, &w_fused).unwrap();
+        let _ = exec
+            .qwen4_split4_last_dim_bf16(&out, widths[0], widths[1], widths[2], widths[3])
+            .unwrap();
+    }
+    let _ = exec.read_f32_vec(&exec.qwen4_bf16_to_f32(&x1).unwrap());
+
+    let iters = 80usize;
+    let t0 = Instant::now();
+    let mut last_fused = None;
+    for _ in 0..iters {
+        let out = exec.qwen4_linear_bf16(&x1, &w_fused).unwrap();
+        let (a, _b, _c, _d) = exec
+            .qwen4_split4_last_dim_bf16(&out, widths[0], widths[1], widths[2], widths[3])
+            .unwrap();
+        last_fused = Some(a);
+    }
+    let _ = exec
+        .read_f32_vec(&exec.qwen4_bf16_to_f32(&last_fused.unwrap()).unwrap())
+        .unwrap();
+    let fused_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let t1 = Instant::now();
+    let mut last_sep = None;
+    for _ in 0..iters {
+        let a = exec.qwen4_linear_bf16(&x1, &w_parts[0]).unwrap();
+        let _b = exec.qwen4_linear_bf16(&x1, &w_parts[1]).unwrap();
+        let _c = exec.qwen4_linear_bf16(&x1, &w_parts[2]).unwrap();
+        let _d = exec.qwen4_linear_bf16(&x1, &w_parts[3]).unwrap();
+        last_sep = Some(a);
+    }
+    let _ = exec
+        .read_f32_vec(&exec.qwen4_bf16_to_f32(&last_sep.unwrap()).unwrap())
+        .unwrap();
+    let sep_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "[80x 4-way projection bench under 401 live allocations] separate={sep_ms:.2} ms vs fused={fused_ms:.2} ms ({:.2}x speedup)",
+        sep_ms / fused_ms
+    );
+}

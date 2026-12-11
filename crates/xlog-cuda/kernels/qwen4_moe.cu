@@ -1259,6 +1259,36 @@ extern "C" __global__ void qwen4_split_last_dim_bf16(
     }
 }
 
+// Split concatenated [seq_len, w0 + w1 + w2 + w3] BF16 into four contiguous outputs.
+extern "C" __global__ void qwen4_split4_last_dim_bf16(
+    const uint16_t* input,
+    uint16_t* out0,
+    uint16_t* out1,
+    uint16_t* out2,
+    uint16_t* out3,
+    uint32_t seq_len,
+    uint32_t w0,
+    uint32_t w1,
+    uint32_t w2,
+    uint32_t w3
+) {
+    const uint32_t total_width = w0 + w1 + w2 + w3;
+    const uint64_t total = static_cast<uint64_t>(seq_len) * total_width;
+    const uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const uint64_t row = i / total_width;
+    const uint32_t col = static_cast<uint32_t>(i % total_width);
+    if (col < w0) {
+        out0[row * w0 + col] = input[i];
+    } else if (col < w0 + w1) {
+        out1[row * w1 + (col - w0)] = input[i];
+    } else if (col < w0 + w1 + w2) {
+        out2[row * w2 + (col - w0 - w1)] = input[i];
+    } else {
+        out3[row * w3 + (col - w0 - w1 - w2)] = input[i];
+    }
+}
+
 // Zero-fill a BF16 buffer.
 extern "C" __global__ void qwen4_zero_bf16(uint16_t* output, uint64_t elements) {
     const uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;

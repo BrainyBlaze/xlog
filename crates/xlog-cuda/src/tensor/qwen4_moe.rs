@@ -447,6 +447,9 @@ impl TensorExecutor {
         if input.shape.float32 || position >= input.shape.rows {
             return Err(failure("qwen4_select_row_bf16 position out of range"));
         }
+        if input.shape.rows == 1 && position == 0 {
+            return Ok(input.clone());
+        }
         let out = self.allocate_parameter(1, input.shape.columns)?;
         self.launch(
             self.recorder(&[input], &out),
@@ -1028,6 +1031,7 @@ impl TensorExecutor {
     }
 
     /// Split `[seq_len, first_width + second_width]` along the last dimension.
+    /// Uses zero-copy subslice views when `seq_len == 1`.
     pub fn qwen4_split_last_dim_bf16(
         &self,
         input: &NativeTensor,
@@ -1037,6 +1041,12 @@ impl TensorExecutor {
         let seq_len = input.shape.rows;
         if input.shape.columns != first_width + second_width {
             return Err(failure("qwen4_split_last_dim_bf16 width mismatch"));
+        }
+        if seq_len == 1 {
+            return Ok((
+                input.slice_row0_columns(0, first_width)?,
+                input.slice_row0_columns(first_width, second_width)?,
+            ));
         }
         let first = self.allocate_parameter(seq_len, first_width)?;
         let second = self.allocate_parameter(seq_len, second_width)?;
@@ -1059,6 +1069,64 @@ impl TensorExecutor {
             ),
         )?;
         Ok((first, second))
+    }
+
+    /// Split `[seq_len, w0 + w1 + w2 + w3]` along the last dimension into four
+    /// contiguous BF16 outputs. Uses zero-copy subslice views when `seq_len == 1`.
+    pub fn qwen4_split4_last_dim_bf16(
+        &self,
+        input: &NativeTensor,
+        w0: usize,
+        w1: usize,
+        w2: usize,
+        w3: usize,
+    ) -> Result<(NativeTensor, NativeTensor, NativeTensor, NativeTensor)> {
+        let seq_len = input.shape.rows;
+        let total = w0
+            .checked_add(w1)
+            .and_then(|v| v.checked_add(w2))
+            .and_then(|v| v.checked_add(w3))
+            .ok_or_else(|| failure("qwen4_split4_last_dim_bf16 width overflow"))?;
+        if input.shape.columns != total {
+            return Err(failure("qwen4_split4_last_dim_bf16 width mismatch"));
+        }
+        if seq_len == 1 {
+            return Ok((
+                input.slice_row0_columns(0, w0)?,
+                input.slice_row0_columns(w0, w1)?,
+                input.slice_row0_columns(w0 + w1, w2)?,
+                input.slice_row0_columns(w0 + w1 + w2, w3)?,
+            ));
+        }
+        let out0 = self.allocate_parameter(seq_len, w0)?;
+        let out1 = self.allocate_parameter(seq_len, w1)?;
+        let out2 = self.allocate_parameter(seq_len, w2)?;
+        let out3 = self.allocate_parameter(seq_len, w3)?;
+        let mut recorder = LaunchRecorder::new_strict(self.stream);
+        recorder
+            .read(input.storage.as_ref())
+            .write(out0.storage.as_ref())
+            .write(out1.storage.as_ref())
+            .write(out2.storage.as_ref())
+            .write(out3.storage.as_ref());
+        self.launch_qwen4(
+            recorder,
+            "qwen4_split4_last_dim_bf16",
+            grid(input.elements().div_ceil(256))?,
+            (
+                input.pointer(),
+                out0.pointer(),
+                out1.pointer(),
+                out2.pointer(),
+                out3.pointer(),
+                seq_len as u32,
+                w0 as u32,
+                w1 as u32,
+                w2 as u32,
+                w3 as u32,
+            ),
+        )?;
+        Ok((out0, out1, out2, out3))
     }
 
     /// Partial interleaved 3D M-RoPE on `[seq_len, heads * head_dim]` BF16.
