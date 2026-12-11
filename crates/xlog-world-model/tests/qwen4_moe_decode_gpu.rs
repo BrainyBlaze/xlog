@@ -4,10 +4,9 @@
 //! Run explicitly on an NVIDIA GPU host:
 //! `cargo test -p xlog-world-model --test qwen4_moe_decode_gpu -- --ignored --nocapture`
 
-use std::sync::Arc;
 use std::time::Instant;
-use xlog_cuda::provider::CudaKernelProvider;
-use xlog_cuda::tensor::TensorExecutor;
+use xlog_core::MemoryBudget;
+use xlog_cuda::CudaProviderBuilder;
 
 fn f32_to_bf16(v: f32) -> u16 {
     let bits = v.to_bits();
@@ -39,8 +38,9 @@ fn pseudo_vec(len: usize, seed: u64, scale: f32) -> Vec<f32> {
 #[test]
 #[ignore = "requires CUDA GPU"]
 fn qwen4_gpu_resident_moe_decode_matches_cublas_reference_and_select_digest_options() {
-    let provider = Arc::new(CudaKernelProvider::with_device(0).expect("cuda provider"));
-    let exec = TensorExecutor::new(provider).expect("executor");
+    let exec = CudaProviderBuilder::new(0, MemoryBudget::with_limit(2 * 1024 * 1024 * 1024))
+        .build_tensor_executor()
+        .expect("executor");
 
     // 1. Verify exact BF16 parity on realistic Qwen4-35B-A3B MoE geometry (hidden=2048, inter=512, E=128, top_k=8)
     //    and unaligned odd geometry (hidden=37, inter=19, E=16, top_k=4).
