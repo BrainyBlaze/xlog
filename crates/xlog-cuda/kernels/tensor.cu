@@ -368,6 +368,16 @@ extern "C" __global__ void tensor_bf16_to_f32(
     if (i < elements) output[i] = from_bf16(input[i]);
 }
 
+extern "C" __global__ void tensor_bf16_to_f32_flag_nonfinite(
+    const uint16_t* input, float* output, uint32_t* nonfinite_flag, uint64_t elements
+) {
+    const uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= elements) return;
+    const float value = from_bf16(input[i]);
+    output[i] = value;
+    if (!isfinite(value)) nonfinite_flag[0] = 1U;
+}
+
 extern "C" __global__ void tensor_select_f32(
     const float* input, const uint32_t* indices, float* output, uint32_t count
 ) {
@@ -447,10 +457,10 @@ extern "C" __global__ void tensor_greedy_partial_f32(
 }
 
 extern "C" __global__ void tensor_greedy_reduce_f32(
-    const uint32_t* partials, uint32_t* output, uint32_t count
+    const uint32_t* partials, const uint32_t* extra_nonfinite, uint32_t* output, uint32_t count
 ) {
     LogitMaximum raw{-INFINITY, UINT32_MAX}, selected{-INFINITY, UINT32_MAX};
-    uint32_t invalid = 0;
+    uint32_t invalid = (extra_nonfinite && extra_nonfinite[0] != 0U) ? 1U : 0U;
     for (uint32_t i = threadIdx.x; i < count; i += blockDim.x) {
         const uint32_t* row = partials + i * 5;
         raw = logit_maximum(raw, {__uint_as_float(row[1]), row[0]});
