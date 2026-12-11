@@ -939,14 +939,13 @@ fn selection_record(
     selected.set_item("raw_score", result.raw_score)?;
     selected.set_item("selected", result.selected)?;
     selected.set_item("selected_score", result.selected_score)?;
-    selected.set_item(
-        "logits_sha256",
-        result
-            .logits_sha256
+    let digest = result.logits_sha256.map(|bytes| {
+        bytes
             .iter()
             .map(|byte| format!("{byte:02x}"))
-            .collect::<String>(),
-    )?;
+            .collect::<String>()
+    });
+    selected.set_item("logits_sha256", digest)?;
     Ok(selected.unbind())
 }
 
@@ -977,19 +976,28 @@ impl PyNativeLogits {
     }
 
     /// Select on CUDA without materializing the vocabulary as Python floats.
-    /// Hashing still reads the original full row through tracked host I/O.
+    /// Pass `compute_digest=False` to skip the full-row D2H transfer and SHA-256 hash (`logits_sha256=None`).
     #[cfg(feature = "host-io")]
-    #[pyo3(signature = (allowed_mask=None))]
-    fn select_greedy(&self, py: Python<'_>, allowed_mask: Option<Vec<u8>>) -> PyResult<Py<PyDict>> {
+    #[pyo3(signature = (allowed_mask=None, compute_digest=true))]
+    fn select_greedy(
+        &self,
+        py: Python<'_>,
+        allowed_mask: Option<Vec<u8>>,
+        compute_digest: bool,
+    ) -> PyResult<Py<PyDict>> {
         let result = py
-            .detach(|| self.inner.select_greedy(allowed_mask.as_deref()))
+            .detach(|| {
+                self.inner
+                    .select_greedy_with_digest(allowed_mask.as_deref(), compute_digest)
+            })
             .map_err(xlog_err)?;
         selection_record(py, result)
     }
 
     /// Draw on CUDA at temperature one using an explicit Philox seed/address.
+    /// Pass `compute_digest=False` to skip the full-row D2H transfer and SHA-256 hash (`logits_sha256=None`).
     #[cfg(feature = "host-io")]
-    #[pyo3(signature = (allowed_mask=None, *, seed, sequence, position))]
+    #[pyo3(signature = (allowed_mask=None, *, seed, sequence, position, compute_digest=true))]
     fn select_categorical(
         &self,
         py: Python<'_>,
@@ -997,11 +1005,17 @@ impl PyNativeLogits {
         seed: u64,
         sequence: u64,
         position: u32,
+        compute_digest: bool,
     ) -> PyResult<Py<PyDict>> {
         let result = py
             .detach(|| {
-                self.inner
-                    .select_categorical(allowed_mask.as_deref(), seed, sequence, position)
+                self.inner.select_categorical_with_digest(
+                    allowed_mask.as_deref(),
+                    seed,
+                    sequence,
+                    position,
+                    compute_digest,
+                )
             })
             .map_err(xlog_err)?;
         selection_record(py, result)

@@ -96,6 +96,14 @@ pub const PINNED_STAGING_SLAB_BYTES: usize = 64 * 1024;
 /// (512 KiB total host-pinned ceiling per device).
 pub const PINNED_STAGING_MAX_SLABS: usize = 8;
 
+/// Fixed large slab size (2 MiB) cached for full-vocabulary logit reads/digests
+/// without repeated `cuMemHostAlloc` / `cuMemFreeHost` page-pinning syscalls.
+pub const PINNED_STAGING_LARGE_SLAB_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum number of 2 MiB large pinned staging slabs retained per CUDA context
+/// (4 MiB ceiling per device).
+pub const PINNED_STAGING_MAX_LARGE_SLABS: usize = 2;
+
 fn pinned_staging_pool_disabled() -> bool {
     xlog_core::resolve_bool(None, ENV_DISABLE_PINNED_STAGING_POOL, false).unwrap_or(false)
 }
@@ -135,13 +143,15 @@ impl Drop for PooledPinnedSlab {
 
 pub(crate) struct PinnedStagingPool {
     slabs: Mutex<Vec<PooledPinnedSlab>>,
+    large_slabs: Mutex<Vec<PooledPinnedSlab>>,
     hits: std::sync::atomic::AtomicU64,
     misses: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for PinnedStagingPool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let cached = self.slabs.lock().map(|s| s.len()).unwrap_or(0);
+        let cached = self.slabs.lock().map(|s| s.len()).unwrap_or(0)
+            + self.large_slabs.lock().map(|s| s.len()).unwrap_or(0);
         f.debug_struct("PinnedStagingPool")
             .field("cached_slabs", &cached)
             .field(
@@ -160,13 +170,31 @@ impl PinnedStagingPool {
     fn new() -> Self {
         Self {
             slabs: Mutex::new(Vec::with_capacity(PINNED_STAGING_MAX_SLABS)),
+            large_slabs: Mutex::new(Vec::with_capacity(PINNED_STAGING_MAX_LARGE_SLABS)),
             hits: std::sync::atomic::AtomicU64::new(0),
             misses: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
-    fn take(&self) -> Option<PooledPinnedSlab> {
-        let slab = self.slabs.lock().ok()?.pop();
+    fn slab_capacity_for(bytes: usize) -> Option<usize> {
+        if bytes <= PINNED_STAGING_SLAB_BYTES {
+            Some(PINNED_STAGING_SLAB_BYTES)
+        } else if bytes <= PINNED_STAGING_LARGE_SLAB_BYTES {
+            Some(PINNED_STAGING_LARGE_SLAB_BYTES)
+        } else {
+            None
+        }
+    }
+
+    fn take(&self, slab_capacity: usize) -> Option<PooledPinnedSlab> {
+        let bucket = if slab_capacity == PINNED_STAGING_SLAB_BYTES {
+            &self.slabs
+        } else if slab_capacity == PINNED_STAGING_LARGE_SLAB_BYTES {
+            &self.large_slabs
+        } else {
+            return None;
+        };
+        let slab = bucket.lock().ok()?.pop();
         if slab.is_some() {
             self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         } else {
@@ -176,11 +204,22 @@ impl PinnedStagingPool {
         slab
     }
 
-    fn try_recycle(&self, make_slab: impl FnOnce() -> PooledPinnedSlab) -> bool {
-        let Ok(mut slabs) = self.slabs.lock() else {
+    fn try_recycle(
+        &self,
+        slab_capacity: usize,
+        make_slab: impl FnOnce() -> PooledPinnedSlab,
+    ) -> bool {
+        let (bucket, cap) = if slab_capacity == PINNED_STAGING_SLAB_BYTES {
+            (&self.slabs, PINNED_STAGING_MAX_SLABS)
+        } else if slab_capacity == PINNED_STAGING_LARGE_SLAB_BYTES {
+            (&self.large_slabs, PINNED_STAGING_MAX_LARGE_SLABS)
+        } else {
             return false;
         };
-        if slabs.len() >= PINNED_STAGING_MAX_SLABS {
+        let Ok(mut slabs) = bucket.lock() else {
+            return false;
+        };
+        if slabs.len() >= cap {
             return false;
         }
         slabs.push(make_slab());
@@ -188,7 +227,8 @@ impl PinnedStagingPool {
     }
 
     pub(crate) fn stats(&self) -> (u64, u64, usize) {
-        let cached = self.slabs.lock().map(|s| s.len()).unwrap_or(0);
+        let cached = self.slabs.lock().map(|s| s.len()).unwrap_or(0)
+            + self.large_slabs.lock().map(|s| s.len()).unwrap_or(0);
         (
             self.hits.load(std::sync::atomic::Ordering::Relaxed),
             self.misses.load(std::sync::atomic::Ordering::Relaxed),
@@ -271,13 +311,11 @@ impl PinnedHostBuffer {
     ) -> std::result::Result<Self, DriverError> {
         let _ordinary = crate::cuda_graph::reserve_uncaptured_stream(stream)?;
         let context = Arc::clone(stream.context());
-        let pool = if bytes <= PINNED_STAGING_SLAB_BYTES {
-            lookup_context_pinned_staging_pool(context.cu_ctx() as usize)
-        } else {
-            None
-        };
-        if let Some(active_pool) = &pool {
-            if let Some(slab) = active_pool.take() {
+        let slab_capacity = PinnedStagingPool::slab_capacity_for(bytes);
+        let pool = slab_capacity
+            .and_then(|_| lookup_context_pinned_staging_pool(context.cu_ctx() as usize));
+        if let (Some(active_pool), Some(cap)) = (&pool, slab_capacity) {
+            if let Some(slab) = active_pool.take(cap) {
                 let (ptr, capacity, context, event) = slab.into_parts();
                 return Ok(Self {
                     ptr,
@@ -293,10 +331,9 @@ impl PinnedHostBuffer {
                 });
             }
         }
-        let alloc_bytes = if pool.is_some() {
-            PINNED_STAGING_SLAB_BYTES
-        } else {
-            bytes.max(1)
+        let alloc_bytes = match (&pool, slab_capacity) {
+            (Some(_), Some(cap)) => cap,
+            _ => bytes.max(1),
         };
         let event = context.new_event(None)?;
         context.bind_to_thread()?;
@@ -1232,8 +1269,10 @@ impl Drop for PinnedHostBuffer {
         // Recycle clean, proven-complete slab buffers back to the per-device
         // staging pool to avoid repeated `cuMemHostAlloc` / `cuMemFreeHost`
         // page-pinning syscalls on small scalar/metadata transfers.
-        if self.capacity == PINNED_STAGING_SLAB_BYTES
-            && matches!(self.completion, HostTransferCompletion::Complete)
+        if matches!(
+            self.capacity,
+            PINNED_STAGING_SLAB_BYTES | PINNED_STAGING_LARGE_SLAB_BYTES
+        ) && matches!(self.completion, HostTransferCompletion::Complete)
             && !self.retirement_proven
             && self.execution_failure.known().is_none()
         {
@@ -1242,7 +1281,7 @@ impl Drop for PinnedHostBuffer {
                 let capacity = self.capacity;
                 let context = Arc::clone(&self.context);
                 let event = &mut self.event;
-                if pool.try_recycle(|| PooledPinnedSlab {
+                if pool.try_recycle(capacity, || PooledPinnedSlab {
                     ptr,
                     capacity,
                     context: Some(context),
@@ -2727,12 +2766,10 @@ impl CudaDeviceInner {
         )
     }
 
-    /// Enqueue a 32-bit scalar fill on the device stream without synchronizing the host.
-    ///
-    /// Callers must ensure subsequent readers run on the same stream or synchronize
-    /// before observing the destination from the host or another stream.
-    pub fn memset_u32_async<Dst: DeviceWrite<u32>>(
+    /// Enqueue a 32-bit scalar fill on the specified stream without synchronizing the host.
+    pub fn memset_u32_async_on_stream<Dst: DeviceWrite<u32>>(
         &self,
+        stream: &Arc<CudaStream>,
         dst: &mut Dst,
         value: u32,
     ) -> ResourceResult<()> {
@@ -2742,18 +2779,49 @@ impl CudaDeviceInner {
             return Ok(());
         }
         with_memory_access(
-            Arc::clone(&self.stream),
+            Arc::clone(stream),
             vec![dst.access(Access::Write)?],
             |proof| {
                 let mut view = proof.write(&dst)?;
-                let (ptr, _guard) = view.device_ptr_mut(&self.stream);
-                // SAFETY: `view` is an admitted write to `len` u32 elements on `self.stream`.
+                let (ptr, _guard) = view.device_ptr_mut(stream);
+                // SAFETY: `view` is an admitted write to `len` u32 elements on `stream`.
                 unsafe {
-                    sys::cuMemsetD32Async(ptr, value, len, self.stream.cu_stream()).result()?;
+                    sys::cuMemsetD32Async(ptr, value, len, stream.cu_stream()).result()?;
                 }
                 Ok(())
             },
         )
+    }
+
+    /// Enqueue a 32-bit scalar fill on the device stream without synchronizing the host.
+    ///
+    /// Callers must ensure subsequent readers run on the same stream or synchronize
+    /// before observing the destination from the host or another stream.
+    pub fn memset_u32_async<Dst: DeviceWrite<u32>>(
+        &self,
+        dst: &mut Dst,
+        value: u32,
+    ) -> ResourceResult<()> {
+        self.memset_u32_async_on_stream(&self.stream, dst, value)
+    }
+
+    /// Enqueue an asynchronous host-to-device copy from a plain host slice `&[T]`
+    /// into `dst` on `stream` without a pre-copy stream sync.
+    pub(crate) fn htod_async_copy_into_slice_on_stream<T: DeviceRepr, Dst: DeviceWrite<T>>(
+        &self,
+        stream: &Arc<CudaStream>,
+        src: &[T],
+        dst: &mut Dst,
+    ) -> ResourceResult<RetainedDeviceWrite<T>> {
+        let _ordinary = crate::cuda_graph::reserve_uncaptured_stream(stream)?;
+        let dst = dst.device_view().try_slice(..src.len()).ok_or_else(|| {
+            crate::device_runtime::ResourceError::StreamMisuse(
+                "host-to-device copy destination is shorter than its source".into(),
+            )
+        })?;
+        let mut original = RetainedDeviceWrite::new(stream, src, dst)?;
+        original.enqueue(stream)?;
+        Ok(original)
     }
 
     /// Enqueue an asynchronous host-to-device copy from a plain host slice `&[T]`
@@ -2764,15 +2832,18 @@ impl CudaDeviceInner {
         src: &[T],
         dst: &mut Dst,
     ) -> ResourceResult<RetainedDeviceWrite<T>> {
-        let _ordinary = crate::cuda_graph::reserve_uncaptured_stream(&self.stream)?;
-        let dst = dst.device_view().try_slice(..src.len()).ok_or_else(|| {
-            crate::device_runtime::ResourceError::StreamMisuse(
-                "host-to-device copy destination is shorter than its source".into(),
-            )
-        })?;
-        let mut original = RetainedDeviceWrite::new(&self.stream, src, dst)?;
-        original.enqueue(&self.stream)?;
-        Ok(original)
+        self.htod_async_copy_into_slice_on_stream(&self.stream, src, dst)
+    }
+
+    /// Copy a plain host slice `&[T]` into `dst` on `stream` and wait for DMA completion.
+    pub fn htod_sync_copy_into_slice_on_stream<T: DeviceRepr, Dst: DeviceWrite<T>>(
+        &self,
+        stream: &Arc<CudaStream>,
+        src: &[T],
+        dst: &mut Dst,
+    ) -> ResourceResult<()> {
+        let mut original = self.htod_async_copy_into_slice_on_stream(stream, src, dst)?;
+        Ok(original.resolve()?)
     }
 
     /// Copy a plain host slice `&[T]` into `dst` and wait for DMA completion
@@ -2782,19 +2853,18 @@ impl CudaDeviceInner {
         src: &[T],
         dst: &mut Dst,
     ) -> ResourceResult<()> {
-        let mut original = self.htod_async_copy_into_slice(src, dst)?;
-        Ok(original.resolve()?)
+        self.htod_sync_copy_into_slice_on_stream(&self.stream, src, dst)
     }
 
-    /// Copy `src` from device into a plain host slice `&mut [T]` with a single
-    /// completion wait (omitting the extra `stream.synchronize()` only needed for
-    /// generic GPU-pinned `HostSlice` destinations).
-    pub fn dtoh_sync_copy_into_slice<T: DeviceRepr, Src: DeviceRead<T>>(
+    /// Copy `src` from device into a plain host slice `&mut [T]` on `stream` with a single
+    /// completion wait.
+    pub fn dtoh_sync_copy_into_slice_on_stream<T: DeviceRepr, Src: DeviceRead<T>>(
         &self,
+        stream: &Arc<CudaStream>,
         src: &Src,
         dst: &mut [T],
     ) -> ResourceResult<()> {
-        let _ordinary = crate::cuda_graph::reserve_uncaptured_stream(&self.stream)?;
+        let _ordinary = crate::cuda_graph::reserve_uncaptured_stream(stream)?;
         let src = src.device_view();
         let len = src.len();
         if dst.len() < len {
@@ -2807,18 +2877,18 @@ impl CudaDeviceInner {
                 "host copy byte size overflow".into(),
             )
         })?;
-        let mut staging = PinnedHostBuffer::new(&self.stream, bytes)?;
+        let mut staging = PinnedHostBuffer::new(stream, bytes)?;
         with_memory_access(
-            Arc::clone(&self.stream),
+            Arc::clone(stream),
             vec![src.access(Access::Read)?],
             |proof| {
                 let source = proof.read(&src)?;
-                let (ptr, _guard) = source.device_ptr(&self.stream);
+                let (ptr, _guard) = source.device_ptr(stream);
                 // SAFETY: admitted source and uniquely owned pinned destination
                 // remain retained through the transaction's failure cleanup.
                 unsafe {
-                    staging.enqueue(&self.stream, |host| {
-                        sys::cuMemcpyDtoHAsync_v2(host.cast(), ptr, bytes, self.stream.cu_stream())
+                    staging.enqueue(stream, |host| {
+                        sys::cuMemcpyDtoHAsync_v2(host.cast(), ptr, bytes, stream.cu_stream())
                             .result()
                     })?;
                 }
@@ -2829,6 +2899,17 @@ impl CudaDeviceInner {
         // `staging.wait()` proved DMA completion before CPU copy-out.
         unsafe { staging.read_into(&mut dst[..len])? };
         Ok(())
+    }
+
+    /// Copy `src` from device into a plain host slice `&mut [T]` with a single
+    /// completion wait (omitting the extra `stream.synchronize()` only needed for
+    /// generic GPU-pinned `HostSlice` destinations).
+    pub fn dtoh_sync_copy_into_slice<T: DeviceRepr, Src: DeviceRead<T>>(
+        &self,
+        src: &Src,
+        dst: &mut [T],
+    ) -> ResourceResult<()> {
+        self.dtoh_sync_copy_into_slice_on_stream(&self.stream, src, dst)
     }
 
     pub fn htod_sync_copy_into<T: DeviceRepr, Dst: DeviceWrite<T>, Src: HostSlice<T> + ?Sized>(

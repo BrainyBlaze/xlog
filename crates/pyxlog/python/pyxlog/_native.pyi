@@ -650,7 +650,7 @@ class _LogitSelection(TypedDict):
     raw_score: float
     selected: int
     selected_score: float
-    logits_sha256: str
+    logits_sha256: Optional[str]
 
 class NativeLogits:
     """One complete FP32 vocabulary row retaining its native allocation."""
@@ -670,11 +670,19 @@ class NativeLogits:
     def read(self, token_ids: Sequence[int]) -> list[float]:
         """Copy requested logits in caller order; requires host-io."""
         ...
-    def select_greedy(self, allowed_mask: Optional[bytes] = None) -> _LogitSelection:
-        """CUDA maxima with minimum-ID ties and full-row SHA256; requires host-io."""
+    def select_greedy(
+        self, allowed_mask: Optional[bytes] = None, compute_digest: bool = True
+    ) -> _LogitSelection:
+        """CUDA maxima with minimum-ID ties and optional full-row SHA256; requires host-io."""
         ...
     def select_categorical(
-        self, allowed_mask: Optional[bytes] = None, *, seed: int, sequence: int, position: int
+        self,
+        allowed_mask: Optional[bytes] = None,
+        *,
+        seed: int,
+        sequence: int,
+        position: int,
+        compute_digest: bool = True,
     ) -> _LogitSelection:
         """CUDA categorical draw at temperature one with a retained Philox address."""
         ...
