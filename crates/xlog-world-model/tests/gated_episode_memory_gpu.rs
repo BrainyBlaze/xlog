@@ -4,11 +4,9 @@
 //! Marked `#[ignore]` so pure-CPU CI skips them; run explicitly on an NVIDIA GPU host:
 //! `cargo test -p xlog-world-model --test gated_episode_memory_gpu -- --ignored --nocapture`
 
-use std::sync::Arc;
-use xlog_cuda::provider::CudaKernelProvider;
-use xlog_cuda::tensor::{
-    TensorExecutor, TensorInputs, TensorLoss, GRID_CELLS, GRID_COLORS, GRID_SIDE,
-};
+use xlog_core::MemoryBudget;
+use xlog_cuda::tensor::{TensorInputs, TensorLoss, GRID_CELLS, GRID_COLORS, GRID_SIDE};
+use xlog_cuda::CudaProviderBuilder;
 use xlog_ir::tensor::{TensorOperation as Op, TensorParameter, TensorProgram, TensorSignature};
 use xlog_world_model::causal_decoder::grid::GridAction;
 use xlog_world_model::causal_decoder::grid_world::{
@@ -53,8 +51,7 @@ fn phase_probe_examples(
             available_actions: vec![1, 2, 3, 4],
             action: GridAction {
                 id: action_id,
-                x: None,
-                y: None,
+                click: None,
             },
             next_frame: next_frame.clone(),
             progress: Some(0.0),
@@ -163,8 +160,9 @@ fn eval_probe_accuracy(
 #[test]
 #[ignore = "requires CUDA GPU"]
 fn sigmoid_and_softmax_cols_vjp_matches_finite_differences() {
-    let provider = Arc::new(CudaKernelProvider::with_device(0).expect("cuda provider"));
-    let exec = TensorExecutor::new(provider).expect("tensor executor");
+    let exec = CudaProviderBuilder::new(0, MemoryBudget::with_limit(2 * 1024 * 1024 * 1024))
+        .build_tensor_executor()
+        .expect("tensor executor");
 
     // Program: y = sum over target logits of Linear(Sigmoid(SoftmaxCols(Linear(x, W1))), W2)
     // evaluated through evaluate_vjp_only against central finite differences on input x.
@@ -330,11 +328,7 @@ fn color_loss_scale_is_bayes_calibrated_and_gated_memory_solves_hidden_phase_tas
         cal_examples.push(GridWorldExample {
             frames: [frame_a.clone(), frame_a.clone(), frame_a.clone()],
             available_actions: vec![1, 2],
-            action: GridAction {
-                id: 1,
-                x: None,
-                y: None,
-            },
+            action: GridAction { id: 1, click: None },
             next_frame: if i < 3 {
                 next_c3.clone()
             } else {
@@ -388,11 +382,7 @@ fn color_loss_scale_is_bayes_calibrated_and_gated_memory_solves_hidden_phase_tas
         .predict_conditioned_batch_with_relational(
             cal_examples[0].frames.each_ref().map(Box::as_ref),
             &[1, 2],
-            &[GridAction {
-                id: 1,
-                x: None,
-                y: None,
-            }],
+            &[GridAction { id: 1, click: None }],
             None,
             None,
             None,
@@ -426,7 +416,7 @@ fn color_loss_scale_is_bayes_calibrated_and_gated_memory_solves_hidden_phase_tas
             6usize,
             126usize,
             84usize,
-            21usize,
+            7usize,
             60usize,
         ),
     ] {
