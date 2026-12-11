@@ -5,9 +5,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use xlog_core::{MemoryBudget, Result, XlogError};
+use xlog_cuda::memory::TrackedCudaSlice;
 use xlog_cuda::tensor::{
-    NativeTensor, Qwen4FullAttnState, Qwen4LinearAttnState, Qwen4PleState, TensorAdamState,
-    TensorExecutor, TensorLoss, TensorTrainingResult,
+    NativeTensor, Qwen4FullAttnState, Qwen4LinearAttnState, Qwen4PleState, RetainedHostUpload,
+    TensorAdamState, TensorExecutor, TensorLoss, TensorTrainingResult,
 };
 use xlog_cuda::CudaProviderBuilder;
 use xlog_ir::tensor::TensorValueShape;
@@ -130,6 +131,22 @@ pub struct Qwen4ForwardOutput {
     pub last_hidden_state: NativeTensor,
     /// Zero-based position within the supplied chunk that was projected.
     pub prediction_position: usize,
+    /// Device-side nonfinite indicator set by the fused BF16->FP32 casts of `last_hidden_state` and `logits`.
+    pub nonfinite_flag: TrackedCudaSlice<u32>,
+    /// Asynchronous pinned H2D upload guards retained until the consumer synchronizes the stream.
+    pub pending_uploads: Vec<RetainedHostUpload>,
+}
+
+enum PreloadedPleBatch {
+    Host {
+        embeddings: NativeTensor,
+        layer_offsets: BTreeMap<usize, (usize, Vec<u32>)>,
+    },
+    Device {
+        row_ids_dev: TrackedCudaSlice<u64>,
+        layer_offsets: BTreeMap<usize, (usize, Vec<u32>)>,
+    },
+    Empty,
 }
 
 /// Copy-on-write trainable top-layer parameter (`layers.{L-1}.mlp.shared_expert.down_proj.weight`)
@@ -322,10 +339,12 @@ impl Qwen4MoeEngine {
                     pos_ids_3xs.push(t as i32);
                 }
             }
-            let embeds = exec.qwen4_embedding_bf16(&self.weights.embed_tokens, tokens)?;
+            let (embeds, embed_upload) =
+                exec.qwen4_embedding_bf16_async(&self.weights.embed_tokens, tokens)?;
             let mut tap_slot: Option<TopBlockTap> = None;
             let fwd = self.forward_embeds_internal(
                 embeds,
+                vec![embed_upload],
                 tokens,
                 &pos_ids_3xs,
                 pred_pos,
@@ -333,6 +352,7 @@ impl Qwen4MoeEngine {
                 &schedule,
                 Some(&mut tap_slot),
             )?;
+            exec.check_nonfinite_flag(&fwd.nonfinite_flag, "qwen4 fit_losses")?;
             let tap = tap_slot.ok_or_else(|| {
                 XlogError::Kernel(
                     "internal error: top-block activation tap was not captured".into(),
@@ -648,11 +668,12 @@ impl Qwen4MoeEngine {
                 pos_ids_3xs.push((past_len + t) as i32 + cache.rope_delta);
             }
         }
-        let embeds = self
+        let (embeds, embed_upload) = self
             .executor
-            .qwen4_embedding_bf16(&self.weights.embed_tokens, token_ids)?;
+            .qwen4_embedding_bf16_async(&self.weights.embed_tokens, token_ids)?;
         self.forward_embeds_internal(
             embeds,
+            vec![embed_upload],
             token_ids,
             &pos_ids_3xs,
             prediction_position,
@@ -766,14 +787,15 @@ impl Qwen4MoeEngine {
             pixel_values,
             grid_thw,
         )?;
-        let embeds = self
+        let (embeds, embed_upload) = self
             .executor
-            .qwen4_embedding_bf16(&self.weights.embed_tokens, token_ids)?;
+            .qwen4_embedding_bf16_async(&self.weights.embed_tokens, token_ids)?;
         self.executor
             .qwen4_scatter_vision_embeds_bf16(&vision_embeds, &dst_positions, &embeds)?;
 
         self.forward_embeds_internal(
             embeds,
+            vec![embed_upload],
             token_ids,
             &pos_ids_3xs,
             prediction_position,
@@ -783,10 +805,136 @@ impl Qwen4MoeEngine {
         )
     }
 
+    fn preload_ple_batch(
+        &self,
+        token_ids: &[u32],
+        schedule: &Qwen4LoopSchedule,
+        cache: &Qwen4HybridCache,
+        pending_uploads: &mut Vec<RetainedHostUpload>,
+    ) -> Result<PreloadedPleBatch> {
+        let c = &self.config;
+        let exec = &self.executor;
+        let seq_len = token_ids.len();
+        let ngram_heads = c.ngram_heads();
+        let head_dim = c.head_dim_per_ngram();
+        let mut ple_layers: Vec<usize> = Vec::new();
+        for &(layer_idx, loop_pass) in &schedule.steps {
+            if loop_pass == 0
+                && self
+                    .weights
+                    .layers
+                    .get(layer_idx)
+                    .is_some_and(|l| l.ple.is_some())
+            {
+                ple_layers.push(layer_idx);
+            }
+        }
+        if ple_layers.is_empty() {
+            return Ok(PreloadedPleBatch::Empty);
+        }
+        let first_ple = self.weights.layers[ple_layers[0]]
+            .ple
+            .as_ref()
+            .expect("ple present");
+        match &first_ple.storage {
+            PleShardStorage::Host { .. } => {
+                let row_bytes = head_dim * 2;
+                let layer_bytes = seq_len * ngram_heads * row_bytes;
+                let mut gathered = vec![0u8; ple_layers.len() * layer_bytes];
+                let mut layer_offsets = BTreeMap::new();
+                for (slot_idx, &layer_idx) in ple_layers.iter().enumerate() {
+                    let ple = self.weights.layers[layer_idx]
+                        .ple
+                        .as_ref()
+                        .expect("ple present");
+                    let prev_ctx = cache
+                        .ple
+                        .get(&(layer_idx, 0))
+                        .map(|st| st.prev_token_ids.as_slice());
+                    let (row_ids, new_ctx) = compute_ple_ngram_row_ids(
+                        token_ids,
+                        prev_ctx,
+                        c.eos_token_id,
+                        c.ngram_size,
+                        c.heads_per_ngram,
+                        &ple.layer_multipliers,
+                        &ple.head_vocab_sizes,
+                        &ple.head_offsets,
+                    );
+                    let PleShardStorage::Host { shards, shard_rows } = &ple.storage else {
+                        return Err(XlogError::Kernel(
+                            "mixed PLE storage modes across layers are unsupported".into(),
+                        ));
+                    };
+                    let base = slot_idx * layer_bytes;
+                    for (slot, &global_row) in row_ids.iter().enumerate() {
+                        let shard_idx = (global_row / *shard_rows) as usize;
+                        let local_row = (global_row % *shard_rows) as usize;
+                        let shard = shards.get(shard_idx).ok_or_else(|| {
+                            XlogError::Kernel(format!(
+                                "PLE host shard index {shard_idx} out of bounds for row {global_row}"
+                            ))
+                        })?;
+                        let src_off = local_row * row_bytes;
+                        let dst_off = base + slot * row_bytes;
+                        gathered[dst_off..dst_off + row_bytes]
+                            .copy_from_slice(&shard[src_off..src_off + row_bytes]);
+                    }
+                    layer_offsets.insert(layer_idx, (slot_idx * seq_len, new_ctx));
+                }
+                let (embeddings, upload) = exec.upload_bf16_matrix_async(
+                    ple_layers.len() * seq_len,
+                    c.ple_embed_dim,
+                    &gathered,
+                )?;
+                pending_uploads.push(upload);
+                Ok(PreloadedPleBatch::Host {
+                    embeddings,
+                    layer_offsets,
+                })
+            }
+            PleShardStorage::Device { .. } => {
+                let ids_per_layer = seq_len * ngram_heads;
+                let mut all_row_ids = Vec::with_capacity(ple_layers.len() * ids_per_layer);
+                let mut layer_offsets = BTreeMap::new();
+                for &layer_idx in &ple_layers {
+                    let ple = self.weights.layers[layer_idx]
+                        .ple
+                        .as_ref()
+                        .expect("ple present");
+                    let prev_ctx = cache
+                        .ple
+                        .get(&(layer_idx, 0))
+                        .map(|st| st.prev_token_ids.as_slice());
+                    let (row_ids, new_ctx) = compute_ple_ngram_row_ids(
+                        token_ids,
+                        prev_ctx,
+                        c.eos_token_id,
+                        c.ngram_size,
+                        c.heads_per_ngram,
+                        &ple.layer_multipliers,
+                        &ple.head_vocab_sizes,
+                        &ple.head_offsets,
+                    );
+                    let offset = all_row_ids.len();
+                    all_row_ids.extend_from_slice(&row_ids);
+                    layer_offsets.insert(layer_idx, (offset, new_ctx));
+                }
+                let (row_ids_dev, upload) = exec.upload_u64_slice_async(&all_row_ids)?;
+                pending_uploads.push(upload);
+                Ok(PreloadedPleBatch::Device {
+                    row_ids_dev,
+                    layer_offsets,
+                })
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn forward_embeds_internal(
         &self,
         embeds: NativeTensor,
+        mut pending_uploads: Vec<RetainedHostUpload>,
         token_ids: &[u32],
         pos_ids_3xs_host: &[i32],
         prediction_position: usize,
@@ -802,7 +950,9 @@ impl Qwen4MoeEngine {
         }
         let c = &self.config;
         let exec = &self.executor;
-        let pos_ids_dev = exec.upload_i32_slice(pos_ids_3xs_host)?;
+        let (pos_ids_dev, pos_upload) = exec.upload_i32_slice_async(pos_ids_3xs_host)?;
+        pending_uploads.push(pos_upload);
+        let ple_batch = self.preload_ple_batch(token_ids, schedule, cache, &mut pending_uploads)?;
 
         let mut hidden = exec.qwen4_repeat_streams_bf16(&embeds, c.hc_count)?;
         let top_layer_idx = c.num_hidden_layers - 1;
@@ -816,7 +966,8 @@ impl Qwen4MoeEngine {
 
             if let Some(ple) = &layer.ple {
                 if loop_pass == 0 {
-                    let ple_out = self.run_ple(ple, &hidden, token_ids, cache_key, cache)?;
+                    let ple_out =
+                        self.run_ple(ple, &hidden, seq_len, cache_key, cache, &ple_batch)?;
                     hidden = exec.qwen4_add_bf16(&hidden, &ple_out)?;
                 }
             }
@@ -913,17 +1064,18 @@ impl Qwen4MoeEngine {
                 final_mix_logits_row,
             });
         }
-        let last_hidden_state = exec.qwen4_bf16_to_f32(&last_hidden_bf16)?;
-        exec.check_f32_finite(&last_hidden_state, "qwen4 last_hidden_state")?;
-
+        let nonfinite_flag = exec.allocate_zero_u32_flag()?;
+        let last_hidden_state =
+            exec.qwen4_bf16_to_f32_flagged(&last_hidden_bf16, &nonfinite_flag)?;
         let logits_bf16 = exec.qwen4_linear_bf16(&last_hidden_bf16, &self.weights.lm_head)?;
-        let logits = exec.qwen4_bf16_to_f32(&logits_bf16)?;
-        exec.check_f32_finite(&logits, "qwen4 logits")?;
+        let logits = exec.qwen4_bf16_to_f32_flagged(&logits_bf16, &nonfinite_flag)?;
 
         Ok(Qwen4ForwardOutput {
             logits,
             last_hidden_state,
             prediction_position,
+            nonfinite_flag,
+            pending_uploads,
         })
     }
 
@@ -956,58 +1108,66 @@ impl Qwen4MoeEngine {
         &self,
         ple: &PleWeights,
         hidden_states: &NativeTensor,
-        token_ids: &[u32],
+        seq_len: usize,
         cache_key: (usize, usize),
         cache: &mut Qwen4HybridCache,
+        ple_batch: &PreloadedPleBatch,
     ) -> Result<NativeTensor> {
         let c = &self.config;
         let exec = &self.executor;
-        let seq_len = token_ids.len();
         let ngram_heads = c.ngram_heads();
         let head_dim = c.head_dim_per_ngram();
 
-        let prev_ctx = cache
-            .ple
-            .get(&cache_key)
-            .map(|st| st.prev_token_ids.as_slice());
-        let (row_ids, new_ctx) = compute_ple_ngram_row_ids(
-            token_ids,
-            prev_ctx,
-            c.eos_token_id,
-            c.ngram_size,
-            c.heads_per_ngram,
-            &ple.layer_multipliers,
-            &ple.head_vocab_sizes,
-            &ple.head_offsets,
-        );
-
-        let embeddings = match &ple.storage {
-            PleShardStorage::Host { shards, shard_rows } => {
-                let row_bytes = head_dim * 2;
-                let mut gathered = vec![0u8; seq_len * ngram_heads * row_bytes];
-                for (slot, &global_row) in row_ids.iter().enumerate() {
-                    let shard_idx = (global_row / *shard_rows) as usize;
-                    let local_row = (global_row % *shard_rows) as usize;
-                    let shard = shards.get(shard_idx).ok_or_else(|| {
-                        XlogError::Kernel(format!(
-                            "PLE host shard index {shard_idx} out of bounds for row {global_row}"
-                        ))
-                    })?;
-                    let src_off = local_row * row_bytes;
-                    let dst_off = slot * row_bytes;
-                    gathered[dst_off..dst_off + row_bytes]
-                        .copy_from_slice(&shard[src_off..src_off + row_bytes]);
-                }
-                exec.upload_bf16_matrix(seq_len, c.ple_embed_dim, &gathered)?
+        let (embeddings, new_ctx) = match (&ple.storage, ple_batch) {
+            (
+                PleShardStorage::Host { .. },
+                PreloadedPleBatch::Host {
+                    embeddings,
+                    layer_offsets,
+                },
+            ) => {
+                let (row_start, ctx) = layer_offsets.get(&cache_key.0).ok_or_else(|| {
+                    XlogError::Kernel(format!(
+                        "missing preloaded host PLE slice for layer {}",
+                        cache_key.0
+                    ))
+                })?;
+                (embeddings.slice_rows(*row_start, seq_len)?, ctx.clone())
             }
-            PleShardStorage::Device { shards, shard_rows } => exec.qwen4_ple_gather_device_bf16(
-                &row_ids,
-                shards,
-                seq_len,
-                ngram_heads,
-                head_dim,
-                *shard_rows,
-            )?,
+            (
+                PleShardStorage::Device {
+                    shards,
+                    shard_ptrs,
+                    shard_rows,
+                },
+                PreloadedPleBatch::Device {
+                    row_ids_dev,
+                    layer_offsets,
+                },
+            ) => {
+                let (id_offset, ctx) = layer_offsets.get(&cache_key.0).ok_or_else(|| {
+                    XlogError::Kernel(format!(
+                        "missing preloaded device PLE row_ids for layer {}",
+                        cache_key.0
+                    ))
+                })?;
+                let gathered = exec.qwen4_ple_gather_device_preloaded_bf16(
+                    row_ids_dev,
+                    *id_offset,
+                    shards,
+                    shard_ptrs,
+                    seq_len,
+                    ngram_heads,
+                    head_dim,
+                    *shard_rows,
+                )?;
+                (gathered, ctx.clone())
+            }
+            _ => {
+                return Err(XlogError::Kernel(
+                    "preloaded PLE batch does not match layer PLE storage mode".into(),
+                ));
+            }
         };
 
         let key_proj = exec.qwen4_linear_bf16(&embeddings, &ple.key_proj)?;
@@ -1305,56 +1465,81 @@ impl Qwen4MoeEngine {
         let shared_out = exec.qwen4_linear_bf16(&sh_mid, down_weight)?;
         let shared_gate_logit = exec.qwen4_linear_bf16(hidden_states, &mlp.shared_expert_gate)?;
 
-        // Sparse routed experts branch: top-k router -> deterministic expert grouping -> cuBLAS slices.
+        // Sparse routed experts branch:
+        // - For single-token decode (seq_len == 1, top_k <= 64): zero-sync GPU-resident GEMV + SwiGLU
+        //   + deterministic ascending-expert reduction fused with shared-expert sigmoid add.
+        // - For multi-token prefill (seq_len > 1): grouped cuBLAS Tensor Core path.
         let router_logits = exec.qwen4_linear_bf16(hidden_states, &mlp.router_gate)?;
-        let routing =
-            exec.qwen4_moe_topk_router(&router_logits, c.num_experts_per_tok, c.norm_topk_prob)?;
+        let combined = if seq_len == 1 && c.num_experts_per_tok <= 64 {
+            let (topk_indices_dev, topk_weights_dev) = exec.qwen4_moe_topk_router_device(
+                &router_logits,
+                c.num_experts_per_tok,
+                c.norm_topk_prob,
+            )?;
+            exec.qwen4_moe_decode_sparse_shared_bf16(
+                hidden_states,
+                &mlp.experts_gate_up,
+                &mlp.experts_down,
+                &topk_indices_dev,
+                &topk_weights_dev,
+                &shared_out,
+                &shared_gate_logit,
+                c.num_experts,
+                c.moe_intermediate_size,
+                c.num_experts_per_tok,
+            )?
+        } else {
+            let routing = exec.qwen4_moe_topk_router(
+                &router_logits,
+                c.num_experts_per_tok,
+                c.norm_topk_prob,
+            )?;
 
-        let mut expert_tokens: Vec<Vec<u32>> = vec![Vec::new(); c.num_experts];
-        let mut expert_weights: Vec<Vec<f32>> = vec![Vec::new(); c.num_experts];
-        for t in 0..seq_len {
-            let base = t * c.num_experts_per_tok;
-            for k in 0..c.num_experts_per_tok {
-                let e = routing.topk_indices[base + k] as usize;
-                let w = routing.topk_weights[base + k];
-                if e < c.num_experts {
-                    expert_tokens[e].push(t as u32);
-                    expert_weights[e].push(w);
+            let mut expert_tokens: Vec<Vec<u32>> = vec![Vec::new(); c.num_experts];
+            let mut expert_weights: Vec<Vec<f32>> = vec![Vec::new(); c.num_experts];
+            for t in 0..seq_len {
+                let base = t * c.num_experts_per_tok;
+                for k in 0..c.num_experts_per_tok {
+                    let e = routing.topk_indices[base + k] as usize;
+                    let w = routing.topk_weights[base + k];
+                    if e < c.num_experts {
+                        expert_tokens[e].push(t as u32);
+                        expert_weights[e].push(w);
+                    }
                 }
             }
-        }
 
-        let moe_accum = exec.allocate_zero_bf16(seq_len, c.hidden_size)?;
-        let gate_up_rows = 2 * c.moe_intermediate_size;
-        for expert_idx in 0..c.num_experts {
-            let toks = &expert_tokens[expert_idx];
-            if toks.is_empty() {
-                continue;
+            let moe_accum = exec.allocate_zero_bf16(seq_len, c.hidden_size)?;
+            let gate_up_rows = 2 * c.moe_intermediate_size;
+            for expert_idx in 0..c.num_experts {
+                let toks = &expert_tokens[expert_idx];
+                if toks.is_empty() {
+                    continue;
+                }
+                let gathered = exec.qwen4_gather_rows_bf16(hidden_states, toks)?;
+                let gate_up = exec.qwen4_linear_bf16_slice(
+                    &gathered,
+                    &mlp.experts_gate_up,
+                    expert_idx,
+                    gate_up_rows,
+                )?;
+                let swiglu = exec.qwen4_swiglu_split_bf16(&gate_up)?;
+                let down = exec.qwen4_linear_bf16_slice(
+                    &swiglu,
+                    &mlp.experts_down,
+                    expert_idx,
+                    c.hidden_size,
+                )?;
+                exec.qwen4_scatter_weighted_add_bf16(
+                    &down,
+                    toks,
+                    &expert_weights[expert_idx],
+                    &moe_accum,
+                )?;
             }
-            let gathered = exec.qwen4_gather_rows_bf16(hidden_states, toks)?;
-            let gate_up = exec.qwen4_linear_bf16_slice(
-                &gathered,
-                &mlp.experts_gate_up,
-                expert_idx,
-                gate_up_rows,
-            )?;
-            let swiglu = exec.qwen4_swiglu_split_bf16(&gate_up)?;
-            let down = exec.qwen4_linear_bf16_slice(
-                &swiglu,
-                &mlp.experts_down,
-                expert_idx,
-                c.hidden_size,
-            )?;
-            exec.qwen4_scatter_weighted_add_bf16(
-                &down,
-                toks,
-                &expert_weights[expert_idx],
-                &moe_accum,
-            )?;
-        }
 
-        let combined =
-            exec.qwen4_shared_expert_gate_add_bf16(&moe_accum, &shared_out, &shared_gate_logit)?;
+            exec.qwen4_shared_expert_gate_add_bf16(&moe_accum, &shared_out, &shared_gate_logit)?
+        };
         let (cap_gate, cap_mid) = if let Some(pos) = capture_row {
             (
                 Some(exec.qwen4_select_row_bf16(&shared_gate_logit, pos)?),

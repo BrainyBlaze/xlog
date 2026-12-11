@@ -1030,6 +1030,213 @@ extern "C" __global__ void qwen4_shared_expert_gate_add_bf16(
     output[i] = q4_to_bf16(q4_from_bf16(moe_out[i]) + g * q4_from_bf16(shared_out[i]));
 }
 
+#define Q4_MOE_SHMEM_MAX_ELEMS 4096U
+
+static __device__ __forceinline__ float q4_dot_bf16_warp(
+    const uint16_t* row,
+    const uint16_t* x,
+    uint32_t dim,
+    unsigned lane
+) {
+    float acc = 0.0f;
+    const bool aligned_vec = ((dim & 7U) == 0U)
+        && ((reinterpret_cast<uintptr_t>(row) & 15U) == 0U)
+        && ((reinterpret_cast<uintptr_t>(x) & 15U) == 0U);
+    if (aligned_vec) {
+        const uint4* row4 = reinterpret_cast<const uint4*>(row);
+        const uint4* x4 = reinterpret_cast<const uint4*>(x);
+        const uint32_t vec_dim = dim >> 3;
+        for (uint32_t i = lane; i < vec_dim; i += 32U) {
+            const uint4 wv = row4[i];
+            const uint4 xv = x4[i];
+            acc = fmaf(q4_from_bf16(static_cast<uint16_t>(wv.x & 0xffffU)),
+                       q4_from_bf16(static_cast<uint16_t>(xv.x & 0xffffU)), acc);
+            acc = fmaf(q4_from_bf16(static_cast<uint16_t>(wv.x >> 16)),
+                       q4_from_bf16(static_cast<uint16_t>(xv.x >> 16)), acc);
+            acc = fmaf(q4_from_bf16(static_cast<uint16_t>(wv.y & 0xffffU)),
+                       q4_from_bf16(static_cast<uint16_t>(xv.y & 0xffffU)), acc);
+            acc = fmaf(q4_from_bf16(static_cast<uint16_t>(wv.y >> 16)),
+                       q4_from_bf16(static_cast<uint16_t>(xv.y >> 16)), acc);
+            acc = fmaf(q4_from_bf16(static_cast<uint16_t>(wv.z & 0xffffU)),
+                       q4_from_bf16(static_cast<uint16_t>(xv.z & 0xffffU)), acc);
+            acc = fmaf(q4_from_bf16(static_cast<uint16_t>(wv.z >> 16)),
+                       q4_from_bf16(static_cast<uint16_t>(xv.z >> 16)), acc);
+            acc = fmaf(q4_from_bf16(static_cast<uint16_t>(wv.w & 0xffffU)),
+                       q4_from_bf16(static_cast<uint16_t>(xv.w & 0xffffU)), acc);
+            acc = fmaf(q4_from_bf16(static_cast<uint16_t>(wv.w >> 16)),
+                       q4_from_bf16(static_cast<uint16_t>(xv.w >> 16)), acc);
+        }
+    } else {
+        for (uint32_t d = lane; d < dim; d += 32U) {
+            acc = fmaf(q4_from_bf16(row[d]), q4_from_bf16(x[d]), acc);
+        }
+    }
+    for (unsigned offset = 16; offset; offset >>= 1) {
+        acc += __shfl_down_sync(0xffffffffU, acc, offset);
+    }
+    return acc;
+}
+
+// GPU-resident single-token (seq_len == 1) Sparse MoE fused Gate+Up GEMV + SwiGLU.
+// Launch with grid = (ceil(intermediate_size / 4), top_k, 1), block = (128, 1, 1).
+extern "C" __global__ void qwen4_moe_decode_gate_up_swiglu_bf16(
+    const uint16_t* x,
+    const uint16_t* experts_gate_up,
+    const uint32_t* topk_indices,
+    uint16_t* out_mid,
+    uint32_t hidden_size,
+    uint32_t intermediate_size,
+    uint32_t num_experts,
+    uint32_t top_k
+) {
+    __shared__ __align__(16) uint16_t sh_x[Q4_MOE_SHMEM_MAX_ELEMS];
+    const uint16_t* x_src = x;
+    if (hidden_size <= Q4_MOE_SHMEM_MAX_ELEMS) {
+        for (uint32_t i = threadIdx.x; i < hidden_size; i += blockDim.x) {
+            sh_x[i] = x[i];
+        }
+        __syncthreads();
+        x_src = sh_x;
+    }
+
+    const uint32_t k = blockIdx.y;
+    const uint32_t warp = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31U;
+    const uint32_t j = blockIdx.x * 4U + warp;
+    if (k >= top_k || j >= intermediate_size) return;
+
+    const uint32_t expert_idx = topk_indices[k];
+    if (expert_idx >= num_experts) {
+        if (lane == 0U) {
+            out_mid[static_cast<uint64_t>(k) * intermediate_size + j] = 0;
+        }
+        return;
+    }
+
+    const uint64_t expert_base = static_cast<uint64_t>(expert_idx) * (2ULL * intermediate_size);
+    const uint16_t* gate_row = experts_gate_up + (expert_base + j) * hidden_size;
+    const uint16_t* up_row = experts_gate_up + (expert_base + intermediate_size + j) * hidden_size;
+    const float gate_dot = q4_dot_bf16_warp(gate_row, x_src, hidden_size, lane);
+    const float up_dot = q4_dot_bf16_warp(up_row, x_src, hidden_size, lane);
+    if (lane == 0U) {
+        const float g = q4_from_bf16(q4_to_bf16(gate_dot));
+        const float u = q4_from_bf16(q4_to_bf16(up_dot));
+        const float act = q4_from_bf16(q4_to_bf16(q4_silu(g)));
+        out_mid[static_cast<uint64_t>(k) * intermediate_size + j] = q4_to_bf16(act * u);
+    }
+}
+
+// GPU-resident single-token (seq_len == 1) Sparse MoE Down GEMV across active experts.
+// Launch with grid = (ceil(hidden_size / 4), top_k, 1), block = (128, 1, 1).
+extern "C" __global__ void qwen4_moe_decode_down_bf16(
+    const uint16_t* mid,
+    const uint16_t* experts_down,
+    const uint32_t* topk_indices,
+    uint16_t* expert_outs,
+    uint32_t hidden_size,
+    uint32_t intermediate_size,
+    uint32_t num_experts,
+    uint32_t top_k
+) {
+    __shared__ __align__(16) uint16_t sh_mid[Q4_MOE_SHMEM_MAX_ELEMS];
+    const uint32_t k = blockIdx.y;
+    if (k >= top_k) return;
+    const uint16_t* mid_k = mid + static_cast<uint64_t>(k) * intermediate_size;
+    const uint16_t* mid_src = mid_k;
+    if (intermediate_size <= Q4_MOE_SHMEM_MAX_ELEMS) {
+        for (uint32_t i = threadIdx.x; i < intermediate_size; i += blockDim.x) {
+            sh_mid[i] = mid_k[i];
+        }
+        __syncthreads();
+        mid_src = sh_mid;
+    }
+
+    const uint32_t warp = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31U;
+    const uint32_t d = blockIdx.x * 4U + warp;
+    if (d >= hidden_size) return;
+
+    const uint32_t expert_idx = topk_indices[k];
+    if (expert_idx >= num_experts) {
+        if (lane == 0U) {
+            expert_outs[static_cast<uint64_t>(k) * hidden_size + d] = 0;
+        }
+        return;
+    }
+
+    const uint64_t row_idx = static_cast<uint64_t>(expert_idx) * hidden_size + d;
+    const uint16_t* down_row = experts_down + row_idx * intermediate_size;
+    const float dot = q4_dot_bf16_warp(down_row, mid_src, intermediate_size, lane);
+    if (lane == 0U) {
+        expert_outs[static_cast<uint64_t>(k) * hidden_size + d] = q4_to_bf16(dot);
+    }
+}
+
+// Deterministic ascending-expert_idx BF16 weighted reduction fused with shared-expert sigmoid add.
+// Supports top_k <= 64. Launch with grid = ceil(hidden_size / 256), block = 256.
+extern "C" __global__ void qwen4_moe_decode_reduce_shared_add_bf16(
+    const uint16_t* expert_outs,
+    const uint32_t* topk_indices,
+    const float* topk_weights,
+    const uint16_t* shared_out,
+    const uint16_t* shared_gate_logit,
+    uint16_t* output,
+    uint32_t hidden_size,
+    uint32_t num_experts,
+    uint32_t top_k
+) {
+    __shared__ uint32_t sh_slots[64];
+    __shared__ uint32_t sh_experts[64];
+    __shared__ float sh_weights[64];
+    __shared__ uint32_t sh_count;
+    __shared__ float sh_shared_gate;
+
+    if (threadIdx.x == 0U) {
+        uint32_t count = 0U;
+        const uint32_t capped = top_k < 64U ? top_k : 64U;
+        for (uint32_t k = 0U; k < capped; ++k) {
+            const uint32_t e = topk_indices[k];
+            if (e < num_experts) {
+                sh_slots[count] = k;
+                sh_experts[count] = e;
+                sh_weights[count] = topk_weights[k];
+                ++count;
+            }
+        }
+        // Sort active slots by ascending expert_idx to match the canonical 0..num_experts loop order.
+        for (uint32_t i = 1U; i < count; ++i) {
+            const uint32_t slot = sh_slots[i];
+            const uint32_t exp_id = sh_experts[i];
+            const float w = sh_weights[i];
+            uint32_t j = i;
+            while (j > 0U && sh_experts[j - 1U] > exp_id) {
+                sh_slots[j] = sh_slots[j - 1U];
+                sh_experts[j] = sh_experts[j - 1U];
+                sh_weights[j] = sh_weights[j - 1U];
+                --j;
+            }
+            sh_slots[j] = slot;
+            sh_experts[j] = exp_id;
+            sh_weights[j] = w;
+        }
+        sh_count = count;
+        sh_shared_gate = q4_from_bf16(q4_to_bf16(q4_sigmoid(q4_from_bf16(shared_gate_logit[0]))));
+    }
+    __syncthreads();
+
+    const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= hidden_size) return;
+    float acc = 0.0f;
+    const uint32_t count = sh_count;
+    for (uint32_t s = 0U; s < count; ++s) {
+        const uint32_t k = sh_slots[s];
+        const float val = q4_from_bf16(expert_outs[static_cast<uint64_t>(k) * hidden_size + d]);
+        const float scaled = q4_from_bf16(q4_to_bf16(val * sh_weights[s]));
+        acc = q4_from_bf16(q4_to_bf16(acc + scaled));
+    }
+    output[d] = q4_to_bf16(acc + sh_shared_gate * q4_from_bf16(shared_out[d]));
+}
+
 // Split concatenated [seq_len, q_width + k_width] BF16 into contiguous q_out and k_out.
 extern "C" __global__ void qwen4_split_last_dim_bf16(
     const uint16_t* input,
