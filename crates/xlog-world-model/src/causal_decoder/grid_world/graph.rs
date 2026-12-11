@@ -13,6 +13,9 @@ pub(super) const REFINE: &str = "predict_grid_transition";
 pub(super) const WORLD: &str = "grid_world";
 pub(super) const ACTION_ROLE_WEIGHT: &str = "grid.action_role.weight";
 pub(super) const EPISODE_IN_WEIGHT: &str = "grid.episode_in.weight";
+pub(super) const EPISODE_SLOT_MIX_WEIGHT: &str = "grid.episode_slot_mix.weight";
+pub(super) const EPISODE_GATE_BIAS: &str = "grid.episode_gate.bias";
+pub(super) const EPISODE_GATE_BIAS_INIT: f32 = -2.0;
 pub(super) const STATE_VALUE_WEIGHT: &str = "grid.state_value.outcome.weight";
 pub(super) const ACTION_Q_WEIGHT: &str = "grid.action_q.outcome.weight";
 const HEAD: &str = "grid.outcome.weight";
@@ -31,6 +34,7 @@ pub(super) struct GridGraphOptions {
     pub spatial_rope_2d: bool,
     pub episode_state_slots: usize,
     pub spatial_episode_state: bool,
+    pub gated_episode_memory: bool,
     pub signed_value_head: bool,
 }
 
@@ -43,9 +47,217 @@ impl Default for GridGraphOptions {
             spatial_rope_2d: false,
             episode_state_slots: 0,
             spatial_episode_state: false,
+            gated_episode_memory: false,
             signed_value_head: false,
         }
     }
+}
+
+struct GatedEpisodeWeights {
+    dec_in: usize,
+    dec_read_route: usize,
+    state_w: usize,
+    write_route_w: usize,
+    slot_mix_w: usize,
+    gate_in_w: usize,
+    gate_prev_w: usize,
+    gate_bias: usize,
+    cand_in_w: usize,
+    cand_prev_w: usize,
+    cand_bias: usize,
+}
+
+enum EpisodeUpdateWeights {
+    Legacy {
+        state_w: usize,
+        prev_w: usize,
+        write_route_w: Option<usize>,
+    },
+    Gated(GatedEpisodeWeights),
+}
+
+fn unpack_episode_slots(
+    body: &mut TensorProgram,
+    episode_input: usize,
+    slots: usize,
+    width: usize,
+) -> usize {
+    let ep_row = append(
+        body,
+        Op::Row {
+            input: episode_input,
+            row: 0,
+        },
+    );
+    let slot_rows: Vec<usize> = (0..slots)
+        .map(|slot| gather(body, ep_row, (slot * width..(slot + 1) * width).collect()))
+        .collect();
+    append(body, Op::Stack { inputs: slot_rows })
+}
+
+fn flatten_and_broadcast_slots(body: &mut TensorProgram, slots_mat: usize, slots: usize) -> usize {
+    let flat_slots: Vec<usize> = (0..slots)
+        .map(|slot| {
+            append(
+                body,
+                Op::Row {
+                    input: slots_mat,
+                    row: slot,
+                },
+            )
+        })
+        .collect();
+    let flat_row = append(body, Op::ConcatColumns { inputs: flat_slots });
+    append(body, Op::Broadcast { input: flat_row })
+}
+
+fn allocate_episode_weights(
+    decoder: &mut TensorProgram,
+    options: GridGraphOptions,
+    width: usize,
+    episode_width: usize,
+) -> Option<EpisodeUpdateWeights> {
+    if episode_width == 0 {
+        return None;
+    }
+    if options.gated_episode_memory {
+        let slots = options.episode_state_slots;
+        return Some(EpisodeUpdateWeights::Gated(GatedEpisodeWeights {
+            dec_in: weight(decoder, "grid.episode_dec_in.weight".into(), width, width),
+            dec_read_route: weight(
+                decoder,
+                "grid.episode_dec_read_route.weight".into(),
+                slots,
+                width,
+            ),
+            state_w: weight(decoder, "grid.episode_state.weight".into(), width, width),
+            write_route_w: weight(
+                decoder,
+                "grid.episode_write_route.weight".into(),
+                slots,
+                width,
+            ),
+            slot_mix_w: weight(decoder, EPISODE_SLOT_MIX_WEIGHT.into(), slots, slots),
+            gate_in_w: weight(decoder, "grid.episode_gate_in.weight".into(), width, width),
+            gate_prev_w: weight(
+                decoder,
+                "grid.episode_gate_prev.weight".into(),
+                width,
+                width,
+            ),
+            gate_bias: weight(decoder, EPISODE_GATE_BIAS.into(), slots, width),
+            cand_in_w: weight(decoder, "grid.episode_cand_in.weight".into(), width, width),
+            cand_prev_w: weight(
+                decoder,
+                "grid.episode_cand_prev.weight".into(),
+                width,
+                width,
+            ),
+            cand_bias: weight(decoder, "grid.episode_cand.bias".into(), slots, width),
+        }));
+    }
+    if options.spatial_episode_state {
+        let slots = options.episode_state_slots;
+        return Some(EpisodeUpdateWeights::Legacy {
+            state_w: weight(decoder, "grid.episode_state.weight".into(), width, width),
+            prev_w: weight(decoder, "grid.episode_prev.weight".into(), width, width),
+            write_route_w: Some(weight(
+                decoder,
+                "grid.episode_write_route.weight".into(),
+                slots,
+                width,
+            )),
+        });
+    }
+    Some(EpisodeUpdateWeights::Legacy {
+        state_w: weight(
+            decoder,
+            "grid.episode_state.weight".into(),
+            episode_width,
+            width,
+        ),
+        prev_w: weight(
+            decoder,
+            "grid.episode_prev.weight".into(),
+            episode_width,
+            episode_width,
+        ),
+        write_route_w: None,
+    })
+}
+
+fn build_gated_episode_update(
+    decoder: &mut TensorProgram,
+    state: usize,
+    prev_slots: usize,
+    slots: usize,
+    gated: &GatedEpisodeWeights,
+) -> usize {
+    let state_norm = layer_norm(decoder, state);
+    let write_route = linear(decoder, state_norm, gated.write_route_w);
+    let write_attn = append(decoder, Op::SoftmaxCols { input: write_route });
+    let write_val = linear(decoder, state_norm, gated.state_w);
+    let pooled = append(
+        decoder,
+        Op::MatMul {
+            left: write_attn,
+            right: write_val,
+            transpose_left: true,
+        },
+    );
+    let slot_mix = append(
+        decoder,
+        Op::Parameter {
+            weight: gated.slot_mix_w,
+        },
+    );
+    let mixed_prev = append(
+        decoder,
+        Op::MatMul {
+            left: slot_mix,
+            right: prev_slots,
+            transpose_left: false,
+        },
+    );
+    let gate_in = linear(decoder, pooled, gated.gate_in_w);
+    let gate_prev = linear(decoder, mixed_prev, gated.gate_prev_w);
+    let gate_sum = add(decoder, gate_in, gate_prev);
+    let gate_bias = append(
+        decoder,
+        Op::Parameter {
+            weight: gated.gate_bias,
+        },
+    );
+    let gate_pre = add(decoder, gate_sum, gate_bias);
+    let z = append(decoder, Op::Sigmoid { input: gate_pre });
+    let cand_in = linear(decoder, pooled, gated.cand_in_w);
+    let cand_prev = linear(decoder, mixed_prev, gated.cand_prev_w);
+    let cand_sum = add(decoder, cand_in, cand_prev);
+    let cand_bias = append(
+        decoder,
+        Op::Parameter {
+            weight: gated.cand_bias,
+        },
+    );
+    let cand_pre = add(decoder, cand_sum, cand_bias);
+    let cand = append(decoder, Op::Tanh { input: cand_pre });
+    // Algebraically (1 - z) * prev_slots + z * cand with full FP32 retention precision near z = 0.
+    let diff = append(
+        decoder,
+        Op::Subtract {
+            left: cand,
+            right: prev_slots,
+        },
+    );
+    let step = append(
+        decoder,
+        Op::Multiply {
+            left: z,
+            right: diff,
+        },
+    );
+    let updated = add(decoder, prev_slots, step);
+    flatten_and_broadcast_slots(decoder, updated, slots)
 }
 
 fn spatial(widths: &[usize], width: usize) -> TensorProgram {
@@ -561,6 +773,13 @@ pub(super) fn definitions_with_options(
             "spatial_episode_state requires episode_state_slots > 0",
         ));
     }
+    if options.gated_episode_memory
+        && (options.episode_state_slots == 0 || !options.spatial_episode_state)
+    {
+        return Err(invalid(
+            "gated_episode_memory requires episode_state_slots > 0 and spatial_episode_state=true",
+        ));
+    }
     if role_width.is_some_and(|width| {
         width == 0
             || u32::try_from(width).is_err()
@@ -763,46 +982,7 @@ pub(super) fn definitions_with_options(
             context = add(&mut decoder, embedding, roles);
         }
     }
-    let episode_weights = if episode_width > 0 {
-        if options.spatial_episode_state {
-            let slots = options.episode_state_slots;
-            let state_w = weight(
-                &mut decoder,
-                "grid.episode_state.weight".into(),
-                width,
-                width,
-            );
-            let prev_w = weight(
-                &mut decoder,
-                "grid.episode_prev.weight".into(),
-                width,
-                width,
-            );
-            let write_route_w = weight(
-                &mut decoder,
-                "grid.episode_write_route.weight".into(),
-                slots,
-                width,
-            );
-            Some((state_w, prev_w, Some(write_route_w)))
-        } else {
-            let state_w = weight(
-                &mut decoder,
-                "grid.episode_state.weight".into(),
-                episode_width,
-                width,
-            );
-            let prev_w = weight(
-                &mut decoder,
-                "grid.episode_prev.weight".into(),
-                episode_width,
-                episode_width,
-            );
-            Some((state_w, prev_w, None))
-        }
-    } else {
-        None
-    };
+    let episode_weights = allocate_episode_weights(&mut decoder, options, width, episode_width);
     let signed_value_weights = options.signed_value_head.then(|| {
         let v_weight = weight(&mut decoder, STATE_VALUE_WEIGHT.into(), 1, width);
         let q_weight = weight(&mut decoder, ACTION_Q_WEIGHT.into(), 1, width);
@@ -814,6 +994,19 @@ pub(super) fn definitions_with_options(
     if supervised_local {
         outputs.push(prior);
     }
+    let gated_prev_slots = match &episode_weights {
+        Some(EpisodeUpdateWeights::Gated(gated)) => {
+            let prev_slots = unpack_episode_slots(
+                &mut decoder,
+                decoder_episode_input,
+                options.episode_state_slots,
+                width,
+            );
+            let dec_slot_vals = linear(&mut decoder, prev_slots, gated.dec_in);
+            Some((prev_slots, dec_slot_vals, gated.dec_read_route))
+        }
+        _ => None,
+    };
     let mut step_idx = 0usize;
     for block in blocks {
         for _ in 0..loops {
@@ -853,9 +1046,25 @@ pub(super) fn definitions_with_options(
                     state = add(&mut decoder, state, delta);
                 }
             }
+            let readout_state = if let Some((_, dec_slot_vals, dec_read_route)) = gated_prev_slots {
+                let state_norm = layer_norm(&mut decoder, state);
+                let dec_route = linear(&mut decoder, state_norm, dec_read_route);
+                let dec_weights = append(&mut decoder, Op::Tanh { input: dec_route });
+                let dec_mem = append(
+                    &mut decoder,
+                    Op::MatMul {
+                        left: dec_weights,
+                        right: dec_slot_vals,
+                        transpose_left: false,
+                    },
+                );
+                add(&mut decoder, state, dec_mem)
+            } else {
+                state
+            };
             let residual = match &shared_head {
-                Some(shared) => shared.residual(&mut decoder, state, head),
-                None => linear(&mut decoder, state, head),
+                Some(shared) => shared.residual(&mut decoder, readout_state, head),
+                None => linear(&mut decoder, readout_state, head),
             };
             let calibrated = add(&mut decoder, residual, prior);
             outputs.push(append(
@@ -886,72 +1095,74 @@ pub(super) fn definitions_with_options(
         let q_val = linear(&mut decoder, q_norm, q_weight);
         outputs.push(append(&mut decoder, Op::Broadcast { input: q_val }));
     }
-    if let Some((state_w, prev_w, write_route_w)) = episode_weights {
-        let ep_prev = append(
-            &mut decoder,
-            Op::Row {
-                input: decoder_episode_input,
-                row: 0,
-            },
-        );
-        if let Some(route_w) = write_route_w {
-            let slots = options.episode_state_slots;
-            let prev_rows: Vec<usize> = (0..slots)
-                .map(|slot| {
-                    gather(
-                        &mut decoder,
-                        ep_prev,
-                        (slot * width..(slot + 1) * width).collect(),
-                    )
-                })
-                .collect();
-            let prev_slots = append(&mut decoder, Op::Stack { inputs: prev_rows });
-            let state_norm = layer_norm(&mut decoder, state);
-            let write_route = linear(&mut decoder, state_norm, route_w);
-            let write_weights = append(&mut decoder, Op::Tanh { input: write_route });
-            let write_val = linear(&mut decoder, state_norm, state_w);
-            let pooled = append(
-                &mut decoder,
-                Op::MatMul {
-                    left: write_weights,
-                    right: write_val,
-                    transpose_left: true,
-                },
-            );
-            let from_patches = layer_norm(&mut decoder, pooled);
-            let from_prev = linear(&mut decoder, prev_slots, prev_w);
-            let joined = add(&mut decoder, from_patches, from_prev);
-            let delta = append(&mut decoder, Op::Tanh { input: joined });
-            let updated = add(&mut decoder, prev_slots, delta);
-            let normalized = layer_norm(&mut decoder, updated);
-            let flat_slots: Vec<usize> = (0..slots)
-                .map(|slot| {
-                    append(
-                        &mut decoder,
-                        Op::Row {
-                            input: normalized,
-                            row: slot,
-                        },
-                    )
-                })
-                .collect();
-            let flat_row = append(&mut decoder, Op::ConcatColumns { inputs: flat_slots });
-            outputs.push(append(&mut decoder, Op::Broadcast { input: flat_row }));
-        } else {
-            let cls_out = append(
-                &mut decoder,
-                Op::Row {
-                    input: state,
-                    row: 0,
-                },
-            );
-            let from_cls = linear(&mut decoder, cls_out, state_w);
-            let from_prev = linear(&mut decoder, ep_prev, prev_w);
-            let joined = add(&mut decoder, from_cls, from_prev);
-            let delta = append(&mut decoder, Op::Tanh { input: joined });
-            let updated = add(&mut decoder, ep_prev, delta);
-            let normalized = layer_norm(&mut decoder, updated);
-            outputs.push(append(&mut decoder, Op::Broadcast { input: normalized }));
+    if let Some(ep_weights) = episode_weights {
+        match ep_weights {
+            EpisodeUpdateWeights::Gated(gated) => {
+                let (prev_slots, _, _) =
+                    gated_prev_slots.expect("gated episode slots unpacked before refinement");
+                outputs.push(build_gated_episode_update(
+                    &mut decoder,
+                    state,
+                    prev_slots,
+                    options.episode_state_slots,
+                    &gated,
+                ));
+            }
+            EpisodeUpdateWeights::Legacy {
+                state_w,
+                prev_w,
+                write_route_w: Some(route_w),
+            } => {
+                let slots = options.episode_state_slots;
+                let prev_slots =
+                    unpack_episode_slots(&mut decoder, decoder_episode_input, slots, width);
+                let state_norm = layer_norm(&mut decoder, state);
+                let write_route = linear(&mut decoder, state_norm, route_w);
+                let write_weights = append(&mut decoder, Op::Tanh { input: write_route });
+                let write_val = linear(&mut decoder, state_norm, state_w);
+                let pooled = append(
+                    &mut decoder,
+                    Op::MatMul {
+                        left: write_weights,
+                        right: write_val,
+                        transpose_left: true,
+                    },
+                );
+                let from_patches = layer_norm(&mut decoder, pooled);
+                let from_prev = linear(&mut decoder, prev_slots, prev_w);
+                let joined = add(&mut decoder, from_patches, from_prev);
+                let delta = append(&mut decoder, Op::Tanh { input: joined });
+                let updated = add(&mut decoder, prev_slots, delta);
+                let normalized = layer_norm(&mut decoder, updated);
+                outputs.push(flatten_and_broadcast_slots(&mut decoder, normalized, slots));
+            }
+            EpisodeUpdateWeights::Legacy {
+                state_w,
+                prev_w,
+                write_route_w: None,
+            } => {
+                let ep_prev = append(
+                    &mut decoder,
+                    Op::Row {
+                        input: decoder_episode_input,
+                        row: 0,
+                    },
+                );
+                let cls_out = append(
+                    &mut decoder,
+                    Op::Row {
+                        input: state,
+                        row: 0,
+                    },
+                );
+                let from_cls = linear(&mut decoder, cls_out, state_w);
+                let from_prev = linear(&mut decoder, ep_prev, prev_w);
+                let joined = add(&mut decoder, from_cls, from_prev);
+                let delta = append(&mut decoder, Op::Tanh { input: joined });
+                let updated = add(&mut decoder, ep_prev, delta);
+                let normalized = layer_norm(&mut decoder, updated);
+                outputs.push(append(&mut decoder, Op::Broadcast { input: normalized }));
+            }
         }
     }
     decoder.output = append(&mut decoder, Op::ConcatColumns { inputs: outputs });
@@ -1148,6 +1359,7 @@ mod tests {
             spatial_rope_2d: true,
             episode_state_slots: 1,
             spatial_episode_state: false,
+            gated_episode_memory: false,
             signed_value_head: false,
         };
         // Reject slots > MAX_EPISODE_STATE_SLOTS.
@@ -1299,6 +1511,7 @@ mod tests {
             spatial_rope_2d: true,
             episode_state_slots: MAX_EPISODE_STATE_SLOTS,
             spatial_episode_state: true,
+            gated_episode_memory: false,
             signed_value_head: true,
         };
         assert_eq!(MAX_EPISODE_STATE_SLOTS, 8);
@@ -1551,5 +1764,86 @@ mod tests {
         let mut expected_world = enc_flags;
         expected_world.extend(dec_flags);
         assert_eq!(world_flags, expected_world);
+    }
+
+    #[test]
+    fn gated_episode_memory_compiles_validates_and_preserves_legacy_program_id() {
+        let encoding = GridEncoding::SharedCellHead;
+        let width = encoding.width();
+        let legacy_opts = GridGraphOptions {
+            episode_state_slots: 4,
+            spatial_episode_state: true,
+            ..Default::default()
+        };
+        let legacy = definitions_with_options(1, encoding, None, &[], &[], legacy_opts).unwrap();
+        let legacy_json = serde_json::to_string(legacy.numerical(WORLD).unwrap()).unwrap();
+        assert!(!legacy_json.contains("softmax_cols"));
+        assert!(!legacy_json.contains("sigmoid"));
+
+        // Reject gated_episode_memory without spatial_episode_state or slots.
+        for bad in [
+            GridGraphOptions {
+                gated_episode_memory: true,
+                episode_state_slots: 0,
+                spatial_episode_state: false,
+                ..Default::default()
+            },
+            GridGraphOptions {
+                gated_episode_memory: true,
+                episode_state_slots: 4,
+                spatial_episode_state: false,
+                ..Default::default()
+            },
+        ] {
+            assert!(definitions_with_options(1, encoding, None, &[], &[], bad).is_err());
+        }
+
+        let gated_opts = GridGraphOptions {
+            episode_state_slots: 4,
+            spatial_episode_state: true,
+            gated_episode_memory: true,
+            ..Default::default()
+        };
+        let gated = definitions_with_options(1, encoding, None, &[], &[], gated_opts).unwrap();
+        let dec = gated
+            .compile_numerical(REFINE, GRID_TOKENS, 0, None)
+            .unwrap();
+        let world = gated
+            .compile_numerical(WORLD, GRID_TOKENS, 0, None)
+            .unwrap();
+        gated.compile_numerical(WORLD, 1, 0, Some((0, 1))).unwrap();
+
+        assert_eq!(
+            world
+                .signature
+                .output(GRID_TOKENS, GRID_COLORS)
+                .unwrap()
+                .columns,
+            (DEPTHS + 1) * GRID_READOUT + 4 * width
+        );
+        assert!(dec
+            .operations
+            .iter()
+            .any(|op| matches!(op, Op::SoftmaxCols { .. })));
+        assert!(dec
+            .operations
+            .iter()
+            .any(|op| matches!(op, Op::Sigmoid { .. })));
+        assert!(dec
+            .parameters
+            .iter()
+            .any(|p| p.name == EPISODE_SLOT_MIX_WEIGHT && p.shape == vec![4, 4]));
+        assert!(dec
+            .parameters
+            .iter()
+            .any(|p| p.name == EPISODE_GATE_BIAS && p.shape == vec![4, width]));
+        assert!(dec
+            .parameters
+            .iter()
+            .any(|p| p.name == "grid.episode_dec_in.weight" && p.shape == vec![width, width]));
+        assert!(dec
+            .parameters
+            .iter()
+            .any(|p| p.name == "grid.episode_dec_read_route.weight" && p.shape == vec![4, width]));
     }
 }

@@ -121,6 +121,16 @@ pub enum TensorOperation {
         /// Preceding numeric value.
         input: usize,
     },
+    /// FP32 logistic sigmoid `1 / (1 + exp(-x))`.
+    Sigmoid {
+        /// Preceding numeric value.
+        input: usize,
+    },
+    /// FP32 column-wise softmax independently over rows for each column.
+    SoftmaxCols {
+        /// Preceding FP32 matrix `[rows, columns]`.
+        input: usize,
+    },
     /// Apply softplus to one coordinate in each FP32 row, preserving the other outputs.
     SoftplusColumn {
         /// Preceding numeric row or matrix.
@@ -760,5 +770,66 @@ mod tests {
             max_context: 1025,
         };
         assert!(mismatched.shapes(4, 0).is_err());
+    }
+
+    #[test]
+    fn sigmoid_and_softmax_cols_preserve_fp32_shapes_remap_and_roundtrip_json() {
+        let program = TensorProgram {
+            signature: TensorSignature::Spatial {
+                input_widths: vec![8],
+                output_width: 8,
+            },
+            parameters: Vec::new(),
+            operations: vec![
+                TensorOperation::Argument { argument: 0 },
+                TensorOperation::SoftmaxCols { input: 0 },
+                TensorOperation::Sigmoid { input: 1 },
+            ],
+            output: 2,
+            vocabulary: 16,
+            max_context: 1025,
+        };
+        let shapes = program.shapes(1025, 0).expect("fp32 unary shapes");
+        assert_eq!(
+            shapes[1],
+            TensorValueShape {
+                rows: 1025,
+                columns: 8,
+                float32: true,
+            }
+        );
+        assert_eq!(shapes[2], shapes[1]);
+
+        let encoded = serde_json::to_string(&program).expect("serialize");
+        assert!(encoded.contains("\"operation\":\"softmax_cols\""));
+        assert!(encoded.contains("\"operation\":\"sigmoid\""));
+        let decoded: TensorProgram = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(decoded, program);
+
+        assert_eq!(
+            TensorOperation::Sigmoid { input: 1 }.remap(&[10, 20, 30], &[]),
+            TensorOperation::Sigmoid { input: 20 }
+        );
+        assert_eq!(
+            TensorOperation::SoftmaxCols { input: 2 }.remap(&[10, 20, 30], &[]),
+            TensorOperation::SoftmaxCols { input: 30 }
+        );
+
+        let bf16_rejected = TensorProgram {
+            signature: TensorSignature::Spatial {
+                input_widths: vec![8],
+                output_width: 8,
+            },
+            parameters: Vec::new(),
+            operations: vec![
+                TensorOperation::Argument { argument: 0 },
+                TensorOperation::Bfloat16 { input: 0 },
+                TensorOperation::Sigmoid { input: 1 },
+            ],
+            output: 2,
+            vocabulary: 16,
+            max_context: 1025,
+        };
+        assert!(bf16_rejected.shapes(4, 0).is_err());
     }
 }

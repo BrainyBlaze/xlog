@@ -88,6 +88,46 @@ fn initialize_matrix(
     Ok(tensor)
 }
 
+fn initialize_constant_matrix(
+    executor: &TensorExecutor,
+    parameter: &xlog_ir::tensor::TensorParameter,
+    value: f32,
+) -> Result<NativeTensor> {
+    let [rows, columns] = parameter.linear_dimensions()?;
+    let mut bytes = vec![0u8; parameter.bytes()?];
+    let encoded = value.to_le_bytes();
+    for word in bytes.chunks_exact_mut(4) {
+        word.copy_from_slice(&encoded);
+    }
+    let mut tensor = executor.allocate_tensor(TensorValueShape {
+        rows,
+        columns,
+        float32: true,
+    })?;
+    executor.write_tensor(&mut tensor, 0, &bytes)?;
+    Ok(tensor)
+}
+
+fn initialize_identity_matrix(
+    executor: &TensorExecutor,
+    parameter: &xlog_ir::tensor::TensorParameter,
+) -> Result<NativeTensor> {
+    let [rows, columns] = parameter.linear_dimensions()?;
+    let mut bytes = vec![0u8; parameter.bytes()?];
+    let one = 1.0f32.to_le_bytes();
+    for i in 0..rows.min(columns) {
+        let offset = (i * columns + i) * 4;
+        bytes[offset..offset + 4].copy_from_slice(&one);
+    }
+    let mut tensor = executor.allocate_tensor(TensorValueShape {
+        rows,
+        columns,
+        float32: true,
+    })?;
+    executor.write_tensor(&mut tensor, 0, &bytes)?;
+    Ok(tensor)
+}
+
 /// Versioned weights and executable numerical definition on one native provider.
 pub struct NativeCausalModel {
     executor: Arc<TensorExecutor>,
