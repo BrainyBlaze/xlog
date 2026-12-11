@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use cudarc::driver::{CudaContext, CudaEvent, CudaStream};
 
@@ -705,8 +705,8 @@ mod tests {
                 } else {
                     4096
                 };
-                assert_eq!(index.by_start.len(), expected_buckets);
-                assert_eq!(index.max_span, expected_max_span);
+                assert_eq!(index.total_start_buckets(), expected_buckets);
+                assert_eq!(index.max_span(), expected_max_span);
             }
             // Retire all session allocations through with_reclamation_admission.
             for (range, owner, released) in session_allocs {
@@ -756,7 +756,7 @@ mod tests {
         });
 
         let large_range = span(0x1000, 64 * 1024, Access::ReadWrite);
-        let small_range = span(0x20_000, 256, Access::ReadWrite);
+        let small_range = span(0x10_800, 256, Access::ReadWrite);
         registry.register_storage(
             7,
             large_range,
@@ -769,7 +769,7 @@ mod tests {
             Arc::downgrade(&small_owner),
             Arc::clone(&small_released),
         );
-        assert_eq!(registry.storage[&7].max_span, 64 * 1024);
+        assert_eq!(registry.storage[&7].max_span(), 64 * 1024);
 
         // Mark large allocation released without calling unregister_released_storage.
         drop(large_owner);
@@ -777,17 +777,17 @@ mod tests {
 
         let mut retained = Vec::new();
         registry
-            .retain_storage_uses(7, &[span(0x20_000, 64, Access::Read)], &mut retained)
+            .retain_storage_uses(7, &[span(0x10_800, 64, Access::Read)], &mut retained)
             .unwrap();
         assert_eq!(retained.len(), 1);
-        assert_eq!(registry.storage[&7].by_start.len(), 1);
-        assert_eq!(registry.storage[&7].max_span, 256);
+        assert_eq!(registry.storage[&7].total_start_buckets(), 1);
+        assert_eq!(registry.storage[&7].max_span(), 256);
 
         drop(retained);
         drop(small_owner);
         let mut after_all = Vec::new();
         registry
-            .retain_storage_uses(7, &[span(0x20_000, 64, Access::Read)], &mut after_all)
+            .retain_storage_uses(7, &[span(0x10_800, 64, Access::Read)], &mut after_all)
             .unwrap();
         assert!(after_all.is_empty());
         assert!(registry.storage.is_empty());
@@ -1099,10 +1099,259 @@ impl<K: PartialEq, E> AccessDependencies<K, E> {
     }
 }
 
-struct RetainedAccessEvent {
-    event: CudaEvent,
-    // Keep the exact stream/context alive until the last dependency is retired.
-    _stream: Arc<CudaStream>,
+/// Per-stream monotonic operation counter and lazily materialized completion
+/// event for explicit non-sentinel CUDA streams (`cu_stream > 2`).
+///
+/// Same-stream ordering is enforced by CUDA stream FIFO semantics, so per-op
+/// completion only bumps `seq` without calling `cuEventCreate`/`cuEventRecord`.
+/// A real `CudaEvent` is lazily materialized only on cross-stream waits, cold
+/// final-owner retirement (`synchronize`), or immediately before graph capture.
+struct StreamFrontierState {
+    seq: AtomicU64,
+    completed_seq: AtomicU64,
+    latest_event: Mutex<Option<(u64, Arc<CudaEvent>)>>,
+}
+
+impl StreamFrontierState {
+    fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            completed_seq: AtomicU64::new(0),
+            latest_event: Mutex::new(None),
+        }
+    }
+
+    fn advance(&self) -> u64 {
+        self.seq.fetch_add(1, Ordering::Release) + 1
+    }
+
+    fn mark_completed(&self, seq: u64) {
+        self.completed_seq.fetch_max(seq, Ordering::Release);
+    }
+
+    fn ensure_event(
+        &self,
+        stream: &CudaStream,
+        need_seq: u64,
+    ) -> ResourceResult<Option<(u64, Arc<CudaEvent>)>> {
+        if self.completed_seq.load(Ordering::Acquire) >= need_seq {
+            return Ok(None);
+        }
+        let mut guard = self
+            .latest_event
+            .lock()
+            .map_err(|_| ResourceError::Driver("stream frontier event state poisoned".into()))?;
+        if self.completed_seq.load(Ordering::Acquire) >= need_seq {
+            return Ok(None);
+        }
+        if let Some((recorded_seq, ref event)) = *guard {
+            if recorded_seq >= need_seq {
+                return Ok(Some((recorded_seq, Arc::clone(event))));
+            }
+        }
+        // Sample `seq` before recording so every op with `op_seq <= snapshot_seq`
+        // strictly happened-before `cuEventRecord(stream)`.
+        let snapshot_seq = self.seq.load(Ordering::Acquire);
+        stream.context().bind_to_thread()?;
+        let event = Arc::new(stream.context().new_event(None)?);
+        event.record(stream).map_err(|error| {
+            ResourceError::Driver(format!(
+                "device access lazy completion event record failed: {error}"
+            ))
+        })?;
+        *guard = Some((snapshot_seq, Arc::clone(&event)));
+        Ok(Some((snapshot_seq, event)))
+    }
+}
+
+#[derive(Default)]
+struct StreamFrontierRegistry {
+    by_id: HashMap<u64, Weak<StreamFrontierState>>,
+    // Strong anchors for streams owned by live StreamPools; removed on
+    // StreamPool::drop so cached CudaEvents never outlive their stream pool.
+    pooled: HashMap<u64, Arc<StreamFrontierState>>,
+}
+
+fn stream_frontiers() -> &'static RwLock<StreamFrontierRegistry> {
+    static FRONTIERS: OnceLock<RwLock<StreamFrontierRegistry>> = OnceLock::new();
+    FRONTIERS.get_or_init(|| RwLock::new(StreamFrontierRegistry::default()))
+}
+
+pub(crate) fn register_pooled_stream_frontier(execution_id: u64) {
+    let mut reg = stream_frontiers()
+        .write()
+        .unwrap_or_else(|err| err.into_inner());
+    let state = reg
+        .by_id
+        .get(&execution_id)
+        .and_then(Weak::upgrade)
+        .unwrap_or_else(|| Arc::new(StreamFrontierState::new()));
+    reg.by_id.insert(execution_id, Arc::downgrade(&state));
+    reg.pooled.insert(execution_id, state);
+}
+
+pub(crate) fn unregister_pooled_stream_frontier(execution_id: u64) {
+    let mut reg = stream_frontiers()
+        .write()
+        .unwrap_or_else(|err| err.into_inner());
+    reg.pooled.remove(&execution_id);
+    if reg
+        .by_id
+        .get(&execution_id)
+        .is_some_and(|weak| weak.strong_count() == 0)
+    {
+        reg.by_id.remove(&execution_id);
+    }
+}
+
+fn lookup_stream_frontier(execution_id: u64) -> Option<Arc<StreamFrontierState>> {
+    let reg = stream_frontiers()
+        .read()
+        .unwrap_or_else(|err| err.into_inner());
+    reg.pooled
+        .get(&execution_id)
+        .cloned()
+        .or_else(|| reg.by_id.get(&execution_id).and_then(Weak::upgrade))
+}
+
+fn get_or_create_stream_frontier(execution_id: u64) -> Arc<StreamFrontierState> {
+    if let Some(existing) = lookup_stream_frontier(execution_id) {
+        return existing;
+    }
+    let mut reg = stream_frontiers()
+        .write()
+        .unwrap_or_else(|err| err.into_inner());
+    if let Some(existing) = reg
+        .pooled
+        .get(&execution_id)
+        .cloned()
+        .or_else(|| reg.by_id.get(&execution_id).and_then(Weak::upgrade))
+    {
+        return existing;
+    }
+    if reg.by_id.len() > 64 {
+        reg.by_id.retain(|_, weak| weak.strong_count() > 0);
+    }
+    let state = Arc::new(StreamFrontierState::new());
+    reg.by_id.insert(execution_id, Arc::downgrade(&state));
+    state
+}
+
+/// Sample the current lazy frontier sequence of `stream` before enqueueing a
+/// synchronous barrier (such as a synchronous D2H copy). Once that barrier
+/// finishes, pass the returned `(execution_id, seq)` to
+/// [`mark_stream_frontier_completed`] so earlier lazy dependencies prove
+/// complete with zero CUDA calls.
+pub(crate) fn snapshot_stream_frontier_seq(stream: &CudaStream) -> Option<(u64, u64)> {
+    if !crate::cuda_graph::is_explicit_non_sentinel_stream(stream) {
+        return None;
+    }
+    let execution_id = crate::cuda_graph::stream_execution_id(stream).ok()?;
+    let frontier = lookup_stream_frontier(execution_id)?;
+    let seq = frontier.seq.load(Ordering::Acquire);
+    (seq > 0).then_some((execution_id, seq))
+}
+
+pub(crate) fn mark_stream_frontier_completed(execution_id: u64, seq: u64) {
+    if let Some(frontier) = lookup_stream_frontier(execution_id) {
+        frontier.mark_completed(seq);
+    }
+}
+
+/// Mark all previously recorded lazy work on `stream` completed and drop any
+/// stale cached event after a full stream synchronization (e.g. lease reuse).
+pub(crate) fn mark_stream_frontier_synchronized(stream: &CudaStream) {
+    if !crate::cuda_graph::is_explicit_non_sentinel_stream(stream) {
+        return;
+    }
+    let Ok(execution_id) = crate::cuda_graph::stream_execution_id(stream) else {
+        return;
+    };
+    let Some(frontier) = lookup_stream_frontier(execution_id) else {
+        return;
+    };
+    let seq = frontier.seq.load(Ordering::Acquire);
+    if seq > 0 {
+        frontier.mark_completed(seq);
+    }
+    if let Ok(mut guard) = frontier.latest_event.lock() {
+        if guard
+            .as_ref()
+            .is_some_and(|(recorded_seq, _)| *recorded_seq <= seq)
+        {
+            *guard = None;
+        }
+    };
+}
+
+/// Materialize a real CUDA event covering all pre-capture lazy ops on `stream`
+/// right before entering CUDA graph capture so later cross-stream waits or
+/// cold retirements never attempt `cuEventRecord` on a capturing stream.
+pub(crate) fn flush_lazy_stream_frontier(stream: &CudaStream) -> ResourceResult<()> {
+    if !crate::cuda_graph::is_explicit_non_sentinel_stream(stream) {
+        return Ok(());
+    }
+    let execution_id = crate::cuda_graph::stream_execution_id(stream)?;
+    let Some(frontier) = lookup_stream_frontier(execution_id) else {
+        return Ok(());
+    };
+    let current_seq = frontier.seq.load(Ordering::Acquire);
+    if current_seq > 0 {
+        let _ = frontier.ensure_event(stream, current_seq)?;
+    }
+    Ok(())
+}
+
+enum RetainedAccessEvent {
+    Eager {
+        event: CudaEvent,
+        // Keep the exact stream/context alive until the last dependency is retired.
+        _stream: Arc<CudaStream>,
+    },
+    Lazy {
+        frontier: Arc<StreamFrontierState>,
+        stream: Arc<CudaStream>,
+        seq: u64,
+    },
+}
+
+impl RetainedAccessEvent {
+    fn synchronize(&self) -> ResourceResult<()> {
+        match self {
+            Self::Eager { event, .. } => Ok(event.synchronize()?),
+            Self::Lazy {
+                frontier,
+                stream,
+                seq,
+            } => {
+                if let Some((recorded_seq, event)) = frontier.ensure_event(stream, *seq)? {
+                    event.synchronize()?;
+                    frontier.mark_completed(recorded_seq);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn wait_on(&self, target_stream: &Arc<CudaStream>, context_label: &str) -> ResourceResult<()> {
+        match self {
+            Self::Eager { event, .. } => target_stream
+                .wait(event)
+                .map_err(|error| ResourceError::Driver(format!("{context_label}: {error}"))),
+            Self::Lazy {
+                frontier,
+                stream,
+                seq,
+            } => {
+                if let Some((_, event)) = frontier.ensure_event(stream, *seq)? {
+                    target_stream.wait(&event).map_err(|error| {
+                        ResourceError::Driver(format!("{context_label}: {error}"))
+                    })?;
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 /// Shared, access-aware CUDA dependencies for an allocation. Resource wrappers
@@ -1142,8 +1391,9 @@ impl DeviceAccessDependencies {
     pub(crate) fn allocation_was_released(&self) -> bool {
         self.reclamation.was_released()
     }
-    /// Cold final-owner retirement waits on recorded events, not on a raw
-    /// per-thread stream handle that may name a different producer thread.
+    /// Cold final-owner retirement waits on recorded events (or lazily
+    /// materialized non-sentinel stream frontiers), never on a raw per-thread
+    /// sentinel handle that may name a different producer thread.
     pub(crate) fn synchronize(&self) -> ResourceResult<()> {
         let fences = {
             let state = self.state.lock().map_err(|_| {
@@ -1160,7 +1410,7 @@ impl DeviceAccessDependencies {
                 .collect::<Vec<_>>()
         };
         for fence in fences {
-            fence.event.synchronize()?;
+            fence.synchronize()?;
         }
         Ok(())
     }
@@ -1184,11 +1434,7 @@ impl DeviceAccessDependencies {
             fences
         };
         for fence in cross_stream_fences {
-            stream.wait(&fence.event).map_err(|error| {
-                ResourceError::Driver(format!(
-                    "device stream-ordered free dependency wait failed: {error}"
-                ))
-            })?;
+            fence.wait_on(stream, "device stream-ordered free dependency wait failed")?;
         }
         Ok(())
     }
@@ -1220,23 +1466,31 @@ impl DeviceAccessDependencies {
     ) -> ResourceResult<Self> {
         let execution_id = crate::cuda_graph::stream_execution_id(&stream)?;
         let context = Arc::clone(stream.context());
-        let event = context.new_event(None)?;
-        event.record(&stream).map_err(|error| {
-            ResourceError::Driver(format!(
-                "device async allocation readiness event record failed: {error}"
-            ))
-        })?;
+        let fence = if crate::cuda_graph::is_explicit_non_sentinel_stream(&stream) {
+            let frontier = get_or_create_stream_frontier(execution_id);
+            let seq = frontier.advance();
+            Arc::new(RetainedAccessEvent::Lazy {
+                frontier,
+                stream,
+                seq,
+            })
+        } else {
+            let event = context.new_event(None)?;
+            event.record(&stream).map_err(|error| {
+                ResourceError::Driver(format!(
+                    "device async allocation readiness event record failed: {error}"
+                ))
+            })?;
+            Arc::new(RetainedAccessEvent::Eager {
+                event,
+                _stream: stream,
+            })
+        };
         Ok(Self {
             reclamation,
             allocation: std::sync::OnceLock::new(),
             _allocation_context: context,
-            state: Mutex::new(AccessDependencies::after_alloc(
-                execution_id,
-                Arc::new(RetainedAccessEvent {
-                    event,
-                    _stream: stream,
-                }),
-            )),
+            state: Mutex::new(AccessDependencies::after_alloc(execution_id, fence)),
         })
     }
     pub(crate) fn pending_event_count(&self) -> usize {
@@ -1249,15 +1503,22 @@ impl DeviceAccessDependencies {
 
     pub(crate) fn prepare(&self, stream: &Arc<CudaStream>, access: Access) -> ResourceResult<()> {
         let execution_id = crate::cuda_graph::stream_execution_id(stream)?;
-        let state = self
-            .state
-            .lock()
-            .expect("device access dependencies poisoned");
-        state.prepare(&execution_id, access, |fence| {
-            stream.wait(&fence.event).map_err(|error| {
-                ResourceError::Driver(format!("device access dependency wait failed: {error}"))
-            })
-        })
+        let cross_stream_fences = {
+            let state = self
+                .state
+                .lock()
+                .expect("device access dependencies poisoned");
+            let mut fences = Vec::new();
+            state.prepare(&execution_id, access, |fence| {
+                fences.push(Arc::clone(fence));
+                Ok(())
+            })?;
+            fences
+        };
+        for fence in cross_stream_fences {
+            fence.wait_on(stream, "device access dependency wait failed")?;
+        }
+        Ok(())
     }
 
     pub(crate) fn record_completion(
@@ -1269,6 +1530,26 @@ impl DeviceAccessDependencies {
         // read dependency. Events belong to the recording context, which need
         // not be the allocation context; cross-context event waits are valid.
         let execution_id = crate::cuda_graph::stream_execution_id(&stream)?;
+        if crate::cuda_graph::is_explicit_non_sentinel_stream(&stream) {
+            let frontier = get_or_create_stream_frontier(execution_id);
+            let mut state = self
+                .state
+                .lock()
+                .expect("device access dependencies poisoned");
+            let seq = frontier.advance();
+            let retired = state.publish(
+                execution_id,
+                Arc::new(RetainedAccessEvent::Lazy {
+                    frontier,
+                    stream,
+                    seq,
+                }),
+                access,
+            );
+            drop(state);
+            drop(retired);
+            return Ok(());
+        }
         let event = stream.context().new_event(None)?;
         let mut state = self
             .state
@@ -1285,7 +1566,7 @@ impl DeviceAccessDependencies {
         }
         let retired = state.publish(
             execution_id,
-            Arc::new(RetainedAccessEvent {
+            Arc::new(RetainedAccessEvent::Eager {
                 event,
                 _stream: stream,
             }),
@@ -1296,8 +1577,8 @@ impl DeviceAccessDependencies {
         Ok(())
     }
 
-    /// Publish one completion event to every allocation frontier touched by
-    /// an admitted operation.
+    /// Publish one completion frontier to every allocation touched by an
+    /// admitted operation.
     pub(crate) fn record_operation_completion(
         dependencies: &[(Arc<Self>, Access)],
         stream: Arc<CudaStream>,
@@ -1306,7 +1587,13 @@ impl DeviceAccessDependencies {
             return Ok(());
         }
         let execution_id = crate::cuda_graph::stream_execution_id(&stream)?;
-        let event = stream.context().new_event(None)?;
+        let lazy_frontier = crate::cuda_graph::is_explicit_non_sentinel_stream(&stream)
+            .then(|| get_or_create_stream_frontier(execution_id));
+        let eager_event = if lazy_frontier.is_none() {
+            Some(stream.context().new_event(None)?)
+        } else {
+            None
+        };
         let mut ordered = dependencies.to_vec();
         ordered.sort_unstable_by_key(|(dependency, _)| Arc::as_ptr(dependency) as usize);
         let mut combined = Vec::<(Arc<Self>, Access)>::with_capacity(ordered.len());
@@ -1323,9 +1610,9 @@ impl DeviceAccessDependencies {
             }
             combined.push((dependency, access));
         }
-        // Lock every frontier in address order before recording. This keeps
-        // publication atomic without allowing two multi-allocation operations
-        // to acquire the same frontier set in opposite orders.
+        // Lock every frontier in address order before advancing/recording. This
+        // keeps publication atomic without allowing two multi-allocation
+        // operations to acquire the same frontier set in opposite orders.
         let mut states = Vec::with_capacity(combined.len());
         for (dependency, access) in &combined {
             states.push((
@@ -1336,18 +1623,26 @@ impl DeviceAccessDependencies {
                 *access,
             ));
         }
-        if let Err(error) = event.record(&stream) {
-            drop(states);
-            return Err(ResourceError::Driver(format!(
-                "device access completion event record failed: {error}"
-            )));
-        }
-        // One stream event proves completion of the whole admitted operation;
-        // each allocation frontier retains the same event and stream owner.
-        let event = Arc::new(RetainedAccessEvent {
-            event,
-            _stream: stream,
-        });
+        let event = if let Some(frontier) = lazy_frontier {
+            let seq = frontier.advance();
+            Arc::new(RetainedAccessEvent::Lazy {
+                frontier,
+                stream,
+                seq,
+            })
+        } else {
+            let event = eager_event.expect("eager event allocated");
+            if let Err(error) = event.record(&stream) {
+                drop(states);
+                return Err(ResourceError::Driver(format!(
+                    "device access completion event record failed: {error}"
+                )));
+            }
+            Arc::new(RetainedAccessEvent::Eager {
+                event,
+                _stream: stream,
+            })
+        };
         let retired = states
             .iter_mut()
             .filter_map(|(state, access)| state.publish(execution_id, Arc::clone(&event), *access))
@@ -1687,19 +1982,30 @@ struct RegisteredStorage {
     released: Arc<std::sync::atomic::AtomicBool>,
 }
 
+const SPAN_BUCKET_COUNT: usize = 64;
+
+#[inline]
+fn span_bucket_index(span: u64) -> usize {
+    if span == 0 {
+        0
+    } else {
+        (63 - span.leading_zeros()) as usize
+    }
+}
+
 #[derive(Default)]
-struct RegisteredStorageIndex {
+struct SpanBucket {
     // Ordered by start address; empty start buckets are removed once all
     // entries at that address prove physical release so retired allocations
     // never accumulate across sequential sessions.
     by_start: BTreeMap<u64, Vec<RegisteredStorage>>,
     // Reference-counted multiset of active spans (`end - start`) so `max_span`
-    // shrinks accurately when large buffers are released.
+    // stays tight within this power-of-two size class.
     active_spans: BTreeMap<u64, usize>,
     max_span: u64,
 }
 
-impl RegisteredStorageIndex {
+impl SpanBucket {
     fn record_span(active_spans: &mut BTreeMap<u64, usize>, max_span: &mut u64, span: u64) {
         *active_spans.entry(span).or_insert(0) += 1;
         *max_span = (*max_span).max(span);
@@ -1734,9 +2040,8 @@ impl RegisteredStorageIndex {
         });
     }
 
-    fn insert(&mut self, entry: RegisteredStorage) {
+    fn insert(&mut self, entry: RegisteredStorage, span: u64) {
         let start = entry.range.start;
-        let span = entry.range.end.saturating_sub(start);
         let entries = self.by_start.entry(start).or_default();
         Self::prune_released_entries(entries, &mut self.active_spans, &mut self.max_span);
         Self::record_span(&mut self.active_spans, &mut self.max_span, span);
@@ -1758,6 +2063,63 @@ impl RegisteredStorageIndex {
 
     fn is_empty(&self) -> bool {
         self.by_start.is_empty()
+    }
+}
+
+/// Power-of-two span-bucketed storage index. Partitioning by `floor(log2(span))`
+/// prevents a single gigabyte-scale weight tensor from inflating the start-address
+/// scan window across thousands of unrelated small allocations (`O(B log N + k)`).
+struct RegisteredStorageIndex {
+    buckets: Box<[SpanBucket; SPAN_BUCKET_COUNT]>,
+    active_buckets: u64,
+}
+
+impl Default for RegisteredStorageIndex {
+    fn default() -> Self {
+        let buckets: Box<[SpanBucket; SPAN_BUCKET_COUNT]> = (0..SPAN_BUCKET_COUNT)
+            .map(|_| SpanBucket::default())
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+            .try_into()
+            .ok()
+            .expect("fixed 64 span buckets");
+        Self {
+            buckets,
+            active_buckets: 0,
+        }
+    }
+}
+
+impl RegisteredStorageIndex {
+    fn insert(&mut self, entry: RegisteredStorage) {
+        let span = entry.range.end.saturating_sub(entry.range.start);
+        let bucket_idx = span_bucket_index(span);
+        self.buckets[bucket_idx].insert(entry, span);
+        self.active_buckets |= 1u64 << bucket_idx;
+    }
+
+    fn unregister_released(&mut self, range: MemoryUse) {
+        let span = range.end.saturating_sub(range.start);
+        let bucket_idx = span_bucket_index(span);
+        let bucket = &mut self.buckets[bucket_idx];
+        bucket.unregister_released(range.start);
+        if bucket.is_empty() {
+            self.active_buckets &= !(1u64 << bucket_idx);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.active_buckets == 0
+    }
+
+    #[cfg(test)]
+    fn total_start_buckets(&self) -> usize {
+        self.buckets.iter().map(|b| b.by_start.len()).sum()
+    }
+
+    #[cfg(test)]
+    fn max_span(&self) -> u64 {
+        self.buckets.iter().map(|b| b.max_span).max().unwrap_or(0)
     }
 }
 
@@ -1813,12 +2175,12 @@ impl BlockUseRegistry {
         });
     }
 
-    /// Remove released storage entries at `range.start` and shrink `max_span`
-    /// once physical release is proven. Unreleased overlapping entries remain.
+    /// Remove released storage entries for `range` and shrink its bucket's
+    /// `max_span` once physical release is proven. Unreleased overlapping entries remain.
     pub(crate) fn unregister_released_storage(&mut self, context: usize, range: MemoryUse) {
         let remove_context = match self.storage.get_mut(&context) {
             Some(index) => {
-                index.unregister_released(range.start);
+                index.unregister_released(range);
                 index.is_empty()
             }
             None => false,
@@ -1858,78 +2220,101 @@ impl BlockUseRegistry {
             } else {
                 None
             };
-        let mut empty_starts: Vec<u64> = Vec::new();
+        let mut empty_starts: Vec<(usize, u64)> = Vec::new();
         let mut scan_result = Ok(());
         'uses: for use_ in uses {
-            let first_possible_start = use_.start.saturating_sub(index.max_span);
-            for (&start, entries) in index.by_start.range_mut(first_possible_start..use_.end) {
-                RegisteredStorageIndex::prune_released_entries(
-                    entries,
-                    &mut index.active_spans,
-                    &mut index.max_span,
-                );
-                if entries.is_empty() {
-                    empty_starts.push(start);
-                    continue;
-                }
-                for entry in entries.iter() {
-                    if !use_.overlaps(entry.range) {
+            let mut mask = index.active_buckets;
+            while mask != 0 {
+                let bucket_idx = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let bucket = &mut index.buckets[bucket_idx];
+                let first_possible_start = use_.start.saturating_sub(bucket.max_span);
+                for (&start, entries) in bucket.by_start.range_mut(first_possible_start..use_.end) {
+                    SpanBucket::prune_released_entries(
+                        entries,
+                        &mut bucket.active_spans,
+                        &mut bucket.max_span,
+                    );
+                    if entries.is_empty() {
+                        empty_starts.push((bucket_idx, start));
                         continue;
                     }
-                    let owner = match entry.owner.upgrade() {
-                        Some(owner) => owner,
-                        None => {
-                            scan_result = Err(ResourceError::StreamMisuse(
-                                "overlapping device storage is retiring without proven release"
-                                    .into(),
-                            ));
-                            break 'uses;
+                    for entry in entries.iter() {
+                        if !use_.overlaps(entry.range) {
+                            continue;
                         }
-                    };
-                    let owner_key = Arc::as_ptr(&owner) as *const ();
-                    let existing_position = match &mut retained_by_owner {
-                        Some(map) => map.get(&owner_key).copied(),
-                        None => retained.iter().position(|existing| {
-                            (Arc::as_ptr(&existing.owner) as *const ()) == owner_key
-                        }),
-                    };
-                    if let Some(position) = existing_position {
-                        let existing = &mut retained[position];
-                        existing.access = if existing.access.writes() || use_.access.writes() {
-                            Access::ReadWrite
-                        } else {
-                            Access::Read
-                        };
-                    } else {
-                        let position = retained.len();
-                        if let Some(map) = &mut retained_by_owner {
-                            map.insert(owner_key, position);
-                        } else if position >= SMALL_OWNER_SCAN_LIMIT {
-                            let mut map = HashMap::with_capacity(position + 1);
-                            for (idx, existing) in retained.iter().enumerate() {
-                                map.entry(Arc::as_ptr(&existing.owner) as *const ())
-                                    .or_insert(idx);
+                        let owner = match entry.owner.upgrade() {
+                            Some(owner) => owner,
+                            None => {
+                                scan_result = Err(ResourceError::StreamMisuse(
+                                    "overlapping device storage is retiring without proven release"
+                                        .into(),
+                                ));
+                                break 'uses;
                             }
-                            map.insert(owner_key, position);
-                            retained_by_owner = Some(map);
-                        }
-                        retained.push(RetainedStorageUse {
+                        };
+                        Self::record_retained_owner(
                             owner,
-                            access: use_.access,
-                        });
+                            use_.access,
+                            retained,
+                            &mut retained_by_owner,
+                            SMALL_OWNER_SCAN_LIMIT,
+                        );
                     }
                 }
             }
         }
-        for start in empty_starts {
-            if index.by_start.get(&start).is_some_and(Vec::is_empty) {
-                index.by_start.remove(&start);
+        for (bucket_idx, start) in empty_starts {
+            let bucket = &mut index.buckets[bucket_idx];
+            if bucket.by_start.get(&start).is_some_and(Vec::is_empty) {
+                bucket.by_start.remove(&start);
+            }
+            if bucket.is_empty() {
+                index.active_buckets &= !(1u64 << bucket_idx);
             }
         }
         if index.is_empty() {
             self.storage.remove(&context);
         }
         scan_result
+    }
+
+    fn record_retained_owner(
+        owner: Arc<dyn MemoryStorageOwner>,
+        access: Access,
+        retained: &mut Vec<RetainedStorageUse>,
+        retained_by_owner: &mut Option<HashMap<*const (), usize>>,
+        small_owner_scan_limit: usize,
+    ) {
+        let owner_key = Arc::as_ptr(&owner) as *const ();
+        let existing_position = match retained_by_owner {
+            Some(map) => map.get(&owner_key).copied(),
+            None => retained
+                .iter()
+                .position(|existing| (Arc::as_ptr(&existing.owner) as *const ()) == owner_key),
+        };
+        if let Some(position) = existing_position {
+            let existing = &mut retained[position];
+            existing.access = if existing.access.writes() || access.writes() {
+                Access::ReadWrite
+            } else {
+                Access::Read
+            };
+        } else {
+            let position = retained.len();
+            if let Some(map) = retained_by_owner {
+                map.insert(owner_key, position);
+            } else if position >= small_owner_scan_limit {
+                let mut map = HashMap::with_capacity(position + 1);
+                for (idx, existing) in retained.iter().enumerate() {
+                    map.entry(Arc::as_ptr(&existing.owner) as *const ())
+                        .or_insert(idx);
+                }
+                map.insert(owner_key, position);
+                *retained_by_owner = Some(map);
+            }
+            retained.push(RetainedStorageUse { owner, access });
+        }
     }
 
     /// Admit a complete operation atomically. Aliases within the operation are

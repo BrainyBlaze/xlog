@@ -2877,6 +2877,7 @@ impl CudaDeviceInner {
                 "host copy byte size overflow".into(),
             )
         })?;
+        let synced_seq = crate::device_runtime::resource::snapshot_stream_frontier_seq(stream);
         let mut staging = PinnedHostBuffer::new(stream, bytes)?;
         with_memory_access(
             Arc::clone(stream),
@@ -2895,6 +2896,9 @@ impl CudaDeviceInner {
                 Ok(staging.wait()?)
             },
         )?;
+        if let Some((execution_id, seq)) = synced_seq {
+            crate::device_runtime::resource::mark_stream_frontier_completed(execution_id, seq);
+        }
         // SAFETY: `dst` is a plain host slice with no GPU producers, and
         // `staging.wait()` proved DMA completion before CPU copy-out.
         unsafe { staging.read_into(&mut dst[..len])? };
