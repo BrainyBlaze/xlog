@@ -88,6 +88,26 @@ fn initialize_matrix(
     Ok(tensor)
 }
 
+fn initialize_scaled_matrix(
+    executor: &TensorExecutor,
+    parameter: &xlog_ir::tensor::TensorParameter,
+    random: &mut NumericalSeed,
+    scale: f32,
+) -> Result<NativeTensor> {
+    let [rows, columns] = parameter.linear_dimensions()?;
+    let mut bytes = vec![0u8; parameter.bytes()?];
+    for word in bytes.chunks_exact_mut(4) {
+        word.copy_from_slice(&(random.weight(columns) * scale).to_le_bytes());
+    }
+    let mut tensor = executor.allocate_tensor(TensorValueShape {
+        rows,
+        columns,
+        float32: true,
+    })?;
+    executor.write_tensor(&mut tensor, 0, &bytes)?;
+    Ok(tensor)
+}
+
 fn initialize_constant_matrix(
     executor: &TensorExecutor,
     parameter: &xlog_ir::tensor::TensorParameter,

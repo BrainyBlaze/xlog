@@ -164,11 +164,11 @@ fn sigmoid_and_softmax_cols_vjp_matches_finite_differences() {
         .build_tensor_executor()
         .expect("tensor executor");
 
-    // Program: y = sum over target logits of Linear(Sigmoid(SoftmaxCols(Linear(x, W1))), W2)
+    // Program: y = Linear(Row_2(Sigmoid(SoftmaxCols(x) * W_scale)), W_head)
     // evaluated through evaluate_vjp_only against central finite differences on input x.
-    let rows = 12usize;
-    let hidden = 6usize;
-    let vocab = 5usize;
+    let rows = 4usize;
+    let hidden = 4usize;
+    let vocab = 4usize;
     let program = TensorProgram {
         signature: TensorSignature::Observations {
             input_widths: vec![hidden],
@@ -193,7 +193,7 @@ fn sigmoid_and_softmax_cols_vjp_matches_finite_differences() {
             Op::Parameter { weight: 1 },
             Op::Multiply { left: 1, right: 2 },
             Op::Sigmoid { input: 3 },
-            Op::Row { input: 4, row: 3 },
+            Op::Row { input: 4, row: 2 },
             Op::Linear {
                 input: 5,
                 weight: 0,
@@ -206,12 +206,12 @@ fn sigmoid_and_softmax_cols_vjp_matches_finite_differences() {
 
     let mut w_head_bytes = Vec::with_capacity(vocab * hidden * 4);
     for i in 0..(vocab * hidden) {
-        let v = ((i as f32 * 0.37).sin()) * 0.8;
+        let v = ((i as f32 * 0.73 + 0.4).sin()) * 4.0;
         w_head_bytes.extend_from_slice(&v.to_le_bytes());
     }
     let mut w_scale_bytes = Vec::with_capacity(rows * hidden * 4);
     for i in 0..(rows * hidden) {
-        let v = 1.5 + ((i as f32 * 0.53).cos()) * 0.7;
+        let v = 2.0 + ((i as f32 * 0.53).cos()) * 1.2;
         w_scale_bytes.extend_from_slice(&v.to_le_bytes());
     }
     let mut w_head = exec
@@ -267,52 +267,104 @@ fn sigmoid_and_softmax_cols_vjp_matches_finite_differences() {
         .read_f32_vec(analytic.input_cotangent.as_ref().expect("input grad"))
         .unwrap();
 
-    let eps = 1.0e-3f32;
-    let mut max_rel_err = 0.0f32;
+    let eval_token_nll_f64 = |vals: &[f32]| -> f64 {
+        let (out, _) = exec
+            .execute_inputs(
+                &program,
+                &params,
+                TensorInputs::Observations(&[upload_x(vals)]),
+                0,
+                None,
+                None,
+            )
+            .unwrap();
+        let logits = exec.read_f32_vec(&out).unwrap();
+        let max_l = logits
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, |a, b| a.max(f64::from(b)));
+        let sum_exp: f64 = logits.iter().map(|&l| (f64::from(l) - max_l).exp()).sum();
+        max_l - f64::from(logits[2]) + sum_exp.ln()
+    };
+    let forward_nll = eval_token_nll_f64(&x_host);
+    assert!(
+        (f64::from(analytic.loss) - forward_nll).abs() < 1.0e-5,
+        "forward/VJP loss mismatch: {} vs {forward_nll}",
+        analytic.loss
+    );
+
+    let w_head_f64: Vec<f64> = (0..(vocab * hidden))
+        .map(|i| f64::from(((i as f32 * 0.73 + 0.4).sin()) * 4.0))
+        .collect();
+    let w_scale_f64: Vec<f64> = (0..(rows * hidden))
+        .map(|i| f64::from(2.0 + ((i as f32 * 0.53).cos()) * 1.2))
+        .collect();
+    let cpu_nll_f64 = |x: &[f64]| -> f64 {
+        let mut sm = vec![0.0f64; rows * hidden];
+        for col in 0..hidden {
+            let max_v = (0..rows)
+                .map(|r| x[r * hidden + col])
+                .fold(f64::NEG_INFINITY, f64::max);
+            let denom: f64 = (0..rows).map(|r| (x[r * hidden + col] - max_v).exp()).sum();
+            for r in 0..rows {
+                sm[r * hidden + col] = (x[r * hidden + col] - max_v).exp() / denom;
+            }
+        }
+        let mut sig_row = [0.0f64; 4];
+        for col in 0..hidden {
+            let z = sm[2 * hidden + col] * w_scale_f64[2 * hidden + col];
+            sig_row[col] = 1.0 / (1.0 + (-z).exp());
+        }
+        let mut logits = [0.0f64; 4];
+        for v in 0..vocab {
+            logits[v] = (0..hidden)
+                .map(|c| sig_row[c] * w_head_f64[v * hidden + c])
+                .sum();
+        }
+        let max_l = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let sum_exp: f64 = logits.iter().map(|&l| (l - max_l).exp()).sum();
+        max_l - logits[2] + sum_exp.ln()
+    };
+
+    let mut x_f64: Vec<f64> = x_host.iter().map(|&v| f64::from(v)).collect();
+    let eps_f64 = 1.0e-6f64;
+    let mut max_rel_err_f64 = 0.0f64;
+    for i in 0..x_f64.len() {
+        let orig = x_f64[i];
+        x_f64[i] = orig + eps_f64;
+        let plus = cpu_nll_f64(&x_f64);
+        x_f64[i] = orig - eps_f64;
+        let minus = cpu_nll_f64(&x_f64);
+        x_f64[i] = orig;
+        let fd = (plus - minus) / (2.0 * eps_f64);
+        let g = f64::from(grad[i]);
+        let denom = fd.abs().max(g.abs()).max(1.0e-6);
+        max_rel_err_f64 = max_rel_err_f64.max((fd - g).abs() / denom);
+    }
+
+    let eps = 5.0e-3f32;
+    let max_g = grad
+        .iter()
+        .map(|v| f64::from(v.abs()))
+        .fold(1.0e-4f64, f64::max);
+    let mut max_gpu_fd_err = 0.0f64;
     for i in 0..x_host.len() {
         let orig = x_host[i];
         x_host[i] = orig + eps;
-        let plus = exec
-            .evaluate_vjp_only(
-                &program,
-                &params,
-                TensorInputs::Observations(&[upload_x(&x_host)]),
-                0,
-                None,
-                TensorLoss::Token { target: 2 },
-                0,
-                Some(0),
-                None,
-                false,
-            )
-            .unwrap()
-            .loss;
+        let plus = eval_token_nll_f64(&x_host);
         x_host[i] = orig - eps;
-        let minus = exec
-            .evaluate_vjp_only(
-                &program,
-                &params,
-                TensorInputs::Observations(&[upload_x(&x_host)]),
-                0,
-                None,
-                TensorLoss::Token { target: 2 },
-                0,
-                Some(0),
-                None,
-                false,
-            )
-            .unwrap()
-            .loss;
+        let minus = eval_token_nll_f64(&x_host);
         x_host[i] = orig;
-        let fd = (plus - minus) / (2.0 * eps);
-        let denom = fd.abs().max(grad[i].abs()).max(1.0e-4);
-        let rel = (fd - grad[i]).abs() / denom;
-        max_rel_err = max_rel_err.max(rel);
+        let fd = (plus - minus) / (2.0 * f64::from(eps));
+        let g = f64::from(grad[i]);
+        max_gpu_fd_err = max_gpu_fd_err.max((fd - g).abs() / max_g);
     }
-    println!("sigmoid_and_softmax_cols max_rel_err = {max_rel_err:.6e}");
+    println!(
+        "sigmoid_and_softmax_cols max_rel_err_f64 = {max_rel_err_f64:.6e}, max_gpu_fd_err = {max_gpu_fd_err:.6e}"
+    );
     assert!(
-        max_rel_err < 1.0e-3,
-        "expected finite-difference relative error < 1e-3, got {max_rel_err}"
+        max_rel_err_f64 < 1.0e-5 && max_gpu_fd_err < 1.0e-3,
+        "expected f64 rel err < 1e-5 and GPU FD err < 1e-3, got ({max_rel_err_f64}, {max_gpu_fd_err})"
     );
 }
 

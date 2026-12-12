@@ -2,8 +2,9 @@
 
 use super::super::grid::append;
 use super::encoding::{
-    cell_features, invariant_cell_features, neighbor_color_columns, ACTION_MENU_WIDTH,
-    CELL_FEATURES, INVARIANT_FEATURES, LOCAL_CLICK_WIDTH, NEIGHBORS, PATCH_CELLS,
+    cell_features, invariant_cell_features, neighbor_color_columns, patch_changed_columns,
+    patch_same_prev2_columns, ACTION_MENU_WIDTH, CELL_FEATURES, INVARIANT_FEATURES,
+    LOCAL_CLICK_WIDTH, NEIGHBORS, PATCH_CELLS,
 };
 use super::*;
 use xlog_ir::tensor::{TensorOperation as Op, TensorParameter};
@@ -15,7 +16,12 @@ pub(super) const ACTION_ROLE_WEIGHT: &str = "grid.action_role.weight";
 pub(super) const EPISODE_IN_WEIGHT: &str = "grid.episode_in.weight";
 pub(super) const EPISODE_SLOT_MIX_WEIGHT: &str = "grid.episode_slot_mix.weight";
 pub(super) const EPISODE_GATE_BIAS: &str = "grid.episode_gate.bias";
-pub(super) const EPISODE_GATE_BIAS_INIT: f32 = -2.0;
+pub(super) const EPISODE_GATE_BIAS_INIT: f32 = -4.0;
+pub(super) const EPISODE_FRAME_WEIGHT: &str = "grid.episode_frame.weight";
+pub(super) const EPISODE_WRITE_SALIENCE_WEIGHT: &str = "grid.episode_write_salience.weight";
+pub(super) const EPISODE_WRITE_SALIENCE_INIT: f32 = 4.0;
+pub(super) const EPISODE_GATE_SALIENCE_WEIGHT: &str = "grid.episode_gate_salience.weight";
+pub(super) const EPISODE_GATE_SALIENCE_INIT: f32 = 1.5;
 pub(super) const STATE_VALUE_WEIGHT: &str = "grid.state_value.outcome.weight";
 pub(super) const ACTION_Q_WEIGHT: &str = "grid.action_q.outcome.weight";
 const HEAD: &str = "grid.outcome.weight";
@@ -53,17 +59,27 @@ impl Default for GridGraphOptions {
     }
 }
 
+struct GatedLocalFrameWeights {
+    frame_state_w: usize,
+    write_salience_w: usize,
+    gate_salience_w: usize,
+}
+
 struct GatedEpisodeWeights {
     dec_in: usize,
     dec_read_route: usize,
+    dec_out: usize,
     state_w: usize,
     write_route_w: usize,
+    local_frame: Option<GatedLocalFrameWeights>,
     slot_mix_w: usize,
     gate_in_w: usize,
     gate_prev_w: usize,
+    gate_action_w: usize,
     gate_bias: usize,
     cand_in_w: usize,
     cand_prev_w: usize,
+    cand_action_w: usize,
     cand_bias: usize,
 }
 
@@ -114,6 +130,7 @@ fn flatten_and_broadcast_slots(body: &mut TensorProgram, slots_mat: usize, slots
 fn allocate_episode_weights(
     decoder: &mut TensorProgram,
     options: GridGraphOptions,
+    encoding: GridEncoding,
     width: usize,
     episode_width: usize,
 ) -> Option<EpisodeUpdateWeights> {
@@ -122,12 +139,40 @@ fn allocate_episode_weights(
     }
     if options.gated_episode_memory {
         let slots = options.episode_state_slots;
+        let local_frame = encoding
+            .has_local_readout()
+            .then(|| GatedLocalFrameWeights {
+                frame_state_w: weight(
+                    decoder,
+                    EPISODE_FRAME_WEIGHT.into(),
+                    width,
+                    encoding.frame_width(),
+                ),
+                write_salience_w: weight(
+                    decoder,
+                    EPISODE_WRITE_SALIENCE_WEIGHT.into(),
+                    slots,
+                    PATCH_CELLS,
+                ),
+                gate_salience_w: weight(
+                    decoder,
+                    EPISODE_GATE_SALIENCE_WEIGHT.into(),
+                    width,
+                    PATCH_CELLS,
+                ),
+            });
         return Some(EpisodeUpdateWeights::Gated(GatedEpisodeWeights {
             dec_in: weight(decoder, "grid.episode_dec_in.weight".into(), width, width),
             dec_read_route: weight(
                 decoder,
                 "grid.episode_dec_read_route.weight".into(),
                 slots,
+                width,
+            ),
+            dec_out: weight(
+                decoder,
+                "grid.episode_dec.outcome.weight".into(),
+                GRID_READOUT,
                 width,
             ),
             state_w: weight(decoder, "grid.episode_state.weight".into(), width, width),
@@ -137,6 +182,7 @@ fn allocate_episode_weights(
                 slots,
                 width,
             ),
+            local_frame,
             slot_mix_w: weight(decoder, EPISODE_SLOT_MIX_WEIGHT.into(), slots, slots),
             gate_in_w: weight(decoder, "grid.episode_gate_in.weight".into(), width, width),
             gate_prev_w: weight(
@@ -145,11 +191,23 @@ fn allocate_episode_weights(
                 width,
                 width,
             ),
+            gate_action_w: weight(
+                decoder,
+                "grid.episode_gate_action.weight".into(),
+                width,
+                width,
+            ),
             gate_bias: weight(decoder, EPISODE_GATE_BIAS.into(), slots, width),
             cand_in_w: weight(decoder, "grid.episode_cand_in.weight".into(), width, width),
             cand_prev_w: weight(
                 decoder,
                 "grid.episode_cand_prev.weight".into(),
+                width,
+                width,
+            ),
+            cand_action_w: weight(
+                decoder,
+                "grid.episode_cand_action.weight".into(),
                 width,
                 width,
             ),
@@ -186,25 +244,94 @@ fn allocate_episode_weights(
     })
 }
 
-fn build_gated_episode_update(
+fn build_gated_write_pool(
     decoder: &mut TensorProgram,
     state: usize,
-    prev_slots: usize,
-    slots: usize,
     gated: &GatedEpisodeWeights,
-) -> usize {
+) -> (usize, Option<usize>) {
     let state_norm = layer_norm(decoder, state);
-    let write_route = linear(decoder, state_norm, gated.write_route_w);
-    let write_attn = append(decoder, Op::SoftmaxCols { input: write_route });
-    let write_val = linear(decoder, state_norm, gated.state_w);
-    let pooled = append(
+    let mut write_route = linear(decoder, state_norm, gated.write_route_w);
+    let mut write_val = linear(decoder, state_norm, gated.state_w);
+    let mut novel_info = None;
+    if let Some(lf) = &gated.local_frame {
+        let changed = gather(decoder, 3, patch_changed_columns());
+        let same_prev2 = gather(decoder, 3, patch_same_prev2_columns());
+        let reverted = append(
+            decoder,
+            Op::Multiply {
+                left: changed,
+                right: same_prev2,
+            },
+        );
+        let novel = append(
+            decoder,
+            Op::Subtract {
+                left: changed,
+                right: reverted,
+            },
+        );
+        let salience = linear(decoder, novel, lf.write_salience_w);
+        write_route = add(decoder, write_route, salience);
+        let frame_val = linear(decoder, 3, lf.frame_state_w);
+        write_val = add(decoder, write_val, frame_val);
+        novel_info = Some((novel, lf.gate_salience_w));
+    }
+    let zero_col = append(decoder, Op::Zeros { columns: 1 });
+    let uniform_logits = append(decoder, Op::Broadcast { input: zero_col });
+    let uniform_attn = append(
+        decoder,
+        Op::SoftmaxCols {
+            input: uniform_logits,
+        },
+    );
+    let mean_val = append(
         decoder,
         Op::MatMul {
-            left: write_attn,
+            left: uniform_attn,
             right: write_val,
             transpose_left: true,
         },
     );
+    let mean_bcast = append(decoder, Op::Broadcast { input: mean_val });
+    let centered_val = append(
+        decoder,
+        Op::Subtract {
+            left: write_val,
+            right: mean_bcast,
+        },
+    );
+    let write_attn = append(decoder, Op::SoftmaxCols { input: write_route });
+    let pooled = append(
+        decoder,
+        Op::MatMul {
+            left: write_attn,
+            right: centered_val,
+            transpose_left: true,
+        },
+    );
+    let gate_salience = novel_info.map(|(novel, gate_sal_w)| {
+        let pooled_novel = append(
+            decoder,
+            Op::MatMul {
+                left: write_attn,
+                right: novel,
+                transpose_left: true,
+            },
+        );
+        linear(decoder, pooled_novel, gate_sal_w)
+    });
+    (pooled, gate_salience)
+}
+
+fn build_gated_episode_update(
+    decoder: &mut TensorProgram,
+    state: usize,
+    cls: usize,
+    prev_slots: usize,
+    slots: usize,
+    gated: &GatedEpisodeWeights,
+) -> usize {
+    let (pooled, gate_salience) = build_gated_write_pool(decoder, state, gated);
     let slot_mix = append(
         decoder,
         Op::Parameter {
@@ -221,7 +348,18 @@ fn build_gated_episode_update(
     );
     let gate_in = linear(decoder, pooled, gated.gate_in_w);
     let gate_prev = linear(decoder, mixed_prev, gated.gate_prev_w);
-    let gate_sum = add(decoder, gate_in, gate_prev);
+    let gate_act_row = linear(decoder, cls, gated.gate_action_w);
+    let gate_act = append(
+        decoder,
+        Op::Stack {
+            inputs: vec![gate_act_row; slots],
+        },
+    );
+    let mut gate_sum = add(decoder, gate_in, gate_prev);
+    gate_sum = add(decoder, gate_sum, gate_act);
+    if let Some(gate_sal) = gate_salience {
+        gate_sum = add(decoder, gate_sum, gate_sal);
+    }
     let gate_bias = append(
         decoder,
         Op::Parameter {
@@ -232,7 +370,15 @@ fn build_gated_episode_update(
     let z = append(decoder, Op::Sigmoid { input: gate_pre });
     let cand_in = linear(decoder, pooled, gated.cand_in_w);
     let cand_prev = linear(decoder, mixed_prev, gated.cand_prev_w);
-    let cand_sum = add(decoder, cand_in, cand_prev);
+    let cand_act_row = linear(decoder, cls, gated.cand_action_w);
+    let cand_act = append(
+        decoder,
+        Op::Stack {
+            inputs: vec![cand_act_row; slots],
+        },
+    );
+    let cand_base = add(decoder, cand_in, cand_prev);
+    let cand_sum = add(decoder, cand_base, cand_act);
     let cand_bias = append(
         decoder,
         Op::Parameter {
@@ -982,7 +1128,8 @@ pub(super) fn definitions_with_options(
             context = add(&mut decoder, embedding, roles);
         }
     }
-    let episode_weights = allocate_episode_weights(&mut decoder, options, width, episode_width);
+    let episode_weights =
+        allocate_episode_weights(&mut decoder, options, encoding, width, episode_width);
     let signed_value_weights = options.signed_value_head.then(|| {
         let v_weight = weight(&mut decoder, STATE_VALUE_WEIGHT.into(), 1, width);
         let q_weight = weight(&mut decoder, ACTION_Q_WEIGHT.into(), 1, width);
@@ -1003,7 +1150,12 @@ pub(super) fn definitions_with_options(
                 width,
             );
             let dec_slot_vals = linear(&mut decoder, prev_slots, gated.dec_in);
-            Some((prev_slots, dec_slot_vals, gated.dec_read_route))
+            Some((
+                prev_slots,
+                dec_slot_vals,
+                gated.dec_read_route,
+                gated.dec_out,
+            ))
         }
         _ => None,
     };
@@ -1046,26 +1198,31 @@ pub(super) fn definitions_with_options(
                     state = add(&mut decoder, state, delta);
                 }
             }
-            let readout_state = if let Some((_, dec_slot_vals, dec_read_route)) = gated_prev_slots {
-                let state_norm = layer_norm(&mut decoder, state);
-                let dec_route = linear(&mut decoder, state_norm, dec_read_route);
-                let dec_weights = append(&mut decoder, Op::Tanh { input: dec_route });
-                let dec_mem = append(
-                    &mut decoder,
-                    Op::MatMul {
-                        left: dec_weights,
-                        right: dec_slot_vals,
-                        transpose_left: false,
-                    },
-                );
-                add(&mut decoder, state, dec_mem)
-            } else {
-                state
-            };
-            let residual = match &shared_head {
+            let (readout_state, direct_mem_logits) =
+                if let Some((_, dec_slot_vals, dec_read_route, dec_out)) = gated_prev_slots {
+                    let state_norm = layer_norm(&mut decoder, state);
+                    let dec_route = linear(&mut decoder, state_norm, dec_read_route);
+                    let dec_weights = append(&mut decoder, Op::Tanh { input: dec_route });
+                    let dec_mem = append(
+                        &mut decoder,
+                        Op::MatMul {
+                            left: dec_weights,
+                            right: dec_slot_vals,
+                            transpose_left: false,
+                        },
+                    );
+                    let mem_out = linear(&mut decoder, dec_mem, dec_out);
+                    (add(&mut decoder, state, dec_mem), Some(mem_out))
+                } else {
+                    (state, None)
+                };
+            let mut residual = match &shared_head {
                 Some(shared) => shared.residual(&mut decoder, readout_state, head),
                 None => linear(&mut decoder, readout_state, head),
             };
+            if let Some(mem_out) = direct_mem_logits {
+                residual = add(&mut decoder, residual, mem_out);
+            }
             let calibrated = add(&mut decoder, residual, prior);
             outputs.push(append(
                 &mut decoder,
@@ -1098,11 +1255,12 @@ pub(super) fn definitions_with_options(
     if let Some(ep_weights) = episode_weights {
         match ep_weights {
             EpisodeUpdateWeights::Gated(gated) => {
-                let (prev_slots, _, _) =
+                let (prev_slots, _, _, _) =
                     gated_prev_slots.expect("gated episode slots unpacked before refinement");
                 outputs.push(build_gated_episode_update(
                     &mut decoder,
                     state,
+                    cls,
                     prev_slots,
                     options.episode_state_slots,
                     &gated,

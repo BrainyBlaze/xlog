@@ -174,29 +174,43 @@ fn invalid(message: impl std::fmt::Display) -> XlogError {
     XlogError::Compilation(format!("grid world model: {message}"))
 }
 
+fn is_zero_initialized_grid_parameter(name: &str, readout: &GridWorldReadout) -> bool {
+    let zero_episode_in = name == graph::EPISODE_IN_WEIGHT
+        && !readout.zero_init_residual_head
+        && !readout.gated_episode_memory;
+    (readout.zero_init_residual_head && name.ends_with(".outcome.weight"))
+        || name.ends_with(".bias")
+        || name == graph::ACTION_ROLE_WEIGHT
+        || zero_episode_in
+        || name.contains(".sym_")
+}
+
 fn initialize_grid_parameter(
     executor: &TensorExecutor,
     parameter: &TensorParameter,
     readout: &GridWorldReadout,
     random: &mut NumericalSeed,
 ) -> Result<NativeTensor> {
-    if parameter.name == graph::EPISODE_SLOT_MIX_WEIGHT {
-        return initialize_identity_matrix(executor, parameter);
+    match parameter.name.as_str() {
+        graph::EPISODE_SLOT_MIX_WEIGHT => initialize_identity_matrix(executor, parameter),
+        graph::EPISODE_GATE_BIAS => {
+            initialize_constant_matrix(executor, parameter, graph::EPISODE_GATE_BIAS_INIT)
+        }
+        graph::EPISODE_WRITE_SALIENCE_WEIGHT => {
+            initialize_constant_matrix(executor, parameter, graph::EPISODE_WRITE_SALIENCE_INIT)
+        }
+        graph::EPISODE_GATE_SALIENCE_WEIGHT => {
+            initialize_constant_matrix(executor, parameter, graph::EPISODE_GATE_SALIENCE_INIT)
+        }
+        graph::EPISODE_FRAME_WEIGHT => initialize_scaled_matrix(executor, parameter, random, 4.0),
+        name if name.starts_with("grid.episode_gate_") && name.ends_with(".weight") => {
+            initialize_scaled_matrix(executor, parameter, random, 0.1)
+        }
+        name => {
+            let zero = is_zero_initialized_grid_parameter(name, readout);
+            initialize_matrix(executor, parameter, (!zero).then_some(random))
+        }
     }
-    if parameter.name == graph::EPISODE_GATE_BIAS {
-        return initialize_constant_matrix(executor, parameter, graph::EPISODE_GATE_BIAS_INIT);
-    }
-    // Keep EPISODE_IN_WEIGHT non-zero when residual head is zero-initialized or gated memory is
-    // enabled to avoid the bilinear double-zero saddle point while keeping step-0 residuals zero.
-    let zero_episode_in = parameter.name == graph::EPISODE_IN_WEIGHT
-        && !readout.zero_init_residual_head
-        && !readout.gated_episode_memory;
-    let zero = (readout.zero_init_residual_head && parameter.name.ends_with(".outcome.weight"))
-        || parameter.name.ends_with(".bias")
-        || parameter.name == graph::ACTION_ROLE_WEIGHT
-        || zero_episode_in
-        || parameter.name.contains(".sym_");
-    initialize_matrix(executor, parameter, (!zero).then_some(random))
 }
 
 /// Public information for a single proposed action, in raster-ordered little-endian FP32.
