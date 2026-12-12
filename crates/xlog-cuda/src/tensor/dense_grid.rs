@@ -30,6 +30,8 @@ pub struct DenseGridTarget<'a> {
     pub kept_weight: f32,
     /// Binary positive-class weight multiplier. Its log shifts the training logit.
     pub change_loss_scale: f32,
+    /// Positive calibrated multiplier on the conditional colour CE loss for changed cells.
+    pub color_loss_scale: f32,
     /// Whether the program output appends two signed scalar columns (`expected_value`, `action_q`).
     pub has_signed_value_head: bool,
     /// Optional signed scalar state-value target `V(s)`, finite when `value_weight > 0`.
@@ -121,12 +123,16 @@ impl TensorExecutor {
             return Err(failure("invalid dense grid progress or cell weight"));
         }
         let changed_event_weight = target.changed_weight * target.change_loss_scale;
+        let changed_color_weight = target.changed_weight * target.color_loss_scale;
         if !target.change_loss_scale.is_finite()
             || target.change_loss_scale <= 0.0
             || !changed_event_weight.is_finite()
+            || !target.color_loss_scale.is_finite()
+            || target.color_loss_scale <= 0.0
+            || !changed_color_weight.is_finite()
         {
             return Err(failure(
-                "invalid dense grid change loss scale or event weight",
+                "invalid dense grid change/color loss scale or event weight",
             ));
         }
         let current = self.upload_grid(target.current)?;
@@ -153,7 +159,7 @@ impl TensorExecutor {
                 partials.device_ptr_value(),
                 GRID_SIDE as u32,
                 stages,
-                target.changed_weight,
+                changed_color_weight,
                 target.kept_weight,
                 changed_event_weight,
                 target.change_loss_scale.ln(),

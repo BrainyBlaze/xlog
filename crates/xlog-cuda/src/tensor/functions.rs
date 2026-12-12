@@ -91,17 +91,34 @@ impl TensorExecutor {
                     ),
                 )
             }
-            Op::Tanh { input: source } | Op::Bfloat16 { input: source } => {
+            Op::Tanh { input: source }
+            | Op::Sigmoid { input: source }
+            | Op::Bfloat16 { input: source } => {
+                let source = input(*source)?;
+                let kernel = match operation {
+                    Op::Tanh { .. } => "tensor_tanh_f32",
+                    Op::Sigmoid { .. } => "tensor_sigmoid_f32",
+                    _ => "tensor_f32_to_bf16",
+                };
+                self.launch(
+                    self.recorder(&[source], output),
+                    kernel,
+                    config,
+                    (source.pointer(), output.pointer(), count),
+                )
+            }
+            Op::SoftmaxCols { input: source } => {
                 let source = input(*source)?;
                 self.launch(
                     self.recorder(&[source], output),
-                    if matches!(operation, Op::Tanh { .. }) {
-                        "tensor_tanh_f32"
-                    } else {
-                        "tensor_f32_to_bf16"
-                    },
-                    config,
-                    (source.pointer(), output.pointer(), count),
+                    "tensor_softmax_cols_f32",
+                    grid(source.shape.columns)?,
+                    (
+                        source.pointer(),
+                        output.pointer(),
+                        dimension(source.shape.rows)?,
+                        dimension(source.shape.columns)?,
+                    ),
                 )
             }
             Op::SoftplusColumn {
@@ -389,18 +406,39 @@ impl TensorExecutor {
             Op::Bfloat16 { input } | Op::Finite { input } => {
                 contributions.push((*input, dy.clone()))
             }
-            Op::Tanh { input: source } => {
+            Op::Tanh { input: source } | Op::Sigmoid { input: source } => {
                 let x = input(*source)?;
                 let dx = self.float_shape(x.shape)?;
                 self.launch(
                     self.recorder(&[x, dy], &dx),
-                    "tensor_tanh_vjp_f32",
+                    if matches!(operation, Op::Tanh { .. }) {
+                        "tensor_tanh_vjp_f32"
+                    } else {
+                        "tensor_sigmoid_vjp_f32"
+                    },
                     grid(dx.elements().div_ceil(256))?,
                     (
                         x.pointer(),
                         dy.pointer(),
                         dx.pointer(),
                         dx.elements() as u64,
+                    ),
+                )?;
+                contributions.push((*source, dx));
+            }
+            Op::SoftmaxCols { input: source } => {
+                let x = input(*source)?;
+                let dx = self.float_shape(x.shape)?;
+                self.launch(
+                    self.recorder(&[x, dy], &dx),
+                    "tensor_softmax_cols_vjp_f32",
+                    grid(x.shape.columns)?,
+                    (
+                        x.pointer(),
+                        dy.pointer(),
+                        dx.pointer(),
+                        dimension(x.shape.rows)?,
+                        dimension(x.shape.columns)?,
                     ),
                 )?;
                 contributions.push((*source, dx));

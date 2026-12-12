@@ -266,6 +266,18 @@ pub(super) fn invariant_cell_features(sub: usize) -> Vec<usize> {
         .collect()
 }
 
+pub(super) fn patch_changed_columns() -> Vec<usize> {
+    (0..PATCH_CELLS)
+        .map(|sub| HALO_COLORS + sub * RELATIONS + NEIGHBORS)
+        .collect()
+}
+
+pub(super) fn patch_same_prev2_columns() -> Vec<usize> {
+    (0..PATCH_CELLS)
+        .map(|sub| HALO_COLORS + sub * RELATIONS + NEIGHBORS + 1)
+        .collect()
+}
+
 pub(super) fn patch_coordinate(cell: usize) -> (usize, usize) {
     let (y, x) = (cell / GRID_SIDE, cell % GRID_SIDE);
     (

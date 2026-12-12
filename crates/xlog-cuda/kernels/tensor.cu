@@ -27,7 +27,9 @@ static __device__ float block_sum(float value) {
         if (lane == 0) warps[0] = value;
     }
     __syncthreads();
-    return warps[0];
+    const float result = warps[0];
+    __syncthreads();
+    return result;
 }
 
 static __device__ float block_max(float value) {
@@ -43,7 +45,9 @@ static __device__ float block_max(float value) {
         if (lane == 0) warps[0] = value;
     }
     __syncthreads();
-    return warps[0];
+    const float result = warps[0];
+    __syncthreads();
+    return result;
 }
 
 extern "C" __global__ void tensor_attention_mass_f32(
@@ -925,7 +929,7 @@ extern "C" __global__ void tensor_grid_distribution_f32(
 // by the readout (including padded cells) were initialized to zero by the caller.
 extern "C" __global__ void tensor_dense_grid_loss_f32(
     const float* logits, const uint8_t* current, const uint8_t* next, float* gradient,
-    float* partials, uint32_t side, uint32_t stages, float changed_weight, float kept_weight,
+    float* partials, uint32_t side, uint32_t stages, float changed_color_weight, float kept_weight,
     float changed_event_weight, float log_change_scale, float progress, float progress_weight
 ) {
     const uint32_t cell = blockIdx.x * blockDim.x + threadIdx.x;
@@ -945,7 +949,7 @@ extern "C" __global__ void tensor_dense_grid_loss_f32(
         const uint32_t before = current[cell], after = next[cell];
         const bool changed = before != after;
         const float event_weight = (changed ? changed_event_weight : kept_weight) / stages;
-        const float color_weight = changed_weight / stages;
+        const float color_weight = changed_color_weight / stages;
         for (uint32_t stage = 0; stage < stages; ++stage) {
             const uint64_t offset = grid_cell_offset(cell, side, stages) + stage * patch_width;
             const float* row = logits + offset;
@@ -956,7 +960,7 @@ extern "C" __global__ void tensor_dense_grid_loss_f32(
             if (changed) {
                 const float gap = p.alternative_max - row[1 + after];
                 nll = -p.event.log_change + gap + p.log_alternative_sum;
-                loss += log_change_scale == 0.0f ? color_weight * nll :
+                loss += (log_change_scale == 0.0f && event_weight == color_weight) ? color_weight * nll :
                     -event_weight * event.log_change + color_weight * (gap + p.log_alternative_sum);
                 for (uint32_t c = 0; c < grid_colours; ++c) {
                     if (c != before) {
@@ -1157,6 +1161,77 @@ extern "C" __global__ void tensor_softplus_column_vjp_f32(const float* input, co
 extern "C" __global__ void tensor_tanh_vjp_f32(const float* input, const float* dy, float* dx, uint64_t elements) {
     const uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < elements) { const float t = tanhf(input[i]); dx[i] = dy[i] * (1.0f - t * t); }
+}
+
+extern "C" __global__ void tensor_sigmoid_f32(const float* input, float* output, uint64_t elements) {
+    const uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= elements) return;
+    const float x = input[i];
+    const float e = expf(-fabsf(x));
+    output[i] = (x >= 0.0f ? 1.0f : e) / (1.0f + e);
+}
+
+extern "C" __global__ void tensor_sigmoid_vjp_f32(const float* input, const float* dy, float* dx, uint64_t elements) {
+    const uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= elements) return;
+    const float x = input[i];
+    const float e = expf(-fabsf(x));
+    const float s = (x >= 0.0f ? 1.0f : e) / (1.0f + e);
+    dx[i] = dy[i] * s * (1.0f - s);
+}
+
+extern "C" __global__ void tensor_softmax_cols_f32(
+    const float* input, float* output, uint32_t rows, uint32_t columns
+) {
+    const uint32_t col = blockIdx.x;
+    if (col >= columns) return;
+    float maximum = -INFINITY;
+    for (uint32_t row = threadIdx.x; row < rows; row += blockDim.x) {
+        maximum = fmaxf(maximum, input[static_cast<uint64_t>(row) * columns + col]);
+    }
+    maximum = block_max(maximum);
+    float denom = 0.0f;
+    for (uint32_t row = threadIdx.x; row < rows; row += blockDim.x) {
+        const uint64_t idx = static_cast<uint64_t>(row) * columns + col;
+        const float e = expf(input[idx] - maximum);
+        output[idx] = e;
+        denom += e;
+    }
+    denom = block_sum(denom);
+    const float inv = 1.0f / denom;
+    for (uint32_t row = threadIdx.x; row < rows; row += blockDim.x) {
+        const uint64_t idx = static_cast<uint64_t>(row) * columns + col;
+        output[idx] *= inv;
+    }
+}
+
+extern "C" __global__ void tensor_softmax_cols_vjp_f32(
+    const float* input, const float* dy, float* dx, uint32_t rows, uint32_t columns
+) {
+    const uint32_t col = blockIdx.x;
+    if (col >= columns) return;
+    float maximum = -INFINITY;
+    for (uint32_t row = threadIdx.x; row < rows; row += blockDim.x) {
+        maximum = fmaxf(maximum, input[static_cast<uint64_t>(row) * columns + col]);
+    }
+    maximum = block_max(maximum);
+    float denom = 0.0f;
+    float weighted_dy = 0.0f;
+    for (uint32_t row = threadIdx.x; row < rows; row += blockDim.x) {
+        const uint64_t idx = static_cast<uint64_t>(row) * columns + col;
+        const float e = expf(input[idx] - maximum);
+        denom += e;
+        weighted_dy += e * dy[idx];
+    }
+    denom = block_sum(denom);
+    weighted_dy = block_sum(weighted_dy);
+    const float inv = 1.0f / denom;
+    const float dot = weighted_dy * inv;
+    for (uint32_t row = threadIdx.x; row < rows; row += blockDim.x) {
+        const uint64_t idx = static_cast<uint64_t>(row) * columns + col;
+        const float prob = expf(input[idx] - maximum) * inv;
+        dx[idx] = prob * (dy[idx] - dot);
+    }
 }
 
 extern "C" __global__ void tensor_f32_to_bf16(const float* input, uint16_t* output, uint64_t elements) {
