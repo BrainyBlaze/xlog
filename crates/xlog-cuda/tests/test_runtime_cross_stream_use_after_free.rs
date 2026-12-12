@@ -110,6 +110,7 @@ fn managed_cross_stream_use_blocks_reclamation_until_use_completes() {
     assert_ne!(s_alloc_id, StreamId::DEFAULT);
     assert_ne!(s_use_id, StreamId::DEFAULT);
 
+    let s_alloc = pool.resolve(s_alloc_id).expect("s_alloc resolves");
     let s_use = pool.resolve(s_use_id).expect("s_use resolves");
     let s_use_handle = s_use.cu_stream();
 
@@ -117,6 +118,9 @@ fn managed_cross_stream_use_blocks_reclamation_until_use_completes() {
     let block = resource
         .allocate(BYTES, s_alloc_id, AllocTag("managed-use"))
         .expect("allocate managed-use block");
+    s_alloc
+        .synchronize()
+        .expect("drain allocation work so s_alloc is idle before reap");
 
     let gate = Arc::new(UseGate {
         entered: AtomicBool::new(false),
@@ -155,9 +159,20 @@ fn managed_cross_stream_use_blocks_reclamation_until_use_completes() {
         let (started_tx, started_rx) = mpsc::channel();
         let (returned_tx, returned_rx) = mpsc::channel();
         let resource = &resource;
+        let s_alloc = &s_alloc;
         let worker = scope.spawn(move || {
             started_tx.send(()).unwrap();
-            let result = resource.reap_pending();
+            // Direct `free_sync` blocks inside `reap_pending()`; stream-ordered
+            // `CUmemoryPool` release enqueues `cuStreamWaitEvent(s_alloc, use_event)`
+            // followed by `cuMemFreeAsync` onto `s_alloc`, so `s_alloc.synchronize()`
+            // blocks iff that GPU cross-stream fence was properly recorded.
+            let result = resource.reap_pending().and_then(|()| {
+                s_alloc
+                    .context()
+                    .bind_to_thread()
+                    .and_then(|()| s_alloc.synchronize())
+                    .map_err(|e| xlog_cuda::device_runtime::ResourceError::Driver(e.to_string()))
+            });
             returned_tx.send(()).unwrap();
             result
         });

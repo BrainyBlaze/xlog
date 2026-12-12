@@ -57,19 +57,19 @@ fn safe_shard_name(name: &str) -> Result<&str> {
 }
 
 /// Device weights for one `Qwen4MoeTextGatedResidual` hyper-connection module.
+/// When `has_block_inject` is true, `mix_down` holds the row-concatenated
+/// `[mix_down; block_inject]` matrix (`[hc_lowrank + hc_count, hc_hidden_size]`).
 pub(crate) struct GatedResidualWeights {
     pub hc_norm: NativeTensor,
     pub mix_down: NativeTensor,
     pub mix_up: NativeTensor,
-    pub block_inject: Option<NativeTensor>,
+    pub has_block_inject: bool,
 }
 
 /// Device weights for one `Qwen4MoeTextGatedDeltaNet` layer.
 pub(crate) struct LinearAttnWeights {
-    pub in_proj_qkv: NativeTensor,
-    pub in_proj_z: NativeTensor,
-    pub in_proj_b: NativeTensor,
-    pub in_proj_a: NativeTensor,
+    /// Row-concatenated `[in_proj_qkv; in_proj_z; in_proj_b; in_proj_a]` BF16.
+    pub in_proj_qkvzba: NativeTensor,
     pub conv1d: NativeTensor,
     pub a_log: NativeTensor,
     pub dt_bias: NativeTensor,
@@ -79,13 +79,11 @@ pub(crate) struct LinearAttnWeights {
 
 /// Device weights for one `Qwen4MoeTextAttention` + `Qwen4MoeTextQSAIndexer` layer.
 pub(crate) struct FullAttnWeights {
-    pub q_proj: NativeTensor,
-    pub k_proj: NativeTensor,
-    pub v_proj: NativeTensor,
+    /// Row-concatenated `[q_proj; k_proj; v_proj; indexer_qk_proj]` BF16.
+    pub qkv_idx_proj: NativeTensor,
     pub o_proj: NativeTensor,
     pub q_norm: NativeTensor,
     pub k_norm: NativeTensor,
-    pub indexer_qk_proj: NativeTensor,
     pub indexer_q_norm: NativeTensor,
     pub indexer_k_norm: NativeTensor,
 }
@@ -97,15 +95,14 @@ pub(crate) enum LayerAttnWeights {
 
 /// Device weights for one `Qwen4MoeTextSparseMoeBlock` layer.
 pub(crate) struct SparseMoeWeights {
-    pub router_gate: NativeTensor,
+    /// Row-concatenated `[router_gate; shared_gate_proj; shared_up_proj; shared_expert_gate]` BF16.
+    pub router_shared_proj: NativeTensor,
     /// Packed `[num_experts * 2 * moe_intermediate_size, hidden_size]` BF16.
     pub experts_gate_up: NativeTensor,
     /// Packed `[num_experts * hidden_size, moe_intermediate_size]` BF16.
     pub experts_down: NativeTensor,
-    pub shared_gate_proj: NativeTensor,
-    pub shared_up_proj: NativeTensor,
+    /// Separate `[hidden_size, shared_expert_intermediate_size]` BF16 (trainable on top layer).
     pub shared_down_proj: NativeTensor,
-    pub shared_expert_gate: NativeTensor,
 }
 
 /// Storage backend for PLE n-gram embedding shards.
@@ -129,8 +126,8 @@ pub(crate) struct PleWeights {
     pub head_vocab_sizes: Vec<i64>,
     pub head_offsets: Vec<i64>,
     pub storage: PleShardStorage,
-    pub key_proj: NativeTensor,
-    pub value_proj: NativeTensor,
+    /// Row-concatenated `[key_proj; value_proj]` (`[hc_hidden_size + hidden_size, ple_embed_dim]`) BF16.
+    pub key_value_proj: NativeTensor,
     pub norm_key: NativeTensor,
     pub norm_query: NativeTensor,
     pub norm_conv: NativeTensor,
@@ -684,24 +681,26 @@ impl Qwen4CheckpointPlan {
         Ok(())
     }
 
-    fn read_tensor_to_device(
+    fn read_tensor_into_device_offset(
         &mut self,
         executor: &TensorExecutor,
         name: &str,
-        rows: usize,
-        columns: usize,
+        tensor: &mut NativeTensor,
+        byte_offset: usize,
         digest: &mut Sha256,
-    ) -> Result<NativeTensor> {
+    ) -> Result<()> {
         let (dtype, _) = self.tensor_info(name)?;
         let shard_name = self.locations[name].clone();
         let archive = self
             .shards
             .get_mut(&shard_name)
             .ok_or_else(|| invalid(format!("missing shard {shard_name:?}")))?;
-        let mut tensor = executor.allocate_parameter(rows, columns)?;
         let tensor_digest = if dtype == Dtype::BF16 {
             archive.read_tensor(name, |offset, bytes| {
-                executor.write_tensor(&mut tensor, offset, bytes)
+                let dst_offset = byte_offset
+                    .checked_add(offset)
+                    .ok_or_else(|| invalid("fused tensor byte offset overflow"))?;
+                executor.write_tensor(tensor, dst_offset, bytes)
             })?
         } else {
             let mut raw = Vec::new();
@@ -710,12 +709,25 @@ impl Qwen4CheckpointPlan {
                 Ok(())
             })?;
             let bf16 = f32_bytes_to_bf16_bytes(&raw)?;
-            executor.write_tensor(&mut tensor, 0, &bf16)?;
+            executor.write_tensor(tensor, byte_offset, &bf16)?;
             d
         };
         digest.update((name.len() as u64).to_le_bytes());
         digest.update(name.as_bytes());
         digest.update(tensor_digest);
+        Ok(())
+    }
+
+    fn read_tensor_to_device(
+        &mut self,
+        executor: &TensorExecutor,
+        name: &str,
+        rows: usize,
+        columns: usize,
+        digest: &mut Sha256,
+    ) -> Result<NativeTensor> {
+        let mut tensor = executor.allocate_parameter(rows, columns)?;
+        self.read_tensor_into_device_offset(executor, name, &mut tensor, 0, digest)?;
         Ok(tensor)
     }
 
@@ -792,11 +804,17 @@ impl Qwen4CheckpointPlan {
             hc_h,
             digest,
         )?;
-        let mix_down = self.read_tensor_to_device(
+        let mix_down_rows = if use_combine {
+            lr + self.config.hc_count
+        } else {
+            lr
+        };
+        let mut mix_down = executor.allocate_parameter(mix_down_rows, hc_h)?;
+        self.read_tensor_into_device_offset(
             executor,
             &format!("{prefix}.input_mix_weight_down.weight"),
-            lr,
-            hc_h,
+            &mut mix_down,
+            0,
             digest,
         )?;
         let mix_up = self.read_tensor_to_device(
@@ -806,22 +824,249 @@ impl Qwen4CheckpointPlan {
             lr,
             digest,
         )?;
-        let block_inject = if use_combine {
-            Some(self.read_tensor_to_device(
+        if use_combine {
+            self.read_tensor_into_device_offset(
                 executor,
                 &format!("{prefix}.block_inject_weight.weight"),
-                self.config.hc_count,
-                hc_h,
+                &mut mix_down,
+                lr * hc_h * 2,
                 digest,
-            )?)
-        } else {
-            None
-        };
+            )?;
+        }
         Ok(GatedResidualWeights {
             hc_norm,
             mix_down,
             mix_up,
-            block_inject,
+            has_block_inject: use_combine,
+        })
+    }
+
+    fn load_linear_attn(
+        &mut self,
+        executor: &TensorExecutor,
+        la: &str,
+        c: &Qwen4TextConfig,
+        digest: &mut Sha256,
+    ) -> Result<LinearAttnWeights> {
+        let conv_dim = c.linear_conv_dim();
+        let v_dim = c.linear_value_dim();
+        let nv = c.linear_num_value_heads;
+        let row_bytes = c.hidden_size * 2;
+        let mut in_proj_qkvzba =
+            executor.allocate_parameter(conv_dim + v_dim + nv + nv, c.hidden_size)?;
+        self.read_tensor_into_device_offset(
+            executor,
+            &format!("{la}.in_proj_qkv.weight"),
+            &mut in_proj_qkvzba,
+            0,
+            digest,
+        )?;
+        self.read_tensor_into_device_offset(
+            executor,
+            &format!("{la}.in_proj_z.weight"),
+            &mut in_proj_qkvzba,
+            conv_dim * row_bytes,
+            digest,
+        )?;
+        self.read_tensor_into_device_offset(
+            executor,
+            &format!("{la}.in_proj_b.weight"),
+            &mut in_proj_qkvzba,
+            (conv_dim + v_dim) * row_bytes,
+            digest,
+        )?;
+        self.read_tensor_into_device_offset(
+            executor,
+            &format!("{la}.in_proj_a.weight"),
+            &mut in_proj_qkvzba,
+            (conv_dim + v_dim + nv) * row_bytes,
+            digest,
+        )?;
+        Ok(LinearAttnWeights {
+            in_proj_qkvzba,
+            conv1d: self.read_tensor_to_device(
+                executor,
+                &format!("{la}.conv1d.weight"),
+                conv_dim,
+                c.linear_conv_kernel_dim,
+                digest,
+            )?,
+            a_log: self.read_tensor_to_device(executor, &format!("{la}.A_log"), 1, nv, digest)?,
+            dt_bias: self.read_tensor_to_device(
+                executor,
+                &format!("{la}.dt_bias"),
+                1,
+                nv,
+                digest,
+            )?,
+            norm: self.read_tensor_to_device(
+                executor,
+                &format!("{la}.norm.weight"),
+                1,
+                c.linear_value_head_dim,
+                digest,
+            )?,
+            out_proj: self.read_tensor_to_device(
+                executor,
+                &format!("{la}.out_proj.weight"),
+                c.hidden_size,
+                v_dim,
+                digest,
+            )?,
+        })
+    }
+
+    fn load_full_attn(
+        &mut self,
+        executor: &TensorExecutor,
+        sa: &str,
+        c: &Qwen4TextConfig,
+        digest: &mut Sha256,
+    ) -> Result<FullAttnWeights> {
+        let q_dim = c.num_attention_heads * c.head_dim;
+        let kv_dim = c.num_key_value_heads * c.head_dim;
+        let idx_qk = (c.indexer_n_heads + c.indexer_kv_heads) * c.indexer_head_dim;
+        let row_bytes = c.hidden_size * 2;
+        let mut qkv_idx_proj =
+            executor.allocate_parameter(q_dim * 2 + kv_dim + kv_dim + idx_qk, c.hidden_size)?;
+        self.read_tensor_into_device_offset(
+            executor,
+            &format!("{sa}.q_proj.weight"),
+            &mut qkv_idx_proj,
+            0,
+            digest,
+        )?;
+        self.read_tensor_into_device_offset(
+            executor,
+            &format!("{sa}.k_proj.weight"),
+            &mut qkv_idx_proj,
+            (q_dim * 2) * row_bytes,
+            digest,
+        )?;
+        self.read_tensor_into_device_offset(
+            executor,
+            &format!("{sa}.v_proj.weight"),
+            &mut qkv_idx_proj,
+            (q_dim * 2 + kv_dim) * row_bytes,
+            digest,
+        )?;
+        let o_proj = self.read_tensor_to_device(
+            executor,
+            &format!("{sa}.o_proj.weight"),
+            c.hidden_size,
+            q_dim,
+            digest,
+        )?;
+        let q_norm = self.read_tensor_to_device(
+            executor,
+            &format!("{sa}.q_norm.weight"),
+            1,
+            c.head_dim,
+            digest,
+        )?;
+        let k_norm = self.read_tensor_to_device(
+            executor,
+            &format!("{sa}.k_norm.weight"),
+            1,
+            c.head_dim,
+            digest,
+        )?;
+        self.read_tensor_into_device_offset(
+            executor,
+            &format!("{sa}.indexer.index_qk_proj.weight"),
+            &mut qkv_idx_proj,
+            (q_dim * 2 + 2 * kv_dim) * row_bytes,
+            digest,
+        )?;
+        let indexer_q_norm = self.read_tensor_to_device(
+            executor,
+            &format!("{sa}.indexer.q_layernorm.weight"),
+            1,
+            c.indexer_head_dim,
+            digest,
+        )?;
+        let indexer_k_norm = self.read_tensor_to_device(
+            executor,
+            &format!("{sa}.indexer.k_layernorm.weight"),
+            1,
+            c.indexer_head_dim,
+            digest,
+        )?;
+        Ok(FullAttnWeights {
+            qkv_idx_proj,
+            o_proj,
+            q_norm,
+            k_norm,
+            indexer_q_norm,
+            indexer_k_norm,
+        })
+    }
+
+    fn load_sparse_moe(
+        &mut self,
+        executor: &TensorExecutor,
+        mlp: &str,
+        c: &Qwen4TextConfig,
+        digest: &mut Sha256,
+    ) -> Result<SparseMoeWeights> {
+        let row_bytes = c.hidden_size * 2;
+        let sh_inter = c.shared_expert_intermediate_size;
+        let mut router_shared_proj =
+            executor.allocate_parameter(c.num_experts + 2 * sh_inter + 1, c.hidden_size)?;
+        self.read_tensor_into_device_offset(
+            executor,
+            &format!("{mlp}.gate.weight"),
+            &mut router_shared_proj,
+            0,
+            digest,
+        )?;
+        let experts_gate_up = self.read_tensor_to_device(
+            executor,
+            &format!("{mlp}.experts.gate_up_proj"),
+            c.num_experts * 2 * c.moe_intermediate_size,
+            c.hidden_size,
+            digest,
+        )?;
+        let experts_down = self.read_tensor_to_device(
+            executor,
+            &format!("{mlp}.experts.down_proj"),
+            c.num_experts * c.hidden_size,
+            c.moe_intermediate_size,
+            digest,
+        )?;
+        self.read_tensor_into_device_offset(
+            executor,
+            &format!("{mlp}.shared_expert.gate_proj.weight"),
+            &mut router_shared_proj,
+            c.num_experts * row_bytes,
+            digest,
+        )?;
+        self.read_tensor_into_device_offset(
+            executor,
+            &format!("{mlp}.shared_expert.up_proj.weight"),
+            &mut router_shared_proj,
+            (c.num_experts + sh_inter) * row_bytes,
+            digest,
+        )?;
+        let shared_down_proj = self.read_tensor_to_device(
+            executor,
+            &format!("{mlp}.shared_expert.down_proj.weight"),
+            c.hidden_size,
+            sh_inter,
+            digest,
+        )?;
+        self.read_tensor_into_device_offset(
+            executor,
+            &format!("{mlp}.shared_expert_gate.weight"),
+            &mut router_shared_proj,
+            (c.num_experts + 2 * sh_inter) * row_bytes,
+            digest,
+        )?;
+        Ok(SparseMoeWeights {
+            router_shared_proj,
+            experts_gate_up,
+            experts_down,
+            shared_down_proj,
         })
     }
 
@@ -869,18 +1114,20 @@ impl Qwen4CheckpointPlan {
             let ple = if let Some(ple_idx) = c.ple_layer_index(layer_idx) {
                 let ple_prefix = format!("{lp}.ple");
                 let hc_h = c.hc_hidden_size();
-                let key_proj = self.read_tensor_to_device(
+                let mut key_value_proj =
+                    executor.allocate_parameter(hc_h + c.hidden_size, c.ple_embed_dim)?;
+                self.read_tensor_into_device_offset(
                     executor,
                     &format!("{ple_prefix}.key_proj.weight"),
-                    hc_h,
-                    c.ple_embed_dim,
+                    &mut key_value_proj,
+                    0,
                     &mut digest,
                 )?;
-                let value_proj = self.read_tensor_to_device(
+                self.read_tensor_into_device_offset(
                     executor,
                     &format!("{ple_prefix}.value_proj.weight"),
-                    c.hidden_size,
-                    c.ple_embed_dim,
+                    &mut key_value_proj,
+                    hc_h * c.ple_embed_dim * 2,
                     &mut digest,
                 )?;
                 let norm_key = self.read_tensor_to_device(
@@ -983,8 +1230,7 @@ impl Qwen4CheckpointPlan {
                     head_vocab_sizes,
                     head_offsets,
                     storage,
-                    key_proj,
-                    value_proj,
+                    key_value_proj,
                     norm_key,
                     norm_query,
                     norm_conv,
@@ -1002,148 +1248,15 @@ impl Qwen4CheckpointPlan {
             )?;
 
             let attn = match c.layer_types[layer_idx] {
-                Qwen4LayerKind::LinearAttention => {
-                    let la = format!("{lp}.linear_attn");
-                    let conv_dim = c.linear_conv_dim();
-                    let v_dim = c.linear_value_dim();
-                    let nv = c.linear_num_value_heads;
-                    LayerAttnWeights::Linear(LinearAttnWeights {
-                        in_proj_qkv: self.read_tensor_to_device(
-                            executor,
-                            &format!("{la}.in_proj_qkv.weight"),
-                            conv_dim,
-                            c.hidden_size,
-                            &mut digest,
-                        )?,
-                        in_proj_z: self.read_tensor_to_device(
-                            executor,
-                            &format!("{la}.in_proj_z.weight"),
-                            v_dim,
-                            c.hidden_size,
-                            &mut digest,
-                        )?,
-                        in_proj_b: self.read_tensor_to_device(
-                            executor,
-                            &format!("{la}.in_proj_b.weight"),
-                            nv,
-                            c.hidden_size,
-                            &mut digest,
-                        )?,
-                        in_proj_a: self.read_tensor_to_device(
-                            executor,
-                            &format!("{la}.in_proj_a.weight"),
-                            nv,
-                            c.hidden_size,
-                            &mut digest,
-                        )?,
-                        conv1d: self.read_tensor_to_device(
-                            executor,
-                            &format!("{la}.conv1d.weight"),
-                            conv_dim,
-                            c.linear_conv_kernel_dim,
-                            &mut digest,
-                        )?,
-                        a_log: self.read_tensor_to_device(
-                            executor,
-                            &format!("{la}.A_log"),
-                            1,
-                            nv,
-                            &mut digest,
-                        )?,
-                        dt_bias: self.read_tensor_to_device(
-                            executor,
-                            &format!("{la}.dt_bias"),
-                            1,
-                            nv,
-                            &mut digest,
-                        )?,
-                        norm: self.read_tensor_to_device(
-                            executor,
-                            &format!("{la}.norm.weight"),
-                            1,
-                            c.linear_value_head_dim,
-                            &mut digest,
-                        )?,
-                        out_proj: self.read_tensor_to_device(
-                            executor,
-                            &format!("{la}.out_proj.weight"),
-                            c.hidden_size,
-                            v_dim,
-                            &mut digest,
-                        )?,
-                    })
-                }
-                Qwen4LayerKind::FullAttention => {
-                    let sa = format!("{lp}.self_attn");
-                    let q_dim = c.num_attention_heads * c.head_dim;
-                    let kv_dim = c.num_key_value_heads * c.head_dim;
-                    let idx_qk = (c.indexer_n_heads + c.indexer_kv_heads) * c.indexer_head_dim;
-                    LayerAttnWeights::Full(FullAttnWeights {
-                        q_proj: self.read_tensor_to_device(
-                            executor,
-                            &format!("{sa}.q_proj.weight"),
-                            q_dim * 2,
-                            c.hidden_size,
-                            &mut digest,
-                        )?,
-                        k_proj: self.read_tensor_to_device(
-                            executor,
-                            &format!("{sa}.k_proj.weight"),
-                            kv_dim,
-                            c.hidden_size,
-                            &mut digest,
-                        )?,
-                        v_proj: self.read_tensor_to_device(
-                            executor,
-                            &format!("{sa}.v_proj.weight"),
-                            kv_dim,
-                            c.hidden_size,
-                            &mut digest,
-                        )?,
-                        o_proj: self.read_tensor_to_device(
-                            executor,
-                            &format!("{sa}.o_proj.weight"),
-                            c.hidden_size,
-                            q_dim,
-                            &mut digest,
-                        )?,
-                        q_norm: self.read_tensor_to_device(
-                            executor,
-                            &format!("{sa}.q_norm.weight"),
-                            1,
-                            c.head_dim,
-                            &mut digest,
-                        )?,
-                        k_norm: self.read_tensor_to_device(
-                            executor,
-                            &format!("{sa}.k_norm.weight"),
-                            1,
-                            c.head_dim,
-                            &mut digest,
-                        )?,
-                        indexer_qk_proj: self.read_tensor_to_device(
-                            executor,
-                            &format!("{sa}.indexer.index_qk_proj.weight"),
-                            idx_qk,
-                            c.hidden_size,
-                            &mut digest,
-                        )?,
-                        indexer_q_norm: self.read_tensor_to_device(
-                            executor,
-                            &format!("{sa}.indexer.q_layernorm.weight"),
-                            1,
-                            c.indexer_head_dim,
-                            &mut digest,
-                        )?,
-                        indexer_k_norm: self.read_tensor_to_device(
-                            executor,
-                            &format!("{sa}.indexer.k_layernorm.weight"),
-                            1,
-                            c.indexer_head_dim,
-                            &mut digest,
-                        )?,
-                    })
-                }
+                Qwen4LayerKind::LinearAttention => LayerAttnWeights::Linear(
+                    self.load_linear_attn(executor, &format!("{lp}.linear_attn"), &c, &mut digest)?,
+                ),
+                Qwen4LayerKind::FullAttention => LayerAttnWeights::Full(self.load_full_attn(
+                    executor,
+                    &format!("{lp}.self_attn"),
+                    &c,
+                    &mut digest,
+                )?),
             };
 
             let mlp_hc = self.load_hc(
@@ -1153,58 +1266,8 @@ impl Qwen4CheckpointPlan {
                 &mut digest,
             )?;
 
-            let mlp = format!("{lp}.mlp");
-            let mlp_weights = SparseMoeWeights {
-                router_gate: self.read_tensor_to_device(
-                    executor,
-                    &format!("{mlp}.gate.weight"),
-                    c.num_experts,
-                    c.hidden_size,
-                    &mut digest,
-                )?,
-                experts_gate_up: self.read_tensor_to_device(
-                    executor,
-                    &format!("{mlp}.experts.gate_up_proj"),
-                    c.num_experts * 2 * c.moe_intermediate_size,
-                    c.hidden_size,
-                    &mut digest,
-                )?,
-                experts_down: self.read_tensor_to_device(
-                    executor,
-                    &format!("{mlp}.experts.down_proj"),
-                    c.num_experts * c.hidden_size,
-                    c.moe_intermediate_size,
-                    &mut digest,
-                )?,
-                shared_gate_proj: self.read_tensor_to_device(
-                    executor,
-                    &format!("{mlp}.shared_expert.gate_proj.weight"),
-                    c.shared_expert_intermediate_size,
-                    c.hidden_size,
-                    &mut digest,
-                )?,
-                shared_up_proj: self.read_tensor_to_device(
-                    executor,
-                    &format!("{mlp}.shared_expert.up_proj.weight"),
-                    c.shared_expert_intermediate_size,
-                    c.hidden_size,
-                    &mut digest,
-                )?,
-                shared_down_proj: self.read_tensor_to_device(
-                    executor,
-                    &format!("{mlp}.shared_expert.down_proj.weight"),
-                    c.hidden_size,
-                    c.shared_expert_intermediate_size,
-                    &mut digest,
-                )?,
-                shared_expert_gate: self.read_tensor_to_device(
-                    executor,
-                    &format!("{mlp}.shared_expert_gate.weight"),
-                    1,
-                    c.hidden_size,
-                    &mut digest,
-                )?,
-            };
+            let mlp_weights =
+                self.load_sparse_moe(executor, &format!("{lp}.mlp"), &c, &mut digest)?;
 
             layers.push(DecoderLayerWeights {
                 ple,
