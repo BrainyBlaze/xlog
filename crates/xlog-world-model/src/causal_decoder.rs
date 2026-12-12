@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::causal_snapshot::{
     CausalDecoderSnapshot, CausalSnapshotDescription, NativeAdaptation, OptimizerSnapshot,
@@ -14,9 +14,10 @@ use crate::qwen4_moe::{
     Qwen4PixelValues, Qwen4TextConfig,
 };
 use xlog_core::{MemoryBudget, Result, XlogError};
+use xlog_cuda::memory::TrackedCudaSlice;
 use xlog_cuda::tensor::{
-    LogitSelection, NativeTensor, TensorAdamState, TensorExecutor, TensorInputs, TensorLoss,
-    TensorTrainingResult,
+    LogitSelection, NativeTensor, RetainedHostUpload, TensorAdamState, TensorExecutor,
+    TensorInputs, TensorLoss, TensorTrainingResult,
 };
 use xlog_cuda::{CudaProviderBuilder, DlpackManagedTensor};
 use xlog_ir::tensor::{TensorProgram, TensorSignature, TensorValueShape};
@@ -166,6 +167,7 @@ pub struct NativeCausalModel {
 pub struct NativeHiddenState {
     executor: Arc<TensorExecutor>,
     tensor: NativeTensor,
+    nonfinite_flag: Option<Arc<TrackedCudaSlice<u32>>>,
     /// Hidden width of the model backbone.
     pub hidden_size: usize,
     /// CUDA device ordinal of the retained hidden state.
@@ -173,13 +175,23 @@ pub struct NativeHiddenState {
 }
 
 impl NativeHiddenState {
+    fn ensure_finite(&self) -> Result<()> {
+        if let Some(flag) = &self.nonfinite_flag {
+            self.executor
+                .check_nonfinite_flag(flag, "qwen4 last_hidden_state")?;
+        }
+        Ok(())
+    }
+
     /// Export the native `[1, hidden_size]` FP32 tensor via DLPack with retained ownership.
     pub fn export(&self) -> Result<DlpackManagedTensor> {
+        self.ensure_finite()?;
         self.tensor.export()
     }
 
     /// Copy the `[1, hidden_size]` FP32 hidden state to host memory.
     pub fn read(&self) -> Result<Vec<f32>> {
+        self.ensure_finite()?;
         self.executor.read_f32_vec(&self.tensor)
     }
 }
@@ -189,6 +201,8 @@ pub struct NativeLogits {
     executor: Arc<TensorExecutor>,
     tensor: NativeTensor,
     last_hidden_state: Option<NativeTensor>,
+    nonfinite_flag: Option<Arc<TrackedCudaSlice<u32>>>,
+    pending_uploads: Mutex<Vec<RetainedHostUpload>>,
     entrypoint: String,
     disabled_definition: Option<String>,
     /// Calls to the selected definition replaced in this prefix, including scan steps.
@@ -856,6 +870,8 @@ impl NativeCausalModel {
             executor: Arc::clone(&self.executor),
             tensor: output.logits,
             last_hidden_state: Some(output.last_hidden_state),
+            nonfinite_flag: Some(Arc::new(output.nonfinite_flag)),
+            pending_uploads: Mutex::new(output.pending_uploads),
             entrypoint: self.entrypoint.clone(),
             disabled_definition: None,
             disabled_calls: 0,
@@ -892,6 +908,8 @@ impl NativeCausalModel {
                 executor: Arc::clone(&self.executor),
                 tensor: output.logits,
                 last_hidden_state: Some(output.last_hidden_state),
+                nonfinite_flag: Some(Arc::new(output.nonfinite_flag)),
+                pending_uploads: Mutex::new(output.pending_uploads),
                 entrypoint: self.entrypoint.clone(),
                 disabled_definition: None,
                 disabled_calls: 0,
@@ -951,6 +969,8 @@ impl NativeCausalModel {
             executor: Arc::clone(&self.executor),
             tensor,
             last_hidden_state: None,
+            nonfinite_flag: None,
+            pending_uploads: Mutex::new(Vec::new()),
             entrypoint: entrypoint.to_owned(),
             disabled_definition: disabled_definition.map(str::to_owned),
             disabled_calls,
@@ -1053,6 +1073,8 @@ impl NativeCausalModel {
             executor: Arc::clone(&self.executor),
             tensor: output.logits,
             last_hidden_state: Some(output.last_hidden_state),
+            nonfinite_flag: Some(Arc::new(output.nonfinite_flag)),
+            pending_uploads: Mutex::new(output.pending_uploads),
             entrypoint: self.entrypoint.clone(),
             disabled_definition: None,
             disabled_calls: 0,
@@ -1083,6 +1105,25 @@ impl NativeCausalModel {
 }
 
 impl NativeLogits {
+    fn resolve_pending_uploads(&self) -> Result<()> {
+        let mut uploads = self
+            .pending_uploads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for upload in uploads.iter_mut() {
+            upload.resolve()?;
+        }
+        uploads.clear();
+        Ok(())
+    }
+
+    fn ensure_finite(&self) -> Result<()> {
+        if let Some(flag) = &self.nonfinite_flag {
+            self.executor.check_nonfinite_flag(flag, "qwen4 logits")?;
+        }
+        self.resolve_pending_uploads()
+    }
+
     /// Optional `[1, hidden_size]` FP32 final hidden state produced alongside these logits.
     pub fn last_hidden_state(&self) -> Option<NativeHiddenState> {
         self.last_hidden_state
@@ -1090,6 +1131,7 @@ impl NativeLogits {
             .map(|tensor| NativeHiddenState {
                 executor: Arc::clone(&self.executor),
                 tensor: tensor.clone(),
+                nonfinite_flag: self.nonfinite_flag.as_ref().map(Arc::clone),
                 hidden_size: tensor.shape().columns,
                 device: self.device,
             })
@@ -1111,13 +1153,30 @@ impl NativeLogits {
 
     /// Read only the explicitly requested token logits, in caller order.
     pub fn read(&self, token_ids: &[u32]) -> Result<Vec<f32>> {
+        self.ensure_finite()?;
         self.executor.read_logits(&self.tensor, token_ids)
     }
 
     /// CUDA maxima with minimum-ID ties and the original full-row FP32 digest.
     /// A supplied mask is an exact little-endian bitset; absent means every token.
     pub fn select_greedy(&self, allowed_mask: Option<&[u8]>) -> Result<LogitSelection> {
-        self.executor.select_greedy(&self.tensor, allowed_mask)
+        self.select_greedy_with_digest(allowed_mask, true)
+    }
+
+    /// CUDA maxima with minimum-ID ties and optional full-row SHA-256 digest.
+    pub fn select_greedy_with_digest(
+        &self,
+        allowed_mask: Option<&[u8]>,
+        compute_digest: bool,
+    ) -> Result<LogitSelection> {
+        let out = self.executor.select_greedy_with_options(
+            &self.tensor,
+            allowed_mask,
+            compute_digest,
+            self.nonfinite_flag.as_deref(),
+        )?;
+        self.resolve_pending_uploads()?;
+        Ok(out)
     }
 
     /// CUDA categorical draw at temperature one, with an explicit Philox address.
@@ -1129,12 +1188,34 @@ impl NativeLogits {
         sequence: u64,
         position: u32,
     ) -> Result<LogitSelection> {
-        self.executor
-            .select_categorical(&self.tensor, allowed_mask, seed, sequence, position)
+        self.select_categorical_with_digest(allowed_mask, seed, sequence, position, true)
+    }
+
+    /// CUDA categorical draw at temperature one with optional full-row SHA-256 digest.
+    pub fn select_categorical_with_digest(
+        &self,
+        allowed_mask: Option<&[u8]>,
+        seed: u64,
+        sequence: u64,
+        position: u32,
+        compute_digest: bool,
+    ) -> Result<LogitSelection> {
+        let out = self.executor.select_categorical_with_options(
+            &self.tensor,
+            allowed_mask,
+            seed,
+            sequence,
+            position,
+            compute_digest,
+            self.nonfinite_flag.as_deref(),
+        )?;
+        self.resolve_pending_uploads()?;
+        Ok(out)
     }
 
     /// Export the native [1, vocabulary] FP32 allocation with retained ownership.
     pub fn export(&self) -> Result<DlpackManagedTensor> {
+        self.ensure_finite()?;
         self.tensor.export()
     }
 }

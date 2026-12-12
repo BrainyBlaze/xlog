@@ -1936,6 +1936,25 @@ impl CudaKernelProvider {
             .map_err(|e| XlogError::Kernel(format!("Failed to copy from device: {}", e)))
     }
 
+    pub(crate) fn dtoh_sync_copy_into_tracked_on_stream<
+        T: DeviceRepr,
+        Src: crate::memory::DeviceRead<T>,
+    >(
+        &self,
+        stream: &Arc<cudarc::driver::CudaStream>,
+        src: &Src,
+        dst: &mut [T],
+    ) -> Result<()> {
+        let bytes = std::mem::size_of::<T>()
+            .checked_mul(dst.len())
+            .ok_or_else(|| XlogError::Kernel("dtoh size overflow".to_string()))?;
+        self.admit_tracked_dtoh(bytes as u64)?;
+        self.device
+            .inner()
+            .dtoh_sync_copy_into_slice_on_stream(stream, src, dst)
+            .map_err(|e| XlogError::Kernel(format!("Failed to copy from device: {}", e)))
+    }
+
     pub(crate) fn admit_tracked_dtoh(&self, bytes: u64) -> Result<()> {
         self.check_deterministic_d2h("dtoh_sync_copy_into_tracked", bytes)?;
         self.transfer_tracker.record_dtoh(bytes);
@@ -2083,6 +2102,59 @@ impl CudaKernelProvider {
             .inner()
             .htod_sync_copy_into_slice(src, dst)
             .map_err(|e| XlogError::Kernel(format!("Failed to copy to device: {}", e)))
+    }
+
+    /// Upload host data to device on a specific CUDA stream while recording H2D stats.
+    pub(crate) fn htod_sync_copy_into_tracked_on_stream<
+        T: DeviceRepr,
+        Dst: crate::memory::DeviceWrite<T>,
+    >(
+        &self,
+        stream: &Arc<cudarc::driver::CudaStream>,
+        src: &[T],
+        dst: &mut Dst,
+    ) -> Result<()> {
+        let bytes = std::mem::size_of::<T>()
+            .checked_mul(src.len())
+            .ok_or_else(|| XlogError::Kernel("htod size overflow".to_string()))?;
+        self.admit_tracked_htod(bytes);
+        self.device
+            .inner()
+            .htod_sync_copy_into_slice_on_stream(stream, src, dst)
+            .map_err(|e| XlogError::Kernel(format!("Failed to copy to device: {}", e)))
+    }
+
+    /// Enqueue an asynchronous host-to-device copy on a specific CUDA stream while recording H2D stats.
+    pub(crate) fn htod_async_copy_into_tracked_on_stream<
+        T: DeviceRepr,
+        Dst: crate::memory::DeviceWrite<T>,
+    >(
+        &self,
+        stream: &Arc<cudarc::driver::CudaStream>,
+        src: &[T],
+        dst: &mut Dst,
+    ) -> Result<crate::device::RetainedDeviceWrite<T>> {
+        let bytes = std::mem::size_of::<T>()
+            .checked_mul(src.len())
+            .ok_or_else(|| XlogError::Kernel("htod size overflow".to_string()))?;
+        self.admit_tracked_htod(bytes);
+        self.device
+            .inner()
+            .htod_async_copy_into_slice_on_stream(stream, src, dst)
+            .map_err(|e| XlogError::Kernel(format!("Failed to copy to device: {}", e)))
+    }
+
+    /// Enqueue an asynchronous 32-bit scalar fill on a specific CUDA stream.
+    pub(crate) fn memset_u32_async_on_stream<Dst: crate::memory::DeviceWrite<u32>>(
+        &self,
+        stream: &Arc<cudarc::driver::CudaStream>,
+        dst: &mut Dst,
+        value: u32,
+    ) -> Result<()> {
+        self.device
+            .inner()
+            .memset_u32_async_on_stream(stream, dst, value)
+            .map_err(|e| XlogError::Kernel(format!("Failed to memset u32 on stream: {}", e)))
     }
 
     /// Allocate a CUDA slice from host data while recording data-plane H2D

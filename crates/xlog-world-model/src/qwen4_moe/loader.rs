@@ -117,6 +117,8 @@ pub(crate) enum PleShardStorage {
     },
     Device {
         shards: Vec<NativeTensor>,
+        /// Pre-uploaded device pointer table (`shards.len()` entries), uploaded once at checkpoint load.
+        shard_ptrs: xlog_cuda::memory::TrackedCudaSlice<u64>,
         shard_rows: u64,
     },
 }
@@ -964,8 +966,14 @@ impl Qwen4CheckpointPlan {
                                 &mut digest,
                             )?);
                         }
+                        let shard_ptrs_host: Vec<u64> = dev_shards
+                            .iter()
+                            .map(NativeTensor::device_pointer)
+                            .collect();
+                        let shard_ptrs = executor.upload_u64_slice(&shard_ptrs_host)?;
                         PleShardStorage::Device {
                             shards: dev_shards,
+                            shard_ptrs,
                             shard_rows,
                         }
                     }

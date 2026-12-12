@@ -158,12 +158,54 @@ impl TensorExecutor {
         Ok(tensor)
     }
 
-    /// Upload an `i32` slice onto this executor's device.
+    /// Upload BF16 raw bytes as a `[rows, columns]` BF16 `NativeTensor` asynchronously on `self.cuda_stream`.
+    pub fn upload_bf16_matrix_async(
+        &self,
+        rows: usize,
+        columns: usize,
+        bytes: &[u8],
+    ) -> Result<(NativeTensor, RetainedHostUpload)> {
+        let expected = rows
+            .checked_mul(columns)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| failure("BF16 upload byte count overflow"))?;
+        if bytes.len() != expected {
+            return Err(failure(format!(
+                "BF16 upload length {} differs from expected {expected}",
+                bytes.len()
+            )));
+        }
+        let mut tensor = self.allocate_parameter(rows, columns)?;
+        let storage = Arc::get_mut(&mut tensor.storage)
+            .ok_or_else(|| failure("cannot overwrite a shared tensor allocation"))?;
+        let upload = self.provider.htod_async_copy_into_tracked_on_stream(
+            &self.cuda_stream,
+            bytes,
+            storage,
+        )?;
+        Ok((tensor, RetainedHostUpload::from_bytes(upload)))
+    }
+
+    /// Upload an `i32` slice onto this executor's device on `self.cuda_stream`.
     pub fn upload_i32_slice(&self, values: &[i32]) -> Result<TrackedCudaSlice<i32>> {
         let mut buf = self.workspace_buffer::<i32>(values.len())?;
         self.provider
-            .htod_sync_copy_into_tracked(values, &mut buf)?;
+            .htod_sync_copy_into_tracked_on_stream(&self.cuda_stream, values, &mut buf)?;
         Ok(buf)
+    }
+
+    /// Upload an `i32` slice asynchronously on `self.cuda_stream`.
+    pub fn upload_i32_slice_async(
+        &self,
+        values: &[i32],
+    ) -> Result<(TrackedCudaSlice<i32>, RetainedHostUpload)> {
+        let mut buf = self.workspace_buffer::<i32>(values.len())?;
+        let upload = self.provider.htod_async_copy_into_tracked_on_stream(
+            &self.cuda_stream,
+            values,
+            &mut buf,
+        )?;
+        Ok((buf, RetainedHostUpload::from_i32(upload)))
     }
 
     /// Allocate a zero-filled `i32` buffer on this executor's device.
@@ -172,20 +214,43 @@ impl TensorExecutor {
         self.upload_i32_slice(&zeros)
     }
 
-    /// Upload a `u64` slice onto this executor's device.
-    pub fn upload_u64_slice(&self, values: &[u64]) -> Result<TrackedCudaSlice<u64>> {
-        let mut buf = self.workspace_buffer::<u64>(values.len())?;
+    /// Allocate a 1-element zero-initialized `u32` flag asynchronously on `self.cuda_stream`.
+    pub fn allocate_zero_u32_flag(&self) -> Result<TrackedCudaSlice<u32>> {
+        let mut buf = self.workspace_buffer::<u32>(1)?;
         self.provider
-            .htod_sync_copy_into_tracked(values, &mut buf)?;
+            .memset_u32_async_on_stream(&self.cuda_stream, &mut buf, 0)?;
         Ok(buf)
     }
 
-    /// BF16 embedding lookup: `weight[token_ids]` -> `[token_ids.len(), hidden_size]` BF16.
-    pub fn qwen4_embedding_bf16(
+    /// Upload a `u64` slice onto this executor's device on `self.cuda_stream`.
+    pub fn upload_u64_slice(&self, values: &[u64]) -> Result<TrackedCudaSlice<u64>> {
+        let mut buf = self.workspace_buffer::<u64>(values.len())?;
+        self.provider
+            .htod_sync_copy_into_tracked_on_stream(&self.cuda_stream, values, &mut buf)?;
+        Ok(buf)
+    }
+
+    /// Upload a `u64` slice asynchronously on `self.cuda_stream`.
+    pub fn upload_u64_slice_async(
+        &self,
+        values: &[u64],
+    ) -> Result<(TrackedCudaSlice<u64>, RetainedHostUpload)> {
+        let mut buf = self.workspace_buffer::<u64>(values.len())?;
+        let upload = self.provider.htod_async_copy_into_tracked_on_stream(
+            &self.cuda_stream,
+            values,
+            &mut buf,
+        )?;
+        Ok((buf, RetainedHostUpload::from_u64(upload)))
+    }
+
+    /// BF16 embedding lookup: `weight[token_ids]` -> `[token_ids.len(), hidden_size]` BF16,
+    /// using an asynchronous H2D token upload on `self.cuda_stream`.
+    pub fn qwen4_embedding_bf16_async(
         &self,
         weight: &NativeTensor,
         token_ids: &[u32],
-    ) -> Result<NativeTensor> {
+    ) -> Result<(NativeTensor, RetainedHostUpload)> {
         if weight.shape.float32 || token_ids.is_empty() {
             return Err(failure(
                 "embedding lookup requires BF16 weight and nonempty tokens",
@@ -196,8 +261,11 @@ impl TensorExecutor {
             return Err(failure("token ID out of vocabulary range"));
         }
         let mut tokens = self.workspace_buffer::<u32>(token_ids.len())?;
-        self.provider
-            .htod_sync_copy_into_tracked(token_ids, &mut tokens)?;
+        let upload = self.provider.htod_async_copy_into_tracked_on_stream(
+            &self.cuda_stream,
+            token_ids,
+            &mut tokens,
+        )?;
         let out = self.allocate_parameter(token_ids.len(), weight.shape.columns)?;
         let mut recorder = self.recorder(&[weight], &out);
         recorder.read(&tokens);
@@ -213,6 +281,17 @@ impl TensorExecutor {
                 weight.shape.columns as u32,
             ),
         )?;
+        Ok((out, RetainedHostUpload::from_u32(upload)))
+    }
+
+    /// BF16 embedding lookup: `weight[token_ids]` -> `[token_ids.len(), hidden_size]` BF16.
+    pub fn qwen4_embedding_bf16(
+        &self,
+        weight: &NativeTensor,
+        token_ids: &[u32],
+    ) -> Result<NativeTensor> {
+        let (out, mut upload) = self.qwen4_embedding_bf16_async(weight, token_ids)?;
+        upload.resolve()?;
         Ok(out)
     }
 
@@ -398,6 +477,36 @@ impl TensorExecutor {
             "tensor_bf16_to_f32",
             grid(out.elements().div_ceil(256))?,
             (input.pointer(), out.pointer(), out.elements() as u64),
+        )?;
+        Ok(out)
+    }
+
+    /// Cast a BF16 tensor to FP32 and record any nonfinite value into `nonfinite_flag` (0 syncs).
+    pub fn qwen4_bf16_to_f32_flagged(
+        &self,
+        input: &NativeTensor,
+        nonfinite_flag: &TrackedCudaSlice<u32>,
+    ) -> Result<NativeTensor> {
+        if input.shape.float32 {
+            return Err(failure("qwen4_bf16_to_f32_flagged expects BF16 input"));
+        }
+        let out = self.allocate_tensor(TensorValueShape {
+            rows: input.shape.rows,
+            columns: input.shape.columns,
+            float32: true,
+        })?;
+        let mut recorder = self.recorder(&[input], &out);
+        recorder.read_write(nonfinite_flag);
+        self.launch(
+            recorder,
+            "tensor_bf16_to_f32_flag_nonfinite",
+            grid(out.elements().div_ceil(256))?,
+            (
+                input.pointer(),
+                out.pointer(),
+                nonfinite_flag.device_ptr_value(),
+                out.elements() as u64,
+            ),
         )?;
         Ok(out)
     }
@@ -590,35 +699,50 @@ impl TensorExecutor {
         Ok(out)
     }
 
-    /// Gather device-resident sharded PLE n-gram rows into `[seq_len, ngram_heads * head_dim]` BF16.
-    pub fn qwen4_ple_gather_device_bf16(
+    /// Gather device-resident sharded PLE n-gram rows using pre-uploaded device `row_ids` and `shard_ptrs`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qwen4_ple_gather_device_preloaded_bf16(
         &self,
-        row_ids: &[u64],
+        row_ids_dev: &TrackedCudaSlice<u64>,
+        row_ids_offset: usize,
         shards: &[NativeTensor],
+        shard_ptrs_dev: &TrackedCudaSlice<u64>,
         seq_len: usize,
         ngram_heads: usize,
         head_dim: usize,
         shard_rows: u64,
     ) -> Result<NativeTensor> {
-        if row_ids.len() != seq_len * ngram_heads || shards.is_empty() || shard_rows == 0 {
-            return Err(failure("qwen4_ple_gather_device_bf16 invalid arguments"));
+        let required_ids = seq_len
+            .checked_mul(ngram_heads)
+            .ok_or_else(|| failure("qwen4_ple_gather_device_preloaded_bf16 length overflow"))?;
+        if row_ids_offset
+            .checked_add(required_ids)
+            .is_none_or(|end| end > row_ids_dev.len())
+            || shards.is_empty()
+            || shard_ptrs_dev.len() != shards.len()
+            || shard_rows == 0
+        {
+            return Err(failure(
+                "qwen4_ple_gather_device_preloaded_bf16 invalid arguments",
+            ));
         }
-        let row_ids_dev = self.upload_u64_slice(row_ids)?;
-        let shard_ptrs: Vec<u64> = shards.iter().map(NativeTensor::pointer).collect();
-        let shard_ptrs_dev = self.upload_u64_slice(&shard_ptrs)?;
         let out = self.allocate_parameter(seq_len, ngram_heads * head_dim)?;
         let mut recorder = LaunchRecorder::new_strict(self.stream);
-        recorder.read(&row_ids_dev).read(&shard_ptrs_dev);
+        recorder.read(row_ids_dev).read(shard_ptrs_dev);
         for shard in shards {
             recorder.read(shard.storage.as_ref());
         }
         recorder.write(out.storage.as_ref());
+        let row_ids_ptr = row_ids_dev
+            .device_ptr_value()
+            .checked_add((row_ids_offset as u64) * 8)
+            .ok_or_else(|| failure("PLE row_ids pointer offset overflow"))?;
         self.launch_qwen4(
             recorder,
             "qwen4_ple_gather_bf16",
             grid(out.elements().div_ceil(256))?,
             (
-                row_ids_dev.device_ptr_value(),
+                row_ids_ptr,
                 shard_ptrs_dev.device_ptr_value(),
                 out.pointer(),
                 seq_len as u32,
@@ -629,6 +753,31 @@ impl TensorExecutor {
             ),
         )?;
         Ok(out)
+    }
+
+    /// Gather device-resident sharded PLE n-gram rows into `[seq_len, ngram_heads * head_dim]` BF16.
+    pub fn qwen4_ple_gather_device_bf16(
+        &self,
+        row_ids: &[u64],
+        shards: &[NativeTensor],
+        seq_len: usize,
+        ngram_heads: usize,
+        head_dim: usize,
+        shard_rows: u64,
+    ) -> Result<NativeTensor> {
+        let row_ids_dev = self.upload_u64_slice(row_ids)?;
+        let shard_ptrs: Vec<u64> = shards.iter().map(NativeTensor::pointer).collect();
+        let shard_ptrs_dev = self.upload_u64_slice(&shard_ptrs)?;
+        self.qwen4_ple_gather_device_preloaded_bf16(
+            &row_ids_dev,
+            0,
+            shards,
+            &shard_ptrs_dev,
+            seq_len,
+            ngram_heads,
+            head_dim,
+            shard_rows,
+        )
     }
 
     /// PLE signed-sqrt stream gate: `sigmoid(sqrt(max(|dot|, 1e-6)) * sign(dot)) * value`.
@@ -1163,17 +1312,19 @@ impl TensorExecutor {
         Ok(out)
     }
 
-    /// Sparse MoE top-k router in FP32, downloading compact `(topk_indices, topk_weights)` to host.
-    pub fn qwen4_moe_topk_router(
+    /// Sparse MoE top-k router in FP32 keeping `(topk_indices_dev, topk_weights_dev)` on GPU (0 D2H).
+    pub fn qwen4_moe_topk_router_device(
         &self,
         router_logits: &NativeTensor,
         top_k: usize,
         norm_topk_prob: bool,
-    ) -> Result<Qwen4RouterSelection> {
+    ) -> Result<(TrackedCudaSlice<u32>, TrackedCudaSlice<f32>)> {
         let seq_len = router_logits.shape.rows;
         let num_experts = router_logits.shape.columns;
         if num_experts == 0 || num_experts > 1024 || top_k == 0 || top_k > num_experts {
-            return Err(failure("qwen4_moe_topk_router invalid expert geometry"));
+            return Err(failure(
+                "qwen4_moe_topk_router_device invalid expert geometry",
+            ));
         }
         let total = seq_len * top_k;
         let topk_indices_dev = self.workspace_buffer::<u32>(total)?;
@@ -1197,16 +1348,156 @@ impl TensorExecutor {
                 u32::from(norm_topk_prob),
             ),
         )?;
+        Ok((topk_indices_dev, topk_weights_dev))
+    }
+
+    /// Sparse MoE top-k router in FP32, downloading compact `(topk_indices, topk_weights)` to host.
+    pub fn qwen4_moe_topk_router(
+        &self,
+        router_logits: &NativeTensor,
+        top_k: usize,
+        norm_topk_prob: bool,
+    ) -> Result<Qwen4RouterSelection> {
+        let (topk_indices_dev, topk_weights_dev) =
+            self.qwen4_moe_topk_router_device(router_logits, top_k, norm_topk_prob)?;
+        let total = router_logits.shape.rows * top_k;
         let mut topk_indices = vec![0u32; total];
         let mut topk_weights = vec![0.0f32; total];
-        self.provider
-            .dtoh_sync_copy_into_tracked(&topk_indices_dev, &mut topk_indices)?;
-        self.provider
-            .dtoh_sync_copy_into_tracked(&topk_weights_dev, &mut topk_weights)?;
+        self.provider.dtoh_sync_copy_into_tracked_on_stream(
+            &self.cuda_stream,
+            &topk_indices_dev,
+            &mut topk_indices,
+        )?;
+        self.provider.dtoh_sync_copy_into_tracked_on_stream(
+            &self.cuda_stream,
+            &topk_weights_dev,
+            &mut topk_weights,
+        )?;
         Ok(Qwen4RouterSelection {
             topk_indices,
             topk_weights,
         })
+    }
+
+    /// Zero-sync GPU-resident single-token (`seq_len == 1`) Sparse MoE decode fused with
+    /// deterministic ascending-expert reduction and sigmoid-gated shared-expert addition.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qwen4_moe_decode_sparse_shared_bf16(
+        &self,
+        hidden_states: &NativeTensor,
+        experts_gate_up: &NativeTensor,
+        experts_down: &NativeTensor,
+        topk_indices_dev: &TrackedCudaSlice<u32>,
+        topk_weights_dev: &TrackedCudaSlice<f32>,
+        shared_out: &NativeTensor,
+        shared_gate_logit: &NativeTensor,
+        num_experts: usize,
+        moe_intermediate_size: usize,
+        top_k: usize,
+    ) -> Result<NativeTensor> {
+        let hidden_size = hidden_states.shape.columns;
+        if hidden_states.shape.rows != 1
+            || hidden_states.shape.float32
+            || experts_gate_up.shape.float32
+            || experts_down.shape.float32
+            || shared_out.shape != hidden_states.shape
+            || shared_gate_logit.shape.rows != 1
+            || shared_gate_logit.shape.columns != 1
+            || experts_gate_up.shape.rows != num_experts * 2 * moe_intermediate_size
+            || experts_gate_up.shape.columns != hidden_size
+            || experts_down.shape.rows != num_experts * hidden_size
+            || experts_down.shape.columns != moe_intermediate_size
+            || top_k == 0
+            || top_k > 64
+            || topk_indices_dev.len() != top_k
+            || topk_weights_dev.len() != top_k
+        {
+            return Err(failure(
+                "qwen4_moe_decode_sparse_shared_bf16 shape or geometry mismatch",
+            ));
+        }
+
+        let mid = self.allocate_parameter(top_k, moe_intermediate_size)?;
+        let mut rec1 = LaunchRecorder::new_strict(self.stream);
+        rec1.read(hidden_states.storage.as_ref())
+            .read(experts_gate_up.storage.as_ref())
+            .read(topk_indices_dev)
+            .write(mid.storage.as_ref());
+        self.launch_qwen4(
+            rec1,
+            "qwen4_moe_decode_gate_up_swiglu_bf16",
+            LaunchConfig {
+                grid_dim: (
+                    dimension(moe_intermediate_size.div_ceil(4))?,
+                    top_k as u32,
+                    1,
+                ),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 0,
+            },
+            (
+                hidden_states.pointer(),
+                experts_gate_up.pointer(),
+                topk_indices_dev.device_ptr_value(),
+                mid.pointer(),
+                hidden_size as u32,
+                moe_intermediate_size as u32,
+                num_experts as u32,
+                top_k as u32,
+            ),
+        )?;
+
+        let expert_outs = self.allocate_parameter(top_k, hidden_size)?;
+        let mut rec2 = LaunchRecorder::new_strict(self.stream);
+        rec2.read(mid.storage.as_ref())
+            .read(experts_down.storage.as_ref())
+            .read(topk_indices_dev)
+            .write(expert_outs.storage.as_ref());
+        self.launch_qwen4(
+            rec2,
+            "qwen4_moe_decode_down_bf16",
+            LaunchConfig {
+                grid_dim: (dimension(hidden_size.div_ceil(4))?, top_k as u32, 1),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 0,
+            },
+            (
+                mid.pointer(),
+                experts_down.pointer(),
+                topk_indices_dev.device_ptr_value(),
+                expert_outs.pointer(),
+                hidden_size as u32,
+                moe_intermediate_size as u32,
+                num_experts as u32,
+                top_k as u32,
+            ),
+        )?;
+
+        let output = self.allocate_parameter(1, hidden_size)?;
+        let mut rec3 = LaunchRecorder::new_strict(self.stream);
+        rec3.read(expert_outs.storage.as_ref())
+            .read(topk_indices_dev)
+            .read(topk_weights_dev)
+            .read(shared_out.storage.as_ref())
+            .read(shared_gate_logit.storage.as_ref())
+            .write(output.storage.as_ref());
+        self.launch_qwen4(
+            rec3,
+            "qwen4_moe_decode_reduce_shared_add_bf16",
+            grid(hidden_size.div_ceil(256))?,
+            (
+                expert_outs.pointer(),
+                topk_indices_dev.device_ptr_value(),
+                topk_weights_dev.device_ptr_value(),
+                shared_out.pointer(),
+                shared_gate_logit.pointer(),
+                output.pointer(),
+                hidden_size as u32,
+                num_experts as u32,
+                top_k as u32,
+            ),
+        )?;
+        Ok(output)
     }
 
     /// Gather rows from `[seq_len, width]` BF16 by host `token_indices`.
@@ -1220,8 +1511,11 @@ impl TensorExecutor {
         }
         let width = input.shape.columns;
         let mut idx_dev = self.workspace_buffer::<u32>(token_indices.len())?;
-        self.provider
-            .htod_sync_copy_into_tracked(token_indices, &mut idx_dev)?;
+        self.provider.htod_sync_copy_into_tracked_on_stream(
+            &self.cuda_stream,
+            token_indices,
+            &mut idx_dev,
+        )?;
         let out = self.allocate_parameter(token_indices.len(), width)?;
         let mut recorder = self.recorder(&[input], &out);
         recorder.read(&idx_dev);
@@ -1277,11 +1571,17 @@ impl TensorExecutor {
             return Err(failure("qwen4_scatter_weighted_add_bf16 shape mismatch"));
         }
         let mut idx_dev = self.workspace_buffer::<u32>(token_indices.len())?;
-        self.provider
-            .htod_sync_copy_into_tracked(token_indices, &mut idx_dev)?;
+        self.provider.htod_sync_copy_into_tracked_on_stream(
+            &self.cuda_stream,
+            token_indices,
+            &mut idx_dev,
+        )?;
         let mut w_dev = self.workspace_buffer::<f32>(weights.len())?;
-        self.provider
-            .htod_sync_copy_into_tracked(weights, &mut w_dev)?;
+        self.provider.htod_sync_copy_into_tracked_on_stream(
+            &self.cuda_stream,
+            weights,
+            &mut w_dev,
+        )?;
         let mut recorder = LaunchRecorder::new_strict(self.stream);
         recorder
             .read(expert_out.storage.as_ref())

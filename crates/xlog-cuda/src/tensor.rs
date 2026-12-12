@@ -53,7 +53,7 @@ impl TensorInputs<'_> {
     }
 }
 
-/// CUDA token selection and the digest of the complete original FP32 vocabulary row.
+/// CUDA token selection and optional digest of the complete original FP32 vocabulary row.
 pub struct LogitSelection {
     /// Maximum over the whole vocabulary, with the lowest ID breaking ties.
     pub raw_argmax: u32,
@@ -63,8 +63,56 @@ pub struct LogitSelection {
     pub selected: u32,
     /// Original FP32 score of the selected token, before masking.
     pub selected_score: f32,
-    /// SHA256 of every original little-endian FP32 logit in vocabulary order.
-    pub logits_sha256: [u8; 32],
+    /// SHA256 of every original little-endian FP32 logit in vocabulary order (`None` when `compute_digest = false`).
+    pub logits_sha256: Option<[u8; 32]>,
+}
+
+enum RetainedUploadInner {
+    Bytes(crate::device::RetainedDeviceWrite<u8>),
+    U32(crate::device::RetainedDeviceWrite<u32>),
+    I32(crate::device::RetainedDeviceWrite<i32>),
+    U64(crate::device::RetainedDeviceWrite<u64>),
+}
+
+/// Asynchronous pinned host-to-device upload guard. Calling [`Self::resolve`] (or dropping after
+/// downstream stream synchronization) completes the transfer and recycles its pooled pinned slab.
+pub struct RetainedHostUpload(Option<RetainedUploadInner>);
+
+impl RetainedHostUpload {
+    pub(crate) fn from_bytes(write: crate::device::RetainedDeviceWrite<u8>) -> Self {
+        Self(Some(RetainedUploadInner::Bytes(write)))
+    }
+
+    pub(crate) fn from_u32(write: crate::device::RetainedDeviceWrite<u32>) -> Self {
+        Self(Some(RetainedUploadInner::U32(write)))
+    }
+
+    pub(crate) fn from_i32(write: crate::device::RetainedDeviceWrite<i32>) -> Self {
+        Self(Some(RetainedUploadInner::I32(write)))
+    }
+
+    pub(crate) fn from_u64(write: crate::device::RetainedDeviceWrite<u64>) -> Self {
+        Self(Some(RetainedUploadInner::U64(write)))
+    }
+
+    /// Wait for the asynchronous DMA completion and recycle the pinned staging slab.
+    pub fn resolve(&mut self) -> Result<()> {
+        let Some(inner) = self.0.take() else {
+            return Ok(());
+        };
+        match inner {
+            RetainedUploadInner::Bytes(mut w) => w.resolve().map_err(failure),
+            RetainedUploadInner::U32(mut w) => w.resolve().map_err(failure),
+            RetainedUploadInner::I32(mut w) => w.resolve().map_err(failure),
+            RetainedUploadInner::U64(mut w) => w.resolve().map_err(failure),
+        }
+    }
+}
+
+impl Drop for RetainedHostUpload {
+    fn drop(&mut self) {
+        let _ = self.resolve();
+    }
 }
 
 fn failure(error: impl std::fmt::Display) -> XlogError {
@@ -121,6 +169,11 @@ impl NativeTensor {
     fn pointer(&self) -> u64 {
         self.storage.device_ptr_value()
     }
+
+    /// Raw CUDA device pointer of this tensor's retained backing allocation.
+    pub fn device_pointer(&self) -> u64 {
+        self.storage.device_ptr_value()
+    }
     fn elements(&self) -> usize {
         self.shape.rows * self.shape.columns
     }
@@ -152,6 +205,39 @@ impl NativeTensor {
         })
     }
 
+    /// Zero-copy contiguous row slice `[start_row..start_row + rows, columns]`.
+    pub fn slice_rows(&self, start_row: usize, rows: usize) -> Result<Self> {
+        let end_row = start_row
+            .checked_add(rows)
+            .filter(|&end| rows > 0 && end <= self.shape.rows)
+            .ok_or_else(|| failure("tensor row slice out of bounds"))?;
+        let elem_bytes = if self.shape.float32 { 4 } else { 2 };
+        let row_bytes = self
+            .shape
+            .columns
+            .checked_mul(elem_bytes)
+            .ok_or_else(|| failure("tensor row byte stride overflow"))?;
+        let byte_start = start_row
+            .checked_mul(row_bytes)
+            .ok_or_else(|| failure("tensor row slice byte start overflow"))?;
+        let byte_end = end_row
+            .checked_mul(row_bytes)
+            .ok_or_else(|| failure("tensor row slice byte end overflow"))?;
+        let sub = self
+            .storage
+            .try_owned_subslice(byte_start..byte_end)
+            .ok_or_else(|| failure("tensor row slice failed"))?;
+        Ok(Self {
+            storage: Arc::new(sub),
+            shape: TensorValueShape {
+                rows,
+                columns: self.shape.columns,
+                float32: self.shape.float32,
+            },
+            device: self.device,
+        })
+    }
+
     /// Export the actual retained producer allocation after its recorded writes.
     pub fn export(&self) -> Result<DlpackManagedTensor> {
         export_slice_managed_tensor(
@@ -177,6 +263,7 @@ struct BlasState {
 pub struct TensorExecutor {
     provider: Arc<CudaKernelProvider>,
     stream: StreamId,
+    cuda_stream: Arc<cudarc::driver::CudaStream>,
     blas: Mutex<BlasState>,
     workspace: Mutex<TensorWorkspace>,
 }
@@ -199,7 +286,7 @@ impl TensorExecutor {
             .resolve(stream)
             .ok_or_else(|| failure("unresolved stream"))?;
         cuda_stream.context().bind_to_thread().map_err(failure)?;
-        let handle = CudaBlas::new(cuda_stream).map_err(failure)?;
+        let handle = CudaBlas::new(Arc::clone(&cuda_stream)).map_err(failure)?;
         // SAFETY: a newly owned handle; the flag prevents split reductions from
         // narrowing accumulators to the BF16 output type before completion.
         let status = unsafe {
@@ -227,6 +314,7 @@ impl TensorExecutor {
         Ok(Self {
             provider,
             stream,
+            cuda_stream,
             blas: Mutex::new(BlasState { handle, workspace }),
             workspace: Mutex::default(),
         })
@@ -274,7 +362,8 @@ impl TensorExecutor {
         let storage = Arc::get_mut(&mut tensor.storage)
             .ok_or_else(|| failure("cannot overwrite a published parameter alias"))?;
         let mut view = storage.slice_mut(offset..end);
-        self.provider.htod_sync_copy_into_tracked(bytes, &mut view)
+        self.provider
+            .htod_sync_copy_into_tracked_on_stream(&self.cuda_stream, bytes, &mut view)
     }
 
     /// Read exact retained bytes through tracked host I/O for durable snapshots.
@@ -291,8 +380,11 @@ impl TensorExecutor {
         if tensor.device != self.provider.device().ordinal() {
             return Err(failure("snapshot tensor is on another device"));
         }
-        self.provider
-            .dtoh_sync_copy_into_tracked(&tensor.storage.slice(offset..end), bytes)
+        self.provider.dtoh_sync_copy_into_tracked_on_stream(
+            &self.cuda_stream,
+            &tensor.storage.slice(offset..end),
+            bytes,
+        )
     }
 
     /// Read an entire resident FP32 tensor into a host `Vec<f32>`.
@@ -1150,6 +1242,19 @@ impl TensorExecutor {
         Ok(())
     }
 
+    /// Read a device-side `u32` nonfinite flag and fail closed if non-zero.
+    pub fn check_nonfinite_flag(&self, flag: &TrackedCudaSlice<u32>, role: &str) -> Result<()> {
+        let mut host = [0u32; 1];
+        self.provider
+            .dtoh_sync_copy_into_tracked_on_stream(&self.cuda_stream, flag, &mut host)?;
+        if host[0] != 0 {
+            return Err(failure(format!(
+                "numerical execution produced nonfinite FP32 values in {role}"
+            )));
+        }
+        Ok(())
+    }
+
     /// Read requested output coordinates, preserving order and repeated indices.
     pub fn read_logits(&self, tensor: &NativeTensor, indices: &[u32]) -> Result<Vec<f32>> {
         if !tensor.shape.float32
@@ -1168,8 +1273,11 @@ impl TensorExecutor {
         }
         let count = dimension(indices.len())?;
         let mut selection = self.workspace_buffer::<u32>(indices.len())?;
-        self.provider
-            .htod_sync_copy_into_tracked(indices, &mut selection)?;
+        let mut upload = self.provider.htod_async_copy_into_tracked_on_stream(
+            &self.cuda_stream,
+            indices,
+            &mut selection,
+        )?;
         let output = self.workspace_buffer::<f32>(indices.len())?;
         let mut recorder = LaunchRecorder::new_strict(self.stream);
         recorder
@@ -1188,20 +1296,35 @@ impl TensorExecutor {
             ),
         )?;
         let mut values = vec![0.0f32; indices.len()];
-        self.provider
-            .dtoh_sync_copy_into_tracked(&output, &mut values)?;
+        self.provider.dtoh_sync_copy_into_tracked_on_stream(
+            &self.cuda_stream,
+            &output,
+            &mut values,
+        )?;
+        upload.resolve().map_err(failure)?;
         Ok(values)
     }
 
     /// Select raw and masked maxima on CUDA, then hash the retained row's exact
-    /// little-endian FP32 bytes through tracked host I/O. No indices or Python
-    /// vocabulary vector are needed; the complete row still crosses to the host.
+    /// little-endian FP32 bytes through tracked host I/O.
     pub fn select_greedy(
         &self,
         tensor: &NativeTensor,
         allowed_mask: Option<&[u8]>,
     ) -> Result<LogitSelection> {
-        self.select_logits(tensor, allowed_mask, None)
+        self.select_logits(tensor, allowed_mask, None, true, None)
+    }
+
+    /// Select raw and masked maxima on CUDA with optional full-row SHA-256 digest and optional
+    /// fused device-side nonfinite flag check.
+    pub fn select_greedy_with_options(
+        &self,
+        tensor: &NativeTensor,
+        allowed_mask: Option<&[u8]>,
+        compute_digest: bool,
+        extra_nonfinite: Option<&TrackedCudaSlice<u32>>,
+    ) -> Result<LogitSelection> {
+        self.select_logits(tensor, allowed_mask, None, compute_digest, extra_nonfinite)
     }
 
     /// Temperature-one categorical selection with Philox-addressed Gumbel noise.
@@ -1214,7 +1337,35 @@ impl TensorExecutor {
         sequence: u64,
         position: u32,
     ) -> Result<LogitSelection> {
-        self.select_logits(tensor, allowed_mask, Some((seed, sequence, position)))
+        self.select_logits(
+            tensor,
+            allowed_mask,
+            Some((seed, sequence, position)),
+            true,
+            None,
+        )
+    }
+
+    /// Temperature-one categorical selection with optional full-row SHA-256 digest and optional
+    /// fused device-side nonfinite flag check.
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_categorical_with_options(
+        &self,
+        tensor: &NativeTensor,
+        allowed_mask: Option<&[u8]>,
+        seed: u64,
+        sequence: u64,
+        position: u32,
+        compute_digest: bool,
+        extra_nonfinite: Option<&TrackedCudaSlice<u32>>,
+    ) -> Result<LogitSelection> {
+        self.select_logits(
+            tensor,
+            allowed_mask,
+            Some((seed, sequence, position)),
+            compute_digest,
+            extra_nonfinite,
+        )
     }
 
     fn select_logits(
@@ -1222,6 +1373,8 @@ impl TensorExecutor {
         tensor: &NativeTensor,
         allowed_mask: Option<&[u8]>,
         sampling: Option<(u64, u64, u32)>,
+        compute_digest: bool,
+        extra_nonfinite: Option<&TrackedCudaSlice<u32>>,
     ) -> Result<LogitSelection> {
         let law = if sampling.is_some() {
             "categorical"
@@ -1248,20 +1401,24 @@ impl TensorExecutor {
                 )));
             }
         }
-        let mask = allowed_mask
+        let mask_pair = allowed_mask
             .map(|bytes| {
                 let mut mask = self.workspace_buffer::<u8>(bytes.len())?;
-                self.provider
-                    .htod_sync_copy_into_tracked(bytes, &mut mask)?;
-                Ok::<_, XlogError>(mask)
+                let upload = self.provider.htod_async_copy_into_tracked_on_stream(
+                    &self.cuda_stream,
+                    bytes,
+                    &mut mask,
+                )?;
+                Ok::<_, XlogError>((mask, upload))
             })
             .transpose()?;
+        let mask = mask_pair.as_ref().map(|(mask, _)| mask);
         let groups = tensor.shape.columns.div_ceil(256).min(1024);
         let partials = self.workspace_buffer::<u32>(groups * 5)?;
         let output = self.workspace_buffer::<u32>(5)?;
         let mut recorder = LaunchRecorder::new_strict(self.stream);
         recorder.read(tensor.storage.as_ref()).write(&partials);
-        if let Some(mask) = &mask {
+        if let Some(mask) = mask {
             recorder.read(mask);
         }
         self.launch(
@@ -1270,19 +1427,23 @@ impl TensorExecutor {
             grid(groups)?,
             (
                 tensor.pointer(),
-                mask.as_ref().map_or(0, |mask| mask.device_ptr_value()),
+                mask.map_or(0, |mask| mask.device_ptr_value()),
                 partials.device_ptr_value(),
                 vocabulary,
             ),
         )?;
         let mut recorder = LaunchRecorder::new_strict(self.stream);
         recorder.read(&partials).write(&output);
+        if let Some(flag) = extra_nonfinite {
+            recorder.read(flag);
+        }
         self.launch(
             recorder,
             "tensor_greedy_reduce_f32",
             grid(1)?,
             (
                 partials.device_ptr_value(),
+                extra_nonfinite.map_or(0, |flag| flag.device_ptr_value()),
                 output.device_ptr_value(),
                 groups as u32,
             ),
@@ -1295,7 +1456,7 @@ impl TensorExecutor {
                 .read(tensor.storage.as_ref())
                 .read(&output)
                 .write(&samples);
-            if let Some(mask) = &mask {
+            if let Some(mask) = mask {
                 recorder.read(mask);
             }
             self.launch(
@@ -1304,7 +1465,7 @@ impl TensorExecutor {
                 grid(groups)?,
                 (
                     tensor.pointer(),
-                    mask.as_ref().map_or(0, |mask| mask.device_ptr_value()),
+                    mask.map_or(0, |mask| mask.device_ptr_value()),
                     output.device_ptr_value(),
                     samples.device_ptr_value(),
                     vocabulary,
@@ -1337,10 +1498,14 @@ impl TensorExecutor {
             None
         };
         let mut result = [0u32; 5];
-        self.provider.dtoh_sync_copy_into_tracked(
+        self.provider.dtoh_sync_copy_into_tracked_on_stream(
+            &self.cuda_stream,
             sampled.as_ref().map_or(&output, |(_, selected)| selected),
             &mut result,
         )?;
+        if let Some((_, mut upload)) = mask_pair {
+            upload.resolve().map_err(failure)?;
+        }
         if result[4] != 0 {
             return Err(failure(format!(
                 "{law} selection requires a finite full-vocabulary row"
@@ -1351,14 +1516,19 @@ impl TensorExecutor {
                 "{law} selection produced no admissible token"
             )));
         }
-        let mut bytes = vec![0u8; tensor.shape.columns * 4];
-        self.read_tensor(tensor, 0, &mut bytes)?;
+        let logits_sha256 = if compute_digest {
+            let mut bytes = vec![0u8; tensor.shape.columns * 4];
+            self.read_tensor(tensor, 0, &mut bytes)?;
+            Some(Sha256::digest(&bytes).into())
+        } else {
+            None
+        };
         Ok(LogitSelection {
             raw_argmax: result[0],
             raw_score: f32::from_bits(result[1]),
             selected: result[2],
             selected_score: f32::from_bits(result[3]),
-            logits_sha256: Sha256::digest(&bytes).into(),
+            logits_sha256,
         })
     }
 }
