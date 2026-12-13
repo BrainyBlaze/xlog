@@ -2,7 +2,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 310" font-family="Inter, system-ui, sans-serif">
   <rect width="900" height="310" fill="#0E0E16"/>
   <defs>
-    <marker id="ahd" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <marker id="ahd" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
       <path d="M0,0 L10,5 L0,10 z" fill="#9B98B4"/>
     </marker>
   </defs>
@@ -71,7 +71,8 @@
   <rect x="700" y="238" width="158" height="42" rx="6" fill="#0E0E16" stroke="#E7E6F0" stroke-width="1.25"/>
   <text x="779" y="258" text-anchor="middle" font-size="12" font-weight="500" fill="#E7E6F0">Relation store</text>
   <text x="779" y="271" text-anchor="middle" font-size="9.5" fill="#9B98B4" font-family="'JetBrains Mono','SF Mono',ui-monospace,Menlo,monospace">device-resident</text>
-  <path d="M685,259 H699" stroke="#9B98B4" stroke-width="1.5" fill="none" marker-start="url(#ahd)" marker-end="url(#ahd)"/>
+  <path d="M685,255 H699" stroke="#9B98B4" stroke-width="1.35" fill="none" marker-end="url(#ahd)"/>
+  <path d="M699,263 H685" stroke="#9B98B4" stroke-width="1.35" fill="none" marker-end="url(#ahd)"/>
 
   <text x="28" y="304" font-size="10.5" fill="#9B98B4">Deterministic route shown; PIR and EIR branch from the normalized program. SAT/MaxSAT and verification use the shared GpuCnf/CDCL service.</text>
 </svg>

@@ -58,10 +58,9 @@ building a large intermediate result on the way to a small answer. That is why
 it can be many times faster on skewed graphs.
 
 **Aggregate fusion** folds a `count`/`sum`/`min`/`max` directly into the join
-instead of computing the join first and aggregating after. It has been available
-since 0.10.0 and applies automatically to the shapes it covers, so the only way to
-see what it saves is to turn it off and compare — which is what the row above asks
-you to do.
+instead of computing the join first and aggregating after. It applies automatically to
+the shapes it covers, so the only way to see what it saves is to turn it off and compare
+— which is what the row above asks you to do.
 
 **Circuit caching** reuses the compiled inference circuit across training steps
 instead of rebuilding it each time; the `2.74x` above is the speedup from turning
@@ -117,52 +116,19 @@ compile and run in a fraction of a second.
 ## Aspirational targets — not measured
 
 <Warning>
-The tables in this section are **aspirational targets, not measured results**
-(audited 2026-06-10). No run backs them at all. The Criterion harnesses
-exist (`crates/xlog-gpu/benches/`, `crates/xlog-prob/benches/`), but their output
-is git-ignored and no baseline has been committed. **Do not cite these numbers as
-evidence** or state them as achieved. They describe where each benchmark is aimed;
-only the numbers under [Measured results](#measured-results) are backed by a run.
+The table below lists **unmeasured engineering targets, not measured results**. No
+committed run backs these numbers; Criterion harnesses exist under
+`crates/xlog-gpu/benches/`, `crates/xlog-prob/benches/`, and `crates/xlog-solve/benches/`,
+but their output is git-ignored. **Do not cite these numbers as evidence** — quote only
+the rows under [Measured results](#measured-results).
 </Warning>
 
-### Transitive closure (targets — unmeasured)
-
-Transitive closure repeatedly follows edges until no new reachable pairs appear.
-
-| Configuration | Target | Notes |
+| Workload | Benchmark configuration | Target (unmeasured) |
 |---|---|---|
-| 100K random edges | `>1M rows/sec` | Sparse graph |
-| 1M random edges | `>5M rows/sec` | Medium graph |
-| `K_{500,500}` bipartite | `>10M rows/sec` | Dense output |
-
-### Hash join (targets — unmeasured)
-
-| Configuration | Target | Notes |
-|---|---|---|
-| 100K × 100K | `>50M rows/sec` | Medium cardinality |
-| 1M × 100K | `>100M rows/sec` | Large left relation |
-| High selectivity | `>20M rows/sec` | Many output rows |
-
-### Exact inference (targets — unmeasured)
-
-Exact inference computes an exact probability over the compiled circuit, rather
-than estimating it by sampling.
-
-| Configuration | Target | Notes |
-|---|---|---|
-| 20-variable path | `<100ms` | Small circuit |
-| 50-variable Bayesian | `<500ms` | Medium complexity |
-| With gradients | `<2x base` | Backward-pass overhead |
-
-### Monte Carlo (targets — unmeasured)
-
-Monte Carlo estimates the same probability by drawing many random possible
-worlds and averaging, trading exactness for speed on larger problems.
-
-| Configuration | Target | Notes |
-|---|---|---|
-| 100K samples, 100 vars | `>10M worlds/sec` | Throughput mode |
-| 10K samples, 500 vars | `>5M worlds/sec` | Complexity mode |
+| Transitive closure | 100K / 1M random edges; `K_{500,500}` bipartite | `>1M` / `>5M` / `>10M rows/sec` |
+| Hash join | 100K×100K / 1M×100K / high selectivity | `>50M` / `>100M` / `>20M rows/sec` |
+| Exact inference | 20-var path / 50-var Bayesian / with gradients | `<100ms` / `<500ms` / `<2× base` |
+| Monte Carlo | 100K samples × 100 vars / 10K × 500 vars | `>10M` / `>5M worlds/sec` |
 
 ## Running benchmarks
 

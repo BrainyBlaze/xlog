@@ -75,14 +75,26 @@ Positive rules that only combine an existing finite set of values must eventuall
 settle. Arithmetic can generate additional values, so a well-typed recursive program
 is not by itself a promise of practical convergence.
 
-The ordinary executor limits rounds through Rust's `RuntimeConfig.max_iterations`,
-whose default is `1000000`. Exhausting that bound produces an `Execution` error,
-rather than returning the unfinished relation as an answer. The CLI has no flag for
-this setting.
+The ordinary executor bounds recursive rounds and resource growth with fail-closed
+execution quotas:
 
-`#pragma max_recursion_depth` is a different limit. It bounds user-defined function
-expansion and the epistemic Gelfond-1991 refinement and well-founded iteration paths;
-it does not configure the ordinary executor's recursive rounds.
+- **Iteration cap:** `RuntimeConfig.max_iterations` (default `1000000`), exposed on the
+  CLI as `xlog run --max-iterations <N>` and in Python as
+  `evaluate(..., max_iterations=N)`. Exhausting the cap stops evaluation with an
+  `Execution` error rather than returning an unfinished relation.
+- **Cardinality & wall-clock caps:** `--max-tuples-per-relation`, `--max-total-tuples`
+  (`CapacityExceeded`), and `--max-eval-ms` (`Timeout`), also available on
+  `CompiledLogicProgram.evaluate(...)` and `LogicRelationSession.evaluate(...)`.
+
+`#pragma max_recursion_depth` is a separate limit: it bounds user-defined function
+expansion and the epistemic Gelfond-1991 refinement and well-founded iteration paths,
+not ordinary deterministic semi-naive rounds.
+
+<Note>
+In persistent sessions (`LogicRelationSession` in Python or `Executor` in Rust),
+positive recursive components also support incremental deletions via GPU-native
+**Delete-and-Rederive (DRed)** rather than recomputing the entire relation from scratch.
+</Note>
 
 ## Recursion must be stratified
 

@@ -26,10 +26,11 @@ You know it worked when the computed value shows up bound in the results: with a
 
 <Warning>
 `is` binds; it does not test. The left side must be a new variable. To *compare* an
-already-bound value against a computed one, use a comparison operator (`==`, `<`, `>=`,
-…) instead — those are covered in [Facts and rules](/language-guide/facts-and-rules).
-Every variable read on the right of `is` must already be bound earlier in the body, or
-the program is rejected at compile time.
+already-bound value against a computed one, use a comparison operator (`=`, `==`, `!=`,
+`<`, `<=`, `>`, `>=`) instead — see
+[Comparisons](/language-guide/facts-and-rules#comparisons). Every variable read on the
+right of `is` must already be bound earlier in the body, or the program is rejected at
+compile time.
 </Warning>
 
 ## Operators and precedence

@@ -177,14 +177,12 @@ disable value of `Some(false)` overrides a true disable environment variable.
 ## Factorized execution controls
 
 <Note>
-The three variables below govern **factorized execution** — an extension that computes
+The controls below govern **factorized execution** — an extension that computes
 larger join and aggregate patterns without expanding them into full intermediate tables.
-It covers three features: GPU Free Join (a WCOJ-style engine for general multiway
+It covers three routes: GPU Free Join (a WCOJ-style engine for general multiway
 bodies), factorized recursive deltas (compact incremental updates during recursion),
 and aggregate-fused WCOJ (combining a count/sum/min/max with the join in one pass).
-
-These features and controls have been available since 0.10.0. See the
-[factorized execution guide](/architecture/factorized-execution) for details.
+See the [factorized execution guide](/architecture/factorized-execution) for details.
 </Note>
 
 | Variable | Values | Gates | Effect |
@@ -322,5 +320,5 @@ resume tuning until parity is restored.
 
 <Card title="Factorized execution" icon="layer-group" href="/architecture/factorized-execution">
   GPU Free Join, factorized recursive deltas, and aggregate-fused WCOJ — the
-  routes available since 0.10.0 that extend WCOJ beyond the certified shapes.
+  routes that extend WCOJ beyond the dedicated triangle, 4-cycle, and clique shapes.
 </Card>

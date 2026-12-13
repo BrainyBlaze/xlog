@@ -34,7 +34,10 @@ The active layers are:
 
 `xlog-logic::lower::Lowerer` converts frontend rules into RIR (the compiled plan
 tree). It owns the first join-tree shape for ordinary positive atoms. When it
-builds scan and join nodes, it uses greedy ordering and planning helpers.
+builds scan and join nodes, it uses greedy ordering and planning helpers, and
+lifts ground/constant positive body atoms (such as rule-enable gates and action
+selectors) to outer left 0-arity `Join(Inner, [], [])` guards before non-ground
+joins so inactive rules short-circuit before scanning large relations.
 
 This layer does three more things. Predicate names become relation IDs. Schemas
 are inferred. And the stratum order from the dependency analyzer — the required
@@ -102,6 +105,21 @@ The executor adds runtime information the compiler cannot know:
 For factorized routes, `wcoj_cost_model` also plans Free Join order. It applies a
 factorized-loss veto: a route can decline itself when the known workload would
 lose the intended benefit.
+
+During RIR evaluation, the runtime also applies local execution-level fusions that
+preserve exact row sets:
+
+- **Fused filter conjunctions & scalar-immediate comparisons** — merges consecutive
+  `Filter` nodes and evaluates constant comparisons directly via
+  `compare_column_const_mask`.
+- **`Semi + Diff -> Anti` join fusion** — rewrites lowered
+  `Semi(L, Diff(Project(L, k), R))` negation plans into a single `Anti(L, R)` hash
+  join on GPU.
+- **Exact arithmetic identity folding** — elides `X + 0`, `X - 0`, `X * 1`, and
+  same-type `cast` in `expression.rs`.
+- **Canonical col-0 ordering propagation** — preserves strict ascending column-0
+  certifications across filters, semi/anti joins, diffs, and prefix-preserving
+  projections to skip redundant re-sorting.
 
 ## Statistics Layer
 

@@ -134,11 +134,14 @@ facts while a program runs.
 The Prolog predicates that mutate the database are therefore rejected:
 
 <Warning>
-`call`, `assert`, `asserta`, `assertz`, and `retract` are **not supported** and are
-rejected at compile time.
+`call`, `assert`, `asserta`, `assertz`, and `retract` are **not supported** inside
+`.xlog` rules and are rejected at compile time.
 
-All facts are declared up front, and all derivation is done by rules. If you are porting
-Prolog that mutates the database, restructure it as declared facts plus rules.
+All facts within a single evaluation are declared up front, and derivation runs through
+rules. When you need to insert or delete base facts incrementally *between* evaluations,
+use a persistent `LogicRelationSession` (`insert_relation`, `delete_relation`,
+`apply_relation_delta` — backed by GPU-native Delete-and-Rederive for monotone SCCs) in
+[Python API (pyxlog)](/reference/python#persistent-relation-deltas).
 </Warning>
 
 <Card title="Modules" icon="cubes" href="/language-guide/modules">

@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 370" role="img" aria-label="GPU SAT and weighted partial MaxSAT architecture">
+  <style>
+    text { font-family: Inter, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; }
+    .mono { font-family: 'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace; }
+  </style>
+  <defs>
+    <marker id="mxs" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M1,1 L9,5 L1,9 z" fill="#6B6880"/>
+    </marker>
+  </defs>
+  <rect width="900" height="370" fill="#FBFBFD"/>
+
+  <text x="28" y="38" fill="#1E1B2E" font-size="18" font-weight="700" letter-spacing="-0.02em">GPU SAT &amp; weighted partial MaxSAT</text>
+  <text x="28" y="57" fill="#6B6880" font-size="12">DIMACS CNF/WCNF parses on the host; Wallace PB binary search or stratified OLL/RC2 runs over GPU CDCL.</text>
+
+  <!-- Input Card -->
+  <rect x="28" y="128" width="166" height="106" rx="10" fill="#F3F3F8" stroke="#1E1B2E" stroke-width="1.5"/>
+  <path d="M31.5,131 L31.5,231" stroke="#4F46E5" stroke-width="3.5" stroke-linecap="round"/>
+  <text x="114" y="158" text-anchor="middle" fill="#1E1B2E" font-size="13.5" font-weight="600">CNF / WCNF input</text>
+  <text x="114" y="178" text-anchor="middle" fill="#6B6880" font-size="10.5" class="mono">xlog solve</text>
+  <text x="114" y="195" text-anchor="middle" fill="#6B6880" font-size="10.5" class="mono">pyxlog.solve_maxsat</text>
+  <text x="114" y="213" text-anchor="middle" fill="#6B6880" font-size="10">GCD weight normalize</text>
+
+  <!-- Arrow Input -> Route -->
+  <path d="M194,181 H224" stroke="#6B6880" stroke-width="1.6" fill="none" marker-end="url(#mxs)"/>
+
+  <!-- Route Diamond -->
+  <polygon points="282,131 340,181 282,231 224,181" fill="#F3F3F8" stroke="#4F46E5" stroke-width="1.5"/>
+  <text x="282" y="177" text-anchor="middle" fill="#1E1B2E" font-size="12" font-weight="600">soft goals</text>
+  <text x="282" y="194" text-anchor="middle" fill="#6B6880" font-size="10" class="mono">&lt;= 48 vs &gt; 48</text>
+
+  <!-- Upper Branch: Wallace PB -->
+  <path d="M314,154 C338,132 352,126 382,126" stroke="#6B6880" stroke-width="1.6" fill="none" marker-end="url(#mxs)"/>
+  <rect x="384" y="88" width="234" height="76" rx="10" fill="#F3F3F8" stroke="#1E1B2E" stroke-width="1.5"/>
+  <path d="M387.5,91 L387.5,161" stroke="#0891B2" stroke-width="3.5" stroke-linecap="round"/>
+  <text x="504" y="114" text-anchor="middle" fill="#1E1B2E" font-size="13" font-weight="600">Wallace-tree PB search</text>
+  <text x="504" y="133" text-anchor="middle" fill="#6B6880" font-size="10.5">compact binary-adder encoding</text>
+  <text x="504" y="149" text-anchor="middle" fill="#6B6880" font-size="10.5">anytime cost binary search</text>
+
+  <!-- Lower Branch: Stratified OLL / RC2 -->
+  <path d="M314,208 C338,230 352,236 382,236" stroke="#6B6880" stroke-width="1.6" fill="none" marker-end="url(#mxs)"/>
+  <rect x="384" y="196" width="234" height="84" rx="10" fill="#F3F3F8" stroke="#1E1B2E" stroke-width="1.5"/>
+  <path d="M387.5,199 L387.5,277" stroke="#7C3AED" stroke-width="3.5" stroke-linecap="round"/>
+  <text x="504" y="222" text-anchor="middle" fill="#1E1B2E" font-size="13" font-weight="600">Stratified OLL / RC2</text>
+  <text x="504" y="241" text-anchor="middle" fill="#6B6880" font-size="10.5">disjoint GPU UNSAT core harvest</text>
+  <text x="504" y="257" text-anchor="middle" fill="#6B6880" font-size="10.5">core trim + lazy monotone Totalizers</text>
+
+  <!-- Converge into GPU-RESIDENT CDCL Panel -->
+  <path d="M618,126 C640,126 644,146 664,146" stroke="#6B6880" stroke-width="1.6" fill="none" marker-end="url(#mxs)"/>
+  <path d="M618,236 C640,236 644,214 664,214" stroke="#6B6880" stroke-width="1.6" fill="none" marker-end="url(#mxs)"/>
+
+  <!-- GPU-RESIDENT Panel -->
+  <path d="M666,84 H862 L874,96 V282 H666 Z" fill="#ECEBFB" stroke="#4F46E5" stroke-width="1.6"/>
+  <rect x="678" y="96" width="102" height="20" rx="10" fill="#10B981"/>
+  <text x="729" y="110" text-anchor="middle" fill="#FFFFFF" font-size="9.5" font-weight="700" letter-spacing="0.06em">GPU-RESIDENT</text>
+
+  <rect x="678" y="128" width="184" height="62" rx="8" fill="#FBFBFD" stroke="#D1D0DF" stroke-width="1.2"/>
+  <text x="770" y="153" text-anchor="middle" fill="#1E1B2E" font-size="12.5" font-weight="600">GpuCdclWorkspace</text>
+  <text x="770" y="172" text-anchor="middle" fill="#6B6880" font-size="10" class="mono">sat_cdcl_solve_assumptions</text>
+
+  <rect x="678" y="202" width="184" height="66" rx="8" fill="#FBFBFD" stroke="#D1D0DF" stroke-width="1.2"/>
+  <text x="770" y="226" text-anchor="middle" fill="#1E1B2E" font-size="12.5" font-weight="600">UNSAT core &amp; model</text>
+  <text x="770" y="244" text-anchor="middle" fill="#6B6880" font-size="10" class="mono">sat_analyze_final</text>
+  <text x="770" y="258" text-anchor="middle" fill="#059669" font-size="10" font-weight="600">optimal · feasible · unsat</text>
+
+  <!-- Feedback Loop: GPU UNSAT cores -> OLL/RC2 -->
+  <path d="M770,282 V312 H504 V282" stroke="#6B6880" stroke-width="1.6" stroke-dasharray="5,4" fill="none" marker-end="url(#mxs)"/>
+  <text x="637" y="305" text-anchor="middle" fill="#6B6880" font-size="10.5">epoch-cached GPU CNF + incremental cores &amp; bounds</text>
+
+  <text x="28" y="349" fill="#6B6880" font-size="11.5">Budgets (timeout_ms, max_conflicts, learned-clause arenas) stop search fail-closed, returning the best incumbent when feasible.</text>
+</svg>

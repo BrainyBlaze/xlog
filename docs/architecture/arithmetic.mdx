@@ -103,10 +103,12 @@ Program-wide validation checks binding freshness and source order before schema
 inference, so those diagnostics cannot be hidden by a later type error.
 `Lowerer::lower_is_expr_with_owner` then infers the result type, converts the
 arithmetic tree to an IR expression, and constructs pass-through projections for
-the existing columns plus one `ProjectExpr::Computed` column. It binds the target
-to that new column and returns `RirNode::Project`. When a compilation allocation
-owner is supplied, the same method reserves the expression, projection, and
-variable-storage extents through that owner.
+the existing columns plus one `ProjectExpr::Computed` column. At runtime, the
+expression evaluator (`expression.rs`) folds exact integer identities (`X + 0`,
+`X - 0`, `X * 1`, and same-type `cast`) before launching arithmetic kernels. It
+binds the target to that new column and returns `RirNode::Project`. When a
+compilation allocation owner is supplied, the same method reserves the expression,
+projection, and variable-storage extents through that owner.
 
 ### ProjectExpr
 
