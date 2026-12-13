@@ -1,6 +1,6 @@
 # Factorized Execution Internals
 
-Implementation notes for the factorized routes available since 0.10.0: WCOJ aggregate fusion, Free Join frontiers, and dense or sparse recursive deltas.
+Implementation notes for XLOG's factorized routes: WCOJ aggregate fusion, Free Join frontiers, and dense or sparse recursive deltas.
 
 <Note>
 For contributors — how xlog's factorized execution routes work internally. This
@@ -10,8 +10,6 @@ is not a usage guide.
 *Factorized execution* means computing a query's answer over a compact
 representation instead of first building every intermediate row. This page
 describes how those routes are shaped inside XLOG.
-
-The routes described here have been available since 0.10.0.
 
 ## Design Pattern
 

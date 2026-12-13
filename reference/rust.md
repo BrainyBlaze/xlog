@@ -23,7 +23,7 @@ Every crate in the xlog source tree, with a link to its generated API docs and a
 |-------|---------------|----------------|
 | `xlog-core` | [rustdoc](https://xlog.md/generated/rust/xlog_core/index.html) | Shared types (`ScalarType`, `Schema`, `AggOp`), `ExecutionQuotas`, strict configuration parsing, memory budgets, floating-point ordering, and common errors (`XlogError`, `Timeout`). |
 | `xlog-ir` | [rustdoc](https://xlog.md/generated/rust/xlog_ir/index.html) | Relational intermediate-representation nodes (`RirNode`), expressions (`Expr`), execution plans, and `XGCF` differentiable semiring types (`SemiringKind`, batched evaluation). |
-| `xlog-cuda` | [rustdoc](https://xlog.md/generated/rust/xlog_cuda/index.html) | CUDA provider (lazy 40-module loading, `CUmemoryPool`, 64 KiB + 2 MiB pinned staging slabs, 64-bucket `BlockUseRegistry`, lazy stream frontiers), GPU buffers, PTX embedding, `DirectSemanticSession`, Arrow IPC/C Data interop, and DLPack support. |
+| `xlog-cuda` | [rustdoc](https://xlog.md/generated/rust/xlog_cuda/index.html) | CUDA provider (40 `.cu` modules / 576 manifest kernels with lazy loading, `CUmemoryPool`, 64 KiB + 2 MiB pinned staging slabs, 64-bucket `BlockUseRegistry`, lazy stream frontiers), GPU buffers, PTX embedding, `DirectSemanticSession`, Arrow IPC/C Data interop, and DLPack support. |
 | `xlog-stats` | [rustdoc](https://xlog.md/generated/rust/xlog_stats/index.html) | Runtime and compiler feedback through `StatsManager` and `StatsSnapshot`. |
 | `xlog-runtime` | [rustdoc](https://xlog.md/generated/rust/xlog_runtime/index.html) | Host-side executor, relation stores, fail-closed `ExecutionQuotas` enforcement, profiling, GPU-native Delete-and-Rederive (DRed) incremental maintenance, and join index caches. |
 | `xlog-logic` | [rustdoc](https://xlog.md/generated/rust/xlog_logic/index.html) | Parser, stratification, AST-to-RIR lowering, memoized epistemic invariance analysis, ground-guard lifting, optimization, and neural predicate syntax. |
@@ -136,97 +136,49 @@ Recent workspace additions extend the public Rust surfaces across four crates:
 
 ## Semantic task programs
 
-`xlog_cuda::SemanticTaskEvaluationSpec` binds a nonempty ordered query roster of
-admitted statement records, their allowed supports, a native `SemanticTaskProgram`, explicit
-`SemanticTaskScoring` coefficients, ordered task-local priority levels, and
-one truth-eligibility mask per query. XLOG does
-not prescribe the statement predicate, arguments, task answers, or reward
-weights. The roster retains its original order and may select the same statement
-more than once. The resident transition has two candidate lanes; each evaluates
-the complete admitted query roster.
+`xlog_cuda::SemanticTaskEvaluationSpec` binds the complete task contract for a
+resident semantic session without hardcoding predicates, answers, or reward
+weights:
 
-Use `xlog_gpu::logic::SemanticLogicTaskProgram::compile(source, query_ordinals)`
-for a self-contained XLOG source program with a nonempty selection of zero-arity
-queries, meaning queries that return truth rather than columns of answer values.
-Source facts provide its concrete inputs. During cold task binding, the native
-owner runs the canonical GPU evaluator. Logical tasks derive reference Boolean
-truth from those completed queries; Coding tasks retain actual initial results
-without a reference-answer vector. Python cannot inject an expected-answer array.
-This adapter does not resolve imports or accept external relation buffers.
-
-The same specification retains `task_ground`, including Coding observation
-bindings and the ordered dependency requirements for every query. It also
-freezes the application's ex-ante `actor_eligible` decision. Query truth alone
-does not satisfy a Coding goal whose required observations or prerequisites
-are absent.
-
-Selection first excludes candidates outside any query's hard truth mask. It then
-compares ordered `SemanticTaskPriorityLevel` values lexicographically. Each
-`SemanticTaskPriorityGoal` names one native query, target truth and positive
-weight. Progress is the candidate's zero-or-one attainment minus the acquired
-base's attainment for the current step. Logical tasks match each goal's target
-truth; Coding tasks also require their protected goal dependencies. With `Q` queries,
-there may be at most `Q` nonempty levels and `Q` distinct query goals in total;
-each query can appear in only one goal. Coding tasks require a target for every
-query. Predictive query agreement,
-lower measured work, then earlier candidate index break ties. The six
-`SemanticTaskScoring` coefficients remain measurement and return inputs, not
-priority levels: return separately prices improvement, refusals and spent work.
-They are required nonnegative `u32` values; combinations that can overflow the
-signed return are rejected.
-Each nonzero four-bit mask permits truth value `n` through bit `n`.
-
-Task identity binds the exact program source, query mapping, observed result
-bytes, expected truths, scoring, ordered priorities, masks, and admitted record
-selections.
-Cold binding also freezes `SemanticTaskObjectiveLaw`: the native scoring law's
-full signed return bound, its outward-rounded FP64 interval, the nine FP32
-objective coefficients, and the structural-cost unit/cap. The task and checkpoint
-scoring identities bind the exact interval and coefficient bits. Both initial
-training-arena admission and post-restore arena transfer reject a different law;
-training-group membership does not choose or refit it. This law alone does not
-bound future group geometry or certify physical model gradients.
-The proposal's original native preflight consumes that retained return bound and
-the original baseline domains to enclose the ordered raw FP32 sum of 136 squared
-differences. Upward reward conversion, subtraction-magnitude enclosure, squaring
-and addition cover every admitted baseline and legal-count mask before drawing.
-Nonrepresentable raw arithmetic follows the existing numerical refusal; a later
-denominator or small critic coefficient cannot repair it. This check is not an
-actor/full gradient-error certificate, and does not change either coefficient law.
-`SemanticTaskEvaluationSpec::training_domain` additionally retains
-`SemanticTrainingDomain`: the hash-sorted sealed manifest identities and all four
-caps, the original window/padding/mask/block geometry, batch size, mask permille,
-arbitrary-width decimal training seed, and mask-policy identity. Native binding
-validates and retains this domain before actions. `None` explicitly denotes no
-prospective arena; training admission cannot invent a domain afterwards.
-`task_training_domain()` reads the same retained owner without a device transfer.
-`task_actor_eligible()` reads the original ex-ante actor decision from the bound
-task as `Option<bool>` (`None` only when no task is bound). This decision is sealed
-into task identity and restored from the original checkpoint, without deriving
-new eligibility from current rights or completed actions. Reading it performs no
-device transfer and grants no training use.
-The task and checkpoint scoring identities seal the entire domain. Initial and
-restored arena admission check the real rows against its manifest/seed/mask and
-packed geometry, separate episode/anchor record bounds, and each group's actual
-nonempty member count. The record bound is the minimum original records-per-input
-cap, never a storage or byte capacity. The application remains responsible for
-validating the sealed manifests and their hash/cap association. This domain binds
-future geometry but does not establish a uniform physical numerical certificate.
-The scoring identity binds immutable content independently of task-use authority,
-so a cold arena transfer can advance authority while retaining the evaluator.
-Restoration re-executes the observer and checks this identity. Observer failures
-poison the session; previous bindings cannot be reused after such a failure.
-Cold observer reads are outside the resident transition loop, and must not be
-reported as measured zero-transfer execution.
-
-For an admitted `SemanticProgramAdmission`, the resident proposal can insert a
-range-restricted rule with exactly two binary body atoms in either edit slot.
-Its typed result is `SemanticTransitionLane::program_rules`; graph support
-insertions remain in `SemanticTransitionLane::edits`. A rule attempt is retained
-in `program_rules` even if its lane later fails a hard constraint. Graph support
-insertion is unavailable for editable-program tasks because it would not change
-their program closure. All admitted task queries are evaluated from each candidate's
-actual closure, with rule and query receipts checked at observation.
+- **Program and query roster:** A nonempty ordered roster of admitted statement
+  records, allowed supports, a native `SemanticTaskProgram`, explicit
+  `SemanticTaskScoring` coefficients, ordered task-local priority levels, and
+  one nonzero 4-bit truth-eligibility mask per query (bit `n` permits truth
+  value `n`). The resident transition evaluates the complete roster across two
+  candidate lanes.
+- **Self-contained XLOG task adapter:** Use
+  `xlog_gpu::logic::SemanticLogicTaskProgram::compile(source, query_ordinals)`
+  for a self-contained program with zero-arity queries. During cold task
+  binding, the native owner runs the canonical GPU evaluator: Logical tasks
+  derive reference Boolean truth from completed queries, while Coding tasks
+  retain actual initial results plus `task_ground` (observation bindings,
+  ordered goal dependencies, and ex-ante `actor_eligible`). Python cannot
+  inject an expected-answer array, and this adapter does not resolve imports
+  or accept external relation buffers.
+- **Lexicographic selection and scoring:** Selection excludes candidates outside
+  any query's hard truth mask, then compares ordered `SemanticTaskPriorityLevel`
+  values lexicographically (`SemanticTaskPriorityGoal` pairs one query with a
+  target truth and positive weight; at most `Q` levels and `Q` distinct query
+  goals for `Q` queries, and Coding tasks require a target for every query).
+  Predictive agreement, lower measured work, and earlier candidate index break
+  ties. The six nonnegative `u32` `SemanticTaskScoring` coefficients price
+  improvement, refusals, and work (overflowing combinations are rejected).
+- **Sealed identity, objective law, and training domain:** Cold binding seals
+  program source, query mapping, observed bytes, expected truths, priorities,
+  masks, `SemanticTaskObjectiveLaw` (signed return bound, outward-rounded FP64
+  interval, 9 FP32 coefficients, structural-cost unit/cap, plus native preflight
+  enclosing the raw FP32 sum of 136 squared differences), and optional
+  `SemanticTrainingDomain` (hash-sorted sealed manifests, caps, geometry, seed,
+  and mask policy). `task_training_domain()` and `task_actor_eligible()` read
+  retained state without device transfers. Restoration re-executes the observer
+  and verifies identity; observer failures poison the session. Cold observer
+  reads lie outside the zero-transfer resident transition loop.
+- **Editable-program tasks (`SemanticProgramAdmission`):** Resident proposals
+  can insert a range-restricted rule with exactly two binary body atoms in
+  either edit slot (`SemanticTransitionLane::program_rules`; graph support
+  edits remain in `edits` and are unavailable for editable-program tasks). All
+  admitted queries evaluate against each candidate's actual closure with
+  receipt verification at observation.
 
 ### Supplied numerical policy
 
@@ -234,48 +186,36 @@ The `semantic-policy` Cargo feature requires all three build inputs:
 
 - `XLOG_SEMANTIC_POLICY_HEADER`: the producer's self-contained numerical header.
 - `XLOG_SEMANTIC_POLICY_SHA256`: its expected 64-digit hexadecimal SHA-256.
-- `XLOG_SEMANTIC_POLICY_NAMESPACE`: its C++ namespace, for example
-  `policy_provider::numeric`.
+- `XLOG_SEMANTIC_POLICY_NAMESPACE`: its C++ namespace (for example `policy_provider::numeric`).
 
-There is no default producer or digest. The build stages the verified header
-bytes and checks numerical ABI version 4: FP32 vectors of width 128, 18 fields,
-the field and adjoint layouts, and the five forward/derivative operations and
-their domain transfers. `PrimalEnvelope` has 24-byte stride: ordinary and
-underflow errors followed by an independent ideal magnitude. `DomainValue`
-has 32-byte stride in `(M,O,U,I)` order: actual magnitude, ordinary error,
-underflow error and independent ideal magnitude. `CoherentCotangent` has
-64-byte stride and carries actor/full labels alongside one actual FP32
-cotangent. Both labels use the rounding case of that full operation; the actor
-label is real-valued, not a second FP32 backward.
-
-These are explicit supported-ABI constraints, not support for an
-arbitrary model architecture. The selected header digest and namespace are
-included in restoration compatibility identity. Integrity and ABI checks do
-not establish numerical correctness or GPU equivalence. Older header versions
-and three-field domains are rejected, not converted.
+There is no default producer or digest. The build verifies numerical ABI version
+4 (FP32 vectors of width 128, 18 fields, 24-byte `PrimalEnvelope`, 32-byte
+`DomainValue` in `(M, O, U, I)` order, 64-byte `CoherentCotangent` carrying
+actor/full labels alongside one actual FP32 cotangent, and the five
+forward/derivative operations and domain transfers). The header digest and
+namespace are bound into restoration compatibility identity; older header
+versions and 3-field domains are rejected rather than converted.
 
 ## Retained learning-phase admission
 
-Use `SemanticLearningPhaseAdmission::from_loaded(material, budget)` to move an
-original guarded, nonempty signed Admission into a native learning transition.
-The constructor checks the original memory pool and keeps the same byte owner,
-range and reservation. It does not copy the bytes or create another permission.
+`SemanticLearningPhaseAdmission::from_loaded(material, budget)` moves an
+original guarded, nonempty signed admission into a native learning transition
+without copying bytes or creating a new permission, checking the memory pool
+and retaining the original byte owner, range, and reservation:
 
-`SemanticLearningPhaseTransition::admission` is `None` for an unbound recipe and
-`Some(admission)` only after its original signed record is confirmed. Applying the
-transition requires that Admission; the receiving Session also checks its own
-memory pool. `SemanticLearningPhaseRecord` retains the real owner and exposes its
-ordered operations and retained Admission through the borrowed `recipe()` and
-`admission()` getters. Neither retained field can be replaced to detach the
-original allocation guard while the other remains live. Cloning records
-or checkpoint proofs shares Admission, and bounded history decoding keeps a
-checked view of the original checkpoint. The serialized history and signed-byte
-comparisons are unchanged. Recipe and other metadata allocations still require
-their original reservations; shared Admission is not a whole-process memory or
-zero-transfer certificate.
+- `SemanticLearningPhaseTransition::admission` is `None` for an unbound recipe
+  and `Some(admission)` only after the original signed record is confirmed.
+- `SemanticLearningPhaseRecord` exposes borrowed `recipe()` and `admission()`
+  getters so neither field can be swapped to detach the original allocation
+  guard while live.
+- Cloning records or checkpoint proofs shares the retained admission, and
+  bounded history decoding keeps a checked view of the original checkpoint
+  (recipe and metadata allocations still require their own reservations).
 
-See the [Python learning-phase contract](/reference/python) for original issuer
-pinning, durable readback, unknown completion and cold recovery.
+See [World models & direct semantic API](/reference/world-models#directsemanticsession-semantic-policy-feature)
+for the Python-facing `DirectSemanticSession` surface and learning-phase
+contract (original issuer pinning, durable readback, unknown completion, and
+cold recovery).
 
 ## Breaking changes
 

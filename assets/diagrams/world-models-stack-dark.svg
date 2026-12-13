@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 390" role="img" aria-label="Native GPU world models stack in xlog-world-model">
+  <style>
+    text { font-family: Inter, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; }
+    .mono { font-family: 'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace; }
+  </style>
+  <defs>
+    <marker id="wmsd" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M1,1 L9,5 L1,9 z" fill="#9B98B4"/>
+    </marker>
+  </defs>
+  <rect width="900" height="390" fill="#0E0E16"/>
+
+  <text x="28" y="38" fill="#E7E6F0" font-size="18" font-weight="700" letter-spacing="-0.02em">Native GPU world models (xlog-world-model)</text>
+  <text x="28" y="57" fill="#9B98B4" font-size="12">Causal decoders and relational spatial world models share XLOG's CUDA provider, SafeTensors snapshots, and Datalog engine.</text>
+
+  <!-- Left Model Family: NativeCausalModel -->
+  <rect x="28" y="84" width="408" height="162" rx="10" fill="#171626" stroke="#E7E6F0" stroke-width="1.5"/>
+  <path d="M31.5,87 L31.5,243" stroke="#8B83F0" stroke-width="3.5" stroke-linecap="round"/>
+  <text x="48" y="110" fill="#E7E6F0" font-size="14" font-weight="700">NativeCausalModel</text>
+  <rect x="200" y="95" width="134" height="20" rx="10" fill="#2A274A"/>
+  <text x="267" y="109" text-anchor="middle" fill="#A5B4FC" font-size="9.5" font-weight="700">QWEN3 · QWEN4 MOE</text>
+
+  <rect x="48" y="124" width="170" height="52" rx="7" fill="#12111F" stroke="#302E47" stroke-width="1.2"/>
+  <text x="133" y="145" text-anchor="middle" fill="#E7E6F0" font-size="11.5" font-weight="600">Hybrid BF16 inference</text>
+  <text x="133" y="162" text-anchor="middle" fill="#9B98B4" font-size="10">DeltaNet · GQA · 256-expert MoE</text>
+
+  <rect x="228" y="124" width="192" height="52" rx="7" fill="#12111F" stroke="#302E47" stroke-width="1.2"/>
+  <text x="324" y="145" text-anchor="middle" fill="#E7E6F0" font-size="11.5" font-weight="600">Vision &amp; KV cache</text>
+  <text x="324" y="162" text-anchor="middle" fill="#9B98B4" font-size="9.5">27L ViT · 3D M-RoPE · NativeCausalCache</text>
+
+  <rect x="48" y="186" width="372" height="44" rx="7" fill="#12111F" stroke="#302E47" stroke-width="1.2"/>
+  <text x="234" y="205" text-anchor="middle" fill="#E7E6F0" font-size="11.5" font-weight="600">Top-block fitting &amp; compact delta snapshots</text>
+  <text x="234" y="221" text-anchor="middle" fill="#9B98B4" font-size="10" class="mono">fork_trainable() · fit_tokens/binary() · NativeHiddenState DLPack</text>
+
+  <!-- Right Model Family: NativeGridWorldModel -->
+  <rect x="464" y="84" width="408" height="162" rx="10" fill="#171626" stroke="#E7E6F0" stroke-width="1.5"/>
+  <path d="M467.5,87 L467.5,243" stroke="#A78BFA" stroke-width="3.5" stroke-linecap="round"/>
+  <text x="484" y="110" fill="#E7E6F0" font-size="14" font-weight="700">NativeGridWorldModel</text>
+  <rect x="652" y="95" width="136" height="20" rx="10" fill="#2E234D"/>
+  <text x="720" y="109" text-anchor="middle" fill="#C4B5FD" font-size="9.5" font-weight="700">NEUROSYMBOLIC GRID</text>
+
+  <rect x="484" y="124" width="176" height="52" rx="7" fill="#12111F" stroke="#302E47" stroke-width="1.2"/>
+  <text x="572" y="145" text-anchor="middle" fill="#E7E6F0" font-size="11.5" font-weight="600">GPU Datalog / DRed rules</text>
+  <text x="572" y="162" text-anchor="middle" fill="#9B98B4" font-size="10" class="mono">relational_route · relational_value</text>
+
+  <rect x="672" y="124" width="184" height="52" rx="7" fill="#12111F" stroke="#302E47" stroke-width="1.2"/>
+  <text x="764" y="145" text-anchor="middle" fill="#E7E6F0" font-size="11.5" font-weight="600">Attention bias &amp; memory</text>
+  <text x="764" y="162" text-anchor="middle" fill="#9B98B4" font-size="10">CSR bias VJP · 2D RoPE · gated slots</text>
+
+  <rect x="484" y="186" width="372" height="44" rx="7" fill="#12111F" stroke="#302E47" stroke-width="1.2"/>
+  <text x="670" y="205" text-anchor="middle" fill="#E7E6F0" font-size="11.5" font-weight="600">Rollouts, value heads &amp; meta-Datalog constraints</text>
+  <text x="670" y="221" text-anchor="middle" fill="#9B98B4" font-size="10" class="mono">predict_symbolic_batch() · fit_sequence/rollout() · relational_vjp()</text>
+
+  <!-- Vertical arrows down to GPU Substrate -->
+  <path d="M232,246 V274" stroke="#9B98B4" stroke-width="1.6" fill="none" marker-end="url(#wmsd)"/>
+  <path d="M668,246 V274" stroke="#9B98B4" stroke-width="1.6" fill="none" marker-end="url(#wmsd)"/>
+
+  <!-- Shared GPU-RESIDENT Substrate -->
+  <path d="M28,276 H860 L872,288 V352 H28 Z" fill="#1C1A33" stroke="#8B83F0" stroke-width="1.6"/>
+  <rect x="42" y="287" width="102" height="20" rx="10" fill="#10B981"/>
+  <text x="93" y="301" text-anchor="middle" fill="#06281E" font-size="9.5" font-weight="700" letter-spacing="0.06em">GPU-RESIDENT</text>
+  <text x="158" y="302" fill="#E7E6F0" font-size="13.5" font-weight="700">Shared CUDA runtime &amp; kernel substrate</text>
+
+  <rect x="42" y="315" width="258" height="26" rx="6" fill="#12111F" stroke="#302E47" stroke-width="1.1"/>
+  <text x="171" y="332" text-anchor="middle" fill="#E7E6F0" font-size="10.5" class="mono">tensor.cu · qwen4_moe.cu · cuBLAS</text>
+
+  <rect x="314" y="315" width="268" height="26" rx="6" fill="#12111F" stroke="#302E47" stroke-width="1.1"/>
+  <text x="448" y="332" text-anchor="middle" fill="#E7E6F0" font-size="10.5" class="mono">xlog-runtime Datalog + GPU DRed</text>
+
+  <rect x="596" y="315" width="262" height="26" rx="6" fill="#12111F" stroke="#302E47" stroke-width="1.1"/>
+  <text x="727" y="332" text-anchor="middle" fill="#E7E6F0" font-size="10.5" class="mono">CUmemoryPool · SafeTensors SHA-256</text>
+
+  <text x="28" y="376" fill="#9B98B4" font-size="11.5">Enabled by default via the world-model feature in pyxlog; checkpoints and snapshots verify SHA-256 identities fail-closed.</text>
+</svg>

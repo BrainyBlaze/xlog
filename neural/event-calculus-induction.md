@@ -538,12 +538,12 @@ current implementation.
 - **The corpus is not redistributed.** You supply `caviar_folds.pkl`, the OLED
   train/test JSON pair, or the 30 CAVIAR ground-truth XML files yourself; md5s and sources
   are in the evidence package.
-- **Availability.** The star-topology and theory-loop track and the Event-Calculus protocol
-  track are both contained in the `xlog-cli-v0.11.0` tag. The recall-aware holdout, the
-  learned-termination vocabulary, the moving fluent, the scene-family clean protocol, the
-  `--transition-vocab` and `--close-threshold` flags, and the two corpus-integrity tools
-  (`audit_dump_vs_xml.py`, `xml_meeting_census.py`) are **not in any tagged release**:
-  they ship in the source tree, so building from source is how you get them.
+- **Availability.** All runner scripts, the recall-aware holdout, the learned-termination
+  vocabulary, the moving fluent, the scene-family clean protocol, `--transition-vocab`,
+  `--close-threshold`, and the two corpus-integrity tools (`audit_dump_vs_xml.py`,
+  `xml_meeting_census.py`) live in `examples/caviar_woled/` in the repository source
+  tree rather than inside the packaged `pyxlog` wheel. Clone the repository and install
+  `pyxlog` to run them.
 
 ## See also
 

@@ -1,6 +1,6 @@
 # Factorized Execution
 
-Architecture reference for contributors: XLOG's factorized routes (aggregate-fused WCOJ, Free Join, and recursive delta) that avoid materializing large intermediate joins. Available since 0.10.0.
+Architecture reference for contributors: XLOG's factorized routes (aggregate-fused WCOJ, Free Join, and recursive delta) that avoid materializing large intermediate joins.
 
 <Note>
 For contributors — this page explains how factorized execution works
@@ -16,8 +16,6 @@ return a small answer. **Factorized execution** is a set of routes that skip tha
 step: when a compact representation is enough to compute the answer, XLOG uses it
 instead of materializing every intermediate row. "Materializing" here means
 writing out the full set of joined rows in memory.
-
-These routes have been available since 0.10.0.
 
 <Frame caption="Both routes return the identical row set: the ordinary path materializes every intermediate row, while a factorized route computes the answer from a compact per-key structure — gated by dispatch counters and kill switches (environment variables that force a route off).">
   <img className="block dark:hidden" src="/assets/diagrams/factorized-execution-light.svg" alt="Factorized execution: the materialized fallback joins R with S into a full intermediate row set before joining T and aggregating, while the factorized route builds a compact GPU per-key structure over R, S, and T and aggregates from it; both converge on the identical answer, with routes controlled by dispatch counters and XLOG_DISABLE kill switches." />
@@ -136,5 +134,4 @@ To demonstrate that a route did what it claims, pin down all four of these:
 3. the dispatch counter that proves it fired;
 4. the kill-switch parity check (route on vs. route off, same row set).
 
-Record the runtime version with any such example. These routes have been available
-since 0.10.0; earlier packages do not include them.
+Record the runtime version and dispatch counter values alongside any parity report.

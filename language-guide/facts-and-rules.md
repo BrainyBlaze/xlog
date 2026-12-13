@@ -74,6 +74,20 @@ has_outgoing(X) :- edge(X, _).
 Each `_` is a fresh, independent placeholder — two underscores in the same rule are not
 required to match.
 
+## Comparisons
+
+Filter bound variables and literals in a rule body with the six comparison operators
+(`=` or `==` for equality, `!=`, `<`, `<=`, `>`, `>=`):
+
+```xlog
+adult(X) :- person(X, Age), Age >= 18.
+ordered_pair(X, Y) :- edge(X, Y), X < Y.
+```
+
+Both operands must share the same scalar type (use `cast(X, type)` when converting —
+see [Arithmetic and functions](/language-guide/arithmetic-and-functions)). Floating-point
+comparisons use XLOG's deterministic bit-level total order across host and CUDA.
+
 ## Querying results
 
 A query asks the engine to compute and print a relation. Write it with `?-`:

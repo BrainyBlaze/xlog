@@ -71,16 +71,14 @@ This is a route decision inside the CUDA engine, not a switch to CPU execution.
 answer and timing comparisons. `XLOG_REQUIRE_RESIDENT_RECURSION=1` turns any resident
 decline into an error. Enabling both is a configuration error.
 
-## Bounded memory, capacity, and convergence
+## Bounded memory, quotas, and convergence
 
-Every provider enforces its device memory budget. You can raise the configured limit
-per program (`memory_mb` in the API, `--memory-mb` on the CLI). Underneath that
-budget, `AsyncCudaResource` uses a dedicated per-device stream-ordered
-`CUmemoryPool` (`cuMemAllocFromPoolAsync` / `cuMemFreeAsync`, trimmed above
-`XLOG_CUDA_MEMPOOL_RELEASE_THRESHOLD_MB`, default `256` MiB) for fast asynchronous
-reuse, while small synchronous host–device transfers draw from a reusable per-device
-pool of 64 KiB pinned host slabs (disableable via `XLOG_DISABLE_ASYNC_MEMPOOL=1` and
-`XLOG_DISABLE_PINNED_STAGING_POOL=1`).
+Every provider enforces its device memory budget (`memory_mb` in Python/Rust, `--memory-mb` on the CLI). Underneath that budget:
+
+- `AsyncCudaResource` allocates through a dedicated per-device stream-ordered `CUmemoryPool` (`cuMemAllocFromPoolAsync` / `cuMemFreeAsync`, trimmed above `XLOG_CUDA_MEMPOOL_RELEASE_THRESHOLD_MB`, default `256` MiB) tracked by a 64-bucket `BlockUseRegistry` and lazy per-stream frontiers.
+- Synchronous host–device transfers draw from a reusable per-device pool of **64 KiB small slabs and 2 MiB large slabs** of pinned host memory (disable with `XLOG_DISABLE_ASYNC_MEMPOOL=1` and `XLOG_DISABLE_PINNED_STAGING_POOL=1`).
+
+Alongside device byte budgets, deterministic execution supports fail-closed **multi-tenant execution quotas** (`ExecutionQuotas` in Rust; `--max-iterations`, `--max-tuples-per-relation`, `--max-total-tuples`, `--max-eval-ms` on `xlog run`; and matching keyword arguments on `CompiledLogicProgram.evaluate` and `LogicRelationSession.evaluate`). Quotas add zero overhead when unset and abort runaway queries cleanly with `CapacityExceeded`, `Timeout`, or `Execution` before returning partial results.
 
 If a byte-addressed allocation cannot fit, XLOG does not silently spill or switch to
 the host. It fails closed with a `ResourceExhausted` error. Its fixed-order context reports the rejecting

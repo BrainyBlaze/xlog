@@ -23,48 +23,45 @@ To import only specific names, list them in braces after `::`:
 use utils/math::{abs_diff, clamp}.
 ```
 
-The selective form imports the named predicates and functions. Domain aliases from the
-module are also merged. If an imported rule or function needs another public item from
-the same module, include that dependency in the list as well. Selections from repeated
-`use` declarations for the same module are combined before its exports are merged. If
-separate resolved import branches contribute public facts or rules to the same predicate,
-their clauses are merged into one relation. This also applies when selective imports name
-that predicate in more than one module. Resolution checks schemas separately. Predicate
-declarations that participate in the merge are compared under `error[E0408]`. When no
-participating declaration supplies a schema, inferred clause-head column types contributed
-by different source programs—either the entry program and a selected import, or two selected
-imports—are compared by predicate name and arity. Head constants, head variables typed by
-ordinary body atoms or built-in arithmetic bindings, and aggregate result types supply
-evidence; unanchored variables do not. Resolution propagates known types through rule chains.
-Conflicting types are rejected with `error[E0412]`. If a contributing clause's built-in
-arithmetic or aggregate evidence is itself ill-typed, resolution reports `error[E0413]` with
-the source module and file. For import schema validation, different arities remain distinct
-predicate signatures.
+### Selective imports and clause merging
 
-Functions have one body. If separate import branches define the same function, or a
-module or entry file redefines an imported function, resolution rejects the conflict with
-`error[E0402]`; use selective imports so that only one function definition is visible. An
-imported module that defines a function name more than once while exporting that name is
-rejected with `error[E0410]`.
+The selective form imports the named predicates and functions; `domain` aliases from the
+module are also merged. If an imported rule or function depends on another public item
+from the same module, include that dependency in the selective list. Repeated `use`
+declarations for the same module combine their selections before merging.
 
-Each `use` is resolved in the context of the file that contains it. In the entry file,
-resolution first checks the entry path's directory. Within an imported module, it first
-checks that module's canonical source directory. Configured module search paths follow in
-both cases. Two files reached through the same written path remain distinct source
-modules, while different paths that resolve to the same canonical source file are merged
-only once.
+When separate resolved import branches (or the entry file and an import) contribute
+public facts or rules to the same predicate, their clauses merge into one relation.
 
-The entry program and imported modules may repeat compatible predicate declarations,
-including a declaration for facts supplied at runtime. Every declaration in the entry
-program and every public declaration selected by the resolved imports participates in
-compatibility checking. If participating declarations with one name differ in arity,
-column names, or resolved types, resolution rejects them with `error[E0408]` instead of
-retaining whichever schema happened to merge first. Private declarations in imported
-modules and public declarations omitted by a selective import are not merged and do not
-participate in this comparison.
-Every declaration of one predicate within an imported module must also use the same
-visibility. Mixing public and `private` declarations is rejected with `error[E0411]`
-instead of exporting a predicate without its rules.
+### Schema and inferred type validation
+
+- **Declared schemas (`error[E0408]`):** Every `pred` declaration in the entry file and
+  every selected public `pred` declaration in resolved imports must agree on arity,
+  column names, and resolved scalar types. Private declarations and unselected public
+  declarations do not participate.
+- **Undeclared predicates (`error[E0412]`, `error[E0413]`):** When no participating
+  declaration supplies a schema, resolution compares inferred clause-head column types
+  across source files by predicate name and arity (using constants, body-typed variables,
+  arithmetic bindings, and aggregate outputs). Conflicting types fail with `E0412`;
+  invalid arithmetic or aggregate evidence fails with `E0413`. Different arities remain
+  distinct signatures.
+- **Consistent visibility (`error[E0411]`):** All declarations of one predicate inside an
+  imported module must share the same visibility (mixing public and `private` is rejected).
+
+### Function conflicts
+
+Functions have a single body. Separate import branches cannot define the same function,
+and an entry file or importer cannot redefine an imported function (`error[E0402]`); use
+selective imports so only one definition is visible. An imported module that declares an
+exported function name more than once fails with `error[E0410]`.
+
+### Resolution search order
+
+Each `use` resolves relative to the file that contains it: first in the entry path's
+directory (or the importing module's canonical source directory for nested imports), then
+across configured `--module-path` directories. Distinct files reached via the same written
+path stay distinct modules, while different paths resolving to the same canonical source
+file merge only once.
 
 ## Visibility
 

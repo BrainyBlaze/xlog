@@ -9,7 +9,7 @@ on. This page lists those modules so you can find which source file implements a
 given operation.
 
 CUDA kernel translation units live in `crates/xlog-cuda/kernels/` (**40 `.cu`
-modules**, **575 manifest kernel entries** in `kernel_manifest_data.rs`); Rust
+modules**, **576 manifest kernel entries** in `kernel_manifest_data.rs`); Rust
 launchers and owners live in `crates/xlog-cuda/src/`. All modules load lazily on
 first kernel lookup (or via `ensure_modules_loaded` before CUDA graph capture)
 unless `XLOG_EAGER_CUDA_MODULES=1` is set; consumers that do not use semantic

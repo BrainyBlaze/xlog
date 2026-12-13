@@ -102,10 +102,12 @@ Program-wide validation checks binding freshness and source order before schema
 inference, so those diagnostics cannot be hidden by a later type error.
 `Lowerer::lower_is_expr_with_owner` then infers the result type, converts the
 arithmetic tree to an IR expression, and constructs pass-through projections for
-the existing columns plus one `ProjectExpr::Computed` column. It binds the target
-to that new column and returns `RirNode::Project`. When a compilation allocation
-owner is supplied, the same method reserves the expression, projection, and
-variable-storage extents through that owner.
+the existing columns plus one `ProjectExpr::Computed` column. At runtime, the
+expression evaluator (`expression.rs`) folds exact integer identities (`X + 0`,
+`X - 0`, `X * 1`, and same-type `cast`) before launching arithmetic kernels. It
+binds the target to that new column and returns `RirNode::Project`. When a
+compilation allocation owner is supplied, the same method reserves the expression,
+projection, and variable-storage extents through that owner.
 
 ### ProjectExpr
 
@@ -130,21 +132,10 @@ The expression tree is compiled into column references and operations, its input
 are staged as GPU buffers, and the CUDA helpers apply the operations to produce
 one output column.
 
-```text
-ArithExpr Tree
-    │
-    ▼
-Compile to Expr (column references + operations)
-    │
-    ▼
-Materialize intermediate columns as GPU buffers
-    │
-    ▼
-Apply operations using CudaKernelProvider arithmetic helpers
-    │
-    ▼
-Output column in projected CudaBuffer
-```
+<Frame caption="An ArithExpr tree compiles on the host into column references and typed operations, then stages inputs and runs arith.cu kernels on the GPU to produce one projected output column.">
+  <img className="block dark:hidden" src="/assets/diagrams/arithmetic-evaluation-pipeline-light.svg" alt="GPU arithmetic expression evaluation pipeline: host ArithExpr tree compiles to Expr column references and operations, dispatching to GPU-resident staged column buffers, CudaKernelProvider arith.cu typed operations, and a projected CudaBuffer output column." />
+  <img className="hidden dark:block" src="/assets/diagrams/arithmetic-evaluation-pipeline-dark.svg" alt="GPU arithmetic expression evaluation pipeline: host ArithExpr tree compiles to Expr column references and operations, dispatching to GPU-resident staged column buffers, CudaKernelProvider arith.cu typed operations, and a projected CudaBuffer output column." />
+</Frame>
 
 ### Relational floating-point order
 

@@ -36,7 +36,7 @@ The engine is organized into five layers, each owned by a small set of crates.
 | --- | --- | --- |
 | Language frontend | `xlog-logic`, `xlog-ir` | Parse XLOG source, normalize safe language constructs, analyze dependencies, lower deterministic and epistemic programs to RIR/EIR, and build execution plans. |
 | Runtime control | `xlog-runtime`, `xlog-stats` | Interpret RIR, enforce fail-closed multi-tenant `ExecutionQuotas`, maintain relation state and DRed incremental deletions, collect statistics, choose opportunistic dispatch routes (an optimized kernel is used only when a rule's shape makes it applicable), and expose telemetry. |
-| CUDA substrate | `xlog-cuda` | Own device buffers (stream-ordered `CUmemoryPool`, 64-bucket `BlockUseRegistry`, lazy stream frontiers, 64 KiB + 2 MiB pinned slabs), load 40 CUDA modules lazily, launch recorded kernels, and provide join/groupby/WCOJ/solver primitives. |
+| CUDA substrate | `xlog-cuda` | Own device buffers (stream-ordered `CUmemoryPool`, 64-bucket `BlockUseRegistry`, lazy stream frontiers, 64 KiB + 2 MiB pinned slabs), load 40 CUDA modules (576 manifest kernels) lazily, launch recorded kernels, and provide join/groupby/WCOJ/solver primitives. |
 | Reasoning engines, induction & world models | `xlog-prob`, `xlog-gpu`, `xlog-solve`, `xlog-induce`, `xlog-world-model` | Build and evaluate PIR/XGCF (including dynamic-weight differentiable semirings and batched multi-world circuits), execute EIR-backed plans, provide the shared `GpuCnf`/CDCL and core-guided OLL/RC2 `GpuMaxSatSolver` service, run exact binary/n-ary and differentiable soft-ILP VJP induction, and execute native causal (`Qwen3` and `Qwen4MoeEngine`) and grid world models over the CUDA substrate. |
 | User surfaces | `xlog-cli`, `pyxlog` | Provide CLI commands and Python bindings. `pyxlog` is distributed as a Python package, not as a crates.io package. |
 
@@ -139,14 +139,11 @@ checkpoint save/restore (`save_checkpoint`, `restore_checkpoint`,
 publication copies run vectorized across 256 threads with strictly convergent
 same-PC `__syncthreads()`.
 
-The legacy yield-loop and custody controller bindings
-(`SemanticTransitionController`, `SemanticModelEvaluation`,
-`SemanticPublishedParent`, `SemanticTransitionTaskUse`) were removed in
-v0.12.0. See the [Python semantic transition API](/reference/python) for the
-current `DirectSemanticSession` and immutable `SemanticCompleted*` surfaces.
-Source connectivity and packaged API availability do not by themselves
-establish a complete downstream native GPU run, fresh-process recovery,
-scientific success, or measured ZERO TRANSFER.
+See [World models & direct sessions API](/reference/world-models#directsemanticsession-semantic-policy-feature)
+for the current `DirectSemanticSession` and immutable `SemanticCompleted*` surfaces.
+Source connectivity and packaged API availability do not by themselves establish a
+complete downstream native GPU run, fresh-process recovery, scientific success, or
+measured ZERO TRANSFER.
 
 XLOG runs work through several execution families. Each has its own kernels and
 its own user-facing documentation.
@@ -157,10 +154,10 @@ its own user-facing documentation.
 | Multiway joins | Dedicated WCOJ kernels for recognized graph shapes and opportunistic Free Join routes for broader multiway bodies. | [Worst-Case Optimal Joins](/architecture/wcoj) |
 | Probabilistic & semiring circuits | Exact Decision-DNNF compilation to `XGCF`, dynamic-weight differentiable semirings (`LogProb`, tropical, smooth-max/min), batched multi-world evaluation with PyTorch DLPack autograd, conditioned epistemic DLPack gradients, and resident Monte Carlo sampling. | [Probabilistic Engines](/probabilistic/engines) |
 | Rule induction | Differentiable ILP (`ilp.cu`), bounded exact binary and n-ary induction (`ilp_exact.cu`, `ilp_exact_nary.cu`), and differentiable soft-ILP scoring + reverse-mode VJP. | [dILP Training](/architecture/dilp-training), [Exact Induction](/neural/exact-induction) |
-| Native world models | `xlog-world-model` causal decoders (dense Qwen3 and Sparse MoE `Qwen4MoeEngine` over `qwen4_moe.cu`), SafeTensors/delta snapshots, and `NativeGridWorldModel` (universal sparse COO relational prior + CSR attention bias VJP + gated episode memory) over `tensor.cu` and cuBLAS. | [Python Reference](/reference/python#native-whole-frame-grid-model) |
+| Native world models | `xlog-world-model` causal decoders (dense Qwen3 and Sparse MoE `Qwen4MoeEngine` over `qwen4_moe.cu`), SafeTensors/delta snapshots, and `NativeGridWorldModel` (universal sparse COO relational prior + CSR attention bias VJP + gated episode memory) over `tensor.cu` and cuBLAS. | [Native World Models](/neural/world-models), [World Models API](/reference/world-models) |
 | Device resource management | Provider-owned stream-aware `CUmemoryPool` allocator stack, 64-bucket `BlockUseRegistry`, lazy stream frontiers, reusable 64 KiB + 2 MiB pinned staging pools, lazy 40-module CUDA loader, byte budgets, and deferred frees. | [Device Runtime](/architecture/device-runtime) |
 | Persistent join reuse | Build-side hash-index cache keyed by relation generation, schema, keys, and CUDA device. | [Adaptive Indexing](/architecture/adaptive-indexing) |
-| Solver services | GPU CNF representation, incremental assumption CDCL workspace with GPU UNSAT cores, standalone weighted partial MaxSAT (`GpuMaxSatSolver`, `xlog solve`, `pyxlog.solve_maxsat`), and `JointConstraintCarrier`. | [Solver Services](/architecture/solver-services) |
+| Solver services | GPU CNF representation, incremental assumption CDCL workspace with GPU UNSAT cores, standalone weighted partial MaxSAT (`GpuMaxSatSolver`, `xlog solve`, `pyxlog.solve_maxsat`), and `JointConstraintCarrier`. | [GPU SAT & MaxSAT](/solving/maxsat), [Solver Services](/architecture/solver-services) |
 
 Three terms from that table are worth naming plainly. A worst-case-optimal join
 (WCOJ) computes multiway patterns — such as triangles or cycles — without first
@@ -173,10 +170,8 @@ runs over it.
 ## Factorized execution routes
 
 Factorized execution keeps intermediate results in a compact, unexpanded form
-instead of materializing every row, which lowers peak memory. The routes below
-are available in tagged artifacts beginning with 0.10.0.
-
-The implemented routes are:
+instead of materializing every row, which lowers peak memory. The implemented
+routes are:
 
 - aggregate-fused WCOJ for selected triangle, 4-cycle, and clique aggregate
   shapes;

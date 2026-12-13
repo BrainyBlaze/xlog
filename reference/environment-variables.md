@@ -94,8 +94,6 @@ the rule shapes each dispatch handles. A *cost model* estimates which route will
 be cheaper for a given rule, and a *variable-order heuristic* chooses the order
 in which join variables are bound.
 
-The 4-cycle controls in this table have been available since 0.7.0.
-
 | Variable | Effect | Values / Default |
 |---|---|---|
 | `XLOG_CSE` | Enable runtime common-subexpression elimination. | `1`/`true`/`on`/`yes`; default off |
@@ -123,10 +121,6 @@ which combines several relations at once rather than one pair at a time. The
 *factorized delta* is the compressed incremental step of a recursive rule: each
 round of a recursive query derives only the newly-available facts (the *delta*),
 and "factorized" keeps that step compressed instead of listing every row.
-
-The Free Join, factorized-delta, aggregate-fusion, and strict-mode controls below
-have been available since 0.10.0. The 4-cycle kill switch has been available
-since 0.7.0.
 
 | Variable | Effect | Values / Default |
 |---|---|---|
@@ -162,9 +156,6 @@ the program to a logic circuit and counts its satisfying assignments. The exact
 engine works over Boolean formulas in CNF (conjunctive normal form — an AND of
 OR-clauses) and can check its own result with the built-in SAT solver; the size
 bounds below keep that step from overrunning GPU memory.
-
-The D4 compile and verification budget controls have been available since
-0.10.0.
 
 | Variable | Effect | Values / Default |
 |---|---|---|

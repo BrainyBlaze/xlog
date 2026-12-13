@@ -34,64 +34,20 @@ timescales. XLOG instead pre-compiles a *super-graph* — one program holding ev
 once — and activates individual candidates through continuous mask tensors optimized with
 Gumbel-Softmax:
 
-```
-Candidate rules          Logit tensor W (C floats)
-  ┌──────────┐              ┌───────────┐
-  │ r1: A←B,C│              │ w1  w2 .. │ ─── Gumbel-Softmax(τ) ──►  soft mask
-  │ r2: A←B,D│              │           │                               │
-  │ ...       │              └───────────┘                               ▼
-  └──────────┘                                              set_rule_mask_sparse()
-                                                                        │
-                                                                        ▼
-                                                            xlog evaluate (GPU)
-                                                                        │
-                                                                        ▼
-                                                              BCE loss + ∇W
-```
+<Frame caption="Candidate rules compile once into a tensorized super-graph; Gumbel-Softmax activates a sparse GPU mask and native BCE loss + candidate credit flow back to W via DLPack.">
+  <img className="block dark:hidden" src="/assets/diagrams/dilp-supergraph-masking-light.svg" alt="Tensorized super-graph masking: candidate rules and learnable logit tensor W feed Gumbel-Softmax(tau) into a GPU-resident sparse mask, XLOG super-graph evaluation, and native BCE loss with candidate credit, sending DLPack gradients back to update W." />
+  <img className="hidden dark:block" src="/assets/diagrams/dilp-supergraph-masking-dark.svg" alt="Tensorized super-graph masking: candidate rules and learnable logit tensor W feed Gumbel-Softmax(tau) into a GPU-resident sparse mask, XLOG super-graph evaluation, and native BCE loss with candidate credit, sending DLPack gradients back to update W." />
+</Frame>
 
 At convergence, `argmax(W)` picks the winning rule. Temperature annealing (τ → τ_floor) drives the
 soft mask toward a one-hot selection.
 
 ## Architecture Overview
 
-```
-                           Python (pyxlog.ilp)
-     ┌─────────────────────────────────────────────────────┐
-     │  train_only()                                       │
-     │    ├─ valid_candidates()  → candidate map           │
-     │    ├─ SparseMaskBackend.init_weights()              │
-     │    ├─ fixed-budget temperature schedule             │
-     │    └─ step loop ──────────────────────────┐         │
-     │         ├─ selected mask tensors          │         │
-     │         ├─ native ILP loss + credit       │ CUDA    │
-     │         ├─ DLPack loss / gradient         │         │
-     │         ├─ cand_probs.backward(credit)    │         │
-     │         └─ optimizer.step()               │         │
-     │                                           │         │
-     │  train_and_promote()                      │         │
-     │    ├─ train_only()                        │         │
-     │    ├─ trial compile (Rust)                │         │
-     │    └─ promotion gates                     │         │
-     └───────────────────────────────────────────┘         │
-                        │                                   │
-                        ▼                                   │
-     ┌────────────────────────────────────┐                │
-     │  Rust (xlog-runtime, xlog-cuda)   │                │
-     │    ├─ selected-device mask upload │◄───────────────┘
-     │    ├─ IlpRegistry (mask storage)  │
-     │    ├─ native loss/gradient path   │
-     │    ├─ batch_fact_membership()     │
-     │    ├─ batch_fact_membership_device() │
-     │    ├─ batch_tagged_credit()       │
-     │    └─ batch_tagged_credit_device()│
-     └────────────────────────────────────┘
-                        │
-                        ▼
-     ┌────────────────────────────────────┐
-     │  CUDA (kernels/ilp.cu)            │
-     │    └─ extract_nonzero_indices()   │
-     └────────────────────────────────────┘
-```
+<Frame caption="Three-layer dILP training stack: Python (pyxlog.ilp) drives multi-start training and promotion gates, Rust (xlog-runtime, xlog-cuda) owns IlpRegistry and native loss/credit APIs, and CUDA executes sparse mask and credit kernels on device.">
+  <img className="block dark:hidden" src="/assets/diagrams/dilp-architecture-light.svg" alt="dILP training architecture: host Python layer with train_only(), CUDA step loop, and train_and_promote() communicates via selected mask uploads and CUDA DLPack loss/credit with Rust (xlog-runtime, xlog-cuda, IlpRegistry), which dispatches GPU-resident CUDA kernels in ilp.cu, ilp_credit.cu, and ilp_exact.cu." />
+  <img className="hidden dark:block" src="/assets/diagrams/dilp-architecture-dark.svg" alt="dILP training architecture: host Python layer with train_only(), CUDA step loop, and train_and_promote() communicates via selected mask uploads and CUDA DLPack loss/credit with Rust (xlog-runtime, xlog-cuda, IlpRegistry), which dispatches GPU-resident CUDA kernels in ilp.cu, ilp_credit.cu, and ilp_exact.cu." />
+</Frame>
 
 ## Key Entry Points
 
@@ -110,38 +66,34 @@ soft mask toward a one-hot selection.
 | `pyxlog/ilp/types.py` | `TrainConfig`, `TrainResult`, `PromotionResult`, `LearnedArtifact`, etc. |
 | `pyxlog/ilp/exceptions.py` | `IlpConfigError`, `IlpCandidateError`, `IlpTrainingError` |
 
-### Rust (xlog-runtime, xlog-cuda)
+### Rust (xlog-runtime, xlog-cuda, xlog-induce)
 
 | File | Purpose |
 |------|---------|
 | `crates/xlog-runtime/src/ilp_registry.rs` | `IlpRegistry` — mask storage, `IlpTaggedResult` metadata |
-| `crates/xlog-runtime/tests/ilp_integration_tests.rs` | Rust-side integration tests for mask round-trips |
-| `crates/xlog-cuda/tests/ilp_kernel_tests.rs` | CUDA kernel unit tests (extract_nonzero_indices) |
+| `crates/xlog-induce/src/lib.rs` | Bounded exact binary/n-ary induction and differentiable soft-ILP VJP |
+| `crates/xlog-cuda/tests/ilp_kernel_tests.rs` | CUDA kernel unit tests (`extract_nonzero_indices`) |
+| `crates/xlog-cuda/tests/test_ilp_soft_score.rs` | CUDA soft-ILP scoring parity tests |
 
 ### CUDA Kernels
 
 | File | Purpose |
 |------|---------|
-| `crates/xlog-cuda/kernels/ilp.cu` | `extract_nonzero_indices()` — N³ mask → sparse index extraction |
-| `crates/xlog-cuda/kernels/ilp_exact.cu` | Bounded exact 2-body rule scoring (`ilp_exact_score`, `ilp_exact_score_chain_smem` with Bloom filter + 4-tier shared hash join, `ilp_exact_select_topk`) and differentiable soft-ILP scoring (`ilp_soft_score_f64`) — see [Bounded exact induction and soft-ILP](/neural/exact-induction) |
+| `crates/xlog-cuda/kernels/ilp.cu` | `extract_nonzero_indices()`, `ilp_coo_fill_from_mask`, selected-rule validation |
+| `crates/xlog-cuda/kernels/ilp_credit.cu` | `ilp_credit_forward_*`, `ilp_credit_backward_*` differentiable rule-credit passes |
+| `crates/xlog-cuda/kernels/ilp_exact.cu` | Bounded exact 2-body rule scoring (`ilp_exact_score`, `ilp_exact_score_chain_smem` with Bloom filter + 4-tier shared hash join, `ilp_exact_select_topk`) and differentiable soft-ILP scoring (`ilp_soft_score_f64`) — see [Bounded exact induction](/neural/exact-induction) |
+| `crates/xlog-cuda/kernels/ilp_exact_nary.cu` | `ilp_exact_nary_score` — bounded exact n-ary (`head_arity` `1..=8`) multi-atom rule scoring |
 
 ## Mask Backends
 
 The `MaskBackend` protocol abstracts how the learnable tensor W is applied to the XLOG executor:
 
-### SparseMaskBackend (default)
+<Frame caption="SparseMaskBackend (default) ranks O(C) candidate soft probabilities on CUDA and builds the executor mask in Rust without materializing an N³ tensor; DenseMaskBackend materializes O(N³) logits only for parity debugging.">
+  <img className="block dark:hidden" src="/assets/diagrams/dilp-mask-backends-light.svg" alt="Comparison of dILP mask backends: SparseMaskBackend transforms O(C) logits via Gumbel-Softmax and CUDA top-k into set_rule_mask_sparse_selected_device() without an N-cubed tensor; DenseMaskBackend flattens O(N-cubed) 3D soft masks through DLPack into set_rule_mask() for debug parity." />
+  <img className="hidden dark:block" src="/assets/diagrams/dilp-mask-backends-dark.svg" alt="Comparison of dILP mask backends: SparseMaskBackend transforms O(C) logits via Gumbel-Softmax and CUDA top-k into set_rule_mask_sparse_selected_device() without an N-cubed tensor; DenseMaskBackend flattens O(N-cubed) 3D soft masks through DLPack into set_rule_mask() for debug parity." />
+</Frame>
 
-```
-W (C logits) → Gumbel-Softmax(τ) → candidate_soft_probs (C,)
-                                          │
-                    argsort/top-k on CUDA in Python/Torch
-                                          │
-             set_rule_mask_sparse_selected_device(selected_ids, selected_soft_probs)
-                                          │
-                                          ▼
-                              Rust builds executor mask internally
-                              (no N³ tensor materialized, no full soft-vector device-to-host transfer)
-```
+### SparseMaskBackend (default)
 
 - Learnable params: `C` floats (one per candidate rule)
 - Memory: O(C) — typically C < 100
@@ -151,15 +103,6 @@ W (C logits) → Gumbel-Softmax(τ) → candidate_soft_probs (C,)
   it does not have the selected-candidate path's transfer boundary
 
 ### DenseMaskBackend (debug)
-
-```
-W (N×N×N logits) → Gumbel-Softmax(τ) → 3D soft mask
-                                              │
-                           flatten → DLPack → set_rule_mask()
-                                              │
-                                              ▼
-                                    Rust imports N³ tensor
-```
 
 - Learnable params: N³ floats (N = schema size)
 - Memory: O(N³) — expensive for large schemas
@@ -224,18 +167,18 @@ The source owns declarative `nn(...)`, `trainable_rule(...)`, and `train(...)`
 declarations. The result reports neural gradient norms, symbolic gradients,
 final symbolic weights, and a `RuleInventory` suitable for transfer audits.
 
-**Backbone coupling (since 0.12.0).** By default a neural body spec detaches the
+**Backbone coupling.** By default a neural body spec detaches the
 entity features `phi(x)` before uploading them for training, so gradient stops at
 the feature producer. Setting `NeuralBodySpec.train_phi_gradient = True` leaves
 `phi` attached, so gradient flows back into whatever computed the features. Only
 the autograd linkage changes — the uploaded values are byte-identical either way
-(`crates/pyxlog/python/pyxlog/ilp/neurosymbolic.py:114`).
+(`crates/pyxlog/python/pyxlog/ilp/neurosymbolic.py`).
 
-**Typed network registration (since 0.11.0).** `CompiledProgram.register_network`
+**Typed network registration.** `CompiledProgram.register_network`
 accepts keyword-only `arity=`, `arg_sorts=`, and `artifact_hash=`. The arity is
 *validated* against every `nn/4` declaration bound to that network name in the
 program rather than trusted: a mismatch raises `ValueError` naming both the
-declared and the passed arity (`crates/pyxlog/src/neural.rs:290`). Passing
+declared and the passed arity (`crates/pyxlog/src/neural.rs`). Passing
 `arg_sorts` without `arity` is rejected, as is an `arg_sorts` whose length differs
 from `arity`, or one containing a bool or a non-int element.
 `CompiledProgram.network_metadata(name)` reads the registration back as
@@ -489,7 +432,7 @@ matrix the loss gradient is built from.
 - **GA reliability gate**: default 50-seed statistical run (`test_ilp_ga_reliability.py`)
 - **GA performance/transfer tests**: `forward_p95_us` + host transfer accounting (`test_ilp_performance.py`)
 - **Dense/sparse parity**: every sparse-path test has a `debug_dense_mask=True` variant
-- Rust-side: `ilp_integration_tests.rs`, `ilp_kernel_tests.rs`
+- Rust-side: `xlog-induce` unit tests, `ilp_kernel_tests.rs`, `test_ilp_soft_score.rs`
 - CUDA certification: `extract_nonzero_indices` covered by kernel test suite
 
 ## See Also

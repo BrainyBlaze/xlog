@@ -29,8 +29,7 @@ Two properties are worth stating up front:
 
 ## Route families
 
-XLOG has a family of WCOJ routes. The right-hand column records the release line
-where each route first became available.
+XLOG dispatches six multiway and factorized route families:
 
 A few terms used in the table below: RIR is XLOG's *relational intermediate
 representation* — the internal form a rule body is lowered into before execution.
@@ -40,14 +39,14 @@ which is the blow-up factorized deltas avoid. A *helper-split* breaks a clique
 route into smaller helper sub-joins, and *variable-order metadata* is the
 per-route ordering hints the clique kernel needs.
 
-| Route | Availability | What it does |
+| Route | Scope | What it does |
 | --- | --- | --- |
-| Triangle WCOJ | Available since 0.6.2 | Dedicated route for recognized triangle bodies over supported key widths. |
-| 4-cycle WCOJ | Available since 0.7.0 | Dedicated route for recognized 4-cycle bodies. |
-| K-clique WCOJ | Available since 0.7.0 | Dedicated clique routes with variable-order metadata and helper-split support. |
-| Aggregate-fused WCOJ | Available since 0.10.0 | Computes selected grouped aggregates without materializing the full join output. |
-| Free Join | Available since 0.10.0 | Generalized GPU multiway route for eligible bodies that do not match a dedicated shape. |
-| Factorized recursive deltas | Available since 0.10.0 | Computes novel recursive tuples without materializing witness-multiplied delta joins. |
+| Triangle WCOJ | Dedicated 3-way shape | Dedicated route for recognized triangle bodies over `u32`, `u64`, and `Symbol` keys. |
+| 4-cycle WCOJ | Dedicated 4-way shape | Dedicated route for recognized 4-cycle bodies. |
+| K-clique WCOJ | Dedicated `K5`–`K8` shapes | Dedicated clique routes with variable-order metadata and helper-split support. |
+| Aggregate-fused WCOJ | Fused grouped aggregate | Computes selected grouped aggregates without materializing the full join output. |
+| Free Join | General multiway bodies | Generalized GPU multiway route for eligible bodies that do not match a dedicated shape. |
+| Factorized recursive deltas | Transitive-closure recursion | Computes novel recursive tuples without materializing witness-multiplied delta joins. |
 
 ## Planning pipeline
 
@@ -91,7 +90,7 @@ preserving semantics for that workload.
 ## Aggregate fusion
 
 Aggregate fusion computes grouped aggregates without first building the joined
-table. It has been available since 0.10.0.
+table.
 
 Ordinarily XLOG would materialize every joined tuple and then group them. Instead,
 this route reduces by a root variable directly inside the kernel, skipping that
@@ -105,7 +104,7 @@ that path would have returned.
 ## Free Join
 
 Free Join is the general multiway route for bodies that do not match a dedicated
-triangle or 4-cycle kernel. It has been available since 0.10.0.
+triangle or 4-cycle kernel.
 
 Instead of a shape-specific kernel, it uses a frontier-based GPU algorithm that
 handles a broader set of multiway bodies.
@@ -121,8 +120,7 @@ dedicated; Free Join is the fallback general route for everything else.
 
 ## Factorized recursive deltas
 
-This route speeds up recursive rules shaped like transitive closure. It has been
-available since 0.10.0.
+This route speeds up recursive rules shaped like transitive closure.
 
 In such rules, each iteration's *delta step* computes newly derived tuples. The
 factorized route computes those novel tuples grouped by root, rather than
@@ -142,7 +140,6 @@ recursive evaluation path.
 
 - WCOJ is not a universal join engine. It is a set of routes for specific
   multiway shapes; everything else runs on the ordinary path.
-- Free Join and factorized recursive deltas have been available since 0.10.0.
 - Result equality does not imply an optimized route ran. Use the dispatch counters
   above to confirm.
 - A fallback is not a failure. When a route's gate declines cleanly, that is the

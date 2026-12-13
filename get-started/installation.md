@@ -80,7 +80,7 @@ Public release archives are already built with `host-io`, so `xlog prob` prints 
 
 ## PyPI install
 
-Use this when you want to call xlog from Python. Install a published `pyxlog` wheel:
+Use this when you want to call XLOG from Python. Install a published `pyxlog` wheel (default features include `host-io` and `world-model` for `NativeCausalModel` / `NativeGridWorldModel`):
 
 ```bash
 pip install pyxlog
@@ -155,7 +155,11 @@ At runtime, xlog looks for kernels in this order and uses the first it finds:
 
 This is why `cargo install xlog-cli --features host-io` works without a sidecar `kernels/` directory (it falls through to step 4), while GitHub release archives and PyPI wheels still ship staged kernel artifacts (steps 1–2) for faster, architecture-specific startup when available.
 
-## Next steps
-
-- [Quickstart](/get-started/quickstart) — run your first program
-- [Language reference](/reference/language) — the full language surface
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/get-started/quickstart">
+    Run your first XLOG program from the CLI or Python.
+  </Card>
+  <Card title="Language reference" icon="book" href="/reference/language">
+    Complete syntax, scalar and list types, rules, aggregation, and pragmas.
+  </Card>
+</CardGroup>

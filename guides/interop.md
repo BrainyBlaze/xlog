@@ -266,11 +266,13 @@ carrier.solve_label_feasibility(3)                      # 3 = the abstain label
 first view: the second view sees the write, because both alias one allocation. A copying
 path would not.
 
-`export_buffer(name)` accepts `domains`, `scores`, `constraints`, `outputs`,
-`feasible_sets`, `logical_counts`, `map_results`, and `solve_status`; any other name
-raises `ValueError`. XLOG owns every one of these allocations, so a view is valid only
-while the carrier is alive — this is the opposite of the relation-export capsules above,
-which keep their buffers alive on their own.
+`export_buffer(name)` accepts `domains`, `scores`, `constraints`, `argument_arities`,
+`outputs`, `feasible_sets`, `logical_counts`, `map_results`, and `solve_status`; any
+other name raises `ValueError`. For higher-arity constraints (`max_arity > 2`), bind
+masks with `bind_role_signatures(role_masks)`, and run exact connected-component MAP
+inference with `solve_components_exact()`. XLOG owns every one of these allocations, so
+a view is valid only while the carrier is alive — this is the opposite of the
+relation-export capsules above, which keep their buffers alive on their own.
 
 <Warning>
 Writes you make through an exported view happen on **your** stream, not XLOG's. Either
@@ -314,10 +316,12 @@ survives the boundary. Ownership stays explicit: `ArrowDeviceArrayOwned` keeps t
 buffers alive until the FFI handle is released.
 
 Import over the same interface is **experimental** and compiled out by default. Build
-`pyxlog` with the `arrow-device-import` feature to enable it:
+and install `pyxlog` with the `arrow-device-import` feature using the local installer
+helper so CUDA kernels are staged for your target interpreter:
 
 ```bash
-maturin develop --features arrow-device-import
+python scripts/install_pyxlog_for_python.py --python /usr/local/bin/python \
+  --features extension-module,host-io,world-model,arrow-device-import
 ```
 
 With that feature, import wraps an `ArrowDeviceArrayOwned`'s device pointers as XLOG

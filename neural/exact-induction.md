@@ -296,14 +296,46 @@ for cand in soft_result["candidates"]:
 ```
 
 Each candidate dictionary reports `expected_positives`, `expected_negatives`,
-`soft_precision`, `soft_recall`, `soft_f1`, `mean_bce`, and `local_rank`. For
-end-to-end differentiable rule-ensemble optimization and neural perception VJP
-backpropagation, both `CompiledIlpProgram` and top-level `pyxlog` (backed by
-`xlog-induce`) expose `evaluate_soft_ensemble_and_grads`,
-`evaluate_soft_ensemble_vjp` (propagating an arbitrary upstream cotangent
-`∂L/∂pred[q]` into `∂L/∂θ`, `∂L/∂logit`, and `∂L/∂p_fact`, optionally exported as
-CUDA DLPack tensors via `return_dlpack_grads=True`), and `fit_soft_rule_ensemble`
-(Adam over smoothed BCE + L1).
+`soft_precision`, `soft_recall`, `soft_f1`, `mean_bce`, and `local_rank`.
+
+### End-to-end soft-ILP VJP and ensemble fitting
+
+For end-to-end differentiable rule-ensemble optimization and backpropagation into
+upstream neural fact probabilities, both `CompiledIlpProgram` and top-level `pyxlog`
+(backed by `xlog-induce`) expose `evaluate_soft_ensemble_and_grads`,
+`evaluate_soft_ensemble_vjp`, and `fit_soft_rule_ensemble`:
+
+```python
+import pyxlog
+
+relations = [
+    ("p_B", [1, 2], [2, 3], [0.9, 0.8]),
+    ("p_C", [2, 3], [4, 5], [0.85, 0.95]),
+]
+rules = [("chain", "p_B", "p_C")]
+queries = [(1, 4, 1.0), (2, 5, 1.0), (7, 8, 0.0)]
+
+# Propagate an arbitrary upstream cotangent dL/dpred into rule weights and input facts
+vjp = pyxlog.evaluate_soft_ensemble_vjp(
+    relations=relations,
+    query_pairs=[(1, 4), (2, 5), (7, 8)],
+    rules=rules,
+    rule_logits=[0.5],
+    upstream_grad_pred=[-1.0, -1.0, 1.0],
+    semantics="noisy_or",
+    return_dlpack_grads=True,   # exports f64 CUDA DLPack tensors when inputs are CUDA
+)
+
+# Optimize ensemble rule logits with Adam over smoothed BCE + L1 penalty
+fit = pyxlog.fit_soft_rule_ensemble(
+    relations=relations,
+    queries=queries,
+    rules=rules,
+    semantics="noisy_or",
+    learning_rate=0.05,
+    steps=100,
+)
+```
 
 ## Availability
 

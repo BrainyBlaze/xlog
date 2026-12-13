@@ -40,7 +40,8 @@ Throughout this page, a few recurring terms:
 | Why was a mined or induced rule kept, and what did it beat? | Induced-rule provenance | `InducedRuleProvenance` |
 | Did my incremental update stay incremental? | Relation-delta debugging | `apply_relation_delta_debug(...)`, `delta_stats()` |
 | What host traffic did the neural output provider record? | Host-transfer counters | `neural_hot_loop_diagnostics()` |
-| Why was a module import rejected? | Module diagnostics | `error[E0400]` for a missing module, `error[E0401]` for a cycle, `error[E0402]` for conflicting imported function definitions, `error[E0403]` for importing a predicate its source module keeps private, `error[E0404]` for an item the module does not export, `error[E0405]` for entry-file-only content, `error[E0406]` for a hidden dependency, `error[E0407]` for an unanchored logical path that identifies multiple loaded files, `error[E0408]` for incompatible predicate declarations, `error[E0409]` for a conflicting domain alias, `error[E0410]` for multiple definitions of an exported function name, `error[E0411]` for mixed predicate visibility within an imported module, `error[E0412]` for conflicting inferred head-column types of undeclared predicate contributions, or `error[E0413]` when a contributing clause contains invalid resolver-time type evidence |
+| Why was a module import rejected? | Module diagnostics | Typed codes `E0400`–`E0413` (missing module, cycle, visibility, schema or inferred-type conflict) — see [Module import rejection](/reference/errors#module-import-rejection) |
+| Did a query hit an iteration, tuple, or time quota? | Execution quotas | Fail-closed `CapacityExceeded` (`max_tuples_per_relation`, `max_total_tuples`), `Timeout` (`max_eval_ms`), or `Execution` (`max_iterations`) — see [Execution quotas](/reference/errors#execution-quotas) |
 | Was a pragma in an imported module ignored? | Ignored-pragma warnings | `warning[W0510]` on stderr from `xlog run` / `xlog prob` / `xlog explain`; `ModuleResolver::ignored_import_pragmas()` |
 | Which roles and source records annotate a stored complete fact? | Relation evidence | `relation(name)`, `evidence(name=None)` |
 | How long did each stratum take, and which fast join route fired? | Execution stats | `xlog run --stats` |
@@ -212,11 +213,15 @@ pub struct LogicDeltaReport {
 ```
 
 **How do I know it worked.** Compare `incremental_sccs` against `recomputed_sccs`: a
-healthy incremental update touches few recomputed SCCs. The nested `planner_telemetry`
-is the audit surface for the incremental planner. It reports cache reuse, the fallback
-decision, the count of affected / recomputed / incremental SCCs, estimated and measured
-delta speedups when available, and free-text planner advice about the
-incremental-versus-full tradeoff.
+healthy incremental update keeps most affected strata incremental. Both insertions and
+base-relation deletions on positive monotone SCCs run incrementally via GPU-native
+**Delete-and-Rederive (DRed)** (`over-delete → subtract → rederive + insert`); only
+non-monotone SCCs (negation, aggregation, or outer joins) and their dependents fall back
+to full SCC recomputation — or set `XLOG_DISABLE_DRED_IVM=1` to force full recomputation
+for A/B checks. The nested `planner_telemetry` is the audit surface for the incremental
+planner. It reports cache reuse, the fallback decision, the count of affected /
+recomputed / incremental SCCs, estimated and measured delta speedups when available, and
+free-text planner advice about the incremental-versus-full tradeoff.
 
 Relation callbacks receive the same changed-relation names and debug trace in their
 metadata payload; that path stays metadata-only too. Batch update dictionaries reject

@@ -13,13 +13,19 @@ code that depends on it.
 
 ## How to write one
 
-A pragma is a directive of the form `#pragma key = value`. Put it at the top of
-your program. The setting applies whenever that program is compiled and run:
+A pragma is a directive of the form `#pragma key = value` (with **no** trailing period).
+Put it at the top of your entry file; the setting applies whenever that program is
+compiled and run:
 
 ```xlog
-#pragma prob_engine = mc.
-#pragma prob_samples = 20000.
+#pragma prob_engine = mc
+#pragma prob_samples = 20000
 ```
+
+<Note>
+Unlike facts, rules, and declarations, `#pragma` directives do **not** end with a `.`.
+Adding a trailing period is a parse error.
+</Note>
 
 Here the program declares two things: use the `mc` probability engine (Monte
 Carlo — it estimates probabilities by random sampling instead of computing them

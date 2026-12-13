@@ -58,6 +58,22 @@ state reset would make the cached relation metadata unsafe to trust.
 The cache is byte-bounded. When a new index is inserted, older entries can be
 evicted until the new one fits. If it still cannot fit, the build is skipped.
 
+### CSE hash-index caching & static-EDB preservation
+
+Two companion caches extend build-side hash reuse across repeated multi-rule and
+incremental-session evaluations:
+
+- **CSE `JoinIndexV2` cache (`cse_join_index_cache`):** When runtime common
+  subexpression elimination (`XLOG_CSE=1` or relational world-model execution)
+  materializes a reusable subexpression, its build-side `JoinIndexV2` hash table is
+  cached alongside the CSE buffer and invalidated selectively per `RelId` when
+  upstream store mutations occur.
+- **Static-EDB reload preservation (`reload_relations_preserving_caches`):** When a
+  retained session reloads only a subset of dynamic base relations (for example
+  updating a per-step scene relation while static graph facts stay unchanged),
+  untouched static-EDB buffers, CSE buffers, CSE join indexes, persistent base join
+  indexes, and small-set guard caches survive across the reload.
+
 ## Configuration
 
 The runtime configuration can turn persistent hash indexes on or off explicitly.

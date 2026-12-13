@@ -306,7 +306,7 @@ plateau, so Adam is the practical default.
 
 ## Existential joins, mixtures, and graded masses
 
-- **Existential-join trainable bodies** (v0.10.0). A trainable body may join a
+- **Existential-join trainable bodies.** A trainable body may join a
   neural predicate to an ordinary relation on a variable that is not in the head. The
   neural predicate is grounded over the real join domain inside the circuit, then
   combined at the head with a logical OR. Per-event features arrive through a
@@ -315,7 +315,7 @@ plateau, so Adam is the practical default.
   be `0..N-1`, row-aligned with your targets; the join domain's own ids need not be
   dense — see `domain_ids` below. The planted graph is bounded (roughly six to seven
   events) by a fixed circuit buffer.
-- **Joint multi-rule mixtures** (v0.10.0). Several trainable clauses that share a head can be
+- **Joint multi-rule mixtures.** Several trainable clauses that share a head can be
   learned jointly as a noisy-OR mixture — a standard way to combine independent
   pieces of evidence into one probability. `evaluate_joint_mixture` reads the
   held-out result. A candidate may be guard-only, or it may carry a neural conjunct
@@ -323,24 +323,24 @@ plateau, so Adam is the practical default.
   hard-thresholded (using a straight-through estimator, which passes gradients as if
   the threshold were smooth). The thresholded output acts as an on/off gate on the
   candidate's eligibility, so it stays a derivation gate rather than soft truth mass.
-- **Graded per-binding candidate masses** (v0.10.0). `train_neurosymbolic_program(...,
+- **Graded per-binding candidate masses.** `train_neurosymbolic_program(...,
   candidate_masses={rule_id: tensor})` supplies per-binding confidences in `[0, 1]`.
   Each confidence multiplies into a candidate's eligibility, so the head probability
   becomes the noisy-OR over graded evidence masses. Map head bindings to world steps
   and masses to a fact's per-step confidence, and the guards train against an
   evolving trajectory. Omit the argument and the plain binary behavior is unchanged.
-- **Grouped circuit training** (v0.10.0). `forward_backward_grouped(queries,
+- **Grouped circuit training.** `forward_backward_grouped(queries,
   expected)` accumulates loss on the device and returns one host scalar per call,
   replacing per-query loss reads. That return is a host synchronization; this API
   alone does not establish ZERO TRANSFER for a complete training loop.
-- **Row-addressed join domains** (v0.11.0). `train_neurosymbolic_program(...,
+- **Row-addressed join domains.** `train_neurosymbolic_program(...,
   domain_ids={net: [...]})` states which domain constant occupies each row of
   `domain_inputs[net]`. The ids may be given in any order but must be distinct, and
   the same list is handed to the engine and to the torch path, so both resolve a
   constant to its row the same way. Omit it and xlog assumes the dense identity
   `0..D-1`, which it accepts only when the join relation's domain is exactly that
   range.
-- **Backbone coupling** (v0.12.0). Set `train_phi_gradient=True` on a
+- **Backbone coupling.** Set `train_phi_gradient=True` on a
   `NeuralBodySpec` and the entity features `phi(x)` are no longer detached on the
   training upload, so gradient reaches the feature producer too. It is off by
   default, and off is byte-identical to the previous path — only the autograd
@@ -370,6 +370,11 @@ channel is exposed.
 <Card title="Differentiable semirings" icon="dice" href="/probabilistic/engines#differentiable-semirings-and-pytorch-autograd">
   Train through compiled `XGCF` circuits with `log_prob`, `max_plus`, `min_plus`,
   `smooth_max`, or `smooth_min` semirings and `SemiringCircuitLayer`.
+</Card>
+
+<Card title="Native GPU world models" icon="microchip" href="/neural/world-models">
+  Run Qwen3 / Sparse MoE Qwen4 causal & multimodal decoders and relational Datalog grid
+  world models (`NativeGridWorldModel`) directly on XLOG's CUDA runtime.
 </Card>
 
 <Card title="Python bindings" icon="python" href="/reference/python">

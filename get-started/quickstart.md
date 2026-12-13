@@ -1,25 +1,17 @@
 # Quickstart
 
-Write, run, and inspect your first XLOG program, then explore the CLI's deterministic, probabilistic, and diagnostic subcommands.
+Write, run, and inspect your first XLOG program from the CLI or Python, then explore probabilistic inference, GPU MaxSAT solving, and profiling.
 
-XLOG lets you write a few logic rules — like "if there is an edge from X to Y,
-then Y is reachable from X" — and get the answer computed for you. This page
-takes you from an empty file to a running query in a couple of minutes.
+XLOG lets you write logic rules — like "if there is an edge from `X` to `Y`, then `Y` is reachable from `X`" — and execute them on an NVIDIA GPU. This page takes you from an empty file to a verified query result in a couple of minutes.
 
-By the end you will have written a program, run it from the command line, and
-confirmed the result by reading the table XLOG prints back.
-
-## Your first program
+## Your first program (CLI)
 
 <Steps>
 <Step title="Write the program">
 
-Create a file named `reachability.xlog`. It declares two relations, lists three
-edges, and defines what "reachable" means — including the recursive case, where
-reaching `Z` means you can already reach some `Y` that has an edge to `Z`. The
-last line, starting with `?-`, is the question you want answered.
+Create a file named `reachability.xlog`. It declares two typed relations, asserts three edges, defines transitive reachability recursively, and asks which nodes `1` can reach:
 
-```prolog
+```xlog
 pred edge(u32, u32).
 pred reach(u32, u32).
 
@@ -33,20 +25,19 @@ reach(X, Z) :- reach(X, Y), edge(Y, Z).
 ?- reach(1, N).
 ```
 
-This query asks: starting from node `1`, which nodes `N` can I reach?
-
 </Step>
 <Step title="Run it">
 
 ```bash
-./target/release/xlog run reachability.xlog
+xlog run reachability.xlog
 ```
+
+(If you built from source without installing onto `PATH`, run `./target/release/xlog` instead of `xlog`.)
 
 </Step>
 <Step title="Confirm it worked">
 
-XLOG prints the answer as a table. Starting from node `1` you can reach `2`, `3`,
-and `4`, so those are the rows you should see:
+XLOG prints the query answer as a table. Starting from node `1` you can reach `2`, `3`, and `4`:
 
 ```text
 __xlog_query_0
@@ -59,77 +50,83 @@ __xlog_query_0
 +-------+
 ```
 
-If you get these three rows, your program ran correctly.
+Seeing these three rows confirms your CUDA runtime and compiler path are working.
 
 </Step>
 </Steps>
 
+## Your first program (Python + PyTorch)
+
+Install `pyxlog` (`pip install pyxlog`) and hand CUDA query results straight to PyTorch over zero-copy DLPack:
+
+```python
+import pyxlog
+import torch
+
+program = pyxlog.LogicProgram.compile("""
+    pred edge(u32, u32).
+    pred reach(u32, u32).
+
+    edge(1, 2). edge(2, 3). edge(3, 4).
+
+    reach(X, Y) :- edge(X, Y).
+    reach(X, Z) :- reach(X, Y), edge(Y, Z).
+
+    ?- reach(1, N).
+""")
+
+result = program.evaluate()
+nodes = torch.from_dlpack(result.queries[0].tensors[0])
+print(nodes.device, nodes.tolist())
+# cuda:0 [2, 3, 4]
+```
+
+To supply dynamic input relations from PyTorch tensors or apply incremental updates (including GPU-native Delete-and-Rederive deletions), see [Python API (pyxlog)](/reference/python#logicprogram-deterministic).
+
 <Note>
-The [language reference](/reference/language) covers the full surface, and the
-repository's `examples/` directory contains annotated programs for lists and
-meta-predicates, magic sets, probabilistic aggregates, approximate inference,
-epistemic reasoning (`examples/epistemic/`), and Python neural-symbolic
-training (`examples/python/`).
+The repository's `examples/` directory contains annotated programs for basics, lists and meta-predicates, magic sets, probabilistic inference, epistemic reasoning (`examples/epistemic/`), and Python neural-symbolic training (`examples/python/`).
 </Note>
 
 ## CLI at a glance
 
-Once your first program runs, the same `xlog` command gives you other ways to
-execute and inspect a program. Each block below is a self-contained example; the
-comment says what it is for.
-
-Run a program and compute exact answers:
+The `xlog` binary covers deterministic Datalog, probabilistic inference, standalone GPU SAT/MaxSAT solving, and static plan inspection:
 
 ```bash
-# Deterministic execution
-./target/release/xlog run program.xlog
-./target/release/xlog run program.xlog --output csv
-./target/release/xlog run program.xlog --output arrow --output-dir ./results
+# Deterministic execution, structured output, and fail-closed execution quotas
+xlog run program.xlog
+xlog run program.xlog --output csv
+xlog run program.xlog --output json --materialize-relation reach
+xlog run program.xlog --output arrow --output-dir ./results
+xlog run program.xlog --max-iterations 100 --max-total-tuples 500000 --max-eval-ms 5000
+
+# External data via Arrow IPC
+xlog run program.xlog --input edge=graph.arrow
+
+# Worst-case-optimal join (WCOJ) and profiling statistics
+xlog run triangles.xlog --wcoj --stats
+xlog run program.xlog --stats --stats-format json
+
+# Probabilistic inference (exact Decision-DNNF or GPU-resident Monte Carlo)
+xlog prob program.xlog --prob-engine exact_ddnnf
+xlog prob program.xlog --prob-engine mc --samples 10000 --seed 42
+
+# Standalone GPU SAT / weighted partial MaxSAT (DIMACS .cnf / .wcnf)
+xlog solve instance.wcnf --output json
+
+# Static plan, provenance, and proof-trace diagnostics (no GPU required)
+xlog explain program.xlog
+xlog explain --format json program.xlog
 ```
 
-Feed in a table from an external file, using Arrow IPC (Apache Arrow's columnar
-format for exchanging tables between tools):
-
-```bash
-# External data (Arrow IPC)
-./target/release/xlog run program.xlog --input edge=graph.arrow
-```
-
-Run a program whose facts have probabilities and get the probability of each
-answer. `exact_ddnnf` computes exact probabilities; `mc` estimates them by
-Monte Carlo sampling (repeated random trials — faster, approximate):
-
-```bash
-# Probabilistic execution
-./target/release/xlog prob program.xlog --prob-engine exact_ddnnf
-./target/release/xlog prob program.xlog --prob-engine mc --samples 10000 --seed 42
-```
-
-Measure where time and memory go:
-
-```bash
-# Profiling
-./target/release/xlog run program.xlog --stats
-./target/release/xlog run program.xlog --stats --stats-format json
-```
-
-Ask XLOG to explain how it planned and executed a program:
-
-```bash
-# Explain diagnostics
-./target/release/xlog explain program.xlog
-./target/release/xlog explain --format json program.xlog
-```
-
-List every flag for a subcommand:
-
-```bash
-./target/release/xlog run --help
-```
-
-See the [CLI reference](/reference/cli) for the complete flag reference.
+Run `xlog <subcommand> --help` or see the [CLI reference](/reference/cli) for all eight subcommands and flags.
 
 ## Next steps
 
-- [Installation](/get-started/installation) — supported platform, source builds, PyPI, crates.io, and the CUDA kernel artifact model
-- [Language reference](/reference/language) — types, predicates, rules, modules, UDFs, aggregations, and pragmas
+<CardGroup cols={2}>
+  <Card title="Installation" icon="download" href="/get-started/installation">
+    Supported platforms, source builds, PyPI wheels, crates.io, and CUDA kernel artifacts.
+  </Card>
+  <Card title="How XLOG works" icon="diagram-project" href="/core-concepts/how-xlog-works">
+    Mental model of the shared frontend, IR routes, and GPU residency contract.
+  </Card>
+</CardGroup>

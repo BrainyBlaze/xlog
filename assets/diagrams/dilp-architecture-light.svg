@@ -1,0 +1,104 @@
+<!-- xlog diagram: dILP training architecture overview (light). Source: architecture/dilp-training.mdx. Three-layer stack: Python (pyxlog.ilp) orchestration and promotion gates, Rust (xlog-runtime, xlog-cuda) mask registry and loss/credit APIs, and GPU-resident CUDA kernels. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 422" font-family="Inter, system-ui, sans-serif">
+  <rect width="900" height="422" fill="#FBFBFD"/>
+  <defs>
+    <marker id="ada" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#6B6880"/>
+    </marker>
+  </defs>
+
+  <text x="28" y="38" font-size="16" font-weight="600" fill="#1E1B2E">dILP training architecture</text>
+  <text x="28" y="56" font-size="11" fill="#6B6880">Python orchestrates the training loop and promotion gates; Rust and CUDA own sparse masks, evaluation, and credit.</text>
+
+  <!-- HOST / Python layer -->
+  <text x="30" y="79" font-size="9" font-weight="600" letter-spacing="0.6" fill="#9B98B4" font-family="'JetBrains Mono','SF Mono',ui-monospace,Menlo,monospace">HOST &#183; PYTHON (pyxlog.ilp)</text>
+  <rect x="28" y="85" width="844" height="120" rx="8" fill="#FBFBFD" stroke="#B9B7C8" stroke-width="1.25" stroke-dasharray="4 3"/>
+
+  <!-- train_only() -->
+  <rect x="44" y="99" width="236" height="92" rx="7" fill="#F3F3F8" stroke="#1E1B2E" stroke-width="1.25"/>
+  <rect x="45.5" y="101" width="3.5" height="88" rx="1.75" fill="#0891B2"/>
+  <text x="58" y="118" font-size="11.5" font-weight="600" fill="#1E1B2E">train_only()</text>
+  <g font-size="8.5" fill="#6B6880" font-family="'JetBrains Mono','SF Mono',ui-monospace,Menlo,monospace">
+    <text x="58" y="135">valid_candidates() &#8594; map</text>
+    <text x="58" y="150">SparseMaskBackend.init_weights()</text>
+    <text x="58" y="165">fixed-budget &#964; schedule</text>
+    <text x="58" y="180">multi-start attempt loop</text>
+  </g>
+
+  <path d="M280,145 H302" stroke="#6B6880" stroke-width="1.5" fill="none" marker-end="url(#ada)"/>
+
+  <!-- Step loop -->
+  <rect x="304" y="99" width="286" height="92" rx="7" fill="#F3F3F8" stroke="#1E1B2E" stroke-width="1.25"/>
+  <rect x="305.5" y="101" width="3.5" height="88" rx="1.75" fill="#E11D48"/>
+  <text x="318" y="118" font-size="11.5" font-weight="600" fill="#1E1B2E">Step loop</text>
+  <rect x="498" y="106" width="82" height="15" rx="7.5" fill="#E11D48" fill-opacity="0.13"/>
+  <text x="539" y="116.5" text-anchor="middle" font-size="8" font-weight="600" fill="#E11D48" font-family="'JetBrains Mono','SF Mono',ui-monospace,Menlo,monospace">CUDA HOT LOOP</text>
+  <g font-size="8.5" fill="#6B6880" font-family="'JetBrains Mono','SF Mono',ui-monospace,Menlo,monospace">
+    <text x="318" y="135">selected CUDA mask tensors (top-k)</text>
+    <text x="318" y="150">compute_ilp_loss_grad_gpu()</text>
+    <text x="318" y="165">DLPack loss &amp; candidate credit</text>
+    <text x="318" y="180">cand_probs.backward() + optimizer.step()</text>
+  </g>
+
+  <path d="M590,145 H612" stroke="#6B6880" stroke-width="1.5" fill="none" marker-end="url(#ada)"/>
+
+  <!-- train_and_promote() -->
+  <rect x="614" y="99" width="242" height="92" rx="7" fill="#F3F3F8" stroke="#1E1B2E" stroke-width="1.25"/>
+  <rect x="615.5" y="101" width="3.5" height="88" rx="1.75" fill="#D97706"/>
+  <text x="628" y="118" font-size="11.5" font-weight="600" fill="#1E1B2E">train_and_promote()</text>
+  <g font-size="8.5" fill="#6B6880" font-family="'JetBrains Mono','SF Mono',ui-monospace,Menlo,monospace">
+    <text x="628" y="135">consumes TrainResult</text>
+    <text x="628" y="150">trial compile (Rust)</text>
+    <text x="628" y="165">6 promotion gates + holdout F1</text>
+    <text x="628" y="180">RuleInventory + committed_source</text>
+  </g>
+
+  <!-- Python <-> Rust arrows -->
+  <text x="380" y="223" text-anchor="end" font-size="9" fill="#6B6880" font-family="'JetBrains Mono','SF Mono',ui-monospace,Menlo,monospace">selected mask upload</text>
+  <path d="M390,205 V232" stroke="#6B6880" stroke-width="1.5" fill="none" marker-end="url(#ada)"/>
+  <text x="514" y="223" text-anchor="start" font-size="9" fill="#10B981" font-weight="600" font-family="'JetBrains Mono','SF Mono',ui-monospace,Menlo,monospace">DLPack loss &amp; credit (CUDA)</text>
+  <path d="M504,232 V207" stroke="#6B6880" stroke-width="1.5" fill="none" stroke-dasharray="4 3" marker-end="url(#ada)"/>
+
+  <!-- Rust layer -->
+  <rect x="28" y="234" width="844" height="72" rx="7" fill="#F3F3F8" stroke="#1E1B2E" stroke-width="1.25"/>
+  <rect x="29.5" y="236" width="3.5" height="68" rx="1.75" fill="#4F46E5"/>
+  <text x="46" y="255" font-size="12" font-weight="600" fill="#1E1B2E">Rust (xlog-runtime, xlog-cuda)</text>
+  <rect x="248" y="242" width="86" height="17" rx="8.5" fill="#4F46E5" fill-opacity="0.13"/>
+  <text x="291" y="254" text-anchor="middle" font-size="9" font-weight="600" fill="#4F46E5" font-family="'JetBrains Mono','SF Mono',ui-monospace,Menlo,monospace">IlpRegistry</text>
+
+  <g font-size="8.5" font-family="'JetBrains Mono','SF Mono',ui-monospace,Menlo,monospace">
+    <rect x="44" y="266" width="196" height="28" rx="5" fill="#FBFBFD" stroke="#B9B7C8" stroke-width="1"/>
+    <text x="142" y="283.5" text-anchor="middle" fill="#1E1B2E">selected-device mask upload</text>
+
+    <rect x="250" y="266" width="196" height="28" rx="5" fill="#FBFBFD" stroke="#B9B7C8" stroke-width="1"/>
+    <text x="348" y="283.5" text-anchor="middle" fill="#1E1B2E">native ILP loss &amp; credit</text>
+
+    <rect x="456" y="266" width="196" height="28" rx="5" fill="#FBFBFD" stroke="#B9B7C8" stroke-width="1"/>
+    <text x="554" y="283.5" text-anchor="middle" fill="#1E1B2E">batch_fact_membership[_device]</text>
+
+    <rect x="662" y="266" width="196" height="28" rx="5" fill="#FBFBFD" stroke="#B9B7C8" stroke-width="1"/>
+    <text x="760" y="283.5" text-anchor="middle" fill="#1E1B2E">batch_tagged_credit[_device]</text>
+  </g>
+
+  <path d="M450,306 V324" stroke="#6B6880" stroke-width="1.5" fill="none" marker-end="url(#ada)"/>
+
+  <!-- CUDA GPU-RESIDENT layer -->
+  <path d="M28,326 H860 L872,338 V392 H28 Z" fill="#ECEBFB" stroke="#4F46E5" stroke-width="1.25"/>
+  <rect x="40" y="334" width="104" height="15" rx="7.5" fill="#10B981"/>
+  <text x="92" y="344.5" text-anchor="middle" font-size="9" font-weight="600" fill="#FFFFFF" letter-spacing="0.5" font-family="'JetBrains Mono','SF Mono',ui-monospace,Menlo,monospace">GPU-RESIDENT</text>
+  <text x="156" y="346" font-size="12" font-weight="600" fill="#1E1B2E">CUDA kernels</text>
+  <text x="248" y="346" font-size="9.5" fill="#6B6880" font-family="'JetBrains Mono','SF Mono',ui-monospace,Menlo,monospace">ilp.cu &#183; ilp_credit.cu &#183; ilp_exact.cu</text>
+
+  <g font-size="8.5" font-family="'JetBrains Mono','SF Mono',ui-monospace,Menlo,monospace">
+    <rect x="40" y="357" width="264" height="24" rx="5" fill="#FBFBFD" stroke="#B9B7C8" stroke-width="1"/>
+    <text x="172" y="372.5" text-anchor="middle" fill="#1E1B2E">extract_nonzero_indices() &#183; ilp_coo_fill</text>
+
+    <rect x="316" y="357" width="264" height="24" rx="5" fill="#FBFBFD" stroke="#B9B7C8" stroke-width="1"/>
+    <text x="448" y="372.5" text-anchor="middle" fill="#1E1B2E">ilp_credit_{forward,backward}_*</text>
+
+    <rect x="592" y="357" width="264" height="24" rx="5" fill="#FBFBFD" stroke="#B9B7C8" stroke-width="1"/>
+    <text x="724" y="372.5" text-anchor="middle" fill="#1E1B2E">ilp_exact_score &#183; ilp_soft_score_f64</text>
+  </g>
+
+  <text x="28" y="411" font-size="10.5" fill="#6B6880">Strict GPU-native mode keeps masks, membership, tagged credit, and loss on CUDA via DLPack with zero column downloads per step.</text>
+</svg>

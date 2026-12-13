@@ -64,12 +64,18 @@ anonymous wildcard. It matches any value existentially — `not edge(X, _)` asks
 has *any* outgoing edge at all — and, because it introduces no named variable, it never
 needs to be bound beforehand.
 
-## A different kind of negation for probabilities
+## Negation in probabilistic and epistemic programs
 
 The `not` described here is the deterministic, two-valued negation of ordinary Datalog
-rules. Probabilistic programs use a distinct **well-founded** negation — a negation semantics
-that stays well-defined even when negation and recursion interact — over uncertain
-facts, which is evaluated differently and lives in its own surface.
+rules. Probabilistic and epistemic programs also support **well-founded** negation — a
+three-valued semantics (true, false, undefined) that remains well-defined when negation
+and recursion interact:
+
+- In [Probabilistic engines](/probabilistic/engines), exact inference handles accepted
+  non-monotone negation via host well-founded provenance construction before GPU circuit
+  compilation.
+- In [Epistemic reasoning](/epistemic/overview), modal cycles through negation execute
+  on XLOG's GPU-backed well-founded alternating-fixpoint plan.
 
 <Card title="Arithmetic and functions" icon="calculator" href="/language-guide/arithmetic-and-functions">
   Bind variables with `is`, compare values, and factor logic into reusable functions.
