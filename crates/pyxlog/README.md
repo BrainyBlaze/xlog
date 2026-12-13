@@ -5,25 +5,41 @@ logic programming runtime:
 
 - **GPU-backed Datalog** evaluation with CUDA-backed DLPack producers and
   zero-copy transient inputs and query-result handoffs (PyTorch, JAX, cuDF),
-  plus GPU-native Delete-and-Rederive (DRed) incremental deletion maintenance.
+  GPU-native Delete-and-Rederive (DRed) incremental deletion maintenance, and
+  fail-closed multi-tenant execution quotas (`max_iterations`,
+  `max_tuples_per_relation`, `max_total_tuples`, `max_eval_ms`).
   Persistent relation replacements and stored-relation exports use owned
   device-to-device copies.
 - **Probabilistic & semiring inference**: exact weighted model counting via
   knowledge compilation to device-resident arithmetic circuits, differentiable
   semirings (`log_prob`, `max_plus`, `min_plus`, `smooth_max`, `smooth_min`)
-  with batched multi-world circuits and PyTorch DLPack autograd
-  (`SemiringCircuitLayer`, `SemiringAnnealingSchedule`), plus seeded Monte Carlo
-  sampling with confidence intervals.
+  with dynamic runtime weights (`evaluate_semiring_with_weights`), batched
+  multi-world circuits, and PyTorch DLPack autograd (`SemiringCircuitLayer`,
+  `SemiringAnnealingSchedule`), plus seeded Monte Carlo sampling with confidence
+  intervals and conditioned epistemic evaluation with `dlpack_inputs` and
+  `return_grads`.
+- **Standalone GPU MaxSAT**: `solve_wcnf` and `solve_maxsat` backed by
+  stratified core-guided OLL/RC2, GPU assumption UNSAT-core extraction, and
+  Wallace binary-adder PB-to-CNF encoding.
 - **Neural-symbolic training**: neural predicates, circuit caching across
   iterations, and PyTorch autograd integration.
 - **Rule induction (dILP, exact, and soft-ILP)**: differentiable ILP with
-  GPU-resident credit assignment, bounded exact induction (`induce_exact`) with
-  Bloom-filter + shared hash join `CHAIN` scoring, and differentiable soft-ILP
-  (`induce_soft_native`) over continuous probabilistic relations.
+  GPU-resident credit assignment, bounded exact binary (`induce_exact`) and
+  n-ary (`induce_exact_nary`, head arity `1..=8`) induction with Bloom-filter +
+  shared hash join `CHAIN` scoring, and differentiable soft-ILP
+  (`induce_soft_native`, `evaluate_soft_ensemble_and_grads`,
+  `evaluate_soft_ensemble_vjp`, `fit_soft_rule_ensemble`) over continuous
+  probabilistic relations.
 - **Native world models** (default `world-model` feature): `NativeCausalModel`
-  and `NativeGridWorldModel` with 2D spatial RoPE, symbolic attention modulation,
-  recurrent episode-state truncated BPTT (`fit_sequence`), and SafeTensors
-  snapshots.
+  (supporting dense Qwen3 and hybrid BF16 `Qwen4MoeEngine` text + 27-layer ViT
+  multimodal vision + 3D M-RoPE, incremental `NativeCausalCache`, zero-router-drift
+  `fork_trainable`, verified delta snapshots, zero-sync GPU-resident Sparse MoE
+  decode, and `compute_digest=False` fast greedy/categorical selection) and
+  `NativeGridWorldModel` (with universal sparse COO `relational_route` /
+  `relational_value` prior + CSR attention bias VJP, GPU DRed relational
+  definitions, 2D spatial RoPE, symbolic attention modulation, calibrated
+  `color_loss_scale`, recurrent episode-state truncated BPTT `fit_sequence`,
+  and opt-in `gated_episode_memory`) with SafeTensors snapshots.
 - **Native relation evidence** with ordered roles, whole-fact provenance, and
   exact versioned manifest export/import paired with DLPack relation columns.
 
@@ -95,8 +111,10 @@ capture (`capture_segment`, `launch_segment`, `observe_segment`,
 `observe_standalone_policy_rows`), cold task diagnostics
 (`observe_cold_task_content`, `export_segment_proposal_diagnostics`), rule
 encoding (`encode_rule_insertion`), multi-session frozen context sharing
-(`freeze_model_contexts`, `handoff_model_context`, `frozen_member_index`), and
-multi-generation checkpoint save/restore (`save_checkpoint`,
+(`freeze_model_contexts`, `handoff_model_context`, `frozen_member_index`),
+GPU-sealed dual retention anchor barriers (`configure_retention_anchor`,
+`retention_anchor_state`), opt-in 32 KiB Merkle SHA-256 model contract profiles,
+and multi-generation checkpoint save/restore (`save_checkpoint`,
 `restore_checkpoint`).
 
 The obsolete legacy yield-loop and custody controller classes

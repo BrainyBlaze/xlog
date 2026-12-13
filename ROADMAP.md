@@ -2230,10 +2230,10 @@ on the GPU and hands its result buffers back to the caller without a host copy.
       match them exhaustively. The field names and values `--stats` prints are
       unchanged (`crates/xlog-runtime/src/profiler.rs:128`).
 
-## v0.12.0+ — Differentiable Semirings, GPU DRed, Soft-ILP, World Models & Runtime Performance
+## v0.12.0 - Differentiable Semirings, GPU DRed, Soft-ILP, World Models & Runtime Performance
 
 - [x] Full-workspace host-only CPU CI (`XLOG_NO_CUDA_CHECK=1`) and pure-CPU crate test suites (`#604`).
-- [x] Lazy-load all 39 CUDA kernel modules on demand, default to multi-architecture cubins (`sm_80,sm_89,sm_90[,sm_120]`), support `XLOG_SKIP_SEMANTIC_KERNELS`, and auto-gate `--frandom-seed` on NVCC >= 13.0 for CUDA 12.x/13.x compatibility (`#609`, `#620`).
+- [x] Lazy-load all CUDA kernel modules on demand, default to multi-architecture cubins (`sm_80,sm_89,sm_90[,sm_120]`), support `XLOG_SKIP_SEMANTIC_KERNELS`, and auto-gate `--frandom-seed` on NVCC >= 13.0 for CUDA 12.x/13.x compatibility (`#609`, `#620`).
 - [x] Stream-ordered `CUmemoryPool` async allocator (`#612`), warp-cooperative relational kernels with host-sync-free radix sort (`#613`), reusable 64 KiB pinned host staging pool (`#614`), and cached resident/WCOJ dispatch streams (`#631`).
 - [x] Epistemic invariance DAG memoization, elimination of redundant stratified compilation, and bounded in-process LRU compile cache for `LogicProgram::compile` and `compile_file` (`#615`, `#621`).
 - [x] First-class differentiable XGCF semirings (`LogProb`, `TropicalMaxPlus`, `TropicalMinPlus`, `SmoothMax`, `SmoothMin`) and batched multi-world semiring circuits with PyTorch DLPack autograd (`SemiringCircuitLayer`, `SemiringAnnealingSchedule`) (`#616`, `#618`).
@@ -2241,6 +2241,17 @@ on the GPU and hands its result buffers back to the caller without a host copy.
 - [x] Differentiable soft-ILP (`induce_soft_native`, `ilp_soft_score_f64`) and 4-tier Bloom-filter + shared hash join `CHAIN` scoring for exact and soft ILP (`#619`, `#635`).
 - [x] Modular `xlog-world-model` crate (`NativeCausalModel`, `NativeGridWorldModel` with 2D RoPE, symbolic attention modulation, recurrent episode-state BPTT, and attention-KL / parameter-norm diagnostics) behind default `world-model` feature (`#610`, `#632`).
 - [x] `DirectSemanticSession` 2-slab GPU runtime replacing legacy yield-loop Python bindings, with shared frozen-member descriptors, vectorized convergent cooperative publication copies, and standalone FP32 `mode == 0` policy backward (`#623`–`#630`, `#633`, `#634`).
+
+## v0.13.0 - Execution Quotas, Standalone GPU MaxSAT, Qwen4 MoE, Universal Relational Priors & Zero-Sync Runtime
+
+- [x] Multi-tenant execution quotas (`ExecutionQuotas`: per-relation and total live-store tuple caps, fixpoint iteration limits, and host-boundary wall-clock timeouts) across `xlog-core`, `xlog-runtime`, `xlog-gpu`, `xlog run`, and `pyxlog` (`#666`).
+- [x] Standalone GPU weighted partial MaxSAT solver (`GpuMaxSatSolver`, `xlog solve`, `pyxlog.solve_wcnf`, `pyxlog.solve_maxsat`) combining Wallace-tree binary-adder PB-to-CNF encoding with stratified core-guided OLL/RC2 search and GPU `sat_cdcl_solve_assumptions` UNSAT-core extraction (`#667`, `#668`).
+- [x] Bounded exact n-ary relational rule induction (`induce_exact_nary`, `head_arity` 1..=8, multi-atom join bodies) and differentiable soft-ILP reverse-mode VJP (`evaluate_soft_ensemble_and_grads`, `evaluate_soft_ensemble_vjp`, `fit_soft_rule_ensemble`) propagating gradients into upstream neural fact probabilities (`#639`, `#652`).
+- [x] Dynamic-weight exact semiring evaluation (`CompiledProgram.evaluate_semiring_with_weights`) without mutating static circuit weights (`#640`), plus caller-side `dlpack_inputs` and exact literal log-weight gradients (`return_grads=True`) on conditioned epistemic evaluation (`#641`).
+- [x] Relational runtime and CUDA micro-optimizations: stream-ordered sync elision, col-0 canonical sort-order propagation, static-EDB cache preservation across reloads, ground-guard lifting, runtime `Semi+Diff -> Anti` fusion, 4,096-row single-block shared-memory `small_sort_full_row_indices_typed`, single-launch radix prefix sums, 2 MiB large pinned host staging slabs, default `sm_100` Blackwell cubins on CUDA 12.8+, 64-bucket `SpanBucket` `BlockUseRegistry`, cached `stream_execution_id`, and lazy `StreamFrontierState` (`#648`–`#651`, `#653`, `#673`).
+- [x] Native BF16 `Qwen4MoeEngine` inside `xlog-world-model` and `pyxlog.NativeCausalModel`: 40-layer hybrid GQA + linear-attention + 256-expert Sparse MoE + Per-Layer Embeddings (`ple_storage`), multimodal ViT + 3D M-RoPE (`pixel_values`, `grid_thw`, `image_token_spans`), top-block training (`fork_trainable`, `fit_binary`, `fit_tokens`) with compact delta snapshots, GPU-resident single-token Sparse MoE decode (`qwen4_moe.cu`), fused 4-way/2-way input projections, and `compute_digest=False` zero-D2H token selection (`#654`–`#657`, `#672`, `#673`).
+- [x] `NativeGridWorldModel` relational prior and memory advances: typed relational rule kinds (`role`, `predicate`, `effect`, `hazard`, `subgoal`), smooth log-odds prior blending with learnable rule confidence, batched symbolic menu evaluation (`predict_symbolic_batch`), universal sparse COO relational prior + CSR structural attention bias with exact reverse-mode `relational_vjp`, `color_loss_scale`, 32-step `fit_sequence` chunks, and input-conditioned `gated_episode_memory` (`#638`, `#642`, `#643`, `#646`, `#647`, `#661`–`#665`, `#671`).
+- [x] `DirectSemanticSession` dual-anchor retention barrier (`configure_retention_anchor`, `retention_anchor_state`, `DIRECT_CKPT_VERSION = 2`, refusal reason `10`), Merkle `v3` 6-tuple `model_contract_layout`, observer-program resource isolation, and uniform policy-domain kernels (`#644`, `#645`, `#658`–`#660`, `#669`, `#670`).
 
 ## Future session and reasoning capabilities
 

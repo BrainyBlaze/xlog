@@ -277,6 +277,12 @@ each one reports, see
 [Epistemic rejections](/reference/errors#epistemic-rejections). The same boundaries
 are stated as language rules under
 [Epistemic support and boundaries](/reference/language#epistemic-support-and-boundaries).
+From Python, `CompiledLogicProgram.epistemic_evidence(dlpack_inputs=...)`,
+`evaluate_conditioned(prob_source, dlpack_inputs=...)`, and
+`prepare_conditioned(prob_source, dlpack_inputs=...).evaluate(return_grads=True)`
+let you feed caller-side CUDA DLPack relations into an acyclic epistemic program
+and condition an exact differentiable probabilistic circuit on the accepted world
+view — see [Python API: Epistemic evidence -> exact probability](/reference/python#epistemic-evidence---exact-probability).
 
 ## Reference
 

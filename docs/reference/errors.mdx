@@ -24,11 +24,13 @@ variants may be added without a breaking change.
 | `UnsafeVariable` | Domain safety violation: a variable is not bound in any positive body literal. |
 | `Configuration` | A supplied runtime setting is malformed; names the setting, rejected value, and expected domain. |
 | `ResourceExhausted` | A byte-addressed GPU allocation, buffer, or workspace exceeds its memory budget; carries the operation context, required bytes, and available bytes. It is not used for row, candidate, slot, dimension, or iteration limits. |
-| `CapacityExceeded` | A bounded count or representational capacity is insufficient; carries the context, required count, limit, and unit (for example candidates, rows, slots, or launch elements). |
+| `CapacityExceeded` | A bounded count or representational capacity is insufficient; carries the context, required count, limit, and unit (for example candidates, rows, tuples, slots, or launch elements). Also raised when `ExecutionQuotas` per-relation or total live-store tuple caps are exceeded. |
+| `Timeout` | Execution exceeded its configured wall-clock time budget (`ExecutionQuotas::max_eval_ms` / `--max-eval-ms`); carries the execution stage `context`, `elapsed_ms`, and `limit_ms`. Available since 0.13.0. |
 | `ConvergenceFailure` | A bounded iterative computation reached its iteration limit without convergence; resident Monte Carlo reports the unconverged and total world counts and the configured limit. |
 | `CompileCapacityExceeded` | The knowledge-compilation phase (the step, named D4, that turns the program into a compiled Boolean circuit) declined the input: the Boolean formula it was asked to compile — a formula in conjunctive normal form, or CNF — was too large to compile safely. Compiling it anyway would overrun the fixed-capacity output buffers and trigger a CUDA launch error that leaves the GPU unusable for the rest of the process. Means "too big to compile"; catchable; distinct from the verify-phase signal below. Available since 0.10.0. |
 | `VerifyBudgetExceeded` | The GPU verifier that checks whether two formulas are equivalent declined. Its conflict-driven SAT search (CDCL) ran out of the per-verify conflict budget before reaching a definite answer. An indeterminate result is never trusted as a proof. Available since 0.10.0. |
 | `Kernel` | GPU kernel launch or execution error. |
+| `FunctionResultNonFinite` | Observed non-finite FP32 values in a native causal-function result before update commit (mapped to `NativeFunctionResultNonFiniteError` in Python). |
 | `Type` | Type checking or inference error. |
 | `Compilation` | Compilation pipeline error (also carries the resident MC rejections, the exact aggregate cap declines, and the cross-predicate type mismatch described below). |
 | `UnsupportedEpistemicConstruct` | An epistemic construct known to the frontend but unsupported in the given context; names the construct and the context. Common source-level constructs are described under [Epistemic rejections](#epistemic-rejections). |
@@ -261,6 +263,21 @@ Both declines are catchable, and the caller can skip the query or fall back to
 the approximate `mc` engine. See
 [Environment variables](/reference/environment-variables) for the knobs.
 
+### Execution quotas
+
+Multi-tenant execution quotas (`ExecutionQuotas` in Rust, `--max-iterations` /
+`--max-tuples-per-relation` / `--max-total-tuples` / `--max-eval-ms` on `xlog run`,
+and the matching keyword arguments on `CompiledLogicProgram.evaluate` and
+`LogicRelationSession.evaluate`) abort runaway evaluations fail-closed before
+returning partial answers:
+
+- Exceeding `max_tuples_per_relation` or `max_total_tuples` declines with
+  `CapacityExceeded` (`unit: "tuples"`).
+- Exceeding `max_eval_ms` at a host operator, stratum, or fixpoint boundary
+  declines with `Timeout` (`elapsed_ms`, `limit_ms`).
+- Exceeding `max_iterations` in a recursive SCC or iterative epistemic refinement
+  loop declines with an `Execution` error naming the exhausted iteration limit.
+
 <Warning>
 A fail-closed decline is a diagnostic, not a result. It blocks an unsound or
 context-poisoning execution and explains why; it does not mean the query was
@@ -278,7 +295,8 @@ answered.
 | `KeyError` | `LogicRelationSession.relation(name)` or `evidence(name)` when the named relation is not currently stored. |
 | `BufferError` | A tensor-like DLPack producer reports a non-CUDA device from `__dlpack_device__()`. XLOG raises before calling `__dlpack__()` or consuming a capsule. |
 | `MemoryError` | The per-call memory limit: when `memory_mb` is passed to an evaluation and the provider's allocated bytes already exceed it, the call raises before evaluating. |
-| `RuntimeError` | Any `XlogError` propagated from the engine (including parse, compilation, kernel, execution, byte-memory exhaustion, count-capacity exhaustion, and convergence failure), host-output calls on a build without the `host-io` feature, and construction of fallback `RelationEvidence` when `pyxlog._native` is unavailable. |
+| `RuntimeError` | Any `XlogError` propagated from the engine (including parse, compilation, kernel, execution, byte-memory exhaustion, count/tuple-capacity exhaustion, `Timeout`, and convergence failure), host-output calls on a build without the `host-io` feature, and construction of fallback `RelationEvidence` when `pyxlog._native` is unavailable. |
+| `NativeFunctionResultNonFiniteError` (a `RuntimeError` subclass) | `NativeCausalModel.fit_binary` observed a non-finite FP32 causal-function result before update commit; parameters, optimizer state, and completed update counters remain unchanged. |
 | `IlpConfigError` (a `ValueError` subclass) | `induce_exact(backend="python")` without `XLOG_ALLOW_PYTHON_ILP_REFERENCE=1`. The Python reference scorer exists only to cross-check results (parity-only) and is never a production path. |
 | `CarrierRefused` (a `RuntimeError` subclass) | Every typed refusal from the device-resident joint-constraint solver (`JointConstraintCarrier`) except running out of fuel: registering a schema twice, a zero-capacity dimension, using the carrier before `register_schema`, rebinding already-bound signature masks, a signature-mask shape mismatch, solving before `bind_signatures`, running the top-two stage before feasibility has solved, a malformed component plan, an out-of-range abstain label index, or an unavailable joint-solve kernel. Available since 0.11.0. |
 | `SolverResourceExhausted` (a `RuntimeError` subclass) | A joint-constraint stage's fuel charge exceeds the session limit. The message is `solver fuel exhausted: spent {fuel_spent} of {fuel_limit} node expansions`. A refused charge leaves the meter unchanged. Component search also exposes per-row refusal through `solve_status`; inspect it rather than treating method return alone as exact acceptance. |

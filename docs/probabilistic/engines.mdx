@@ -229,6 +229,12 @@ layer = SemiringCircuitLayer(prog, semiring="smooth_max", query_index=0, schedul
 beta_step_100 = layer.step_annealing(100)
 ```
 
+When caller-owned literal log-weights change on every forward pass (such as neural
+logit outputs fed through `SemiringCircuitLayer`), `prog.evaluate_semiring_with_weights(log_weights_true, log_weights_false, semiring=..., beta=..., return_grads=...)`
+evaluates the compiled circuit against 1D FP64 CUDA DLPack tensors or float sequences
+of length `len(prog.prob_var_map())` without mutating the program's static circuit
+weights.
+
 For multi-world and batched workloads, the underlying `xlog-ir`, `xlog-cuda`
 (`xgcf_semiring_eval_all_levels_batched` / `xgcf_semiring_backward_all_levels_batched`),
 and `xlog-prob` layers also evaluate and differentiate batches of independent weight

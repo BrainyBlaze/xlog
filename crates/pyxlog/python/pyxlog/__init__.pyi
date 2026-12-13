@@ -18,6 +18,8 @@ from pyxlog._native import (
     register_process_resource_observer as register_process_resource_observer,
     resource_observer_device_certificate as resource_observer_device_certificate,
     NativeCausalModel as NativeCausalModel,
+    NativeCausalCache as NativeCausalCache,
+    NativeHiddenState as NativeHiddenState,
     NativeGridWorldModel as NativeGridWorldModel,
     NativeFunctionResultNonFiniteError as NativeFunctionResultNonFiniteError,
     NativeAcquisitionMask as NativeAcquisitionMask,
@@ -76,6 +78,9 @@ from pyxlog._native import (
     IlpProgramFactory as IlpProgramFactory,
     CompiledIlpProgram as CompiledIlpProgram,
     IlpTaggedCreditDeviceResult as IlpTaggedCreditDeviceResult,
+    evaluate_soft_ensemble_and_grads as evaluate_soft_ensemble_and_grads,
+    evaluate_soft_ensemble_vjp as evaluate_soft_ensemble_vjp,
+    fit_soft_rule_ensemble as fit_soft_rule_ensemble,
     # DLPack / Arrow utilities
     dlpack_roundtrip as dlpack_roundtrip,
     dlpack_is_cuda as dlpack_is_cuda,
