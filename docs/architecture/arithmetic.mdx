@@ -131,21 +131,10 @@ The expression tree is compiled into column references and operations, its input
 are staged as GPU buffers, and the CUDA helpers apply the operations to produce
 one output column.
 
-```text
-ArithExpr Tree
-    │
-    ▼
-Compile to Expr (column references + operations)
-    │
-    ▼
-Materialize intermediate columns as GPU buffers
-    │
-    ▼
-Apply operations using CudaKernelProvider arithmetic helpers
-    │
-    ▼
-Output column in projected CudaBuffer
-```
+<Frame caption="An ArithExpr tree compiles on the host into column references and typed operations, then stages inputs and runs arith.cu kernels on the GPU to produce one projected output column.">
+  <img className="block dark:hidden" src="/assets/diagrams/arithmetic-evaluation-pipeline-light.svg" alt="GPU arithmetic expression evaluation pipeline: host ArithExpr tree compiles to Expr column references and operations, dispatching to GPU-resident staged column buffers, CudaKernelProvider arith.cu typed operations, and a projected CudaBuffer output column." />
+  <img className="hidden dark:block" src="/assets/diagrams/arithmetic-evaluation-pipeline-dark.svg" alt="GPU arithmetic expression evaluation pipeline: host ArithExpr tree compiles to Expr column references and operations, dispatching to GPU-resident staged column buffers, CudaKernelProvider arith.cu typed operations, and a projected CudaBuffer output column." />
+</Frame>
 
 ### Relational floating-point order
 
