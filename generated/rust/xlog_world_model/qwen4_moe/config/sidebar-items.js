@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["PleStorageMode","Qwen4LayerKind"],"fn":["build_ple_head_tables","build_ple_layer_multipliers","compute_ple_ngram_row_ids"],"struct":["Qwen4TextConfig","Qwen4VisionConfig"]};

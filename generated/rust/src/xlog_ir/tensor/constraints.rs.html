@@ -106,7 +106,7 @@
 <a href=#106 id=106 data-nosnippet>106</a>        gather_columns: <span class="prelude-ty">Option</span>&lt;usize&gt;,
 <a href=#107 id=107 data-nosnippet>107</a>    ) -&gt; <span class="prelude-ty">Result</span>&lt;bool&gt; {
 <a href=#108 id=108 data-nosnippet>108</a>        <span class="kw">let </span>(arity, equal, fp32) = <span class="kw">match </span>tag {
-<a href=#109 id=109 data-nosnippet>109</a>            <span class="string">"tanh" </span>| <span class="string">"finite" </span>=&gt; (<span class="number">1</span>, <span class="bool-val">true</span>, <span class="bool-val">true</span>),
+<a href=#109 id=109 data-nosnippet>109</a>            <span class="string">"tanh" </span>| <span class="string">"sigmoid" </span>| <span class="string">"softmax_cols" </span>| <span class="string">"finite" </span>=&gt; (<span class="number">1</span>, <span class="bool-val">true</span>, <span class="bool-val">true</span>),
 <a href=#110 id=110 data-nosnippet>110</a>            <span class="string">"add" </span>=&gt; (<span class="number">2</span>, <span class="bool-val">true</span>, <span class="bool-val">false</span>),
 <a href=#111 id=111 data-nosnippet>111</a>            <span class="string">"multiply" </span>| <span class="string">"subtract" </span>| <span class="string">"divide" </span>=&gt; (<span class="number">2</span>, <span class="bool-val">true</span>, <span class="bool-val">true</span>),
 <a href=#112 id=112 data-nosnippet>112</a>            <span class="string">"matmul" </span>=&gt; (<span class="number">2</span>, <span class="bool-val">false</span>, <span class="bool-val">true</span>),

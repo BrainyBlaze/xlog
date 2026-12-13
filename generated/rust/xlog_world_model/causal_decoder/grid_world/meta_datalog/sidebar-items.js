@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["BUILTIN_INITIAL_ACQUISITION_RULE","EDIT_KIND_RELATIONAL_ACQUISITION_RULE","EDIT_KIND_RELATIONAL_DEFINITION","EDIT_KIND_SPATIAL_FEATURE","EDIT_KIND_SPATIAL_RULE"],"fn":["ast_predicate_hash","builtin_a0_digest"],"struct":["RelationalAcquisitionEvaluation","RelationalAcquisitionRule"]};

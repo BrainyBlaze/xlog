@@ -20,7 +20,7 @@ packaging, and the `xlog` CLI. Aggregate-fused worst-case-optimal joins (WCOJ),
 GPU Free Join, factorized recursive deltas, joint neural-symbolic mixtures, and
 grouped training are available in tagged artifacts beginning with 0.10.0.
 
-Two versions have followed. 0.11.0 added a device-resident joint-constraint
+Three versions have followed. 0.11.0 added a device-resident joint-constraint
 solver — a GPU handle that picks one label per entity under pairwise constraints
 and hands its result buffers back without a host copy — plus a memoized
 dynamic-programming solve stage for chain components too large to enumerate.
@@ -34,6 +34,16 @@ in-process LRU compile caching, `DirectSemanticSession` (replacing legacy
 yield-loop Python bindings), exact log-evidence and the CNF-variable-to-fact map
 (`EvalResult.log_z_e`, `CompiledProgram.prob_var_map`), native n-ary relation
 provenance, batched same-head rule unions, and imported-module pragma warnings.
+0.13.0 adds fail-closed multi-tenant execution quotas across the runtime, CLI,
+and Python bindings, a standalone GPU weighted partial MaxSAT solver (`xlog solve`,
+`pyxlog.solve_wcnf`, `pyxlog.solve_maxsat`) with stratified core-guided OLL/RC2
+search, bounded exact n-ary rule induction and soft-ILP reverse-mode VJP,
+dynamic-weight semiring evaluation and conditioned epistemic DLPack gradients,
+the native BF16 `Qwen4MoeEngine` (multimodal ViT + 3D M-RoPE, top-block training,
+delta snapshots, and GPU-resident Sparse MoE decode), universal sparse COO
+relational priors + CSR attention bias VJP + gated episode memory in
+`NativeGridWorldModel`, dual-anchor retention barriers in `DirectSemanticSession`,
+and 64-bucket `BlockUseRegistry` + lazy stream frontiers in `xlog-cuda`.
 
 The public Rust release boundary is the set of publishable crates listed in
 [Release Process](/architecture/release-process). `pyxlog` is shipped through
@@ -60,6 +70,55 @@ the architecture:
   met, execution stops rather than returning an unchecked result.
 - **Route counters and telemetry**: dispatch counts that record which optimized
   execution path actually fired.
+
+## Available since 0.13.0
+
+These public contracts are part of 0.13.0:
+
+- **Multi-tenant execution quotas** — fail-closed `ExecutionQuotas`
+  (`max_iterations`, `max_tuples_per_relation`, `max_total_tuples`,
+  `max_eval_ms`) enforced across `xlog-core`, `xlog-runtime`, `xlog-gpu`,
+  `xlog run`, `CompiledLogicProgram.evaluate`, and `LogicRelationSession.evaluate`.
+- **Standalone GPU weighted partial MaxSAT** — `GpuMaxSatSolver` in `xlog-solve`,
+  `xlog solve` in `xlog-cli`, and `pyxlog.solve_wcnf` / `pyxlog.solve_maxsat`,
+  combining Wallace-tree binary-adder pseudo-Boolean encoding with stratified
+  core-guided OLL/RC2 search and GPU `sat_cdcl_solve_assumptions` UNSAT-core
+  extraction.
+- **Bounded exact n-ary induction & soft-ILP reverse-mode VJP** —
+  `induce_exact_nary` (`pyxlog.ilp.induce_exact_nary`) for `head_arity` `1..=8`
+  and multi-atom join bodies, plus `evaluate_soft_ensemble_and_grads`,
+  `evaluate_soft_ensemble_vjp`, and `fit_soft_rule_ensemble` propagating exact
+  gradients into upstream neural fact probabilities.
+- **Dynamic-weight semirings & conditioned epistemic DLPack gradients** —
+  `CompiledProgram.evaluate_semiring_with_weights` evaluates caller-supplied
+  literal log-weight tables without mutating static circuit weights;
+  `evaluate_conditioned`, `prepare_conditioned`, and `epistemic_evidence` accept
+  caller-side CUDA `dlpack_inputs`, and `CompiledConditionedProgram.evaluate(return_grads=True)`
+  returns exact GPU literal log-weight gradients.
+- **Native BF16 `Qwen4MoeEngine` (`xlog-world-model` / `NativeCausalModel`)** —
+  40-layer hybrid GQA + linear-attention + 256-expert Sparse MoE + Per-Layer
+  Embeddings (`ple_storage="host_pinned" | "device"`), `NativeCausalCache`,
+  `NativeHiddenState`, multimodal ViT + 3D M-RoPE (`pixel_values`, `grid_thw`,
+  `image_token_spans`), top-block training (`fork_trainable`) with compact delta
+  snapshots, GPU-resident Sparse MoE decode (`qwen4_moe.cu`) with fused 4-way and
+  2-way projections, and `compute_digest=False` zero-D2H token selection.
+- **Universal relational priors & gated episode memory (`NativeGridWorldModel`)** —
+  typed relational rule kinds (`role`, `predicate`, `effect`, `hazard`, `subgoal`),
+  batched symbolic menu evaluation (`predict_symbolic_batch`), universal sparse
+  COO relational priors + CSR structural attention bias with exact reverse-mode
+  `relational_vjp`, `color_loss_scale`, 32-step `fit_sequence` chunks, and
+  input-conditioned `gated_episode_memory`.
+- **Dual-anchor retention barriers (`DirectSemanticSession`)** —
+  `configure_retention_anchor` and `retention_anchor_state` (`DIRECT_CKPT_VERSION = 2`,
+  refusal reason `10`), Merkle `v3` 6-tuple `model_contract_layout`,
+  observer-program resource isolation, and uniform policy-domain kernels.
+- **Zero-sync runtime & CUDA memory optimizations** — 64-bucket `SpanBucket`
+  `BlockUseRegistry`, cached `stream_execution_id`, lazy `StreamFrontierState`,
+  2 MiB large pinned staging slabs, default `sm_100,sm_120` Blackwell cubins on
+  CUDA 12.8+, 4,096-row single-block shared-memory `small_sort_full_row_indices_typed`,
+  stream-ordered sync elision, col-0 canonical sort-order propagation, static-EDB
+  cache preservation across reloads, ground-guard lifting, and runtime
+  `Semi+Diff -> Anti` fusion.
 
 ## Available since 0.12.0
 

@@ -21,20 +21,20 @@ Every crate in the xlog source tree, with a link to its generated API docs and a
 
 | Crate | Generated API | Responsibility |
 |-------|---------------|----------------|
-| `xlog-core` | [rustdoc](https://xlog.md/generated/rust/xlog_core/index.html) | Shared types (`ScalarType`, `Schema`, `AggOp`), strict configuration parsing, memory budgets, floating-point ordering, and common errors. |
+| `xlog-core` | [rustdoc](https://xlog.md/generated/rust/xlog_core/index.html) | Shared types (`ScalarType`, `Schema`, `AggOp`), `ExecutionQuotas`, strict configuration parsing, memory budgets, floating-point ordering, and common errors (`XlogError`, `Timeout`). |
 | `xlog-ir` | [rustdoc](https://xlog.md/generated/rust/xlog_ir/index.html) | Relational intermediate-representation nodes (`RirNode`), expressions (`Expr`), execution plans, and `XGCF` differentiable semiring types (`SemiringKind`, batched evaluation). |
-| `xlog-cuda` | [rustdoc](https://xlog.md/generated/rust/xlog_cuda/index.html) | CUDA provider (lazy module loading, `CUmemoryPool`, pinned staging pool), GPU buffers, PTX embedding, `DirectSemanticSession`, Arrow IPC/C Data interop, and DLPack support. |
+| `xlog-cuda` | [rustdoc](https://xlog.md/generated/rust/xlog_cuda/index.html) | CUDA provider (lazy 40-module loading, `CUmemoryPool`, 64 KiB + 2 MiB pinned staging slabs, 64-bucket `BlockUseRegistry`, lazy stream frontiers), GPU buffers, PTX embedding, `DirectSemanticSession`, Arrow IPC/C Data interop, and DLPack support. |
 | `xlog-stats` | [rustdoc](https://xlog.md/generated/rust/xlog_stats/index.html) | Runtime and compiler feedback through `StatsManager` and `StatsSnapshot`. |
-| `xlog-runtime` | [rustdoc](https://xlog.md/generated/rust/xlog_runtime/index.html) | Host-side executor, relation stores, profiling, GPU-native Delete-and-Rederive (DRed) incremental maintenance, and join index caches. |
-| `xlog-logic` | [rustdoc](https://xlog.md/generated/rust/xlog_logic/index.html) | Parser, stratification, AST-to-RIR lowering, memoized epistemic invariance analysis, optimization, and neural predicate syntax. |
-| `xlog-solve` | [rustdoc](https://xlog.md/generated/rust/xlog_solve/index.html) | Solver services, including GPU CDCL verification (conflict-driven clause learning, the standard algorithm for deciding Boolean satisfiability) and CLS SAT/MaxSAT paths (SAT = is a Boolean formula satisfiable; MaxSAT = satisfy as many clauses as possible). |
-| `xlog-gpu` | [rustdoc](https://xlog.md/generated/rust/xlog_gpu/index.html) | High-level GPU execution API, bounded in-process LRU compile cache, and integration buffers. |
-| `xlog-prob` | [rustdoc](https://xlog.md/generated/rust/xlog_prob/index.html) | Probabilistic provenance, CNF lowering, Decision-DNNF compilation, exact and differentiable semiring inference (single and batched multi-world), and Monte Carlo sampling. |
-| `xlog-cli` | [rustdoc](https://xlog.md/generated/rust/xlog/index.html) | Command-line execution surface for deterministic and probabilistic runs. The package renders under the Rust crate root `xlog`. |
+| `xlog-runtime` | [rustdoc](https://xlog.md/generated/rust/xlog_runtime/index.html) | Host-side executor, relation stores, fail-closed `ExecutionQuotas` enforcement, profiling, GPU-native Delete-and-Rederive (DRed) incremental maintenance, and join index caches. |
+| `xlog-logic` | [rustdoc](https://xlog.md/generated/rust/xlog_logic/index.html) | Parser, stratification, AST-to-RIR lowering, memoized epistemic invariance analysis, ground-guard lifting, optimization, and neural predicate syntax. |
+| `xlog-solve` | [rustdoc](https://xlog.md/generated/rust/xlog_solve/index.html) | Solver services, including GPU CDCL verification, incremental assumption solving with `analyzeFinal` UNSAT cores (`solve_assumptions_ws`), and standalone GPU weighted partial MaxSAT (`GpuMaxSatSolver`, Wallace binary-adder PB + stratified core-guided OLL/RC2). |
+| `xlog-gpu` | [rustdoc](https://xlog.md/generated/rust/xlog_gpu/index.html) | High-level GPU execution API, `evaluate_with_quotas`, bounded in-process LRU compile cache, and integration buffers. |
+| `xlog-prob` | [rustdoc](https://xlog.md/generated/rust/xlog_prob/index.html) | Probabilistic provenance, CNF lowering, Decision-DNNF compilation, exact and dynamic-weight differentiable semiring inference (single and batched multi-world), and Monte Carlo sampling. |
+| `xlog-cli` | [rustdoc](https://xlog.md/generated/rust/xlog/index.html) | Command-line execution surface for deterministic (`xlog run`), probabilistic (`xlog prob`), and standalone GPU MaxSAT (`xlog solve`) runs, plus inspection tools. The package renders under the Rust crate root `xlog`. |
 | `pyxlog` | [rustdoc](https://xlog.md/generated/rust/pyxlog/index.html) | Native Python extension crate. It is built for the Python package rather than published to crates.io. |
 | `xlog-neural` | [rustdoc](https://xlog.md/generated/rust/xlog_neural/index.html) | Neural-symbolic rule learning implementation. It is not a published crates.io package. |
-| `xlog-induce` | [rustdoc](https://xlog.md/generated/rust/xlog_induce/index.html) | Bounded exact induction and differentiable soft-ILP (`induce_soft_gpu`, `evaluate_ensemble_and_grads`, `fit_soft_rule_ensemble`). Not published to crates.io. |
-| `xlog-world-model` | [rustdoc](https://xlog.md/generated/rust/xlog_world_model/index.html) | Checkpoint-backed causal decoder (`NativeCausalModel`), SafeTensors snapshots (`CausalDecoderCheckpoint`), and `NativeGridWorldModel`. Not published to crates.io. |
+| `xlog-induce` | [rustdoc](https://xlog.md/generated/rust/xlog_induce/index.html) | Bounded exact binary and n-ary induction (`induce_exact`, `induce_exact_nary`) and differentiable soft-ILP (`induce_soft_gpu`, `evaluate_ensemble_and_grads`, `evaluate_ensemble_vjp`, `fit_soft_rule_ensemble`). Not published to crates.io. |
+| `xlog-world-model` | [rustdoc](https://xlog.md/generated/rust/xlog_world_model/index.html) | Checkpoint-backed causal decoders (`NativeCausalModel` for dense Qwen3 and native BF16 `Qwen4MoeEngine`), SafeTensors and delta snapshots (`CausalDecoderCheckpoint`), and `NativeGridWorldModel`. Not published to crates.io. |
 | `xlog-cuda-tests` | [rustdoc](https://xlog.md/generated/rust/xlog_cuda_tests/index.html) | CUDA-facing workspace test crate. It is not a published crates.io package. |
 | `xlog-integration` | [rustdoc](https://xlog.md/generated/rust/xlog_integration/index.html) | Integration test crate. It is not a published crates.io package. |
 
@@ -87,28 +87,52 @@ Recent workspace additions extend the public Rust surfaces across four crates:
   `SmoothMax { beta }`, `SmoothMin { beta }`) drives both CPU reference evaluators
   (`eval_semiring`, `eval_semiring_and_grads`, `eval_semiring_batched`,
   `eval_semiring_and_grads_batched`) and GPU evaluators on `ExactDdnnfProgram`
-  (`evaluate_semiring`, `evaluate_semiring_with_grads`) plus cached multi-world
-  kernels (`eval_semiring_grads_inplace_fused_batched`).
-- **GPU-native Delete-and-Rederive (DRed)** (`xlog-runtime`):
+  (`evaluate_semiring`, `evaluate_semiring_with_grads`, and dynamic-weight
+  `evaluate_semiring_with_weights`) plus cached multi-world kernels
+  (`eval_semiring_grads_inplace_fused_batched`).
+- **Multi-tenant execution quotas & GPU-native Delete-and-Rederive (DRed)** (`xlog-core`, `xlog-runtime`, `xlog-gpu`):
+  `xlog_core::ExecutionQuotas` (`max_iterations`, `max_tuples_per_relation`,
+  `max_total_tuples`, `max_eval_ms`) enforces fail-closed tuple-cardinality caps
+  (`XlogError::CapacityExceeded`), iteration bounds, and host-boundary wall-clock
+  timeouts (`XlogError::Timeout`) across `Executor` and `LogicProgram::evaluate_with_quotas`.
   `Executor::apply_deltas_and_recompute` automatically maintains positive monotone
   SCCs incrementally under deletions (`over-delete → subtract → rederive + insert`),
   while falling back cleanly to exact full-SCC recomputation for non-monotone SCCs
   or when `XLOG_DISABLE_DRED_IVM=1` is set.
-- **Differentiable soft-ILP** (`xlog-induce`):
+- **Standalone GPU weighted partial MaxSAT** (`xlog-solve`):
+  `GpuMaxSatSolver`, `WcnfInstance::from_dimacs_wcnf`, and
+  `GpuCdclWorkspace::solve_assumptions_ws` solve DIMACS `.cnf` and `.wcnf` instances
+  on GPU by combining Wallace-tree binary-adder pseudo-Boolean encoding with
+  stratified core-guided OLL/RC2 search and GPU `sat_analyze_final` UNSAT cores.
+- **Bounded exact n-ary induction & differentiable soft-ILP VJP** (`xlog-induce`):
+  `induce_exact_nary` scores multi-atom rules with `head_arity` in `1..=8`;
   `SoftLogicSemantics` (`ProbabilisticNoisyOr`, `GodelMaxMin`,
   `SmoothMaxProduct { beta }`), `score_soft_candidate_rules`, `induce_soft_gpu`,
-  `evaluate_ensemble_and_grads` (exact `∂L/∂θ`, `∂L/∂logit`, `∂L/∂p_fact`), and
-  `fit_soft_rule_ensemble` (Adam over smoothed BCE + L1).
+  `evaluate_ensemble_and_grads`, `evaluate_ensemble_vjp` (arbitrary upstream
+  `∂L/∂pred[q]` into `∂L/∂θ`, `∂L/∂logit`, `∂L/∂p_fact`), and
+  `fit_soft_rule_ensemble` (Adam over smoothed BCE + L1) support end-to-end
+  differentiable rule learning.
 - **Modular world models** (`xlog-world-model`):
-  re-exports `NativeCausalModel`, `NativeLogits`, `CausalDecoderCheckpoint`, and
-  `NativeGridWorldModel` (including 2D spatial RoPE, symbolic attention modulation,
-  recurrent episode-state truncated-BPTT `fit_sequence_with_scope`, `parameter_norms`,
-  and `attention_kl`).
+  re-exports `NativeCausalModel` (dense Qwen3 plus native BF16 `Qwen4MoeEngine`
+  with `Qwen4KvCache`, multimodal ViT + 3D M-RoPE, top-block training, delta
+  snapshots, and zero-sync GPU-resident Sparse MoE decode), `NativeLogits`,
+  `CausalDecoderCheckpoint`, `NativeGridWorldModel` (2D spatial RoPE, symbolic
+  attention modulation, up to 8 recurrent episode-state slots with optional
+  `spatial_episode_state` and input-conditioned `gated_episode_memory`, up to
+  32-step truncated-BPTT `fit_sequence_with_options`, `color_loss_scale`,
+  `signed_value_head`, `GridWorldRollout`, `parameter_norms`, and `attention_kl`),
+  typed relational definitions (`role`, `predicate`, `effect`, `hazard`, `subgoal`,
+  `predict_symbolic_batch`, universal sparse COO relational priors + CSR attention
+  bias with exact reverse-mode `relational_vjp`), executable meta-Datalog language
+  constraints (`LanguageConstraint::DatalogConstraint`, `ast_predicate_hash`), and
+  versioned Datalog acquisition rules.
 - **Direct semantic session** (`xlog-cuda`, feature `semantic-policy`):
   `DirectSemanticSession` and `SemanticFrozenModelContext::for_member` provide the
   two-slab GPU runtime, CUDA graph segment capture, shared frozen-member rule
-  descriptors, standalone FP32 `mode == 0` policy backward, and multi-generation
-  checkpoint restore.
+  descriptors, standalone FP32 `mode == 0` policy backward, monotonic dual-anchor
+  retention barriers (`configure_retention_anchor`, `retention_anchor_state`,
+  `DIRECT_CKPT_VERSION = 2`), Merkle `v3` `model_contract_layout`, and
+  multi-generation checkpoint restore.
 
 ## Semantic task programs
 

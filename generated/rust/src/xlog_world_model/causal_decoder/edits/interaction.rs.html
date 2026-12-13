@@ -70,7 +70,7 @@
 <a href=#70 id=70 data-nosnippet>70</a>                call_sources(functions, function, supplied, cache)<span class="question-mark">?
 <a href=#71 id=71 data-nosnippet>71</a>            </span>}
 <a href=#72 id=72 data-nosnippet>72</a>            Op::Tanh { input } =&gt; values[<span class="kw-2">*</span>input].nonlinear(),
-<a href=#73 id=73 data-nosnippet>73</a>            Op::Multiply { left, right } | Op::MatMul { left, right } =&gt; {
+<a href=#73 id=73 data-nosnippet>73</a>            Op::Multiply { left, right } | Op::MatMul { left, right, .. } =&gt; {
 <a href=#74 id=74 data-nosnippet>74</a>                values[<span class="kw-2">*</span>left].product(values[<span class="kw-2">*</span>right])
 <a href=#75 id=75 data-nosnippet>75</a>            }
 <a href=#76 id=76 data-nosnippet>76</a>            Op::Divide { left, right } =&gt; values[<span class="kw-2">*</span>left].product(values[<span class="kw-2">*</span>right].nonlinear()),

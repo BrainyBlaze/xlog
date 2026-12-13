@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["is_qwen4_delta_snapshot","read_verified_delta_snapshot","write_delta_snapshot"],"struct":["Qwen4DeltaMetadata","Qwen4DeltaParamBytes","VerifiedQwen4Delta"]};

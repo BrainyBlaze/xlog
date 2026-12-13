@@ -28,9 +28,9 @@
 <a href=#28 id=28 data-nosnippet>28</a>    DirectCheckpointSummary, DirectEditComponentDiagnostic, DirectFeedbackIntervention,
 <a href=#29 id=29 data-nosnippet>29</a>    DirectFoldAssignment, DirectHostIoDelta, DirectOutputIntent, DirectPolicyGradients,
 <a href=#30 id=30 data-nosnippet>30</a>    DirectPolicyInputs, DirectProposalStepDiagnostics, DirectPublishedState,
-<a href=#31 id=31 data-nosnippet>31</a>    DirectRuleLibraryInput, DirectSemanticSession, DirectStandalonePolicyRow,
-<a href=#32 id=32 data-nosnippet>32</a>    DirectStandalonePolicyRowOutcome, DirectStepContinuationInput, DirectStepInputViews,
-<a href=#33 id=33 data-nosnippet>33</a>    DirectStepOutcome,
+<a href=#31 id=31 data-nosnippet>31</a>    DirectRetentionAnchorState, DirectRuleLibraryInput, DirectSemanticSession,
+<a href=#32 id=32 data-nosnippet>32</a>    DirectStandalonePolicyRow, DirectStandalonePolicyRowOutcome, DirectStepContinuationInput,
+<a href=#33 id=33 data-nosnippet>33</a>    DirectStepInputViews, DirectStepOutcome,
 <a href=#34 id=34 data-nosnippet>34</a>};
 <a href=#35 id=35 data-nosnippet>35</a><span class="kw">pub use </span>semantic_transition::{
 <a href=#36 id=36 data-nosnippet>36</a>    SemanticDetachedColdTaskContext, SemanticEvaluationForkOrigin,
@@ -94,8 +94,8 @@
 <a href=#94 id=94 data-nosnippet>94</a>};
 <a href=#95 id=95 data-nosnippet>95</a><span class="kw">pub use </span>semantic_training_view::{
 <a href=#96 id=96 data-nosnippet>96</a>    validate_training_view_layout, SemanticCleanConditioningLaw, SemanticMaskWeightingLaw,
-<a href=#97 id=97 data-nosnippet>97</a>    SemanticSelectedTrainingView, SemanticTrainingCanary, SemanticTrainingCanaryKind,
-<a href=#98 id=98 data-nosnippet>98</a>    SemanticTrainingCanaryRecord, SemanticTrainingCanaryRefusalReason,
+<a href=#97 id=97 data-nosnippet>97</a>    SemanticRetentionAnchorRecord, SemanticSelectedTrainingView, SemanticTrainingCanary,
+<a href=#98 id=98 data-nosnippet>98</a>    SemanticTrainingCanaryKind, SemanticTrainingCanaryRecord, SemanticTrainingCanaryRefusalReason,
 <a href=#99 id=99 data-nosnippet>99</a>    SemanticTrainingCanaryRefusalRecord, SemanticTrainingCanarySource, SemanticTrainingDomain,
 <a href=#100 id=100 data-nosnippet>100</a>    SemanticTrainingManifest, SemanticTrainingObjective, SemanticTrainingObjectiveGroup,
 <a href=#101 id=101 data-nosnippet>101</a>    SemanticTrainingObjectiveGroupKind, SemanticTrainingObjectiveGroupRecord,
@@ -203,4 +203,23 @@
 <a href=#203 id=203 data-nosnippet>203</a>};
 <a href=#204 id=204 data-nosnippet>204</a>
 <a href=#205 id=205 data-nosnippet>205</a><span class="kw">pub use </span>semantic_transition::SemanticColdModelWorkResult;
+<a href=#206 id=206 data-nosnippet>206</a>
+<a href=#207 id=207 data-nosnippet>207</a><span class="attr">#[doc(hidden)]
+<a href=#208 id=208 data-nosnippet>208</a></span><span class="kw">pub fn </span>observe_cold_task_statement_bytes_for_test(
+<a href=#209 id=209 data-nosnippet>209</a>    records: SemanticAdmissionRecords,
+<a href=#210 id=210 data-nosnippet>210</a>    limits: SemanticAdmissionLimits,
+<a href=#211 id=211 data-nosnippet>211</a>    statement_records: <span class="kw-2">&amp;</span>[u32],
+<a href=#212 id=212 data-nosnippet>212</a>    allowed_support_records: <span class="kw-2">&amp;</span>[u32],
+<a href=#213 id=213 data-nosnippet>213</a>    observation: SemanticTaskObservation,
+<a href=#214 id=214 data-nosnippet>214</a>    task_ground: <span class="kw-2">&amp;</span>SemanticTaskGround,
+<a href=#215 id=215 data-nosnippet>215</a>) -&gt; <span class="prelude-ty">Result</span>&lt;(SemanticTaskContentIdentity, Vec&lt;Vec&lt;u8&gt;&gt;), SemanticTransitionError&gt; {
+<a href=#216 id=216 data-nosnippet>216</a>    semantic_transition::TaskEvaluationBinding::observe_cold_task_statement_bytes_for_test(
+<a href=#217 id=217 data-nosnippet>217</a>        records,
+<a href=#218 id=218 data-nosnippet>218</a>        limits,
+<a href=#219 id=219 data-nosnippet>219</a>        statement_records,
+<a href=#220 id=220 data-nosnippet>220</a>        allowed_support_records,
+<a href=#221 id=221 data-nosnippet>221</a>        observation,
+<a href=#222 id=222 data-nosnippet>222</a>        task_ground,
+<a href=#223 id=223 data-nosnippet>223</a>    )
+<a href=#224 id=224 data-nosnippet>224</a>}
 </code></pre></div></section></main></body></html>

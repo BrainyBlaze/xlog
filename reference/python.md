@@ -21,11 +21,12 @@ will make those methods appear missing.
 
 The `pyxlog` Python module provides:
 
-- Deterministic (ordinary, non-probabilistic) Datalog execution via `LogicProgram`
-- Probabilistic inference (facts and rules carry probabilities) via `Program`
+- Deterministic (ordinary, non-probabilistic) Datalog execution via `LogicProgram`, with GPU-native Delete-and-Rederive (DRed) incremental maintenance and fail-closed multi-tenant execution quotas
+- Probabilistic and dynamic-weight differentiable semiring inference via `Program` and `SemiringCircuitLayer`, plus conditioned epistemic evaluation with DLPack inputs and exact gradients
+- Standalone GPU Boolean SAT and weighted partial MaxSAT solving (`solve_wcnf`, `solve_maxsat`) via `xlog-solve`
 - Term embedding registration and lookup via `register_embedding` / `forward_embedding`
-- Differentiable inductive logic programming (ILP) — learning Datalog rules from
-  labeled examples — via `pyxlog.ilp`
+- Differentiable inductive logic programming (dILP), bounded exact binary and n-ary induction (`induce_exact`, `induce_exact_nary`), and soft-ILP reverse-mode VJP (`induce_soft_native`, `evaluate_soft_ensemble_vjp`, `fit_soft_rule_ensemble`) via `pyxlog.ilp`
+- Native GPU world models (`NativeCausalModel` for dense Qwen3 and Sparse MoE Qwen4 with `NativeCausalCache` / `NativeHiddenState`, plus `NativeGridWorldModel`) and `DirectSemanticSession`
 - Reusable diagnostics for downstream applications ("external consumers"):
   learned-rule inventories, audits of the tight GPU inner loop ("hot loop"), and
   grouped transfer metrics
@@ -86,7 +87,7 @@ and are not tracked in git.
 Build features are compile-time flags that turn optional API surfaces on:
 
 - `host-io` *(default)*: enable host-read convenience APIs (e.g. `CompiledProgram.evaluate(...)`, `evaluate_semiring(...)`)
-- `world-model` *(default)*: enable `xlog-world-model` bindings (`NativeCausalModel`, `NativeGridWorldModel`, `NativeGridMemory`, `NativeAcquisitionMask`, `NativeLogits`)
+- `world-model` *(default)*: enable `xlog-world-model` bindings (`NativeCausalModel`, `NativeCausalCache`, `NativeHiddenState`, `NativeGridWorldModel`, `NativeGridMemory`, `NativeAcquisitionMask`, `NativeLogits`)
 - `extension-module`: build as a Python extension module via `pyo3/extension-module`
 - `arrow-device-import`: enable experimental Arrow C Device export/import helpers
 - `semantic-policy`: enable `DirectSemanticSession` and supplied numerical-policy kernels (requires `XLOG_SEMANTIC_POLICY_HEADER`, `XLOG_SEMANTIC_POLICY_SHA256`, and `XLOG_SEMANTIC_POLICY_NAMESPACE`)
@@ -101,7 +102,7 @@ python scripts/install_pyxlog_for_python.py --python /usr/local/bin/python \
 
 ### Native whole-frame grid model
 
-`NativeGridWorldModel.create(device=0, seed=seed, loops=4, prior_counts=counts, symmetric_prior=False, local_residual=False, neighbor_copy=False, supervised_local=False, shared_cell_head=False, action_role_width=0, symbolic_attention_modulation=False, insertion_depth=None, spatial_rope_2d=False, episode_state_slots=0, memory_budget_bytes=8_589_934_592)`
+`NativeGridWorldModel.create(device=0, seed=seed, loops=4, prior_counts=counts, symmetric_prior=False, local_residual=False, neighbor_copy=False, supervised_local=False, shared_cell_head=False, action_role_width=0, symbolic_attention_modulation=False, relational_attention_bias=False, tie_relational_attention_weights=False, zero_init_residual_head=False, insertion_depth=None, spatial_rope_2d=False, episode_state_slots=0, spatial_episode_state=False, gated_episode_memory=False, signed_value_head=False, memory_budget_bytes=8_589_934_592)`
 initializes a native spatial transformer. Each input frame is 4,096 bytes in row-major
 order. Supply three frames from oldest to newest, using colour 16 for padding or
 missing history. Colours 0 through 15 are observable. The optional `prior_counts`
@@ -194,10 +195,12 @@ refinement state before global attention. Passing `enable_role_features=False`
 substitutes zeros for `action_role_features` during prediction or training for
 exact causal ablation.
 
-`fit_batch(examples, learning_rate=rate, changed_weight=None, change_loss_scale=1.0, weight_decay=0.01, enable_role_features=True)`
+`fit_batch(examples, learning_rate=rate, changed_weight=None, change_loss_scale=1.0, color_loss_scale=1.0, value_loss_scale=1.0, weight_decay=0.01, enable_role_features=True, trainable_only=False, return_relational_grads=False, return_dlpack_grads=False)`
 takes dictionaries containing `frames`, `available_actions`, the played `action`,
-`next_frame`, observed nonnegative `progress`, optional `role_features`, and
-optional `prior_log_probs` and `action_role_features`.
+`next_frame`, observed nonnegative `progress`, optional `value_target` and `q_target`,
+optional `role_features`, optional `prior_log_probs` and `action_role_features`, and
+optional `scene_facts` or direct sparse relational inputs (`relational_edges`,
+`relational_values`, `rule_weights`, `attention_rule_weights`).
 Use `progress=None` when its horizon is censored. Only observed progress targets
 contribute to the mean squared-error term. One call makes one AdamW update.
 By default the loss averages NLL equally across all cells visible in both frames
@@ -207,10 +210,11 @@ complement, renormalizing over the observed groups with positive weight.
 Passing `0.5` gives both groups equal weight. `fit` uses the same convention.
 With per-cell weighting, a finite positive `change_loss_scale` multiplies the
 binary loss on changed cells and adds its natural logarithm to the change logit
-for training on every visible cell. The denominator remains the number of visible
-cells. Conditional colour and progress retain their original weights. Predictions
-and reported changed/kept NLL use the unshifted logit. An explicit `changed_weight`
-requires `change_loss_scale=1.0`.
+for training on every visible cell, while `color_loss_scale` (`>= 0.0`, default `1.0`)
+independently scales the conditional 15-way colour cross-entropy term and its backward
+gradient on changed cells without shifting logits or reported changed/kept NLL. The
+denominator remains the number of visible cells. Predictions and reported changed/kept
+NLL use the unshifted logit. An explicit `changed_weight` requires `change_loss_scale=1.0`.
 Conditional colour loss is incurred only on changed cells. Training supervises all four refinement
 steps, including their progress predictions, and differentiates through all three
 history frames. The result is a tuple of total loss, final-depth changed and
@@ -241,8 +245,8 @@ or neighbour-copy readout selected at creation together with its optimizer state
 choice of local supervision, acquired spatial definitions, language version and
 acquisition rules.
 
-`NativeGridWorldModel` supports typed spatial self-modification (`T2`/`T3`/`T4`)
-through the same `FunctionRegistry` and snapshot path:
+`NativeGridWorldModel` supports typed spatial self-modification, language revision,
+and versioned acquisition rules through the same `FunctionRegistry` and snapshot path:
 - `install_spatial_editor(seed=...)` installs `grid::edit_features`, `grid::edit_score`,
   and the zero-valued initial acquisition rule `grid::initial_rule`.
 - `enumerate_spatial_edits(target=None, limit=16, seed=..., shared_seed=False)` samples
@@ -271,28 +275,146 @@ through the same `FunctionRegistry` and snapshot path:
     selected depth.
   - `spatial_rope_2d=True` enables 2D spatial rotary positional embeddings
     (`tensor_rotary_2d_bf16` / `tensor_rotary_2d_vjp_f32`) across patch grids.
-  - `episode_state_slots > 0` adds persistent recurrent episode-state tokens carried
+  - `episode_state_slots` (`0..=8`) adds persistent recurrent episode-state tokens carried
     across steps via `episode_state` bytes in `predict` / `predict_batch`, and trained
-    over 1..=16-step trajectory chunks using exact checkpointed truncated-BPTT via
-    `fit_sequence(chunks, *, learning_rate, changed_weight=None, change_loss_scale=1.0, weight_decay=0.01, enable_role_features=True, trainable_only=False)`.
+    over `1..=32`-step trajectory chunks (`MAX_SEQUENCE_CHUNK_LEN = 32`) using exact
+    checkpointed truncated-BPTT via
+    `fit_sequence(chunks, *, learning_rate, initial_episode_states=None, changed_weight=None, change_loss_scale=1.0, color_loss_scale=1.0, value_loss_scale=1.0, weight_decay=0.01, enable_role_features=True, trainable_only=False, return_final_states=False)`.
+    Passing `initial_episode_states` seeds each chunk with a detached carried state, and
+    `return_final_states=True` returns `(metrics, final_episode_states)` for multi-chunk
+    long-episode TBPTT without extra forward passes. Setting `spatial_episode_state=True`
+    replaces the global row-0 broadcast with per-patch slot-routed cross-projection for
+    both encoder reads and decoder updates (`grid.episode_read_route.weight`,
+    `grid.episode_write_route.weight`, zero-initialized `grid.episode_in.weight`). Setting
+    `gated_episode_memory=True` replaces the unconditional state overwrite with an
+    input-conditioned per-slot reset/update gate `h_ep' = (1 - g) * h_ep + g * c`
+    (`bias = -2.0` so initial retain weight `1 - g ≈ 0.88`, preserving multi-step
+    gradient flow while allowing fast event-driven resets).
+  - `signed_value_head=True` adds two zero-initialized signed linear scalar heads
+    persisted in SafeTensors snapshots and `program_id`: `expected_value` (`V(s)`,
+    `grid.state_value.outcome.weight`, pre-action from encoded state) and `action_q`
+    (`Q(s, a)`, `grid.action_q.outcome.weight`, post-refinement with action). Both are
+    exposed in `predict` / `predict_batch` without Softplus clipping and supervised via
+    optional signed `value_target` and `q_target` using smooth Huber loss scaled by
+    `value_loss_scale` in `fit`, `fit_batch`, `fit_sequence`, and `fit_rollout`.
+  - `fit_rollout(sequences, *, learning_rate, rollout_horizon=4, scheduled_sampling_prob=1.0, seed=0, initial_episode_states=None, changed_weight=None, change_loss_scale=1.0, value_loss_scale=1.0, weight_decay=0.01, enable_role_features=True, trainable_only=False, return_final_states=False)`
+    trains directly on the model's own predicted frames (`argmax(color_log_probs)` with
+    padding preserved) across multi-step open-loop or scheduled-sampling horizons while
+    carrying `episode_state` and supporting `scene_facts`, `value_target`, and `q_target`.
   - `parameter_norms()` returns `{param_name: l2_norm}` for every physical parameter
     tensor on device.
-  - `attention_kl(frames, available_actions, action, *, fired_patch_mask, role_features=None, prior_log_probs=None, action_role_features=None, baseline_action_role_features=None, episode_state=None, disabled_definition=None)`
+  - `attention_kl(frames, available_actions, action, *, fired_patch_mask=None, target_patch_mask=None, role_features=None, prior_log_probs=None, action_role_features=None, baseline_action_role_features=None, scene_facts=None, episode_state=None, disabled_definition=None, disabled_scope="all")`
     measures per-layer refinement attention KL divergence between enabled action role
-    features and either disabled roles (`baseline_action_role_features=None`) or an
-    explicit baseline buffer, returning `attn_kl_fired`, `attn_kl_other`,
-    `per_layer_fired`, and `per_layer_other`.
+    features (or native GPU Datalog/DRed `scene_facts`) and disabled roles, an explicit
+    baseline buffer, or a retracted relational `disabled_definition`, aggregated over
+    `target_patch_mask`, `fired_patch_mask`, or the automatically derived relational patch
+    mask, returning `attn_kl_fired`, `attn_kl_other`, `per_layer_fired`, and
+    `per_layer_other`.
+- **Native GPU Datalog/DRed relational definitions, universal sparse COO prior, CSR attention bias VJP, and scoped ablation:**
+  - `add_relational_definition(rule_id, source, role_slot=None, parent_rule_ids=None, *, kind="role", confidence_bp=8000)`
+    forks the model and registers a validated stratified Datalog definition under one of
+    five typed kinds: `"role"` (bound to `role_slot` in `0..action_role_width`),
+    `"predicate"` (reusable helper relation with `role_slot=None`), `"effect"`
+    (`next_cell`, `clear_cell`, `shift_obj`, `paint_obj`, `swap_cells`, `copy_cell`),
+    `"hazard"` (`hazard_action` / `forbid_action`), or `"subgoal"` (`subgoal_bonus`).
+    `set_relational_definition_weight(rule_id, confidence_bp)` updates `confidence_bp`
+    (`0..=10000`) in place so learned rule credibility blends smoothly in log-odds space
+    with the creation colour prior (`zero_init_residual_head=True` starts neural residual
+    corrections at zero around `P_sym`).
+  - `predict_symbolic_batch(frames, available_actions, actions, *, scene_facts=None, relational_edges=None, relational_values=None, rule_weights=None, disabled_definition=None, return_log_probs=False, collect_provenance=False)`
+    evaluates GPU Datalog/DRed and smooth relational prior synthesis across an entire
+    candidate action menu in one batched multi-action pass without running the neural
+    transformer, returning `symbolic_next_frame`, optional `symbolic_prior_log_probs`,
+    `derived_effects`, `derived_hazards`, `derived_subgoals`, `fired_rule_ids`,
+    `fired_patch_mask`, `symbolic_prior_applied_cells`, and `symbolic_changed_cells`.
+  - Universal sparse COO relational routing (`relational_route(RuleIdx, DstCell, SrcCell, WeightBp)`
+    or direct `relational_edges`) and value-anchor rules (`relational_value(RuleIdx, DstCell, ColorOrVal, WeightBp)`
+    or direct `relational_values`), optionally paired with `relational_attention_bias=True`
+    (`tensor_attention_softmax_coo_bf16` CSR patch-pair attention bias with optional
+    `tie_relational_attention_weights=True`), differentiate end-to-end on GPU: call
+    `relational_vjp(...)` for non-mutating exact reverse-mode gradients (`dL/dw_r`,
+    `dL/dw_{head,r}^{(t)}`, `dL/dedge_val`, `dL/dval_weight`, optionally exported as CUDA
+    DLPack tensors via `return_dlpack_grads=True`), or pass `return_relational_grads=True`
+    to `fit` / `fit_batch`.
+  - `set_relational_definition_active(rule_id, active)` toggles rule activity in place via
+    GPU-native Delete-and-Rederive (DRed) without recompiling the neural model, cascading
+    inactivation to transitive `parent_rule_ids` descendants and returning DRed telemetry.
+  - `relational_definitions` exposes the registered definition dicts (`rule_id`,
+    `source`, `role_slot`, `kind`, `confidence_bp`, `parent_rule_ids`, `active`, `digest`).
+  - Passing optional `scene_facts` (mapping EDB predicate names such as `obj_patch` to
+    row tuples or CUDA DLPack column tensors) to `predict`, `predict_batch`, `attention_kl`,
+    `fit`, or per-example dicts in `fit_batch` / `fit_sequence` executes active relational
+    definitions on GPU and writes `1.0` strictly into derived `(Obj, Patch)` slots
+    `1 + Patch` (keeping CLS row `0` zero, with no global broadcast).
+  - Predictions expose `fired_rule_ids`, `fired_patch_mask` (length `1024`),
+    `rule_provenance` (`rule_id`, `digest`, `role_slot`, `object_ids`, `proof_count`,
+    grounded `proof_traces`), `derived_effects`, `derived_hazards`, `derived_subgoals`,
+    `symbolic_prior_applied_cells`, and unified `disabled_calls`.
+  - `predict`, `predict_batch`, and `attention_kl` accept `disabled_scope`
+    (`"all" | "memory" | "readout"`, default `"all"`) alongside unified
+    `disabled_definition` (supporting both spatial and relational definitions) so ablation
+    can target both paths, episode-state (`h_ep`) updates only, or current-step readout only.
+- **Executable meta-Datalog language constraints and versioned acquisition rules:**
+  - `revise_language({"kind": "datalog_constraint", "constraint_id": ..., "source": ...})`
+    compiles stratified Datalog constraints deriving `reject_edit(1)` over canonical
+    candidate AST EDB facts (`edit_id`, `edit_kind`, `body_atom_count`, `rule_count`,
+    `role_slot`, `parent_count`, `uses_pred_hash`, `uses_join_var`, `uses_negation`),
+    enforced on GPU during `check_relational_edit_admissible`, `add_relational_definition`,
+    `add_relational_acquisition_rule`, `check_spatial_edit_admissible`, and
+    `apply_spatial_edit`. `NativeGridWorldModel.ast_predicate_hash(name)` returns the
+    deterministic 64-bit hash used in `uses_pred_hash`.
+  - `add_relational_acquisition_rule(rule_id, source, parent_rule_ids=None, abstain_margin=0.0)`
+    forks the model with an immutable versioned Datalog acquisition rule (`A0 -> A' -> A''`)
+    persisted in SafeTensors snapshots and exposed via `relational_acquisition_rules`.
+  - `evaluate_relational_acquisition_rule(rule_id, candidate_facts, history_facts=None, *, editor_scores=None, disabled_definition=None)`
+    evaluates `"A0"` (built-in zero delta) or a registered rule on GPU with additive ranking
+    `editor_score(e) + (rule_bonus_bp - rule_penalty_bp) / 10000`, explicit
+    `accept_cand`/`reject_cand`/`abstain`, `abstain_margin`, and unified
+    `disabled_definition` ablation (returning `rule_invoked`,
+    `invoked_acquisition_rule_id`, `digest`, `selected_candidate_id`, `abstained`,
+    `accepted_ids`, `rejected_ids`, `candidate_scores`, `disabled_calls`, and `provenance`).
 
 ### Native causal decoder
 
-`NativeCausalModel` imports a local dense Qwen3 checkpoint and executes its
-numerical program through XLOG's CUDA provider. The directory must contain
-`config.json` and either `model.safetensors` or `model.safetensors.index.json`
-with its named shards. The admitted configuration uses BF16 weights, tied word
-embeddings, SiLU, full causal grouped-query attention, and unscaled RoPE. Other
-configurations are rejected. The checkpoint headers determine tensor shapes and
-byte extents; the index's descriptive `metadata.total_size` is not authoritative.
-Embedding and output projection reference the same parameter allocation.
+`NativeCausalModel` imports a local dense Qwen3 or hybrid Sparse MoE Qwen4
+(`qwen3_5_moe` / `qwen4_moe` / `Qwen3_5MoeForConditionalGeneration`) checkpoint
+and executes its numerical program through XLOG's CUDA provider. The directory
+must contain `config.json` and either `model.safetensors` or
+`model.safetensors.index.json` with its named shards. Dense Qwen3 checkpoints use
+BF16 weights, tied word embeddings, SiLU, full causal grouped-query attention,
+and unscaled RoPE (embedding and output projection share the same allocation).
+Qwen4 MoE checkpoints use native BF16 hybrid blocks (Gated DeltaNet linear
+attention + full causal GQA with 3D M-RoPE + 256-expert top-8 Sparse MoE +
+shared expert + optional Per-Layer Embeddings controlled by
+`ple_storage="host_pinned" | "device"` and optional multimodal ViT vision tower
+exposed via `model.has_vision` and `model.image_token_id`). Other configurations
+are rejected fail-closed. The checkpoint headers determine tensor shapes and byte
+extents; the index's descriptive `metadata.total_size` is not authoritative.
+
+For incremental Qwen4 MoE generation and multimodal inputs:
+
+- `cache = model.new_cache(max_seq_len=None)` allocates a mutable GPU-resident
+  `NativeCausalCache` (`seq_len`, `max_seq_len`, `populated_slots`, `rope_delta`)
+  holding full-attention KV caches and Gated DeltaNet recurrent/conv states across
+  prefill and single-token decode steps (`model.forward(..., cache=cache)`), using
+  zero-host-sync GPU-resident Sparse MoE decode kernels (`qwen4_moe_decode_*_bf16`)
+  and fused input projections.
+- `model.forward(token_ids, *, prediction_position, cache=None, pixel_values=None, grid_thw=None, image_token_spans=None)`
+  runs the native BF16 ViT vision encoder + spatial merger + 3D `(temporal, height, width)`
+  M-RoPE when `pixel_values` (BF16/FP32 CUDA DLPack tensor or host buffer),
+  `grid_thw`, and `image_token_spans` are supplied.
+- `logits.last_hidden_state` returns an optional `NativeHiddenState` (`shape`,
+  `hidden_size`, `read()`, and zero-copy CUDA `__dlpack__`) exposing the post-norm
+  FP32 hidden vector `[1, hidden_size]` at `prediction_position`.
+- `logits.select_greedy(allowed_mask=None, compute_digest=False)` and
+  `logits.select_categorical(allowed_mask=None, *, seed, sequence, position, compute_digest=False)`
+  skip full-vocabulary DtoH copying and host SHA-256 hashing (`logits_sha256=None`)
+  during tight autoregressive decode loops while keeping `compute_digest=True` as
+  the default for audited runs.
+- `model.fork_trainable(down_projection_layer=...)` supports top-block shared
+  `down_proj` fine-tuning (`fit_binary`, `fit_tokens`) on Qwen4 MoE and writes
+  compact delta snapshots (`xlog.qwen4_moe.delta_snapshot.v1`) restored via
+  `NativeCausalModel.from_snapshot(path, snapshot_identity=..., device=..., memory_budget_bytes=..., base_checkpoint_dir=...)`.
 
 Import registers `model::forward` in XLOG's common `FunctionRegistry` as a
 `FuncDef` with a numerical body. Its signature accepts the bounded sequence of
@@ -2226,7 +2348,16 @@ Key lifecycle, slab, and inspection methods:
   frozen contexts across sessions, and materialize training arenas.
 - `save_checkpoint(path)` and
   `DirectSemanticSession.restore_checkpoint(path, *, device=0, memory_bytes=..., capacities=(16, 256, 512, 512), statements, supports, source, queries, scoring, truth_masks, actor_eligible, task_ground, priority_levels, semantic_context, training_domain=None, initial_program_source=None, program_image=None, rule_library=None, allocate_candidate_slab=True, frozen_context_from=None, frozen_member_index=None, evaluation_intervention=None)`
-  — persist and restore multi-generation session checkpoints.
+  — persist and restore multi-generation session checkpoints (`DIRECT_CKPT_VERSION = 2`,
+  carrying the Merkle `v3` 6-tuple `model_contract_layout` and retention-anchor state).
+- `configure_retention_anchor(anchor_lower_bound=None) -> dict` and
+  `retention_anchor_state() -> dict` — configure and inspect the monotonic dual-anchor
+  retention barrier (`configured`, `anchor_lower_bound`, `anchor_lower_bound_bits`)
+  alongside the immediate predecessor canary floor. `evaluate_update_canaries` refuses
+  publication with `canary_refusal_reason == 10` when the candidate's lower bound drops
+  below `anchor_lower_bound`, and `handoff_model_context` rebinds the anchor across
+  generations. Observer-program evaluations run on an isolated `CudaKernelProvider` so
+  cold task checks do not perturb session stream or pool state.
 
 #### CUDA graph segment capture and policy backward
 
@@ -2321,8 +2452,13 @@ for q in result.queries:
 
 #### Supplying Input Relations (DLPack)
 
-`CompiledLogicProgram.evaluate(dlpack_inputs=...)` accepts a dict mapping relation name to a
-sequence of DLPack columns.
+`CompiledLogicProgram.evaluate(dlpack_inputs=..., memory_mb=None, max_iterations=None, max_tuples_per_relation=None, max_total_tuples=None, max_eval_ms=None)`
+accepts a dict mapping relation name to a sequence of DLPack columns, plus optional
+fail-closed multi-tenant execution quotas (also accepted by
+`LogicRelationSession.evaluate(memory_mb=None, max_iterations=None, max_tuples_per_relation=None, max_total_tuples=None, max_eval_ms=None)`).
+Exceeding a tuple cap raises `RuntimeError` (`CapacityExceeded`), exceeding `max_eval_ms`
+at a host operator/stratum/fixpoint boundary raises `RuntimeError` (`Timeout`), and
+exceeding `max_iterations` aborts fixpoint evaluation before partial outputs are returned.
 
 ```python
 import pyxlog
@@ -2941,16 +3077,15 @@ refused, because embeddings carry no registration metadata. Available since
 
 #### Epistemic evidence -> exact probability
 
-`CompiledLogicProgram.evaluate_conditioned(prob_source)` runs a compiled epistemic
-program (`know` / `possible`) on the GPU and conditions an exact probabilistic query
-on its accepted world view. Only facts declared in the epistemic program's own
-source feed that world view.
+`CompiledLogicProgram.evaluate_conditioned(prob_source, dlpack_inputs=None, memory_mb=None)`
+runs a compiled epistemic program (`know` / `possible`) on the GPU and conditions an
+exact probabilistic query on its accepted world view. Optional `dlpack_inputs` supplies
+caller-side CUDA input relations in the same `{relation_name: [col_tensor, ...]}` format
+as `evaluate(dlpack_inputs=...)`, changing the accepted world view without recompiling
+the epistemic logic program. When `dlpack_inputs=None`, only facts declared in the
+epistemic program's own source feed that world view.
 
-**Limitation:** unlike `evaluate`, this method does not accept `dlpack_inputs`.
-Caller-supplied input relations are NOT consulted. If the epistemic program depends
-on a relation that would normally be supplied at call time via
-`evaluate(dlpack_inputs=...)`, that relation is empty here, no world view is
-accepted, and `evaluate_conditioned` **raises `RuntimeError`**:
+If no world view is accepted, `evaluate_conditioned` **raises `RuntimeError`** fail-closed:
 
 ```
 RuntimeError: Unsupported epistemic construct: accepted GPU world-view evidence
@@ -3078,17 +3213,18 @@ or negated-evidence program conditions correctly with the `know` class at `0`, s
 check the total rather than the `know` class alone.
 
 `EpistemicEvalResult` carries `atoms`, `prob` and `log_prob` (DLPack capsules, like
-`EvalResult`), `log_z_e`, and `trace`. `CompiledLogicProgram.epistemic_evidence()`
-runs the same epistemic program and returns an `EpistemicEvidence` with the
-accepted-world-view counters alone (`epistemic_mode`, `know_operator_count`,
-`possible_operator_count`, `accepted_candidates`, `rejected_candidates`,
-`accepted_world_views`, `final_output_rows`), without touching the probabilistic
-tier. Like `evaluate_conditioned`, it only ever sees facts declared in the
-program's own source -- but a program that depends on a caller-supplied relation
-reports `accepted_world_views == 0` (with `accepted_candidates` and
-`final_output_rows` at `0`) here rather than raising. `know_operator_count` and
-`possible_operator_count` are plan-level censuses and stay non-zero even then, so the
-state to check is the accepted/consumed family, not "every counter".
+`EvalResult`), `log_z_e`, `trace`, and optional `num_vars`, `grad_true`, and `grad_false`
+DLPack capsules when `CompiledConditionedProgram.evaluate(return_grads=True)` is called.
+`CompiledLogicProgram.epistemic_evidence(dlpack_inputs=None)` runs the same epistemic
+program (with optional caller-supplied CUDA input relations) and returns an
+`EpistemicEvidence` with the accepted-world-view counters alone (`epistemic_mode`,
+`know_operator_count`, `possible_operator_count`, `accepted_candidates`,
+`rejected_candidates`, `accepted_world_views`, `final_output_rows`), without touching the
+probabilistic tier. When no world view is accepted, `epistemic_evidence` reports
+`accepted_world_views == 0` (with `accepted_candidates` and `final_output_rows` at `0`)
+rather than raising. `know_operator_count` and `possible_operator_count` are plan-level
+censuses and stay non-zero even then, so the state to check is the accepted/consumed
+family, not "every counter".
 
 **Which plans are accepted.** Only single-component epistemic plans are supported;
 split, stratified and WFS plans raise instead of being silently reduced. Both
@@ -3160,12 +3296,14 @@ grad_false0 = torch.from_dlpack(result.grad_false[0]) # f64 CUDA tensor, shape [
 #### Differentiable Semirings and PyTorch Autograd (`exact_ddnnf` + `host-io`)
 
 Exact programs also expose `CompiledProgram.evaluate_semiring(semiring="log_prob", beta=1.0, return_grads=False, memory_mb=None) -> SemiringEvalResult`
+and `CompiledProgram.evaluate_semiring_with_weights(log_weights_true, log_weights_false, semiring="log_prob", beta=1.0, return_grads=False, memory_mb=None) -> SemiringEvalResult`
 plus pure-Python PyTorch autograd wrappers re-exported from `pyxlog` (`pyxlog.autograd`):
 
 - `semiring` accepts `"log_prob"` (`"logprob"`, `"wmc"`), `"max_plus"` (`"tropical_max_plus"`, `"mpe"`, `"viterbi"`), `"min_plus"` (`"tropical_min_plus"`), `"smooth_max"` (`"smoothmax"`), and `"smooth_min"` (`"smoothmin"`). Smooth variants require finite `beta > 0.0`.
+- `evaluate_semiring_with_weights` takes 1D FP64 CUDA DLPack tensors or float sequences of length `max_var + 1` (matching `len(prob_var_map())`, indexing `1..=max_var` with unused slot `0`) and atomically restores static circuit weights on completion or error.
 - `pyxlog.parse_semiring_spec(semiring, beta=1.0) -> (canonical_name, beta)` validates and canonicalizes a semiring specification.
 - `pyxlog.SemiringAnnealingSchedule(beta_start=1.0, beta_end=16.0, total_steps=1000, mode="exponential")` computes `beta_at(step)` (`"exponential"` or `"linear"`).
-- `pyxlog.SemiringCircuitLayer(program, *, semiring="log_prob", beta=1.0, query_index=0, schedule=None)` wraps `evaluate_semiring(..., return_grads=True)` in a zero-copy DLPack `torch.autograd.Function` with `set_semiring(...)` and `step_annealing(step)`.
+- `pyxlog.SemiringCircuitLayer(program, *, semiring="log_prob", beta=1.0, query_index=0, schedule=None)` wraps `evaluate_semiring_with_weights(..., return_grads=True)` in a DLPack `torch.autograd.Function` forwarding caller-supplied `log_weights_true`/`log_weights_false` tensors with `set_semiring(...)` and `step_annealing(step)`.
 
 ```python
 from pyxlog import SemiringAnnealingSchedule, SemiringCircuitLayer
@@ -3290,6 +3428,33 @@ print(carrier.fuel_spent)                     # property, not a call
 Every precondition is enforced, not assumed: a violated one raises
 `pyxlog.CarrierRefused`, and running out of `fuel_limit` raises
 `pyxlog.SolverResourceExhausted`. See [Error Handling](#error-handling).
+
+### Standalone GPU MaxSAT (`solve_wcnf` and `solve_maxsat`)
+
+`pyxlog.solve_wcnf(source, *, device=0, memory_mb=1024, timeout_ms=None, max_conflicts=0, max_learned_clauses=65536, max_learned_lits=524288, max_proof_u32=2097152)`
+and `pyxlog.solve_maxsat(instance, *, ...)` expose `xlog-solve`'s standalone GPU
+weighted partial MaxSAT solver (`GpuMaxSatSolver`), combining Wallace-tree binary-adder
+pseudo-Boolean encoding with stratified core-guided OLL/RC2 search and GPU
+`sat_cdcl_solve_assumptions` UNSAT-core extraction.
+
+```python
+import pyxlog
+
+res = pyxlog.solve_maxsat(
+    {
+        "hard": [[1, 2]],
+        "soft": [{"weight": 5, "lits": [-1]}, {"weight": 2, "lits": [-2]}],
+    },
+    device=0,
+)
+assert res["status"] == "optimal"
+assert res["cost"] == 2
+assert res["assignment"] == [False, True]
+```
+
+Both functions return a dictionary with keys `status` (`"optimal"`, `"feasible"`,
+`"unsat"`, or `"unknown"`), `cost`, `lower_bound`, `upper_bound`, `num_vars`,
+`assignment` (`list[bool] | None`), `conflicts`, `sat_calls`, and `elapsed_ms`.
 
 ## Term Embeddings
 
@@ -3725,7 +3890,21 @@ lock-free 1,024-slot shared hash join, and ascending `R`-match caching
 `ilp_exact.portable.ptx` and `.cubin` files are packaged build artifacts, not
 checked-in source files.
 
-#### Differentiable Soft-ILP (`induce_soft_native`)
+#### Bounded Exact N-ary Induction (`induce_exact_nary_native` / `pyxlog.ilp.induce_exact_nary`)
+
+`CompiledIlpProgram.induce_exact_nary_native(head_relation, candidate_relations, positives, negatives=None, max_body_atoms=2, max_join_vars=1, max_patterns=10_000, max_traversal_nodes=1_000_000, k=10) -> dict`
+(and the convenience wrapper `pyxlog.ilp.induce_exact_nary(prog, ...)`) exposes the native
+GPU bounded exact n-ary rule induction engine (`xlog_induce::induce_exact_nary`) for head
+arities `1..=8`, multi-atom bodies, and canonical existential join variables.
+`candidate_relations` accepts either relation names loaded in the program store or inline
+`(name, columns)` pairs, and `positives` / `negatives` accept CUDA DLPack `u64` column
+tensor(s) or host integer row tuples. Returns a deterministic dictionary with
+`candidates` (each reporting `head_relation`, `head_rel_idx`, `body_rel_idxs`,
+`body_relations`, `pattern`, `rule_text`, `positives_covered`, `negatives_covered`,
+`local_rank`, `next_positives_covered`, `next_negatives_covered`, and `tie_class_size`)
+plus `total_scored`, `candidate_count`, `positive_count`, and `negative_count`.
+
+#### Differentiable Soft-ILP (`induce_soft_native`, `evaluate_soft_ensemble_vjp`, `fit_soft_rule_ensemble`)
 
 `CompiledIlpProgram.induce_soft_native(head_relation, candidate_relations, positive_arg0, positive_arg1, negative_arg0=None, negative_arg1=None, semantics="noisy_or", beta=1.0, k_per_topology=2) -> dict`
 scores all `4 * C * C` candidate two-body rules on GPU (`ilp_soft_score_f64`) over
@@ -3734,8 +3913,24 @@ Supported `semantics` are `"noisy_or"`, `"godel"`, and `"smooth_max"` (finite
 `beta > 0.0`). Each ranked entry in `result["candidates"]` reports `topology`,
 `head_relation`, `left_relation`, `right_relation`, `expected_positives`,
 `expected_negatives`, `soft_precision`, `soft_recall`, `soft_f1`, `mean_bce`, and
-`local_rank`. See [Bounded exact induction and soft-ILP](/neural/exact-induction)
-for a full runnable example.
+`local_rank`.
+
+For end-to-end differentiable rule-ensemble training and neural perception VJP
+backpropagation, both `CompiledIlpProgram` and top-level `pyxlog` expose:
+
+- `evaluate_soft_ensemble_and_grads(relations, queries, rules, rule_logits, *, semantics="noisy_or", beta=10.0, l1_penalty=0.0, return_dlpack_grads=False)` —
+  evaluates a weighted Noisy-OR ensemble of soft two-body rules and returns exact
+  reverse-mode gradients with respect to rule weights, rule logits, and input fact
+  probabilities (`grad_fact_probs`, exported as CUDA DLPack tensors when
+  `return_dlpack_grads=True`).
+- `evaluate_soft_ensemble_vjp(relations, query_pairs, rules, rule_logits, upstream_grad_pred, *, semantics="noisy_or", beta=10.0, l1_penalty=0.0, return_dlpack_grads=False)` —
+  propagates an arbitrary upstream cotangent `dL/dpred[q]` into rule and input-fact
+  gradients without requiring BCE supervision labels.
+- `fit_soft_rule_ensemble(relations, queries, rules, *, initial_logits=None, semantics="noisy_or", beta=10.0, learning_rate=0.05, steps=100, l1_penalty=0.0)` —
+  optimizes ensemble rule logits with Adam over smoothed BCE + L1 penalty.
+
+See [Bounded exact induction and soft-ILP](/neural/exact-induction) for full runnable
+examples.
 
 ### Sparse Mask APIs
 

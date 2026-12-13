@@ -2,10 +2,12 @@
 
 Every xlog subcommand and flag, with input and output formats, environment variables, and exit codes.
 
-The `xlog` binary runs, inspects, and watches XLOG programs. It has seven subcommands:
-`run` and `prob` execute programs; `explain`, `repl`, and `watch` support development;
-`manifest` inventories resolved sources; `extract` exports their selected program.
-An unsupported subcommand fails explicitly rather than falling back to another mode.
+The `xlog` binary runs, solves, inspects, and watches XLOG programs and constraint
+instances. It has eight subcommands: `run` and `prob` execute programs; `solve` solves
+DIMACS CNF and weighted partial MaxSAT (`.wcnf`) instances on the GPU; `explain`,
+`repl`, and `watch` support development; `manifest` inventories resolved sources;
+`extract` exports their selected program. An unsupported subcommand fails explicitly
+rather than falling back to another mode.
 
 <Note>
 Host-readable output from `xlog prob` requires the CLI to be built with the `host-io`
@@ -59,6 +61,10 @@ format, used to exchange tables between tools.
 | `--module-path <DIR[:DIR...]>` | Extra module search paths. | — |
 | `--epistemic-plan-json <PATH>` | Write the compiled epistemic execution plan as JSON. The plan describes how the program reasons about what it knows and does not know. | — |
 | `--wcoj` | Turn on the worst-case-optimal join routes (triangle and 4-cycle) for eligible multiway rules. A worst-case-optimal join computes a multi-way graph pattern — a triangle, a 4-cycle — in one step instead of joining two relations at a time, so it never builds the large intermediate table a binary-join chain would on a skewed cyclic query. Combine with `--stats` to confirm a route actually fired. | off |
+| `--max-iterations <N>` | Fail-closed cap on fixpoint iterations in any recursive SCC or iterative epistemic refinement loop. | — |
+| `--max-tuples-per-relation <N>` | Fail-closed cap on materialized tuples in any single relation or intermediate operator output (`CapacityExceeded`). | — |
+| `--max-total-tuples <N>` | Fail-closed cap on total materialized tuples across all live non-scratch relations in the runtime store (`CapacityExceeded`). | — |
+| `--max-eval-ms <MS>` | Fail-closed host wall-clock evaluation timeout in milliseconds, checked on host operator, stratum, and fixpoint boundaries (`Timeout`). | — |
 
 The operations in `strata[*].ops` describe work that actually executed, including physical scan and filter counts. The chain fallback-equivalent counters are logical comparison metadata: they increase only when the specialized chain join and its projection both succeed, and they are not added to `strata[*].ops`. For resident-graph runs, the `resident_graph` object exposes `device_scan_invocations` and `device_filter_invocations` as physical GPU work. Its `semantic_scan_invocations` and `semantic_filter_invocations` describe the selected dependency-closed logical plan, including successful chain fallback equivalents and excluding recursive variants whose input delta was empty. They are not counts for unreachable rules in the full authored plan; resident `strata[*].ops` continues to use the physical device counts.
 
@@ -67,6 +73,7 @@ xlog run examples/xlog/00-basics/01_tc_reachability.xlog
 xlog run --input edge=graph.arrow program.xlog
 xlog run --output arrow --output-dir ./results program.xlog
 xlog run --device 1 --memory-mb 2048 --stats program.xlog
+xlog run --max-iterations 100 --max-tuples-per-relation 500000 --max-eval-ms 5000 program.xlog
 xlog run triangles.xlog --wcoj --stats
 ```
 
@@ -162,6 +169,64 @@ the flag, a rejected program fails.
 xlog prob examples/prob/01-wet-conditioning.xlog --prob-engine exact_ddnnf
 xlog prob program.xlog --prob-engine mc --samples 10000 --seed 42
 xlog prob program.xlog --prob-engine mc --confidence 0.99 --output json
+```
+
+## xlog solve
+
+Solve a standalone Boolean satisfiability (DIMACS `.cnf`) or weighted partial MaxSAT
+(`.wcnf`, classic `p wcnf` and MaxSAT Evaluation `h` / integer-weight soft lines)
+instance on the GPU through `xlog-solve`'s `GpuMaxSatSolver`. Small weighted goals use
+a Wallace-tree binary-adder pseudo-Boolean encoding with binary search over objective
+cost; larger goals automatically run stratified core-guided OLL/RC2 search backed by
+GPU `sat_cdcl_solve_assumptions` and `sat_analyze_final` UNSAT-core extraction.
+
+```bash
+xlog solve [OPTIONS] <FILE|->
+```
+
+Pass `-` as the path to read the instance from standard input.
+
+| Option | Description | Default |
+|---|---|---|
+| `--device <N>` | CUDA device index. | `0` |
+| `--memory-mb <MB>` | GPU memory budget in mebibytes. | `1024` |
+| `--timeout-ms <MS>` | Optional host wall-clock timeout in milliseconds checked between GPU CDCL steps. | — |
+| `--max-conflicts <N>` | Total GPU CDCL conflict budget across all SAT calls (`0` = unlimited). | `0` |
+| `--max-learned-clauses <N>` | GPU CDCL learned-clause arena capacity. | `65536` |
+| `--max-learned-lits <N>` | GPU CDCL learned-literal arena capacity. | `524288` |
+| `--max-proof-u32 <N>` | GPU CDCL resolution-proof arena capacity (in `u32` words). | `2097152` |
+| `--output <FORMAT>` | `pretty` or `json`. | `pretty` |
+
+Minimal runnable example (`demo.wcnf` with one hard clause `x1 v x2` and two weighted
+soft clauses):
+
+```bash
+cat <<'EOF' > demo.wcnf
+h 1 2 0
+5 -1 0
+2 -2 0
+EOF
+xlog solve demo.wcnf --output json
+```
+
+Expected output (`status` is one of `optimal`, `feasible`, `unsat`, or `unknown` when a
+timeout or conflict budget stops search before optimality is proved):
+
+```json
+{
+  "assignment": [
+    false,
+    true
+  ],
+  "conflicts": 0,
+  "cost": 2,
+  "elapsed_ms": 1,
+  "lower_bound": 2,
+  "num_vars": 2,
+  "sat_calls": 2,
+  "status": "optimal",
+  "upper_bound": 2
+}
 ```
 
 ## xlog explain

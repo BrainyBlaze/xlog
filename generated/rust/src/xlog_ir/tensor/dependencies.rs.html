@@ -155,7 +155,7 @@
 <a href=#155 id=155 data-nosnippet>155</a>        <span class="kw">let </span><span class="kw-2">mut </span>zero_or_nan = dependencies.value_identity == <span class="prelude-val">Some</span>(TensorValueIdentity::Zero);
 <a href=#156 id=156 data-nosnippet>156</a>        zero_or_nan |= <span class="kw">match </span>operation {
 <a href=#157 id=157 data-nosnippet>157</a>            TensorOperation::Multiply { left, right }
-<a href=#158 id=158 data-nosnippet>158</a>            | TensorOperation::MatMul { left, right }
+<a href=#158 id=158 data-nosnippet>158</a>            | TensorOperation::MatMul { left, right, .. }
 <a href=#159 id=159 data-nosnippet>159</a>            | TensorOperation::Add { left, right } =&gt; {
 <a href=#160 id=160 data-nosnippet>160</a>                <span class="kw">let </span>left = value(<span class="kw-2">*</span>left)<span class="question-mark">?</span>.zero_or_nan;
 <a href=#161 id=161 data-nosnippet>161</a>                <span class="kw">let </span>right = value(<span class="kw-2">*</span>right)<span class="question-mark">?</span>.zero_or_nan;

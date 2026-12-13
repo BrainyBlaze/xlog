@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"mod":["causal_decoder","causal_snapshot","checkpoint"]};
+window.SIDEBAR_ITEMS = {"mod":["causal_decoder","causal_snapshot","checkpoint","qwen4_moe"]};

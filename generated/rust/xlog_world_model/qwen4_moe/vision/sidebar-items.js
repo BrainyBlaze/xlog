@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Qwen4PixelValues"],"fn":["compute_multimodal_3d_position_ids","compute_vision_bilinear_interp","compute_vision_position_ids","compute_vision_segment_bounds","validate_grid_thw"]};

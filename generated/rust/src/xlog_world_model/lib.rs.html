@@ -3,9 +3,23 @@
 <a href=#3 id=3 data-nosnippet>3</a></span><span class="kw">pub mod </span>causal_decoder;
 <a href=#4 id=4 data-nosnippet>4</a><span class="kw">pub mod </span>causal_snapshot;
 <a href=#5 id=5 data-nosnippet>5</a><span class="kw">pub mod </span>checkpoint;
-<a href=#6 id=6 data-nosnippet>6</a><span class="kw">mod </span>tensor_archive;
-<a href=#7 id=7 data-nosnippet>7</a>
-<a href=#8 id=8 data-nosnippet>8</a><span class="kw">pub use </span>causal_decoder::grid_world::NativeGridWorldModel;
-<a href=#9 id=9 data-nosnippet>9</a><span class="kw">pub use </span>causal_decoder::{NativeCausalModel, NativeLogits};
-<a href=#10 id=10 data-nosnippet>10</a><span class="kw">pub use </span>checkpoint::CausalDecoderCheckpoint;
+<a href=#6 id=6 data-nosnippet>6</a><span class="kw">pub mod </span>qwen4_moe;
+<a href=#7 id=7 data-nosnippet>7</a><span class="kw">mod </span>tensor_archive;
+<a href=#8 id=8 data-nosnippet>8</a>
+<a href=#9 id=9 data-nosnippet>9</a><span class="kw">pub use </span>causal_decoder::grid_world::{
+<a href=#10 id=10 data-nosnippet>10</a>    ast_predicate_hash, confidence_bp_to_probability, DerivedRelationalEffect,
+<a href=#11 id=11 data-nosnippet>11</a>    DerivedRelationalHazard, DerivedRelationalSubgoal, DirectRelationalInputs, DisabledScope,
+<a href=#12 id=12 data-nosnippet>12</a>    GridWorldRollout, GridWorldSequenceFit, NativeGridWorldModel, RelationalAcquisitionEvaluation,
+<a href=#13 id=13 data-nosnippet>13</a>    RelationalAcquisitionRule, RelationalActivationReport, RelationalDefinition,
+<a href=#14 id=14 data-nosnippet>14</a>    RelationalDefinitionKind, RelationalPriorGrads, RelationalProofTrace, RelationalRouteEdge,
+<a href=#15 id=15 data-nosnippet>15</a>    RelationalRuleProvenance, RelationalValueEdge, RelationalVjpResult, RelationalWeightReport,
+<a href=#16 id=16 data-nosnippet>16</a>    SceneFacts, SceneRelationData, SymbolicGridPrediction, BUILTIN_INITIAL_ACQUISITION_RULE,
+<a href=#17 id=17 data-nosnippet>17</a>    DEFAULT_CONFIDENCE_BP, MAX_CONFIDENCE_BP,
+<a href=#18 id=18 data-nosnippet>18</a>};
+<a href=#19 id=19 data-nosnippet>19</a><span class="kw">pub use </span>causal_decoder::{NativeCausalModel, NativeHiddenState, NativeLogits};
+<a href=#20 id=20 data-nosnippet>20</a><span class="kw">pub use </span>checkpoint::CausalDecoderCheckpoint;
+<a href=#21 id=21 data-nosnippet>21</a><span class="kw">pub use </span>qwen4_moe::{
+<a href=#22 id=22 data-nosnippet>22</a>    PleStorageMode, Qwen4ForwardOutput, Qwen4HybridCache, Qwen4LayerKind, Qwen4LoopSchedule,
+<a href=#23 id=23 data-nosnippet>23</a>    Qwen4MoeEngine, Qwen4PixelValues, Qwen4TextConfig, Qwen4VisionConfig,
+<a href=#24 id=24 data-nosnippet>24</a>};
 </code></pre></div></section></main></body></html>

@@ -35,9 +35,9 @@ The engine is organized into five layers, each owned by a small set of crates.
 | Layer | Crates | Responsibility |
 | --- | --- | --- |
 | Language frontend | `xlog-logic`, `xlog-ir` | Parse XLOG source, normalize safe language constructs, analyze dependencies, lower deterministic and epistemic programs to RIR/EIR, and build execution plans. |
-| Runtime control | `xlog-runtime`, `xlog-stats` | Interpret RIR, maintain relation state, collect statistics, choose opportunistic dispatch routes (an optimized kernel is used only when a rule's shape makes it applicable), and expose telemetry. |
-| CUDA substrate | `xlog-cuda` | Own device buffers, load CUDA artifacts, launch recorded kernels, and provide join/groupby/WCOJ/solver primitives. |
-| Reasoning engines, induction & world models | `xlog-prob`, `xlog-gpu`, `xlog-solve`, `xlog-induce`, `xlog-world-model` | Build and evaluate PIR/XGCF (including differentiable semirings and batched multi-world circuits), execute EIR-backed plans, provide the shared `GpuCnf`/CDCL service, run exact and differentiable soft-ILP induction, and execute native causal/grid world models over the CUDA substrate. |
+| Runtime control | `xlog-runtime`, `xlog-stats` | Interpret RIR, enforce fail-closed multi-tenant `ExecutionQuotas`, maintain relation state and DRed incremental deletions, collect statistics, choose opportunistic dispatch routes (an optimized kernel is used only when a rule's shape makes it applicable), and expose telemetry. |
+| CUDA substrate | `xlog-cuda` | Own device buffers (stream-ordered `CUmemoryPool`, 64-bucket `BlockUseRegistry`, lazy stream frontiers, 64 KiB + 2 MiB pinned slabs), load 40 CUDA modules lazily, launch recorded kernels, and provide join/groupby/WCOJ/solver primitives. |
+| Reasoning engines, induction & world models | `xlog-prob`, `xlog-gpu`, `xlog-solve`, `xlog-induce`, `xlog-world-model` | Build and evaluate PIR/XGCF (including dynamic-weight differentiable semirings and batched multi-world circuits), execute EIR-backed plans, provide the shared `GpuCnf`/CDCL and core-guided OLL/RC2 `GpuMaxSatSolver` service, run exact binary/n-ary and differentiable soft-ILP VJP induction, and execute native causal (`Qwen3` and `Qwen4MoeEngine`) and grid world models over the CUDA substrate. |
 | User surfaces | `xlog-cli`, `pyxlog` | Provide CLI commands and Python bindings. `pyxlog` is distributed as a Python package, not as a crates.io package. |
 
 Three reasoning-IR abbreviations appear above. RIR is the relational
@@ -78,9 +78,11 @@ implemented in `xlog-logic`:
    ordered layers so that recursion, negation, and aggregates each evaluate in a
    sound order.
 5. `Lowerer::lower_program` emits RIR execution plans.
-6. A set of refinement passes rewrites eligible plan shapes: helper-split,
-   predicate-pushdown, selectivity, and multiway-promotion. (Helper-split breaks
-   a plan node into smaller helper nodes the optimizer can specialize.)
+6. A set of refinement passes rewrites eligible plan shapes: ground-guard lifting
+   (preventing Cartesian join explosions when rules carry 0-arity or constant guard
+   atoms), helper-split, predicate-pushdown, selectivity, and multiway-promotion.
+   (Helper-split breaks a plan node into smaller helper nodes the optimizer can
+   specialize.)
 
 Epistemic execution builds EIR directly from the parsed AST. Probabilistic
 execution builds PIR from provenance over the normalized program. Neither route
@@ -127,13 +129,15 @@ When built with `--features semantic-policy`, XLOG exposes
 distinct from the ordinary relational `Executor`. A session manages active and
 candidate device slabs, captures resident CUDA graph segments
 (`capture_segment`, `launch_segment`, `observe_segment`, `release_segment`),
-runs standalone FP32 `mode == 0` policy backward passes, encodes rule
-insertions (`encode_rule_insertion`), shares frozen rule descriptors across
-member contexts (`freeze_model_contexts`, `handoff_model_context`,
-`frozen_member_index`), and supports multi-generation checkpoint save/restore
-(`save_checkpoint`, `restore_checkpoint`). Cooperative publication copies run
-vectorized across 256 threads with strictly convergent same-PC
-`__syncthreads()`.
+runs standalone FP32 `mode == 0` policy backward passes, enforces monotonic
+dual-anchor retention barriers (`configure_retention_anchor`,
+`retention_anchor_state`), encodes rule insertions (`encode_rule_insertion`),
+shares frozen rule descriptors across member contexts (`freeze_model_contexts`,
+`handoff_model_context`, `frozen_member_index`), and supports multi-generation
+checkpoint save/restore (`save_checkpoint`, `restore_checkpoint`,
+`DIRECT_CKPT_VERSION = 2` with Merkle `v3` `model_contract_layout`). Cooperative
+publication copies run vectorized across 256 threads with strictly convergent
+same-PC `__syncthreads()`.
 
 The legacy yield-loop and custody controller bindings
 (`SemanticTransitionController`, `SemanticModelEvaluation`,
@@ -149,14 +153,14 @@ its own user-facing documentation.
 
 | Family | What runs | Primary docs |
 | --- | --- | --- |
-| Deterministic Datalog | RIR scans, filters, joins, groupby, recursion, GPU-native Delete-and-Rederive (DRed) incremental deletions, and arithmetic over CUDA buffers (with bounded in-process LRU compile caching). | [GPU Execution](/architecture/gpu-execution), [Query Optimizer](/architecture/query-optimizer) |
+| Deterministic Datalog | RIR scans, filters, joins, groupby, recursion, fail-closed `ExecutionQuotas`, GPU-native Delete-and-Rederive (DRed) incremental deletions, and arithmetic over CUDA buffers (with bounded in-process LRU compile caching). | [GPU Execution](/architecture/gpu-execution), [Query Optimizer](/architecture/query-optimizer) |
 | Multiway joins | Dedicated WCOJ kernels for recognized graph shapes and opportunistic Free Join routes for broader multiway bodies. | [Worst-Case Optimal Joins](/architecture/wcoj) |
-| Probabilistic & semiring circuits | Exact Decision-DNNF compilation to `XGCF`, differentiable semirings (`LogProb`, tropical, smooth-max/min), batched multi-world evaluation with PyTorch DLPack autograd, and resident Monte Carlo sampling. | [Probabilistic Engines](/probabilistic/engines) |
-| Rule induction | Differentiable ILP (`ilp.cu`), bounded exact induction with Bloom-filter + 4-tier shared hash join `CHAIN` scoring, and differentiable soft-ILP (`ilp_exact.cu`). | [dILP Training](/architecture/dilp-training), [Exact Induction](/neural/exact-induction) |
-| Native world models | `xlog-world-model` causal decoder, SafeTensors snapshots, and `NativeGridWorldModel` over `tensor.cu` and cuBLAS. | [Python Reference](/reference/python#native-whole-frame-grid-model) |
-| Device resource management | Provider-owned stream-aware `CUmemoryPool` allocator stack, reusable pinned staging pool, lazy CUDA module loader, byte budgets, and deferred frees. | [Device Runtime](/architecture/device-runtime) |
+| Probabilistic & semiring circuits | Exact Decision-DNNF compilation to `XGCF`, dynamic-weight differentiable semirings (`LogProb`, tropical, smooth-max/min), batched multi-world evaluation with PyTorch DLPack autograd, conditioned epistemic DLPack gradients, and resident Monte Carlo sampling. | [Probabilistic Engines](/probabilistic/engines) |
+| Rule induction | Differentiable ILP (`ilp.cu`), bounded exact binary and n-ary induction (`ilp_exact.cu`, `ilp_exact_nary.cu`), and differentiable soft-ILP scoring + reverse-mode VJP. | [dILP Training](/architecture/dilp-training), [Exact Induction](/neural/exact-induction) |
+| Native world models | `xlog-world-model` causal decoders (dense Qwen3 and Sparse MoE `Qwen4MoeEngine` over `qwen4_moe.cu`), SafeTensors/delta snapshots, and `NativeGridWorldModel` (universal sparse COO relational prior + CSR attention bias VJP + gated episode memory) over `tensor.cu` and cuBLAS. | [Python Reference](/reference/python#native-whole-frame-grid-model) |
+| Device resource management | Provider-owned stream-aware `CUmemoryPool` allocator stack, 64-bucket `BlockUseRegistry`, lazy stream frontiers, reusable 64 KiB + 2 MiB pinned staging pools, lazy 40-module CUDA loader, byte budgets, and deferred frees. | [Device Runtime](/architecture/device-runtime) |
 | Persistent join reuse | Build-side hash-index cache keyed by relation generation, schema, keys, and CUDA device. | [Adaptive Indexing](/architecture/adaptive-indexing) |
-| Solver services | GPU CNF representation and CDCL workspace used by probabilistic and epistemic verification paths. | [Solver Services](/architecture/solver-services) |
+| Solver services | GPU CNF representation, incremental assumption CDCL workspace with GPU UNSAT cores, standalone weighted partial MaxSAT (`GpuMaxSatSolver`, `xlog solve`, `pyxlog.solve_maxsat`), and `JointConstraintCarrier`. | [Solver Services](/architecture/solver-services) |
 
 Three terms from that table are worth naming plainly. A worst-case-optimal join
 (WCOJ) computes multiway patterns — such as triangles or cycles — without first

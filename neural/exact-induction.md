@@ -23,9 +23,11 @@ Reach for bounded exact induction when you want to mine short rules from example
 pairs and you need the answer to be exactly reproducible.
 
 It fits when your rules have the shape `H(X, Y) :- <two body atoms>` — a head
-relation `H` explained by exactly two candidate relations. If you need longer rules,
-soft/approximate matches, or a trained clause, use
-[differentiable ILP](/neural/rule-learning) instead.
+relation `H` explained by two candidate relations (`induce_exact`), or bounded
+multi-atom n-ary rules with `head_arity` in `1..=8` (`induce_exact_nary`). If you
+need soft/probabilistic matches or a gradient-trained ensemble, see
+[Differentiable soft-ILP](#differentiable-soft-ilp-induce_soft_native-and-vjp-ensemble-training)
+below or [differentiable ILP](/neural/rule-learning).
 
 ## The smallest example
 
@@ -182,6 +184,34 @@ never silently narrowed to a smaller integer type.
 A request that mixes `u32` and `symbol` candidate types is rejected with a typed
 error rather than coerced into one type.
 
+## Bounded exact n-ary induction (`induce_exact_nary`)
+
+When your target head has arity `1..=8` or requires multi-atom join bodies with
+existential join variables beyond the four binary templates, call
+`pyxlog.ilp.induce_exact_nary` (or `prog.induce_exact_nary_native`):
+
+```python
+from pyxlog.ilp import induce_exact_nary
+
+nary = induce_exact_nary(
+    prog,
+    head_relation="p_A",
+    candidate_relations=["p_B", "p_C"],
+    positives=[(1, 4), (2, 5)],
+    negatives=[(7, 8)],
+    max_body_atoms=2,
+    max_join_vars=1,
+    k=5,
+)
+for cand in nary["candidates"]:
+    print(cand["positives_covered"], cand["negatives_covered"], cand["rule_text"])
+```
+
+The n-ary engine (`ilp_exact_nary.cu` / `xlog_induce::induce_exact_nary`) enforces
+explicit `max_patterns` and `max_traversal_nodes` bounds fail-closed and returns
+deterministic tie-broken rankings (`tie_class_size`, `next_positives_covered`,
+`next_negatives_covered`).
+
 ## One counted transfer per call
 
 The scoring sweep does no host round-trips — nothing is copied back from the GPU to
@@ -206,7 +236,7 @@ For a semantic comparison with native topology isolation, also pass
 `strict_per_topology=True`; the reference default preserves older cross-topology
 mask behavior and is not the matching oracle.
 
-## Differentiable soft-ILP (`induce_soft_native`)
+## Differentiable soft-ILP (`induce_soft_native` and VJP ensemble training)
 
 When candidate facts come from a neural model or uncertain data source — carrying
 continuous probabilities `prob` in `[0.0, 1.0]` rather than hard 0/1 membership —
@@ -266,10 +296,14 @@ for cand in soft_result["candidates"]:
 ```
 
 Each candidate dictionary reports `expected_positives`, `expected_negatives`,
-`soft_precision`, `soft_recall`, `soft_f1`, `mean_bce`, and `local_rank`. In Rust,
-`xlog-induce` additionally exposes `evaluate_ensemble_and_grads` and
-`fit_soft_rule_ensemble` for end-to-end Adam optimization with exact reverse-mode
-gradients (`∂L/∂θ`, `∂L/∂logit`, and `∂L/∂p_fact`).
+`soft_precision`, `soft_recall`, `soft_f1`, `mean_bce`, and `local_rank`. For
+end-to-end differentiable rule-ensemble optimization and neural perception VJP
+backpropagation, both `CompiledIlpProgram` and top-level `pyxlog` (backed by
+`xlog-induce`) expose `evaluate_soft_ensemble_and_grads`,
+`evaluate_soft_ensemble_vjp` (propagating an arbitrary upstream cotangent
+`∂L/∂pred[q]` into `∂L/∂θ`, `∂L/∂logit`, and `∂L/∂p_fact`, optionally exported as
+CUDA DLPack tensors via `return_dlpack_grads=True`), and `fit_soft_rule_ensemble`
+(Adam over smoothed BCE + L1).
 
 ## Availability
 
