@@ -104,18 +104,18 @@ magic sets, probabilistic aggregates, approximate inference, epistemic reasoning
 
 | Category | Capabilities |
 |---|---|
-| **Datalog core** | Rules, facts, recursion (semi-naive fixpoint), stratified negation, aggregation, magic sets, incremental parsing |
+| **Datalog core** | Rules, facts, recursion (semi-naive fixpoint), stratified negation, aggregation, magic sets, incremental parsing, fail-closed multi-tenant execution quotas (`max_iterations`, `max_tuples_per_relation`, `max_total_tuples`, `max_eval_ms`) |
 | **Type system & modules** | Typed predicates, user-defined functions, modules with `use` imports, `private` visibility, reversible symbols |
 | **Arithmetic** | `is` expressions, `+ - * / %`, builtins (`abs`, `min`, `max`, `pow`, `cast`), `if/then/else` |
 | **Lists & meta-predicates** | Finite `list<T>` and `term` values, safe `findall` / `maplist` / term-inspection predicates, deterministic negation-as-failure |
 | **Aggregation** | Head-positional `count`, `sum`, `min`, `max`, `logsumexp`, aggregate lifting |
-| **Probabilistic inference** | Exact inference via knowledge compilation (compiling the program to decision-DNNF — a circuit form that turns exact probability into one arithmetic pass — then evaluating it as a GPU arithmetic circuit), differentiable semirings (`log_prob`, `max_plus`, `min_plus`, `smooth_max`, `smooth_min`) with batched multi-world circuits and PyTorch DLPack autograd (`SemiringCircuitLayer`, `SemiringAnnealingSchedule`), Monte Carlo sampling, well-founded-semantics negation, approximate-inference pragmas |
-| **Epistemic reasoning** | Epistemic operators with finite nested modal chains; two selectable semantics — `faeel` (the default: a fact counts only if the program derives it) and `g91` (the classical 1991 reading, which also accepts a self-supporting cycle); Generate-Propagate-Test for acyclic programs; a GPU-backed descending tuple-compatibility fixpoint for supported `g91` `possible` cycles; GPU-backed well-founded evaluation for supported cycles through negation; epistemic splitting; probabilistic epistemic evidence |
-| **SAT / MaxSAT** | GPU CDCL verifier with on-device model and proof validation, MaxSAT, portfolio solving, continuous local search |
+| **Probabilistic inference** | Exact inference via knowledge compilation (compiling the program to decision-DNNF — a circuit form that turns exact probability into one arithmetic pass — then evaluating it as a GPU arithmetic circuit), differentiable semirings (`log_prob`, `max_plus`, `min_plus`, `smooth_max`, `smooth_min`) with dynamic runtime weights (`evaluate_semiring_with_weights`), batched multi-world circuits, and PyTorch DLPack autograd (`SemiringCircuitLayer`, `SemiringAnnealingSchedule`), Monte Carlo sampling, well-founded-semantics negation, approximate-inference pragmas |
+| **Epistemic reasoning** | Epistemic operators with finite nested modal chains; two selectable semantics — `faeel` (the default: a fact counts only if the program derives it) and `g91` (the classical 1991 reading, which also accepts a self-supporting cycle); Generate-Propagate-Test for acyclic programs; a GPU-backed descending tuple-compatibility fixpoint for supported `g91` `possible` cycles; GPU-backed well-founded evaluation for supported cycles through negation; epistemic splitting; probabilistic epistemic evidence and prepared conditioned evaluation with dynamic `dlpack_inputs` and reverse-mode `return_grads` |
+| **SAT / MaxSAT** | GPU CDCL verifier with on-device model, assumption-solving UNSAT cores (`sat_cdcl_solve_assumptions`), and proof validation; standalone GPU weighted partial MaxSAT solver (`xlog solve`, `pyxlog.solve_wcnf`, `pyxlog.solve_maxsat`) with stratified core-guided OLL/RC2 and Wallace binary-adder PB-to-CNF encoding; joint constraint carrier |
 | **Neural-symbolic training** | Neural predicates (`nn/k`), PyTorch autograd integration, circuit caching across iterations, term embeddings, joint neural + symbolic rule-weight training |
-| **Rule induction** | Differentiable ILP with sparse GPU masks, deterministic mode, promotion pipeline, holdout validation, bounded exact induction (`xlog-induce`) with Bloom-filter + 4-tier shared hash join `CHAIN` scoring and top-K CUDA selection, and differentiable soft-ILP (`induce_soft_native` / `ilp_soft_score_f64`) over continuous probabilistic relations |
-| **GPU execution** | Custom CUDA kernels for hash joins, host-sync-free radix sort, warp-cooperative relational operators, filter, dedup, union, difference, group-by; GPU-native Delete-and-Rederive (DRed) incremental view maintenance; worst-case-optimal joins; lazy CUDA module loading; stream-ordered `CUmemoryPool` and reusable pinned host staging pool; LRU compile cache; delta coalescing; runtime CSE; adaptive re-optimization; persistent hash-index reuse |
-| **World models & semantic sessions** | Modular `xlog-world-model` crate (`NativeCausalModel`, `NativeGridWorldModel` with 2D RoPE, symbolic attention modulation, and recurrent episode-state BPTT) behind the default `world-model` feature in `pyxlog`, plus `DirectSemanticSession` 2-slab GPU runtime (`semantic-policy`) |
+| **Rule induction** | Differentiable ILP with sparse GPU masks, deterministic mode, promotion pipeline, holdout validation, bounded exact binary (`induce_exact`) and n-ary (`induce_exact_nary`, head arity `1..=8`) induction (`xlog-induce`) with Bloom-filter + 4-tier shared hash join `CHAIN` scoring and top-K CUDA selection, and differentiable soft-ILP (`induce_soft_native`, `evaluate_soft_ensemble_vjp`, `fit_soft_rule_ensemble`) over continuous probabilistic relations |
+| **GPU execution** | Custom CUDA kernels for hash joins, host-sync-free radix sort, 4,096-row single-block shared-memory full-row sort, warp-cooperative relational operators, filter, dedup, union, difference, group-by; GPU-native Delete-and-Rederive (DRed) incremental view maintenance; worst-case-optimal joins; lazy CUDA module loading; stream-ordered `CUmemoryPool` with 64-bucket `BlockUseRegistry` and lazy stream frontiers; reusable 64 KiB + 2 MiB pinned host staging pools; LRU compile cache; delta coalescing; selective runtime CSE; adaptive re-optimization; persistent hash-index reuse |
+| **World models & semantic sessions** | Modular `xlog-world-model` crate (`NativeCausalModel` backing dense Qwen3 and hybrid BF16 `Qwen4MoeEngine` text + 27-layer ViT multimodal vision + 3D M-RoPE + zero-router-drift top-block training + verified delta snapshots + zero-sync GPU-resident Sparse MoE decode; `NativeGridWorldModel` with universal sparse COO `relational_route`/`relational_value` prior + CSR attention bias VJP, GPU DRed relational definitions, 2D RoPE, calibrated `color_loss_scale`, and `gated_episode_memory`) behind the default `world-model` feature in `pyxlog`, plus `DirectSemanticSession` 2-slab GPU runtime with GPU-sealed dual retention anchor barriers (`semantic-policy`) |
 | **Float semantics** | Deterministic IEEE 754 total ordering for `f32`/`f64`, including signed zeros and the sign and payload ordering of NaNs |
 | **Diagnostics & provenance** | Rule and fact provenance, proof traces, planner telemetry, host-transfer audits, module-boundary diagnostics, `--stats` per-stratum timing and memory accounting |
 | **Interop** | CUDA-backed DLPack producers and capsules, Arrow C Device interface (zero-copy transient/device views; owned device snapshots for persistent Python relations), Arrow IPC (host serialization), PyTorch, JAX, cuDF, Python bindings (`pyxlog`) |
@@ -242,7 +242,7 @@ release archives and local builds can use architecture-specific cubins first.
 
 XLOG does not track generated `.ptx` or `.cubin` files in git. Kernel artifacts are produced from
 `crates/xlog-cuda/kernels/*.cu` by the Rust build (defaulting to multi-architecture cubins for
-`sm_80,sm_89,sm_90`, plus `sm_120` on CUDA 12.8+, with `--frandom-seed` auto-gated on NVCC >= 13.0)
+`sm_80,sm_89,sm_90`, plus `sm_100,sm_120` on CUDA 12.8+, with `--frandom-seed` auto-gated on NVCC >= 13.0)
 and are resolved at runtime in this order:
 
 1. `XLOG_CUBIN_DIR`
@@ -250,7 +250,7 @@ and are resolved at runtime in this order:
 3. Cargo build output for source-tree builds
 4. embedded portable PTX compiled into the Cargo-installed binary
 
-All 39 CUDA kernel modules lazy-load on first kernel lookup (or via `ensure_modules_loaded` before
+All 40 CUDA kernel modules (575 kernel entry points) lazy-load on first kernel lookup (or via `ensure_modules_loaded` before
 CUDA graph capture); set `XLOG_EAGER_CUDA_MODULES=1` to preload all non-semantic modules at provider
 startup. Consumers that do not need semantic-transition kernels can build with
 `XLOG_SKIP_SEMANTIC_KERNELS=1` for faster source compilation.
@@ -278,8 +278,9 @@ wheel with the same interpreter's `pip`, and verifies that the installed `pyxlog
 ## CLI reference
 
 ```bash
-# Deterministic execution
+# Deterministic execution (with optional multi-tenant execution quotas)
 ./target/release/xlog run program.xlog
+./target/release/xlog run program.xlog --max-iterations 64 --max-tuples-per-relation 50000 --max-eval-ms 250
 ./target/release/xlog run program.xlog --output csv
 ./target/release/xlog run program.xlog --output arrow --output-dir ./results
 
@@ -289,6 +290,9 @@ wheel with the same interpreter's `pip`, and verifies that the installed `pyxlog
 # Probabilistic execution
 ./target/release/xlog prob program.xlog --prob-engine exact_ddnnf
 ./target/release/xlog prob program.xlog --prob-engine mc --samples 10000 --seed 42
+
+# Standalone GPU weighted partial MaxSAT (DIMACS WCNF / CNF)
+./target/release/xlog solve instance.wcnf --timeout-ms 5000 --output json
 
 # Profiling
 ./target/release/xlog run program.xlog --stats
@@ -339,7 +343,7 @@ xlog/
 │   ├── xlog-ir/               # Intermediate representations (RIR, PIR, EIR, XGCF semirings)
 │   ├── xlog-logic/            # Language frontend: parser, stratifier, lowerer, optimizer
 │   ├── xlog-runtime/          # Deterministic query executor and GPU-native DRed IVM
-│   ├── xlog-cuda/             # CUDA kernel sources (39 .cu modules in kernels/), device runtime, and memory management
+│   ├── xlog-cuda/             # CUDA kernel sources (40 .cu modules in kernels/), device runtime, and memory management
 │   ├── xlog-stats/            # Runtime statistics and optimizer feedback
 │   ├── xlog-prob/             # Probabilistic inference (exact d-DNNF, semirings, MC)
 │   ├── xlog-neural/           # Neural-symbolic integration

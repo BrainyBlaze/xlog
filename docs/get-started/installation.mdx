@@ -138,7 +138,7 @@ You do not normally need this section — the install paths above handle kernels
 
 XLOG does not track generated `.ptx` or `.cubin` files in git. Kernel artifacts are produced from `crates/xlog-cuda/kernels/*.cu` by the Rust build.
 
-By default, `crates/xlog-cuda/build.rs` compiles native cubins for `sm_80,sm_89,sm_90` (plus `sm_120` when `nvcc >= 12.8`) alongside portable PTX, and automatically gates `--frandom-seed` on NVCC 13.0+ so CUDA 12.x toolkits work without extra flags. Useful build and startup controls:
+By default, `crates/xlog-cuda/build.rs` compiles native cubins for `sm_80,sm_89,sm_90` (plus `sm_100,sm_120` when `nvcc >= 12.8`) alongside portable PTX, and automatically gates `--frandom-seed` on NVCC 13.0+ so CUDA 12.x toolkits work without extra flags. Useful build and startup controls:
 
 | Variable | Effect |
 |---|---|

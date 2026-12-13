@@ -5,11 +5,14 @@ description: "A GPU-native logic programming language for unified symbolic reaso
 
 XLOG is a full typed logic programming language with a shared compiler and provider-owned CUDA
 runtime services supporting four reasoning paradigms: deterministic Datalog (with GPU-native
-Delete-and-Rederive incremental maintenance), exact and approximate probabilistic inference (with
-differentiable semirings and batched multi-world circuits), epistemic reasoning, and differentiable
-neural-symbolic training and rule induction (dILP, bounded exact induction, and soft-ILP).
-SAT/MaxSAT verification is available through a shared GPU-resident solver service, not as a
-paradigm of its own.
+Delete-and-Rederive incremental maintenance and fail-closed multi-tenant execution quotas),
+exact and approximate probabilistic inference (with differentiable dynamic-weight semirings and
+batched multi-world circuits), epistemic reasoning (with caller-side DLPack inputs and conditioned
+exact gradients), and differentiable neural-symbolic training, rule induction (dILP, bounded exact
+binary and n-ary induction, and soft-ILP VJP), and native GPU world models (`NativeCausalModel`
+for dense Qwen3 and Sparse MoE Qwen4, plus `NativeGridWorldModel`). SAT and weighted partial MaxSAT
+solving (`xlog solve`, `pyxlog.solve_wcnf`, `pyxlog.solve_maxsat`) are available through XLOG's
+shared GPU-resident CDCL and core-guided OLL/RC2 solver service.
 
 When symbolic reasoning runs on the CPU and neural computation runs on the GPU,
 training can pay for transfers between the two. XLOG moves symbolic data planes

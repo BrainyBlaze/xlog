@@ -29,8 +29,12 @@ does the work.
 
 `xlog-runtime::Executor` runs on the host and manages:
 
-- relation names, relation IDs, generations, and schemas;
-- a `RelationStore` backed by `CudaBuffer` values;
+- relation names, relation IDs, generations, and schemas (preserving untouched
+  static-EDB relation buffers and hash indexes across partial session reloads);
+- a `RelationStore` backed by `CudaBuffer` values (including col-0 canonical sort-order
+  metadata propagated across operators to skip redundant re-sorting);
+- fail-closed multi-tenant `ExecutionQuotas` (`max_iterations`,
+  `max_tuples_per_relation`, `max_total_tuples`, and host-boundary `max_eval_ms`);
 - runtime statistics and join-selectivity observations;
 - persistent build-side join indexes;
 - dispatch counters for optimized routes (per-route counters that record when a
@@ -56,7 +60,7 @@ buffer:
 | Scan | Return the current relation buffer from the store. |
 | Filter | Build boolean masks with typed comparison, arithmetic, and boolean kernels (using warp-cooperative paths where eligible), then compact selected rows. |
 | Project | Select, reorder, or compute output columns. |
-| Join | Dispatch hash join, nested-loop join, WCOJ (worst-case-optimal join — computes multiway patterns directly instead of building large intermediates), Free Join (a multiway join algorithm), or retain the ordinary route depending on shape and runtime gates; sorting uses a host-sync-free GPU radix sort (`sort.cu`). |
+| Join | Dispatch hash join, nested-loop join, WCOJ (worst-case-optimal join — computes multiway patterns directly instead of building large intermediates), Free Join (a multiway join algorithm), runtime `Semi+Diff -> Anti` join fusion, or retain the ordinary route depending on shape and runtime gates; sorting uses a host-sync-free GPU radix sort (`sort.cu`) plus a single-block 4,096-row shared-memory bitonic sort (`small_sort_full_row_indices_typed` in `dedup.cu`) for small full-row dedup and set difference. |
 | Groupby | Run recorded aggregate kernels for supported key/value widths. |
 | Rule union | Merge same-head contributions through a chunked multiway concat-and-dedup fold. `XLOG_UNION_CHUNK_BYTES` (default 1 GiB) guides input grouping, not total physical memory: inputs remain live, the accumulator and sort workspace add storage, and a pass always takes at least one input even if it exceeds that target. A pass rejects an output or per-column extent that exceeds its `u32` representation. |
 | Recursive SCC | Execute semi-naive seed and delta variants until convergence or a configured iteration limit; monotone SCCs handle base deletions incrementally via GPU-native Delete-and-Rederive (DRed). |

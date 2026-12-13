@@ -1593,7 +1593,7 @@ dependencies = [
 
 [[package]]
 name = "pyxlog"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "cudarc",
  "ed25519-dalek",
@@ -2372,7 +2372,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "xlog-cli"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "arrow",
  "assert_cmd",
@@ -2393,7 +2393,7 @@ dependencies = [
 
 [[package]]
 name = "xlog-core"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "arrow",
  "serde",
@@ -2403,7 +2403,7 @@ dependencies = [
 
 [[package]]
 name = "xlog-cuda"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "arrow",
  "bytemuck",
@@ -2421,7 +2421,7 @@ dependencies = [
 
 [[package]]
 name = "xlog-cuda-tests"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "cudarc",
  "fs2",
@@ -2438,7 +2438,7 @@ dependencies = [
 
 [[package]]
 name = "xlog-gpu"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "criterion",
  "serial_test",
@@ -2451,7 +2451,7 @@ dependencies = [
 
 [[package]]
 name = "xlog-induce"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "xlog-core",
  "xlog-cuda",
@@ -2459,7 +2459,7 @@ dependencies = [
 
 [[package]]
 name = "xlog-integration"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "bytemuck",
  "criterion",
@@ -2480,7 +2480,7 @@ dependencies = [
 
 [[package]]
 name = "xlog-ir"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2489,7 +2489,7 @@ dependencies = [
 
 [[package]]
 name = "xlog-logic"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "pest",
  "pest_derive",
@@ -2505,7 +2505,7 @@ dependencies = [
 
 [[package]]
 name = "xlog-neural"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "pyo3",
  "serde",
@@ -2518,7 +2518,7 @@ dependencies = [
 
 [[package]]
 name = "xlog-prob"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "bytemuck",
  "criterion",
@@ -2533,7 +2533,7 @@ dependencies = [
 
 [[package]]
 name = "xlog-runtime"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "cudarc",
  "serde",
@@ -2548,7 +2548,7 @@ dependencies = [
 
 [[package]]
 name = "xlog-solve"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "criterion",
  "cudarc",
@@ -2561,7 +2561,7 @@ dependencies = [
 
 [[package]]
 name = "xlog-stats"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "criterion",
  "xlog-core",
@@ -2569,7 +2569,7 @@ dependencies = [
 
 [[package]]
 name = "xlog-world-model"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "safetensors",
  "serde",

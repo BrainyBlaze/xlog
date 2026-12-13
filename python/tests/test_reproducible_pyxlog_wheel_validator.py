@@ -16,7 +16,7 @@ from scripts import validate_reproducible_pyxlog_wheel as validator
 
 
 SOURCE_DATE_EPOCH = "1730000000"
-DIST_INFO = "pyxlog-0.12.0.dist-info"
+DIST_INFO = "pyxlog-0.13.0.dist-info"
 SBOM_PATH = f"{DIST_INFO}/sboms/pyxlog.cyclonedx.json"
 RECORD_PATH = f"{DIST_INFO}/RECORD"
 

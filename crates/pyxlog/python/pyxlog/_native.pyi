@@ -9,8 +9,14 @@ importable from Python.
 
 from __future__ import annotations
 
+import sys
 from os import PathLike
 from typing import Any, Callable, Literal, NoReturn, Optional, Sequence, TypedDict, Union
+
+if sys.version_info >= (3, 11):
+    from typing import Unpack
+else:
+    from typing_extensions import Unpack
 
 _SealedReplayMaterialSource = tuple[
     tuple[int, int], tuple[tuple[str, int], ...],
@@ -102,10 +108,12 @@ class _RelationalRuleProvenance(TypedDict):
     proof_count: int
     proof_traces: list[_RelationalProofTrace]
 
-class _RelationalDefinition(TypedDict):
+class _RelationalDefinition(TypedDict, total=False):
     rule_id: str
     source: str
-    role_slot: int
+    role_slot: Optional[int]
+    kind: str
+    confidence_bp: int
     parent_rule_ids: list[str]
     active: bool
     digest: str
@@ -146,6 +154,10 @@ class _GridWorldExample(_GridWorldExampleRequired, total=False):
     prior_log_probs: Optional[bytes]
     action_role_features: Optional[bytes]
     scene_facts: Optional[_SceneFacts]
+    relational_edges: Optional[Any]
+    relational_values: Optional[Any]
+    rule_weights: Optional[Any]
+    attention_rule_weights: Optional[Any]
 
 class _GridWorldPrediction(TypedDict, total=False):
     p_changed: list[float]
@@ -157,7 +169,24 @@ class _GridWorldPrediction(TypedDict, total=False):
     fired_rule_ids: list[str]
     fired_patch_mask: list[bool]
     rule_provenance: list[_RelationalRuleProvenance]
+    derived_effects: list[dict[str, Any]]
+    derived_hazards: list[dict[str, Any]]
+    derived_subgoals: list[dict[str, Any]]
+    symbolic_prior_applied_cells: int
     episode_state: bytes
+
+class _SymbolicGridPrediction(TypedDict, total=False):
+    symbolic_next_frame: bytes
+    symbolic_prior_log_probs: bytes
+    derived_effects: list[dict[str, Any]]
+    derived_hazards: list[dict[str, Any]]
+    derived_subgoals: list[dict[str, Any]]
+    fired_rule_ids: list[str]
+    fired_patch_mask: list[bool]
+    rule_provenance: list[_RelationalRuleProvenance]
+    symbolic_prior_applied_cells: int
+    symbolic_changed_cells: int
+    disabled_calls: int
 
 class _GridWorldAttentionKl(TypedDict):
     attn_kl_fired: float
@@ -167,42 +196,174 @@ class _GridWorldAttentionKl(TypedDict):
 
 _GridWorldFit = tuple[float, Optional[float], Optional[float], float, int]
 
+class _GridWorldCreateRequired(TypedDict):
+    device: int
+    seed: int
+    loops: Literal[1, 4]
+
+class _GridWorldCreateKwargs(_GridWorldCreateRequired, total=False):
+    prior_counts: Optional[Sequence[Sequence[int]]]
+    symmetric_prior: bool
+    local_residual: bool
+    neighbor_copy: bool
+    supervised_local: bool
+    shared_cell_head: bool
+    action_role_width: int
+    symbolic_attention_modulation: bool
+    relational_attention_bias: bool
+    tie_relational_attention_weights: bool
+    zero_init_residual_head: bool
+    insertion_depth: Optional[int]
+    spatial_rope_2d: bool
+    episode_state_slots: int
+    spatial_episode_state: bool
+    gated_episode_memory: bool
+    signed_value_head: bool
+    memory_budget_bytes: int
+
+class _GridWorldPredictBatchKwargs(TypedDict, total=False):
+    role_features: Optional[Sequence[Sequence[float]]]
+    prior_log_probs: Optional[Sequence[Optional[bytes]]]
+    action_role_features: Optional[Sequence[Optional[bytes]]]
+    scene_facts: Optional[Union[_SceneFacts, Sequence[Optional[_SceneFacts]]]]
+    relational_edges: Optional[Any]
+    relational_values: Optional[Any]
+    rule_weights: Optional[Any]
+    attention_rule_weights: Optional[Any]
+    enable_role_features: bool
+    episode_state: Optional[bytes]
+    disabled_definition: Optional[str]
+    disabled_scope: _DisabledScope
+
+class _GridWorldPredictKwargs(TypedDict, total=False):
+    role_features: Optional[Sequence[Sequence[float]]]
+    prior_log_probs: Optional[bytes]
+    action_role_features: Optional[bytes]
+    scene_facts: Optional[_SceneFacts]
+    relational_edges: Optional[Any]
+    relational_values: Optional[Any]
+    rule_weights: Optional[Any]
+    attention_rule_weights: Optional[Any]
+    enable_role_features: bool
+    episode_state: Optional[bytes]
+    disabled_definition: Optional[str]
+    disabled_scope: _DisabledScope
+
+class _GridWorldSymbolicBatchKwargs(TypedDict, total=False):
+    scene_facts: Optional[Union[_SceneFacts, Sequence[Optional[_SceneFacts]]]]
+    relational_edges: Optional[Any]
+    relational_values: Optional[Any]
+    rule_weights: Optional[Any]
+    disabled_definition: Optional[str]
+    return_log_probs: bool
+    collect_provenance: bool
+
+class _GridWorldRelationalVjpKwargs(TypedDict, total=False):
+    value_target: Optional[float]
+    q_target: Optional[float]
+    role_features: Optional[Sequence[Sequence[float]]]
+    changed_weight: Optional[float]
+    change_loss_scale: float
+    color_loss_scale: float
+    value_loss_scale: float
+    prior_log_probs: Optional[bytes]
+    action_role_features: Optional[bytes]
+    scene_facts: Optional[_SceneFacts]
+    relational_edges: Optional[Any]
+    relational_values: Optional[Any]
+    rule_weights: Optional[Any]
+    attention_rule_weights: Optional[Any]
+    enable_role_features: bool
+    episode_state: Optional[bytes]
+    return_dlpack_grads: bool
+
+class _GridWorldFitLossKwargs(TypedDict, total=False):
+    changed_weight: Optional[float]
+    change_loss_scale: float
+    color_loss_scale: float
+    value_loss_scale: float
+    weight_decay: float
+    enable_role_features: bool
+    trainable_only: bool
+    return_relational_grads: bool
+    return_dlpack_grads: bool
+
+class _GridWorldFitBatchRequired(TypedDict):
+    learning_rate: float
+
+class _GridWorldFitBatchKwargs(_GridWorldFitBatchRequired, _GridWorldFitLossKwargs):
+    pass
+
+class _GridWorldFitKwargs(_GridWorldFitBatchKwargs, total=False):
+    value_target: Optional[float]
+    q_target: Optional[float]
+    role_features: Optional[Sequence[Sequence[float]]]
+    prior_log_probs: Optional[bytes]
+    action_role_features: Optional[bytes]
+    scene_facts: Optional[_SceneFacts]
+    relational_edges: Optional[Any]
+    relational_values: Optional[Any]
+    rule_weights: Optional[Any]
+    attention_rule_weights: Optional[Any]
+
+class _GridWorldAttentionKlKwargs(TypedDict, total=False):
+    fired_patch_mask: Optional[Sequence[bool]]
+    target_patch_mask: Optional[Sequence[bool]]
+    role_features: Optional[Sequence[Sequence[float]]]
+    prior_log_probs: Optional[bytes]
+    action_role_features: Optional[bytes]
+    baseline_action_role_features: Optional[bytes]
+    scene_facts: Optional[_SceneFacts]
+    relational_edges: Optional[Any]
+    relational_values: Optional[Any]
+    rule_weights: Optional[Any]
+    attention_rule_weights: Optional[Any]
+    episode_state: Optional[bytes]
+    disabled_definition: Optional[str]
+    disabled_scope: _DisabledScope
+
 class NativeGridWorldModel:
     @staticmethod
-    def create(
-        *, device: int, seed: int, loops: Literal[1, 4], prior_counts: Optional[Sequence[Sequence[int]]] = None,
-        symmetric_prior: bool = False, local_residual: bool = False, neighbor_copy: bool = False,
-        supervised_local: bool = False, shared_cell_head: bool = False, action_role_width: int = 0,
-        symbolic_attention_modulation: bool = False, insertion_depth: Optional[int] = None,
-        spatial_rope_2d: bool = False, episode_state_slots: int = 0,
-        spatial_episode_state: bool = False, gated_episode_memory: bool = False,
-        signed_value_head: bool = False,
-        memory_budget_bytes: int = 8589934592,
-    ) -> NativeGridWorldModel: ...
+    def create(**kwargs: Unpack[_GridWorldCreateKwargs]) -> NativeGridWorldModel: ...
+    @property
+    def attention_heads(self) -> int: ...
+    @property
+    def refinement_depths(self) -> int: ...
     def predict_batch(
-        self, frames: Sequence[bytes], available_actions: Sequence[int], actions: Sequence[dict[str, int]],
-        *, role_features: Optional[Sequence[Sequence[float]]] = None,
-        prior_log_probs: Optional[Sequence[Optional[bytes]]] = None,
-        action_role_features: Optional[Sequence[Optional[bytes]]] = None,
-        scene_facts: Optional[Union[_SceneFacts, Sequence[Optional[_SceneFacts]]]] = None,
-        enable_role_features: bool = True,
-        episode_state: Optional[bytes] = None, disabled_definition: Optional[str] = None,
-        disabled_scope: _DisabledScope = "all",
+        self,
+        frames: Sequence[bytes],
+        available_actions: Sequence[int],
+        actions: Sequence[dict[str, int]],
+        **kwargs: Unpack[_GridWorldPredictBatchKwargs],
     ) -> list[_GridWorldPrediction]: ...
     def predict(
-        self, frames: Sequence[bytes], available_actions: Sequence[int], action: dict[str, int],
-        *, role_features: Optional[Sequence[Sequence[float]]] = None,
-        prior_log_probs: Optional[bytes] = None, action_role_features: Optional[bytes] = None,
-        scene_facts: Optional[_SceneFacts] = None,
-        enable_role_features: bool = True, episode_state: Optional[bytes] = None,
-        disabled_definition: Optional[str] = None, disabled_scope: _DisabledScope = "all",
+        self,
+        frames: Sequence[bytes],
+        available_actions: Sequence[int],
+        action: dict[str, int],
+        **kwargs: Unpack[_GridWorldPredictKwargs],
     ) -> _GridWorldPrediction: ...
+    def predict_symbolic_batch(
+        self,
+        frames: Sequence[bytes],
+        available_actions: Sequence[int],
+        actions: Sequence[dict[str, int]],
+        **kwargs: Unpack[_GridWorldSymbolicBatchKwargs],
+    ) -> list[_SymbolicGridPrediction]: ...
+    def relational_vjp(
+        self,
+        frames: Sequence[bytes],
+        available_actions: Sequence[int],
+        action: dict[str, int],
+        next_frame: bytes,
+        progress: Optional[float] = None,
+        **kwargs: Unpack[_GridWorldRelationalVjpKwargs],
+    ) -> dict[str, Any]: ...
     def fit_batch(
-        self, examples: Sequence[_GridWorldExample], *, learning_rate: float,
-        changed_weight: Optional[float] = None, change_loss_scale: float = 1.0,
-        color_loss_scale: float = 1.0, value_loss_scale: float = 1.0, weight_decay: float = 0.01,
-        enable_role_features: bool = True, trainable_only: bool = False,
-    ) -> _GridWorldFit: ...
+        self,
+        examples: Sequence[_GridWorldExample],
+        **kwargs: Unpack[_GridWorldFitBatchKwargs],
+    ) -> Union[_GridWorldFit, tuple[_GridWorldFit, dict[str, Any]]]: ...
     def fit_sequence(
         self, chunks: Sequence[Sequence[_GridWorldExample]], *, learning_rate: float,
         initial_episode_states: Optional[Sequence[Optional[bytes]]] = None,
@@ -221,16 +382,14 @@ class NativeGridWorldModel:
         return_final_states: bool = False,
     ) -> Union[_GridWorldFit, tuple[_GridWorldFit, list[Optional[bytes]]]]: ...
     def fit(
-        self, frames: Sequence[bytes], available_actions: Sequence[int], action: dict[str, int],
-        next_frame: bytes, progress: Optional[float], *, learning_rate: float,
-        value_target: Optional[float] = None, q_target: Optional[float] = None,
-        role_features: Optional[Sequence[Sequence[float]]] = None,
-        changed_weight: Optional[float] = None, change_loss_scale: float = 1.0,
-        color_loss_scale: float = 1.0, value_loss_scale: float = 1.0, weight_decay: float = 0.01,
-        prior_log_probs: Optional[bytes] = None, action_role_features: Optional[bytes] = None,
-        scene_facts: Optional[_SceneFacts] = None,
-        enable_role_features: bool = True, trainable_only: bool = False,
-    ) -> _GridWorldFit: ...
+        self,
+        frames: Sequence[bytes],
+        available_actions: Sequence[int],
+        action: dict[str, int],
+        next_frame: bytes,
+        progress: Optional[float],
+        **kwargs: Unpack[_GridWorldFitKwargs],
+    ) -> Union[_GridWorldFit, tuple[_GridWorldFit, dict[str, Any]]]: ...
     @property
     def program_id(self) -> str: ...
     @property
@@ -246,11 +405,18 @@ class NativeGridWorldModel:
     @property
     def relational_acquisition_rules(self) -> list[_RelationalAcquisitionRule]: ...
     def check_relational_edit_admissible(
-        self, rule_id: str, source: str, role_slot: int, parent_rule_ids: Optional[Sequence[str]] = None,
+        self, rule_id: str, source: str, role_slot: Optional[int] = None,
+        parent_rule_ids: Optional[Sequence[str]] = None,
+        *, kind: str = "role", confidence_bp: int = 8000,
     ) -> tuple[bool, Optional[str]]: ...
     def add_relational_definition(
-        self, rule_id: str, source: str, role_slot: int, parent_rule_ids: Optional[Sequence[str]] = None,
+        self, rule_id: str, source: str, role_slot: Optional[int] = None,
+        parent_rule_ids: Optional[Sequence[str]] = None,
+        *, kind: str = "role", confidence_bp: int = 8000,
     ) -> NativeGridWorldModel: ...
+    def set_relational_definition_weight(
+        self, rule_id: str, confidence_bp: int,
+    ) -> dict[str, Any]: ...
     def add_relational_acquisition_rule(
         self, rule_id: str, source: str, parent_rule_ids: Optional[Sequence[str]] = None,
         abstain_margin: float = 0.0,
@@ -286,15 +452,11 @@ class NativeGridWorldModel:
     def last_gradient_norms(self) -> dict[str, float]: ...
     def parameter_norms(self) -> dict[str, float]: ...
     def attention_kl(
-        self, frames: Sequence[bytes], available_actions: Sequence[int], action: dict[str, int],
-        *, fired_patch_mask: Optional[Sequence[bool]] = None,
-        target_patch_mask: Optional[Sequence[bool]] = None,
-        role_features: Optional[Sequence[Sequence[float]]] = None,
-        prior_log_probs: Optional[bytes] = None, action_role_features: Optional[bytes] = None,
-        baseline_action_role_features: Optional[bytes] = None,
-        scene_facts: Optional[_SceneFacts] = None,
-        episode_state: Optional[bytes] = None, disabled_definition: Optional[str] = None,
-        disabled_scope: _DisabledScope = "all",
+        self,
+        frames: Sequence[bytes],
+        available_actions: Sequence[int],
+        action: dict[str, int],
+        **kwargs: Unpack[_GridWorldAttentionKlKwargs],
     ) -> _GridWorldAttentionKl: ...
     def fork(self, *, reset_optimizer: bool = False) -> NativeGridWorldModel: ...
     def save(self, path: Union[str, PathLike[str]]) -> str: ...
@@ -303,23 +465,60 @@ class NativeGridWorldModel:
         path: Union[str, PathLike[str]], *, snapshot_identity: str, device: int, memory_budget_bytes: int,
     ) -> NativeGridWorldModel: ...
 
+class NativeCausalCache:
+    """Mutable GPU-resident KV cache for incremental causal decoding (Qwen4 MoE)."""
+
+    @property
+    def seq_len(self) -> int: ...
+    @property
+    def max_seq_len(self) -> int: ...
+    @property
+    def populated_slots(self) -> int: ...
+    @property
+    def rope_delta(self) -> int: ...
+
+class NativeHiddenState:
+    """One FP32 post-norm last-token hidden vector ``[1, hidden_size]`` retaining its native allocation."""
+
+    @property
+    def shape(self) -> tuple[int, int]: ...
+    @property
+    def hidden_size(self) -> int: ...
+    def __dlpack_device__(self) -> tuple[int, int]: ...
+    def __dlpack__(self, stream: Optional[int] = None) -> Any: ...
+    def read(self) -> list[float]: ...
+
+class _CausalForwardRequired(TypedDict):
+    prediction_position: int
+
+class _CausalForwardKwargs(_CausalForwardRequired, total=False):
+    history_span: Optional[tuple[int, int]]
+    include_acquired: bool
+    disabled_definition: Optional[str]
+    cache: Optional[NativeCausalCache]
+    pixel_values: Optional[Any]
+    grid_thw: Optional[Sequence[tuple[int, int, int]]]
+    image_token_spans: Optional[Sequence[tuple[int, int]]]
+
 class NativeCausalModel:
     """Native decoder with canonical acquired definitions and atomic candidate training."""
 
     @staticmethod
     def from_checkpoint(
-        directory: _Path, *, device: int, memory_budget_bytes: int, max_context: int
+        directory: _Path, *, device: int, memory_budget_bytes: int, max_context: int,
+        ple_storage: Literal["host_pinned", "device"] = "host_pinned",
     ) -> NativeCausalModel: ...
     def save_snapshot(self, path: _Path, *, application_state: bytes) -> str: ...
     @staticmethod
     def from_snapshot(
         path: _Path, *, snapshot_identity: str, device: int, memory_budget_bytes: int,
+        base_checkpoint_dir: Optional[_Path] = None,
     ) -> tuple[NativeCausalModel, bytes]: ...
+    def new_cache(self, max_seq_len: Optional[int] = None) -> NativeCausalCache: ...
     def forward(
-        self, token_ids: Sequence[int], *, prediction_position: int,
-        history_span: Optional[tuple[int, int]] = None,
-        include_acquired: bool = True,
-        disabled_definition: Optional[str] = None,
+        self,
+        token_ids: Sequence[int],
+        **kwargs: Unpack[_CausalForwardKwargs],
     ) -> NativeLogits:
         """Run the active decoder, disable one named callee, or select the original decoder."""
         ...
@@ -554,6 +753,16 @@ class NativeCausalModel:
     def max_context(self) -> int: ...
     @property
     def vocabulary_size(self) -> int: ...
+    @property
+    def model_type(self) -> str: ...
+    @property
+    def hidden_size(self) -> Optional[int]: ...
+    @property
+    def ple_storage(self) -> Optional[str]: ...
+    @property
+    def has_vision(self) -> bool: ...
+    @property
+    def image_token_id(self) -> Optional[int]: ...
 
 class NativeAcquisitionMask:
     """Intersect byte-token masks with the selected native acquisition contract."""
@@ -691,6 +900,10 @@ class NativeLogits:
     def prediction_position(self) -> int: ...
     @property
     def shape(self) -> tuple[int, int]: ...
+    @property
+    def last_hidden_state(self) -> Optional[NativeHiddenState]: ...
+    @property
+    def hidden_size(self) -> Optional[int]: ...
     def __dlpack_device__(self) -> tuple[int, int]: ...
     def __dlpack__(self, stream: Optional[int] = None) -> Any: ...
 
@@ -2629,6 +2842,26 @@ def train_model_tensor(
 # ILP (Inductive Logic Programming)
 # ---------------------------------------------------------------------------
 
+class _SoftEnsembleKwargs(TypedDict, total=False):
+    semantics: str
+    beta: float
+    l1_penalty: float
+    return_dlpack_grads: bool
+
+class _SoftEnsembleDeviceKwargs(_SoftEnsembleKwargs, total=False):
+    device: int
+
+class _FitSoftEnsembleKwargs(TypedDict, total=False):
+    initial_logits: Any | None
+    semantics: str
+    beta: float
+    learning_rate: float
+    steps: int
+    l1_penalty: float
+
+class _FitSoftEnsembleDeviceKwargs(_FitSoftEnsembleKwargs, total=False):
+    device: int
+
 class IlpProgramFactory:
     """Factory for compiling ILP programs."""
 
@@ -2957,6 +3190,41 @@ class CompiledIlpProgram:
         """
         ...
 
+    def evaluate_soft_ensemble_and_grads(
+        self,
+        relations: Any,
+        queries: Any,
+        rules: Any,
+        rule_logits: Any,
+        **kwargs: Unpack[_SoftEnsembleKwargs],
+    ) -> dict[str, Any]:
+        """Evaluate a weighted Noisy-OR ensemble of soft 2-body rules over probabilistic
+        binary relations and return exact reverse-mode gradients."""
+        ...
+
+    def evaluate_soft_ensemble_vjp(
+        self,
+        relations: Any,
+        query_pairs: Any,
+        rules: Any,
+        rule_logits: Any,
+        upstream_grad_pred: Any,
+        **kwargs: Unpack[_SoftEnsembleKwargs],
+    ) -> dict[str, Any]:
+        """Evaluate a weighted Noisy-OR ensemble across ``(arg0, arg1)`` query pairs and
+        propagate an upstream cotangent ``dL/dpred[q]`` into rule and fact gradients."""
+        ...
+
+    def fit_soft_rule_ensemble(
+        self,
+        relations: Any,
+        queries: Any,
+        rules: Any,
+        **kwargs: Unpack[_FitSoftEnsembleKwargs],
+    ) -> dict[str, Any]:
+        """Optimize rule logits of a soft 2-body rule ensemble with Adam over smoothed BCE + L1."""
+        ...
+
     # ------------------------------------------------------------------
     # Transfer statistics
     # ------------------------------------------------------------------
@@ -2990,6 +3258,36 @@ class IlpTaggedCreditDeviceResult:
     """DLPack tensor: ``j`` component of each tagged entry."""
     entry_k: Any
     """DLPack tensor: ``k`` component of each tagged entry."""
+
+def evaluate_soft_ensemble_and_grads(
+    relations: Any,
+    queries: Any,
+    rules: Any,
+    rule_logits: Any,
+    **kwargs: Unpack[_SoftEnsembleDeviceKwargs],
+) -> dict[str, Any]:
+    """Standalone soft-ILP ensemble forward + reverse-mode gradients."""
+    ...
+
+def evaluate_soft_ensemble_vjp(
+    relations: Any,
+    query_pairs: Any,
+    rules: Any,
+    rule_logits: Any,
+    upstream_grad_pred: Any,
+    **kwargs: Unpack[_SoftEnsembleDeviceKwargs],
+) -> dict[str, Any]:
+    """Standalone soft-ILP ensemble reverse-mode VJP propagating upstream ``dL/dpred[q]``."""
+    ...
+
+def fit_soft_rule_ensemble(
+    relations: Any,
+    queries: Any,
+    rules: Any,
+    **kwargs: Unpack[_FitSoftEnsembleDeviceKwargs],
+) -> dict[str, Any]:
+    """Standalone Adam training of a soft 2-body rule ensemble over smoothed BCE + L1."""
+    ...
 
 # ---------------------------------------------------------------------------
 # DLPack / Arrow utilities

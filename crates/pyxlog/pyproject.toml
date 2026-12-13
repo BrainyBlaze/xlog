@@ -46,7 +46,7 @@ Documentation = "https://xlog.md/architecture/python-bindings/"
 python-source = "python"
 module-name = "pyxlog._native"
 compatibility = "manylinux_2_34"
-features = ["extension-module", "host-io"]
+features = ["extension-module", "host-io", "world-model"]
 exclude = [
   "**/__pycache__",
   "**/*.pyc",
