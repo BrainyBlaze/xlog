@@ -277,12 +277,29 @@ each one reports, see
 [Epistemic rejections](/reference/errors#epistemic-rejections). The same boundaries
 are stated as language rules under
 [Epistemic support and boundaries](/reference/language#epistemic-support-and-boundaries).
-From Python, `CompiledLogicProgram.epistemic_evidence(dlpack_inputs=...)`,
-`evaluate_conditioned(prob_source, dlpack_inputs=...)`, and
-`prepare_conditioned(prob_source, dlpack_inputs=...).evaluate(return_grads=True)`
-let you feed caller-side CUDA DLPack relations into an acyclic epistemic program
-and condition an exact differentiable probabilistic circuit on the accepted world
-view — see [Python API: Epistemic evidence -> exact probability](/reference/python#epistemic-evidence---exact-probability).
+From Python, you can also feed caller-side CUDA DLPack relations into an acyclic
+epistemic program and condition a differentiable exact probabilistic circuit on its
+accepted world view:
+
+```python
+import pyxlog
+import torch
+
+ep = pyxlog.LogicProgram.compile("""
+    pred fact().
+    pred accepted().
+    fact().
+    accepted() :- know fact().
+""")
+
+prepared = ep.prepare_conditioned("0.6::fact().\nquery(fact()).\n")
+res = prepared.evaluate(return_grads=True)
+grad_true0 = torch.from_dlpack(res.grad_true[0])  # exact GPU literal gradients
+```
+
+Pass `dlpack_inputs={...}` to `epistemic_evidence`, `evaluate_conditioned`, or
+`prepare_conditioned` to supply dynamic CUDA input relations without recompiling.
+See [Python API: Epistemic evidence -> exact probability](/reference/python#epistemic-evidence---exact-probability).
 
 ## Reference
 

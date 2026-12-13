@@ -78,10 +78,17 @@
             ]
           },
           {
+            "group": "Constraint Solving",
+            "pages": [
+              "solving/maxsat"
+            ]
+          },
+          {
             "group": "Neural-Symbolic",
             "pages": [
               "neural/rule-learning",
               "neural/exact-induction",
+              "neural/world-models",
               "neural/event-calculus-induction"
             ]
           },
@@ -164,6 +171,7 @@
             "group": "APIs",
             "pages": [
               "reference/python",
+              "reference/world-models",
               "reference/rust",
               "reference/cuda"
             ]

@@ -2,7 +2,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 310" font-family="Inter, system-ui, sans-serif">
   <rect width="900" height="310" fill="#FBFBFD"/>
   <defs>
-    <marker id="ah" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <marker id="ah" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
       <path d="M0,0 L10,5 L0,10 z" fill="#6B6880"/>
     </marker>
   </defs>
@@ -79,7 +79,8 @@
   <text x="779" y="258" text-anchor="middle" font-size="12" font-weight="500" fill="#1E1B2E">Relation store</text>
   <text x="779" y="271" text-anchor="middle" font-size="9.5" fill="#6B6880" font-family="'JetBrains Mono','SF Mono',ui-monospace,Menlo,monospace">device-resident</text>
   <!-- kernels <-> relations -->
-  <path d="M685,259 H699" stroke="#6B6880" stroke-width="1.5" fill="none" marker-start="url(#ah)" marker-end="url(#ah)"/>
+  <path d="M685,255 H699" stroke="#6B6880" stroke-width="1.35" fill="none" marker-end="url(#ah)"/>
+  <path d="M699,263 H685" stroke="#6B6880" stroke-width="1.35" fill="none" marker-end="url(#ah)"/>
 
   <text x="28" y="304" font-size="10.5" fill="#6B6880">Deterministic route shown; PIR and EIR branch from the normalized program. SAT/MaxSAT and verification use the shared GpuCnf/CDCL service.</text>
 </svg>

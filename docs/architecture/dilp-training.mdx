@@ -67,20 +67,23 @@ soft mask toward a one-hot selection.
 | `pyxlog/ilp/types.py` | `TrainConfig`, `TrainResult`, `PromotionResult`, `LearnedArtifact`, etc. |
 | `pyxlog/ilp/exceptions.py` | `IlpConfigError`, `IlpCandidateError`, `IlpTrainingError` |
 
-### Rust (xlog-runtime, xlog-cuda)
+### Rust (xlog-runtime, xlog-cuda, xlog-induce)
 
 | File | Purpose |
 |------|---------|
 | `crates/xlog-runtime/src/ilp_registry.rs` | `IlpRegistry` — mask storage, `IlpTaggedResult` metadata |
-| `crates/xlog-runtime/tests/ilp_integration_tests.rs` | Rust-side integration tests for mask round-trips |
-| `crates/xlog-cuda/tests/ilp_kernel_tests.rs` | CUDA kernel unit tests (extract_nonzero_indices) |
+| `crates/xlog-induce/src/lib.rs` | Bounded exact binary/n-ary induction and differentiable soft-ILP VJP |
+| `crates/xlog-cuda/tests/ilp_kernel_tests.rs` | CUDA kernel unit tests (`extract_nonzero_indices`) |
+| `crates/xlog-cuda/tests/test_ilp_soft_score.rs` | CUDA soft-ILP scoring parity tests |
 
 ### CUDA Kernels
 
 | File | Purpose |
 |------|---------|
-| `crates/xlog-cuda/kernels/ilp.cu` | `extract_nonzero_indices()` — N³ mask → sparse index extraction |
-| `crates/xlog-cuda/kernels/ilp_exact.cu` | Bounded exact 2-body rule scoring (`ilp_exact_score`, `ilp_exact_score_chain_smem` with Bloom filter + 4-tier shared hash join, `ilp_exact_select_topk`) and differentiable soft-ILP scoring (`ilp_soft_score_f64`) — see [Bounded exact induction and soft-ILP](/neural/exact-induction) |
+| `crates/xlog-cuda/kernels/ilp.cu` | `extract_nonzero_indices()`, `ilp_coo_fill_from_mask`, selected-rule validation |
+| `crates/xlog-cuda/kernels/ilp_credit.cu` | `ilp_credit_forward_*`, `ilp_credit_backward_*` differentiable rule-credit passes |
+| `crates/xlog-cuda/kernels/ilp_exact.cu` | Bounded exact 2-body rule scoring (`ilp_exact_score`, `ilp_exact_score_chain_smem` with Bloom filter + 4-tier shared hash join, `ilp_exact_select_topk`) and differentiable soft-ILP scoring (`ilp_soft_score_f64`) — see [Bounded exact induction](/neural/exact-induction) |
+| `crates/xlog-cuda/kernels/ilp_exact_nary.cu` | `ilp_exact_nary_score` — bounded exact n-ary (`head_arity` `1..=8`) multi-atom rule scoring |
 
 ## Mask Backends
 
@@ -165,18 +168,18 @@ The source owns declarative `nn(...)`, `trainable_rule(...)`, and `train(...)`
 declarations. The result reports neural gradient norms, symbolic gradients,
 final symbolic weights, and a `RuleInventory` suitable for transfer audits.
 
-**Backbone coupling (since 0.12.0).** By default a neural body spec detaches the
+**Backbone coupling.** By default a neural body spec detaches the
 entity features `phi(x)` before uploading them for training, so gradient stops at
 the feature producer. Setting `NeuralBodySpec.train_phi_gradient = True` leaves
 `phi` attached, so gradient flows back into whatever computed the features. Only
 the autograd linkage changes — the uploaded values are byte-identical either way
-(`crates/pyxlog/python/pyxlog/ilp/neurosymbolic.py:114`).
+(`crates/pyxlog/python/pyxlog/ilp/neurosymbolic.py`).
 
-**Typed network registration (since 0.11.0).** `CompiledProgram.register_network`
+**Typed network registration.** `CompiledProgram.register_network`
 accepts keyword-only `arity=`, `arg_sorts=`, and `artifact_hash=`. The arity is
 *validated* against every `nn/4` declaration bound to that network name in the
 program rather than trusted: a mismatch raises `ValueError` naming both the
-declared and the passed arity (`crates/pyxlog/src/neural.rs:290`). Passing
+declared and the passed arity (`crates/pyxlog/src/neural.rs`). Passing
 `arg_sorts` without `arity` is rejected, as is an `arg_sorts` whose length differs
 from `arity`, or one containing a bool or a non-int element.
 `CompiledProgram.network_metadata(name)` reads the registration back as
@@ -430,7 +433,7 @@ matrix the loss gradient is built from.
 - **GA reliability gate**: default 50-seed statistical run (`test_ilp_ga_reliability.py`)
 - **GA performance/transfer tests**: `forward_p95_us` + host transfer accounting (`test_ilp_performance.py`)
 - **Dense/sparse parity**: every sparse-path test has a `debug_dense_mask=True` variant
-- Rust-side: `ilp_integration_tests.rs`, `ilp_kernel_tests.rs`
+- Rust-side: `xlog-induce` unit tests, `ilp_kernel_tests.rs`, `test_ilp_soft_score.rs`
 - CUDA certification: `extract_nonzero_indices` covered by kernel test suite
 
 ## See Also

@@ -153,13 +153,15 @@ xlog run program.xlog
 
 Output:
 
-```
-reach(1, N):
-| N |
-|---|
-| 2 |
-| 3 |
-| 4 |
+```text
+__xlog_query_0
++-------+
+| col_0 |
++-------+
+| 2     |
+| 3     |
+| 4     |
++-------+
 ```
 
 ---
@@ -1420,13 +1422,15 @@ status(completed).
 
 Output:
 
-```
-status(S):
-| S         |
-|-----------|
+```text
+__xlog_query_0
++-----------+
+| col_0     |
++-----------+
 | active    |
-| pending   |
 | completed |
+| pending   |
++-----------+
 ```
 
 ### Symbol Comparison
@@ -1452,11 +1456,14 @@ task(project_beta, bob).
 ```
 
 Output displays original string values:
-```
-| Project       | Owner |
-|---------------|-------|
+```text
+__xlog_query_0
++---------------+-------+
+| col_0         | col_1 |
++---------------+-------+
 | project_alpha | alice |
 | project_beta  | bob   |
++---------------+-------+
 ```
 
 ---
@@ -2208,6 +2215,11 @@ between repeated passes.
 Unsupported REPL/watch mutation semantics, such as dynamic `assert` or
 `retract`, remain outside the language.
 
+For deterministic execution quotas (`--max-iterations`, `--max-tuples-per-relation`,
+`--max-total-tuples`, `--max-eval-ms`), standalone GPU MaxSAT (`xlog solve`),
+and resolved program extraction (`xlog extract` / `xlog manifest`), see the
+[CLI Reference](/reference/cli).
+
 ---
 
 ## Float Predicates and Total-Order Semantics
@@ -2301,9 +2313,8 @@ Block comments (`/* ... */`) are **not supported**.
 
 ## Complete Grammar Reference
 
-The following is a summary of the current XLOG grammar plus the
-language-completeness extensions and epistemic source surface in PEG-style
-notation.
+The grammar below matches the production Pest PEG grammar in
+`crates/xlog-logic/src/grammar.pest`.
 
 ### Lexical Elements
 
@@ -2312,8 +2323,10 @@ WHITESPACE = _{ " " | "\t" | "\r" | "\n" }
 COMMENT = _{ "//" ~ (!"\n" ~ ANY)* }
 
 ident = @{ ASCII_ALPHA_LOWER ~ (ASCII_ALPHANUMERIC | "_")* }
-variable = @{ ASCII_ALPHA_UPPER ~ (ASCII_ALPHANUMERIC | "_")* }
+ident_continue = _{ ASCII_ALPHANUMERIC | "_" }
 anonymous = @{ "_" }
+variable = @{ ASCII_ALPHA_UPPER ~ (ASCII_ALPHANUMERIC | "_")* }
+var_or_anon = { anonymous | variable }
 
 integer = @{ "-"? ~ ASCII_DIGIT+ }
 float_num = @{ "-"? ~ ASCII_DIGIT+ ~ "." ~ ASCII_DIGIT+ }
@@ -2321,154 +2334,23 @@ string_lit = @{ "\"" ~ (!"\"" ~ ANY)* ~ "\"" }
 bool_lit = { "true" | "false" }
 ```
 
-### Types
+### Types and Declarations
 
 ```pest
-type_spec = { "u32" | "u64" | "i32" | "i64" | "f32" | "f64" | "bool" | "symbol" }
-type_list = { type_spec ~ ("," ~ type_spec)* }
-```
-
-Language-completeness contract:
-
-```pest
-type_spec = {
-    scalar_type
-    | domain_ref
-    | list_type
-    | "term"
-    | "compound"
-    | "predref"
-}
 scalar_type = { "u32" | "u64" | "i32" | "i64" | "f32" | "f64" | "bool" | "symbol" }
-domain_ref = { ident }
 list_type = { "list" ~ "<" ~ type_spec ~ ">" }
-named_column = { ident ~ ":" ~ type_spec }
-pred_column = { named_column | type_spec }
-type_list = { pred_column ~ ("," ~ pred_column)* }
-```
-
-### Terms and Atoms
-
-```pest
-term = { var_or_anon | float_num | integer | string_lit | ident }
-term_list = { term ~ ("," ~ term)* }
-atom = { ident ~ "(" ~ term_list? ~ ")" }
-```
-
-Language-completeness contract:
-
-```pest
-list_literal = { "[" ~ (term ~ ("," ~ term)*)? ~ "]" }
-cons_pattern = { "[" ~ term ~ "|" ~ term ~ "]" }
-compound_term = { ident ~ "(" ~ term_list? ~ ")" }
-predref_term = { ident }
-term = {
-    var_or_anon
-    | float_num
-    | integer
-    | string_lit
-    | list_literal
-    | cons_pattern
-    | compound_term
-    | predref_term
-    | ident
-}
-term_list = { term ~ ("," ~ term)* }
-atom = { ident ~ "(" ~ term_list? ~ ")" }
-```
-
-### Expressions
-
-```pest
-cmp_op = { "==" | "!=" | "<=" | ">=" | "<" | ">" | "=" }
-comparison = { term ~ cmp_op ~ term }
-
-arith_op_mul = { "*" | "/" | "%" }
-arith_op_add = { "+" | "-" }
-
-builtin_fn = { "abs" | "min" | "max" | "pow" | "cast" }
-func_call = { ident ~ "(" ~ (arith_expr ~ ("," ~ arith_expr)*)? ~ ")" }
-
-arith_primary = {
-    builtin_fn ~ "(" ~ arith_expr ~ ("," ~ (arith_expr | type_spec))* ~ ")" |
-    func_call |
-    "(" ~ arith_expr ~ ")" |
-    variable |
-    float_num |
-    integer
-}
-
-arith_term = { arith_primary ~ (arith_op_mul ~ arith_primary)* }
-arith_expr = { arith_term ~ (arith_op_add ~ arith_term)* }
-
-is_expr = { variable ~ "is" ~ arith_expr }
-```
-
-### Aggregates
-
-```pest
-agg_op = { "count" | "sum" | "min" | "max" | "logsumexp" }
-aggregate = { agg_op ~ "(" ~ variable ~ ")" }
-```
-
-### Rules and Facts
-
-```pest
-epistemic_op = { ("know" | "possible") ~ !ident_continue }
-not_kw = @{ "not" ~ !ident_continue }
-nested_modal_chain = { not_kw? ~ epistemic_op ~ (not_kw? ~ epistemic_op)+ ~ not_kw? ~ atom }
-epistemic_atom = { epistemic_op ~ atom }
-negated_epistemic_atom = { "not" ~ epistemic_atom }
-negated_atom = { "not" ~ atom }
-meta_goal = {
-    ("ground" | "var" | "nonvar") ~ "(" ~ term ~ ")"
-    | "functor" ~ "(" ~ term ~ "," ~ term ~ "," ~ term ~ ")"
-    | term ~ "=.." ~ term
-    | "findall" ~ "(" ~ term ~ "," ~ atom ~ "," ~ term ~ ")"
-    | "maplist" ~ "(" ~ predref_term ~ "," ~ term ~ ("," ~ term)? ~ ")"
-}
-body_literal = {
-    nested_modal_chain
-    | negated_epistemic_atom
-    | epistemic_atom
-    | negated_atom
-    | meta_goal
-    | atom
-    | comparison
-    | is_expr
-}
-body = { body_literal ~ ("," ~ body_literal)* }
-
-head = { ident ~ "(" ~ head_term_list? ~ ")" }
-rule_def = { head ~ ":-" ~ body ~ "." }
-fact = { atom ~ "." }
-constraint = { ":-" ~ body ~ "." }
-query = { "?-" ~ atom ~ "." }
-```
-
-### Probabilistic Constructs
-
-```pest
-prob_num = @{ ASCII_DIGIT+ ~ ("." ~ ASCII_DIGIT+)? }
-prob_choice = { prob_num ~ "::" ~ atom }
-prob_fact = { prob_choice ~ "." }
-annotated_disjunction = { prob_choice ~ (";" ~ prob_choice)+ ~ "." }
-
-prob_query = { "query" ~ "(" ~ atom ~ ")" ~ "." }
-evidence_stmt = { "evidence" ~ "(" ~ atom ~ "," ~ bool_lit ~ ")" ~ "." }
-```
-
-### Declarations
-
-```pest
-pred_decl = { private_mod? ~ "pred" ~ ident ~ "(" ~ type_list? ~ ")" ~ "." }
-domain_decl = { "domain" ~ ident ~ ":" ~ type_spec ~ "." }
+type_spec = { list_type | "term" | "compound" | "predref" | scalar_type | ident }
 
 private_mod = { "private" }
+domain_decl = { "domain" ~ ident ~ ":" ~ type_spec ~ "." }
+pred_column = { ident ~ ":" ~ type_spec | type_spec }
+type_list = { pred_column ~ ("," ~ pred_column)* }
+pred_decl = { private_mod? ~ "pred" ~ ident ~ "(" ~ type_list? ~ ")" ~ "." }
+
 type_annotation = { ":" ~ type_spec }
+return_type = { "->" ~ type_spec }
 func_param = { variable ~ type_annotation? }
 func_params = { func_param ~ ("," ~ func_param)* }
-return_type = { "->" ~ type_spec }
 cond_test = { arith_expr ~ cmp_op ~ arith_expr }
 cond_expr = { "if" ~ cond_test ~ "then" ~ func_body ~ "else" ~ func_body }
 func_body_arith = { cond_expr | arith_expr }
@@ -2480,56 +2362,151 @@ func_def = {
 }
 ```
 
-### Modules
+### Terms, Atoms, and Aggregates
+
+```pest
+list_literal = { "[" ~ (term ~ ("," ~ term)*)? ~ "]" }
+cons_pattern = { "[" ~ term ~ "|" ~ term ~ "]" }
+compound_term = { ident ~ "(" ~ term_list? ~ ")" }
+term = {
+    var_or_anon
+    | cons_pattern
+    | list_literal
+    | compound_term
+    | float_num
+    | integer
+    | string_lit
+    | ident
+}
+term_list = { term ~ ("," ~ term)* }
+atom = { ident ~ "(" ~ term_list? ~ ")" }
+
+agg_op = { "count" | "sum" | "min" | "max" | "logsumexp" }
+aggregate = { agg_op ~ "(" ~ variable ~ ")" }
+agg_term = { aggregate | term }
+head_term = { agg_term | term }
+head_term_list = { head_term ~ ("," ~ head_term)* }
+head = { ident ~ "(" ~ head_term_list? ~ ")" }
+```
+
+### Expressions
+
+```pest
+cmp_op = { "==" | "!=" | "<=" | ">=" | "<" | ">" | "=" }
+comparison = { term ~ cmp_op ~ term }
+
+arith_op_mul = { "*" | "/" | "%" }
+arith_op_add = { "+" | "-" }
+builtin_fn = { "abs" | "min" | "max" | "pow" | "cast" }
+func_call = { ident ~ "(" ~ (arith_expr ~ ("," ~ arith_expr)*)? ~ ")" }
+
+arith_primary = {
+    builtin_fn ~ "(" ~ arith_expr ~ ("," ~ (arith_expr | type_spec))* ~ ")" |
+    func_call |
+    "(" ~ arith_expr ~ ")" |
+    variable |
+    float_num |
+    integer
+}
+arith_term = { arith_primary ~ (arith_op_mul ~ arith_primary)* }
+arith_expr = { arith_term ~ (arith_op_add ~ arith_term)* }
+is_expr = { variable ~ "is" ~ arith_expr }
+```
+
+### Rules, Facts, Epistemic, and Meta Literals
+
+```pest
+epistemic_op = @{ ("know" | "possible") ~ !ident_continue }
+not_kw = @{ "not" ~ !ident_continue }
+nested_modal_chain = {
+    not_kw? ~ epistemic_op ~ (not_kw? ~ epistemic_op)+ ~ not_kw? ~ atom
+}
+epistemic_atom = { epistemic_op ~ atom }
+negated_epistemic_atom = { "not" ~ epistemic_atom }
+negated_atom = { "not" ~ atom }
+univ = { term ~ "=.." ~ term }
+
+body_literal = {
+    nested_modal_chain
+    | negated_epistemic_atom
+    | epistemic_atom
+    | negated_atom
+    | univ
+    | atom
+    | comparison
+    | is_expr
+}
+body = { body_literal ~ ("," ~ body_literal)* }
+
+rule_def = { head ~ ":-" ~ body ~ "." }
+fact = { atom ~ "." }
+constraint = { ":-" ~ body ~ "." }
+query = { "?-" ~ atom ~ "." }
+```
+
+Meta-predicates such as `ground/1`, `var/1`, `nonvar/1`, `functor/3`, `findall/3`,
+and `maplist/2..3` parse as `atom` and are recognized during frontend lowering.
+
+### Probabilistic, Neural, and Learnable Constructs
+
+```pest
+prob_num = @{ ASCII_DIGIT+ ~ ("." ~ ASCII_DIGIT+)? }
+prob_choice = { prob_num ~ "::" ~ atom }
+prob_fact = { prob_choice ~ "." }
+annotated_disjunction = { prob_choice ~ (";" ~ prob_choice)+ ~ "." }
+prob_query = { "query" ~ "(" ~ atom ~ ")" ~ "." }
+evidence_stmt = { "evidence" ~ "(" ~ atom ~ "," ~ bool_lit ~ ")" ~ "." }
+
+neural_label = { integer | ident }
+neural_label_list = { "[" ~ (neural_label ~ ("," ~ neural_label)*)? ~ "]" }
+neural_input_list = { "[" ~ (variable ~ ("," ~ variable)*)? ~ "]" }
+neural_pred_decl = {
+    "nn" ~ "(" ~ ident ~ "," ~ neural_input_list ~ "," ~ variable ~ ("," ~ neural_label_list)? ~ ")"
+    ~ "::" ~ atom ~ "."
+}
+
+mask_name = @{ ASCII_ALPHA ~ (ASCII_ALPHANUMERIC | "_")* }
+learnable_rule = {
+    "learnable" ~ "(" ~ mask_name ~ ")" ~ "::" ~ head ~ ":-" ~ body ~ "."
+}
+```
+
+### Modules and Pragmas
 
 ```pest
 module_path = @{ ident ~ ("/" ~ ident)* }
 import_list = { "{" ~ ident ~ ("," ~ ident)* ~ "}" }
 use_stmt = { "use" ~ module_path ~ ("::" ~ import_list)? ~ "." }
-```
 
-### Pragmas
-
-```pest
 prob_engine_value = { "exact_ddnnf" | "mc" }
 prob_cache_value = { "on" | "off" }
 epistemic_mode_value = { "g91" | "faeel" }
+magic_sets_value = { "auto" | "on" | "off" }
+prob_method_value = { "rejection" | "evidence_clamping" }
+
 pragma_prob_engine = { "#pragma" ~ "prob_engine" ~ "=" ~ prob_engine_value }
 pragma_prob_cache = { "#pragma" ~ "prob_cache" ~ "=" ~ prob_cache_value }
 pragma_epistemic_mode = { "#pragma" ~ "epistemic_mode" ~ "=" ~ epistemic_mode_value }
-pragma_max_recursion = { "#pragma" ~ "max_recursion_depth" ~ "=" ~ integer }
-pragma_magic_sets = { "#pragma" ~ "magic_sets" ~ "=" ~ ("auto" | "on" | "off") }
 pragma_prob_samples = { "#pragma" ~ "prob_samples" ~ "=" ~ integer }
 pragma_prob_seed = { "#pragma" ~ "prob_seed" ~ "=" ~ integer }
 pragma_prob_confidence = { "#pragma" ~ "prob_confidence" ~ "=" ~ float_num }
-pragma_prob_method = { "#pragma" ~ "prob_method" ~ "=" ~ ("rejection" | "evidence_clamping") }
-pragma_prob_max_nonmonotone_iterations = {
-    "#pragma" ~ "prob_max_nonmonotone_iterations" ~ "=" ~ integer
-}
+pragma_prob_method = { "#pragma" ~ "prob_method" ~ "=" ~ prob_method_value }
+pragma_prob_max_nonmonotone_iterations = { "#pragma" ~ "prob_max_nonmonotone_iterations" ~ "=" ~ integer }
+pragma_max_recursion = { "#pragma" ~ "max_recursion_depth" ~ "=" ~ integer }
+pragma_magic_sets = { "#pragma" ~ "magic_sets" ~ "=" ~ magic_sets_value }
+
 pragma = {
     pragma_prob_engine
     | pragma_prob_cache
     | pragma_epistemic_mode
-    | pragma_max_recursion
-    | pragma_magic_sets
     | pragma_prob_samples
     | pragma_prob_seed
     | pragma_prob_confidence
     | pragma_prob_method
     | pragma_prob_max_nonmonotone_iterations
+    | pragma_max_recursion
+    | pragma_magic_sets
 }
-```
-
-### CLI Examples
-
-```bash
-xlog run program.xlog
-xlog run examples/epistemic/03-faeel-default.xlog
-xlog prob program.xlog --prob-engine exact_ddnnf
-xlog prob program.xlog --prob-engine mc --samples 10000 --seed 42
-xlog explain --format json program.xlog
-xlog repl
-xlog watch --debounce-ms 250 program.xlog
 ```
 
 ### Program Structure
@@ -2541,6 +2518,8 @@ statement = {
     | domain_decl
     | pred_decl
     | pragma
+    | neural_pred_decl
+    | learnable_rule
     | rule_def
     | prob_fact
     | annotated_disjunction
@@ -2550,19 +2529,35 @@ statement = {
     | constraint
     | query
 }
-
 program = { SOI ~ statement* ~ EOI }
+```
+
+### CLI Examples
+
+```bash
+xlog run program.xlog
+xlog run --max-iterations 100 --max-eval-ms 5000 program.xlog
+xlog run examples/epistemic/03-faeel-default.xlog
+xlog prob program.xlog --prob-engine exact_ddnnf
+xlog prob program.xlog --prob-engine mc --samples 10000 --seed 42
+xlog solve instance.wcnf --output json
+xlog explain --format json program.xlog
+xlog extract --source-root . program.xlog
+xlog manifest --source-root . program.xlog
+xlog repl
+xlog watch --debounce-ms 250 program.xlog
 ```
 
 ---
 
 ## See Also
 
-- [Architecture Guide](/architecture/overview) - System design and implementation details
-- [Language Completeness Architecture Contract](/architecture/language-completeness) - Parser, term, probability, CLI, and epistemic/solver handoff contract
-- [Epistemic Semantics And EIR](/architecture/epistemic-internals) - Epistemic source surface, EIR boundary, and GPU runtime path
-- [Arithmetic Expressions](/architecture/arithmetic) - Detailed `is` syntax documentation
-- [Probabilistic Tier](/probabilistic/engines) - Exact and Monte Carlo inference
-- [GPU Execution](/architecture/gpu-execution) - GPU-resident evaluation details
-- [CLI Reference](/reference/cli) - Command-line interface documentation
-- Examples - Annotated example programs
+- [Architecture Guide](/architecture/overview) — System design and implementation details
+- [Language Completeness Architecture Contract](/architecture/language-completeness) — Parser, term, probability, CLI, and epistemic/solver handoff contract
+- [Epistemic Semantics And EIR](/architecture/epistemic-internals) — Epistemic source surface, EIR boundary, and GPU runtime path
+- [Arithmetic Expressions](/architecture/arithmetic) — Detailed `is` syntax documentation
+- [Probabilistic Engines](/probabilistic/engines) — Exact, semiring, and Monte Carlo inference
+- [MaxSAT & Constraint Solving](/solving/maxsat) — Standalone GPU weighted partial MaxSAT and joint constraint solving
+- [GPU Execution](/architecture/gpu-execution) — GPU-resident evaluation details
+- [CLI Reference](/reference/cli) — Command-line interface documentation
+- [Python API Reference](/reference/python) — `pyxlog` deterministic, probabilistic, neural, and induction APIs
