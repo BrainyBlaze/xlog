@@ -20,7 +20,10 @@
 
 use std::cmp::Ordering;
 
-use xlog_core::{RelId, Result, ScalarType, Schema, XlogError};
+use xlog_core::{RelId, Result, XlogError};
+#[cfg(feature = "cuda")]
+use xlog_core::{ScalarType, Schema};
+#[cfg(feature = "cuda")]
 use xlog_cuda::{CudaBuffer, CudaKernelProvider, IlpSoftSemantics};
 
 use crate::types::Topology;
@@ -61,6 +64,7 @@ impl SoftLogicSemantics {
     }
 
     /// Convert into the CUDA provider semantics descriptor.
+    #[cfg(feature = "cuda")]
     pub fn to_cuda(self) -> Result<IlpSoftSemantics> {
         self.validate()?;
         Ok(match self {
@@ -171,6 +175,7 @@ pub struct SoftScoringResult {
 ///
 /// Each candidate buffer must have schema `(U64, U64, F64)` (`arg0`, `arg1`, `prob`),
 /// while `positives` and `negatives` have schema `(U64, U64)`.
+#[cfg(feature = "cuda")]
 pub struct InduceSoftGpuRequest<'a> {
     /// Target head relation identifier.
     pub head_rel_idx: RelId,
@@ -409,6 +414,7 @@ pub fn score_soft_candidate_rules(
 
 /// Score all `4 * C * C` candidate rules on GPU using `ilp_soft_score_f64` and
 /// apply the identical deterministic per-topology ranking as [`score_soft_candidate_rules`].
+#[cfg(feature = "cuda")]
 pub fn induce_soft_gpu(
     provider: &CudaKernelProvider,
     request: &InduceSoftGpuRequest<'_>,

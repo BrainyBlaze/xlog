@@ -228,3 +228,40 @@ r(X) :- s(X) t(X).
     assert_eq!(fast.to_string(), reference.to_string());
     assert!(fast.to_string().contains("3:"), "{fast}");
 }
+
+#[test]
+fn string_literal_escapes_match_reference_and_fast_path() {
+    use xlog_logic::ast::Term;
+
+    let cases: &[&str] = &[
+        r#"msg("hello \"world\"")."#,
+        r#"msg("path\\to\\file")."#,
+        r#"msg("trailing\\"). next(1)."#,
+        r#"msg("line1\nline2\r\tend")."#,
+        r#"msg("dot\".not_end // still string"). ok(2)."#,
+        r#"r(X) :- p(X, "quote\"and.dot\\"). s("ok\"\\")."#,
+        // Invalid escapes and unterminated escaped quotes must fail identically.
+        r#"msg("bad\q")."#,
+        r#"msg("unterminated\")."#,
+    ];
+    for case in cases {
+        assert_same(case, &format!("{case:?}"));
+    }
+
+    let valid = r#"
+msg("a\"b\\c\nd\re\tf").
+msg("end\\").
+r(X) :- msg(X), X != "x\"y".
+"#;
+    let (program, stats) = parse_program_with_stats(valid).expect("parse escaped strings");
+    assert!(!stats.fell_back, "escaped facts must stay on fast path");
+    assert_eq!(stats.fast_facts, 2);
+    assert_eq!(
+        program.rules[0].head.terms[0],
+        Term::String("a\"b\\c\nd\re\tf".to_string())
+    );
+    assert_eq!(
+        program.rules[1].head.terms[0],
+        Term::String("end\\".to_string())
+    );
+}

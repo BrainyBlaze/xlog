@@ -23,7 +23,8 @@ use_stmt = { "use" ~ module_path ~ ("::" ~ import_list)? ~ "." }
 // Literals
 integer = @{ "-"? ~ ASCII_DIGIT+ }
 float_num = @{ "-"? ~ ASCII_DIGIT+ ~ "." ~ ASCII_DIGIT+ }
-string_lit = @{ "\"" ~ (!"\"" ~ ANY)* ~ "\"" }
+string_escape = _{ "\\" ~ ("\"" | "\\" | "n" | "r" | "t") }
+string_lit = @{ "\"" ~ (string_escape | (!("\"" | "\\") ~ ANY))* ~ "\"" }
 bool_lit = { "true" | "false" }
 
 // Probabilistic annotations

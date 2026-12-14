@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- *(core,induce,prob,logic)* enable zero-Arrow / zero-CUDA pure-CPU builds without changing default GPU/Arrow contracts: gate `arrow` behind `default = ["arrow"]` in `xlog-core` (with `default-features = false` on `xlog-core` across `xlog-ir`, `xlog-stats`, `xlog-logic`, `xlog-prob`, and `xlog-induce`, and explicit `xlog-core/arrow` in `xlog-cuda`), gate CUDA/GPU dependencies behind `default = ["cuda"]` in `xlog-induce` (keeping differentiable rule induction on pure CPU) and `xlog-prob` (keeping `pir`, `wfs`, `provenance`, `cnf`, `kc`, and `xgcf` on pure CPU), and support `\"`, `\\`, `\n`, `\r`, and `\t` string-literal escapes consistently across `xlog-logic`'s `grammar.pest`, `parser.rs`, and `fact_fast_path.rs`
+
 ## [0.13.0](https://github.com/BrainyBlaze/xlog/compare/xlog-cli-v0.12.0...xlog-cli-v0.13.0) - 2026-12-13
 
 ### Added

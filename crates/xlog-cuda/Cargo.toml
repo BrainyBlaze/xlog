@@ -21,7 +21,7 @@ include = [
 ]
 
 [dependencies]
-xlog-core.workspace = true
+xlog-core = { workspace = true, features = ["arrow"] }
 xlog-ir.workspace = true
 cudarc.workspace = true
 libloading.workspace = true

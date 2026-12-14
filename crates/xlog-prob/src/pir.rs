@@ -113,6 +113,7 @@ impl PirGraph {
         &self.nodes
     }
 
+    #[cfg(any(feature = "cuda", test))]
     pub(crate) fn nodes_mut(&mut self) -> &mut [PirNode] {
         &mut self.nodes
     }

@@ -15,6 +15,7 @@
 pub mod differentiable;
 pub mod index;
 pub mod nary;
+#[cfg(feature = "cuda")]
 pub mod nary_engine;
 pub mod nary_layout;
 pub mod nary_reference;
@@ -22,21 +23,24 @@ pub mod provenance;
 pub mod reduce;
 pub mod score;
 pub mod types;
+#[cfg(any(feature = "cuda", test))]
 mod validate;
 
 pub use differentiable::{
     enumerate_soft_candidate_rules, evaluate_ensemble_and_grads, evaluate_ensemble_vjp,
-    fit_soft_rule_ensemble, induce_soft_gpu, score_soft_candidate_rules, InduceSoftGpuRequest,
-    LabeledPairQuery, SoftCandidateRule, SoftEnsembleFitResult, SoftEnsembleGradients,
-    SoftEnsembleTrainConfig, SoftEnsembleVjp, SoftLogicSemantics, SoftRuleEnsemble,
-    SoftScoredCandidate, SoftScoringConfig, SoftScoringResult, WeightedPairFact,
-    WeightedPairRelation, SOFT_BCE_EPS,
+    fit_soft_rule_ensemble, score_soft_candidate_rules, LabeledPairQuery, SoftCandidateRule,
+    SoftEnsembleFitResult, SoftEnsembleGradients, SoftEnsembleTrainConfig, SoftEnsembleVjp,
+    SoftLogicSemantics, SoftRuleEnsemble, SoftScoredCandidate, SoftScoringConfig,
+    SoftScoringResult, WeightedPairFact, WeightedPairRelation, SOFT_BCE_EPS,
 };
+#[cfg(feature = "cuda")]
+pub use differentiable::{induce_soft_gpu, InduceSoftGpuRequest};
 
 pub use nary::{
     canonical_binary_pattern, enumerate_patterns, BodyAtomPattern, NaryEnumerationConfig,
     NaryRulePattern, PatternVar,
 };
+#[cfg(feature = "cuda")]
 pub use nary_engine::{
     induce_exact_nary, InduceExactNaryRequest, NaryInductionConfig, NaryInductionResult,
     ScoredNaryCandidate,
@@ -48,11 +52,15 @@ pub use types::{
     InductionAlternative, InductionSupportRow, RuleSourceKind, ScoredCandidate, Topology,
 };
 
+#[cfg(feature = "cuda")]
 use xlog_core::{RelId, Result, ScalarType, XlogError};
+#[cfg(feature = "cuda")]
 use xlog_cuda::{CudaBuffer, CudaKernelProvider};
 
+#[cfg(feature = "cuda")]
 use validate::{classify_request, PreKernelOutcome, RequestMetadata};
 
+#[cfg(feature = "cuda")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ExactPairType {
     U64,
@@ -69,6 +77,7 @@ enum ExactPairType {
 /// `positives` and `negatives` are themselves binary-pair buffers (arity 2,
 /// column type `U64`). Name-to-`RelId` resolution and relation-store lookup
 /// happen at the pyxlog boundary — the engine only sees indices + handles.
+#[cfg(feature = "cuda")]
 pub struct InduceExactRequest<'a> {
     pub head_rel_idx: RelId,
     pub candidates: &'a [(RelId, &'a CudaBuffer)],
@@ -85,6 +94,7 @@ pub struct InduceExactRequest<'a> {
 /// The `provider` argument owns the kernel launcher — it's passed separately
 /// from the request so the engine can also materialize short-lived GPU
 /// buffers (an empty negatives buffer when `request.negatives` is `None`).
+#[cfg(feature = "cuda")]
 pub fn induce_exact(
     provider: &CudaKernelProvider,
     request: &InduceExactRequest<'_>,
@@ -130,6 +140,7 @@ pub fn induce_exact(
     }
 }
 
+#[cfg(feature = "cuda")]
 fn score_and_reduce(
     provider: &CudaKernelProvider,
     request: &InduceExactRequest<'_>,
@@ -205,6 +216,7 @@ fn score_and_reduce(
     })
 }
 
+#[cfg(feature = "cuda")]
 fn topology_from_kernel_idx(idx: u32) -> Result<Topology> {
     match idx {
         0 => Ok(Topology::Chain),
@@ -218,6 +230,7 @@ fn topology_from_kernel_idx(idx: u32) -> Result<Topology> {
     }
 }
 
+#[cfg(feature = "cuda")]
 fn validate_pair_buffer(buf: &CudaBuffer, label: &str) -> Result<ExactPairType> {
     if buf.arity() != 2 {
         return Err(XlogError::Execution(format!(
@@ -259,6 +272,7 @@ fn validate_pair_buffer(buf: &CudaBuffer, label: &str) -> Result<ExactPairType> 
     Ok(pair_type.expect("arity 2 loop sets pair type"))
 }
 
+#[cfg(feature = "cuda")]
 fn require_pair_type(buf: &CudaBuffer, label: &str, expected: ExactPairType) -> Result<()> {
     let actual = validate_pair_buffer(buf, label)?;
     if actual != expected {
@@ -270,6 +284,7 @@ fn require_pair_type(buf: &CudaBuffer, label: &str, expected: ExactPairType) -> 
     Ok(())
 }
 
+#[cfg(feature = "cuda")]
 fn cached_rows(buf: &CudaBuffer, label: &str) -> Result<u32> {
     buf.cached_row_count().ok_or_else(|| {
         XlogError::Execution(format!(
