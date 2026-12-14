@@ -10,10 +10,14 @@ description = "Core types, traits, and error surfaces shared across XLOG"
 documentation = "https://docs.rs/xlog-core"
 readme = "../../README.md"
 
+[features]
+default = ["arrow"]
+arrow = ["dep:arrow"]
+
 [dependencies]
 thiserror.workspace = true
 serde = { version = "1", features = ["derive"] }
-arrow = { version = "60", default-features = false, features = ["ffi"] }
+arrow = { version = "60", default-features = false, features = ["ffi"], optional = true }
 
 [dev-dependencies]
 serial_test = "3"

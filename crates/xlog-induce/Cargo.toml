@@ -8,9 +8,13 @@ description = "Bounded exact-induction engine used by XLOG's Python training sur
 readme = "../../README.md"
 publish = false
 
+[features]
+default = ["cuda"]
+cuda = ["dep:xlog-cuda"]
+
 [dependencies]
-xlog-core.workspace = true
-xlog-cuda.workspace = true
+xlog-core = { workspace = true, default-features = false }
+xlog-cuda = { workspace = true, optional = true }
 
 [lints]
 workspace = true

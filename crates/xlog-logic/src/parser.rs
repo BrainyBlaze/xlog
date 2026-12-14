@@ -1547,6 +1547,40 @@ fn build_comparison(
     Ok(Comparison { left, op, right })
 }
 
+/// Decode supported escape sequences (`\"`, `\\`, `\n`, `\r`, `\t`) inside a
+/// string literal body (after stripping the surrounding `"` delimiters).
+pub(crate) fn unescape_string_literal(raw_inner: &str) -> Result<String> {
+    if !raw_inner.contains('\\') {
+        return Ok(raw_inner.to_string());
+    }
+    let mut out = String::with_capacity(raw_inner.len());
+    let mut chars = raw_inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some(other) => {
+                return Err(XlogError::Parse(format!(
+                    "Unsupported escape sequence '\\{other}' in string literal"
+                )));
+            }
+            None => {
+                return Err(XlogError::Parse(
+                    "Unterminated escape sequence at end of string literal".to_string(),
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Build a term
 fn build_term(pair: Pair<'_, Rule>, symbol_owner: &mut SymbolAllocationOwner<'_>) -> Result<Term> {
     // term can directly contain variable, integer, etc. or be wrapped
@@ -1590,9 +1624,9 @@ fn build_term(pair: Pair<'_, Rule>, symbol_owner: &mut SymbolAllocationOwner<'_>
         }
         Rule::string_lit => {
             let s = inner.as_str();
-            // Remove quotes
+            // Remove surrounding quotes and decode supported escape sequences.
             let unquoted = &s[1..s.len() - 1];
-            Ok(Term::String(unquoted.to_string()))
+            Ok(Term::String(unescape_string_literal(unquoted)?))
         }
         Rule::list_literal => {
             let items = inner

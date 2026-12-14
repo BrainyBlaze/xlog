@@ -110,3 +110,18 @@ jobs:
           cargo test --locked -p xlog-world-model --lib
           cargo test --locked -p xlog-induce --lib
           cargo test --locked -p xlog-gpu --test test_compile_cache
+
+      - name: Verify pure-CPU no-CUDA no-Arrow profile
+        run: |
+          set -euo pipefail
+          for pkg in xlog-core xlog-ir xlog-stats xlog-logic xlog-induce xlog-prob; do
+            if cargo tree --locked -p "$pkg" --no-default-features -e normal | grep -Eq 'arrow|cudarc|xlog-cuda|xlog-runtime|xlog-solve'; then
+              printf 'Pure-CPU profile for %s unexpectedly pulls Arrow or CUDA dependencies\n' "$pkg" >&2
+              exit 1
+            fi
+          done
+          cargo test --locked -p xlog-core --no-default-features
+          cargo test --locked -p xlog-induce --no-default-features
+          cargo test --locked -p xlog-prob --no-default-features --lib \
+            --test cnf_cross_process --test cnf_determinism \
+            --test provenance_tc --test test_provenance_primitives

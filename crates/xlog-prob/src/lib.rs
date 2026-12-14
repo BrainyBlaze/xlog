@@ -3,14 +3,21 @@
 
 mod aggregates;
 pub mod cnf;
+#[cfg(feature = "cuda")]
 pub mod compilation;
+#[cfg(any(feature = "cuda", test))]
 mod decision_order;
+#[cfg(feature = "cuda")]
 pub mod epistemic;
+#[cfg(feature = "cuda")]
 pub mod epistemic_production;
+#[cfg(feature = "cuda")]
 pub mod exact;
 /// Knowledge-compilation circuit representations.
 pub mod kc;
+#[cfg(feature = "cuda")]
 pub mod mc;
+#[cfg(feature = "cuda")]
 pub mod neural_fast_path;
 pub mod pir;
 pub mod provenance;
@@ -23,14 +30,17 @@ pub use provenance::{
 };
 
 // Primary entry points (convenience re-exports)
+#[cfg(feature = "cuda")]
 pub use compilation::{
     compile_gpu_d4_and_verify, compile_gpu_d4_and_verify_cached, CircuitCompileProfile,
     GpuCompileConfig,
 };
+#[cfg(feature = "cuda")]
 pub use exact::{
     ExactDdnnfProgram, ExactResult, ExactSemiringResult, ExactSemiringResultWithGrads, GpuConfig,
     ProbVarInfo, QuerySemiringGradients, QuerySemiringValue,
 };
+#[cfg(feature = "cuda")]
 pub use mc::{
     EvidenceForcing, ForceabilityReason, McCountStrategy, McDeviceResult, McEvalConfig,
     McHotLoopTransfers, McProgram, McResult, McSamplingMethod,
@@ -41,7 +51,7 @@ pub use wfs::{
 };
 pub use xlog_ir::SemiringKind;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cuda"))]
 pub(crate) mod test_gpu_lock {
     use std::sync::{Mutex, MutexGuard, OnceLock};
 

@@ -1,6 +1,8 @@
 //! Global symbol interning for reversible string-to-ID mapping.
 
+#[cfg(feature = "arrow")]
 use arrow::array::{Array, DictionaryArray, StringArray, UInt32Array};
+#[cfg(feature = "arrow")]
 use arrow::datatypes::UInt32Type;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock};
@@ -359,6 +361,7 @@ pub fn memory_usage() -> usize {
 }
 
 /// Convert a column of symbol IDs to Arrow DictionaryArray.
+#[cfg(feature = "arrow")]
 pub fn to_arrow(ids: &[u32]) -> DictionaryArray<UInt32Type> {
     use std::collections::HashSet;
 
@@ -384,6 +387,7 @@ pub fn to_arrow(ids: &[u32]) -> DictionaryArray<UInt32Type> {
 }
 
 /// Convert Arrow DictionaryArray back to symbol IDs.
+#[cfg(feature = "arrow")]
 pub fn from_arrow(arr: &DictionaryArray<UInt32Type>) -> Vec<u32> {
     let dict = arr
         .values()
@@ -659,6 +663,7 @@ mod tests {
         assert!(mem < 10_000_000, "memory usage {} exceeds 10MB", mem);
     }
 
+    #[cfg(feature = "arrow")]
     #[test]
     #[serial]
     fn test_arrow_roundtrip() {

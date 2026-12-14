@@ -11,21 +11,29 @@ documentation = "https://docs.rs/xlog-prob"
 readme = "../../README.md"
 
 [dependencies]
-xlog-core.workspace = true
+xlog-core = { workspace = true, default-features = false }
 xlog-logic.workspace = true
 xlog-ir.workspace = true
-xlog-cuda.workspace = true
-xlog-runtime.workspace = true
-xlog-solve.workspace = true
-cudarc = { workspace = true }
-bytemuck = "1"
+xlog-cuda = { workspace = true, optional = true }
+xlog-runtime = { workspace = true, optional = true }
+xlog-solve = { workspace = true, optional = true }
+cudarc = { workspace = true, optional = true }
+bytemuck = { version = "1", optional = true }
 
 [dev-dependencies]
 criterion = "0.5"
 
 [features]
-default = []
-host-io = ["xlog-cuda/host-io"]
+default = ["cuda"]
+cuda = [
+    "dep:xlog-cuda",
+    "dep:xlog-runtime",
+    "dep:xlog-solve",
+    "dep:cudarc",
+    "dep:bytemuck",
+    "xlog-core/arrow",
+]
+host-io = ["cuda", "xlog-cuda/host-io"]
 
 [[bench]]
 name = "prob_bench"

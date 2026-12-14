@@ -33,7 +33,8 @@
 //!   not between two ASCII digits and is not part of the univ operator `=..`.
 //!   In the grammar `.` occurs only as a statement terminator, inside
 //!   `float_num`/`prob_num` (digits on both sides, atomic rules, no
-//!   whitespace), inside `string_lit` (`"..."`, no escapes), inside `//`
+//!   whitespace), inside `string_lit` (`"..."` with `\"`, `\\`, `\n`, `\r`, `\t`
+//!   escapes), inside `//`
 //!   comments and in `=..` — the scanner handles each of these explicitly.
 //! * The fast path only accepts a *complete* fact at a statement start. Every
 //!   grammar alternative tried before `fact` either starts with a keyword that
@@ -151,10 +152,15 @@ fn skip_ws(src: &[u8], mut pos: usize) -> usize {
 /// past the statement terminator `.`; `src.len()` if there is none.
 fn skip_statement(src: &[u8], mut pos: usize) -> usize {
     let mut in_string = false;
+    let mut escaped = false;
     while pos < src.len() {
         let b = src[pos];
         if in_string {
-            if b == b'"' {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
                 in_string = false;
             }
             pos += 1;
@@ -308,12 +314,33 @@ fn try_term(source: &str, pos: usize) -> Option<(FastTerm<'_>, usize)> {
         return Some((FastTerm::Term(Term::Integer(val)), end));
     }
     if b == b'"' {
-        let rel = src[pos + 1..].iter().position(|&c| c == b'"')?;
-        let end = pos + 1 + rel;
-        return Some((
-            FastTerm::Term(Term::String(source[pos + 1..end].to_string())),
-            end + 1,
-        ));
+        let mut end = pos + 1;
+        let mut has_escape = false;
+        while end < src.len() {
+            match src[end] {
+                b'\\' => {
+                    let next = *src.get(end + 1)?;
+                    if !matches!(next, b'"' | b'\\' | b'n' | b'r' | b't') {
+                        return None;
+                    }
+                    has_escape = true;
+                    end += 2;
+                }
+                b'"' => {
+                    let raw_inner = &source[pos + 1..end];
+                    let value = if has_escape {
+                        crate::parser::unescape_string_literal(raw_inner).ok()?
+                    } else {
+                        raw_inner.to_string()
+                    };
+                    return Some((FastTerm::Term(Term::String(value)), end + 1));
+                }
+                _ => {
+                    end += 1;
+                }
+            }
+        }
+        return None;
     }
     if is_ident_start(b) {
         let mut end = pos + 1;

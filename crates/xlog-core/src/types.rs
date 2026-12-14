@@ -91,6 +91,7 @@ impl ScalarType {
     }
 
     /// Convert to Arrow DataType
+    #[cfg(feature = "arrow")]
     pub fn to_arrow_type(&self) -> arrow::datatypes::DataType {
         use arrow::datatypes::DataType;
         match self {
@@ -108,6 +109,7 @@ impl ScalarType {
     }
 
     /// Create from Arrow DataType
+    #[cfg(feature = "arrow")]
     pub fn from_arrow_type(dt: &arrow::datatypes::DataType) -> Option<Self> {
         use arrow::datatypes::DataType;
         match dt {
@@ -366,6 +368,7 @@ mod tests {
         assert!(err.contains("sort label arity mismatch"));
     }
 
+    #[cfg(feature = "arrow")]
     #[test]
     fn test_arrow_type_roundtrip() {
         use arrow::datatypes::DataType;
