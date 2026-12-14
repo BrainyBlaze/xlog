@@ -2402,6 +2402,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "xlog-cpu"
+version = "0.13.0"
+dependencies = [
+ "serde",
+ "xlog-core",
+ "xlog-ir",
+ "xlog-logic",
+]
+
+[[package]]
 name = "xlog-cuda"
 version = "0.13.0"
 dependencies = [

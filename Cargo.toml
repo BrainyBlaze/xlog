@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/xlog-core",
+    "crates/xlog-cpu",
     "crates/xlog-ir",
     "crates/xlog-cuda",
     "crates/xlog-runtime",
@@ -37,6 +38,7 @@ pyo3 = { version = "0.30.1" }
 serde_json = "1"
 xlog-cli = { version = "0.13.0", path = "crates/xlog-cli" }
 xlog-core = { version = "0.13.0", path = "crates/xlog-core", default-features = false }
+xlog-cpu = { version = "0.13.0", path = "crates/xlog-cpu" }
 xlog-cuda = { version = "0.13.0", path = "crates/xlog-cuda" }
 xlog-gpu = { version = "0.13.0", path = "crates/xlog-gpu" }
 xlog-induce = { version = "0.13.0", path = "crates/xlog-induce" }
