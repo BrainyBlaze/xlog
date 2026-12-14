@@ -1,0 +1,20 @@
+[package]
+name = "xlog-cpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+description = "Standalone pure-CPU Datalog, WFS, FAEEL, DRed IVM, and on-demand Why-Provenance executor for XLOG (no CUDA, no Arrow)"
+documentation = "https://docs.rs/xlog-cpu"
+readme = "../../README.md"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+xlog-core = { workspace = true, default-features = false }
+xlog-ir.workspace = true
+xlog-logic.workspace = true
+
+[lints]
+workspace = true
