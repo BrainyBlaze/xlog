@@ -1060,14 +1060,11 @@ fn format_rule_text(rule: &Rule) -> String {
     if rule.body.is_empty() {
         format!("{head}.")
     } else {
-        let body = xlog_logic::format_constraint_body(&rule.body);
-        format!("{head} :- {body}.")
+        // `format_constraint_body` already emits the leading `:- ` and trailing `.`.
+        format!("{head} {}", xlog_logic::format_constraint_body(&rule.body))
     }
 }
 
 fn format_constraint_text(constraint: &Constraint) -> String {
-    format!(
-        ":- {}.",
-        xlog_logic::format_constraint_body(&constraint.body)
-    )
+    xlog_logic::format_constraint_body(&constraint.body)
 }
