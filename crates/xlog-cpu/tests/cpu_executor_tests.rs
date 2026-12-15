@@ -753,6 +753,14 @@ fn on_demand_why_provenance_dag_chains_modals_cycles_and_depth_limit() {
         .expect("explain contested(a)");
     assert!(modal_dag.is_explained());
     let step = &modal_dag.root().derivations[0];
+    assert!(
+        step.rule_text.starts_with("contested(N) :- ")
+            && !step.rule_text.contains(":- :-")
+            && step.rule_text.ends_with('.')
+            && !step.rule_text.ends_with(".."),
+        "unexpected provenance rule_text formatting: {:?}",
+        step.rule_text
+    );
     assert!(step
         .premises
         .iter()
@@ -905,4 +913,12 @@ fn non_enforced_constraints_are_reportable_via_constraint_violations() {
     assert_eq!(violations.len(), 1);
     assert_eq!(violations[0].index, 0);
     assert!(violations[0].description.contains("bad"));
+    assert!(
+        violations[0].description.starts_with(":- ")
+            && !violations[0].description.contains(":- :-")
+            && violations[0].description.ends_with('.')
+            && !violations[0].description.ends_with(".."),
+        "unexpected constraint description formatting: {:?}",
+        violations[0].description
+    );
 }
