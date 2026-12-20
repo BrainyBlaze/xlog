@@ -1,7 +1,8 @@
 //! Indexed pure-CPU RIR evaluator, 3-phase DRed IVM, Van Gelder WFS alternating
 //! fixpoint, and transactional [`CpuSession`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Instant;
 
 use serde::Serialize;
@@ -120,6 +121,23 @@ pub struct EvalStats {
     pub estimated_memory_bytes: u64,
 }
 
+/// Map of relation names to copy-on-write shared [`CpuRelation`] handles.
+type RelationStore = HashMap<String, Arc<CpuRelation>>;
+
+/// Obtain unique mutable access to a relation in `store`, copying only its rows
+/// (not cached join indexes) when shared with a CoW fork or rollback snapshot.
+fn relation_mut<'a>(store: &'a mut RelationStore, name: &str) -> &'a mut CpuRelation {
+    try_relation_mut(store, name).expect("relation exists in CPU store")
+}
+
+fn try_relation_mut<'a>(store: &'a mut RelationStore, name: &str) -> Option<&'a mut CpuRelation> {
+    let arc = store.get_mut(name)?;
+    if Arc::strong_count(arc) > 1 {
+        *arc = Arc::new(arc.clone_rows_only());
+    }
+    Arc::get_mut(arc)
+}
+
 /// One violated integrity constraint (`:- body.`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ConstraintViolation {
@@ -127,6 +145,13 @@ pub struct ConstraintViolation {
     pub index: usize,
     /// Human-readable constraint text.
     pub description: String,
+    /// Ordered distinct variable names projected into each witness tuple.
+    pub witness_columns: Vec<String>,
+    /// Deterministic sorted witness tuples violating this constraint.
+    ///
+    /// For ground or wildcard-only constraints (`:- p(a).` or `:- p(_).`),
+    /// contains a single empty tuple `[Tuple::empty()]`.
+    pub witnesses: Vec<Tuple>,
 }
 
 /// Stateful pure-CPU execution session over a compiled [`CpuProgram`].
@@ -136,15 +161,19 @@ pub struct ConstraintViolation {
 /// Mutations via [`CpuSession::apply_delta`] execute incrementally via 3-phase DRed
 /// IVM (with exact WFS updates on affected non-monotone SCCs) and roll back
 /// atomically if any configured quota fails.
+///
+/// Cloning or calling [`CpuSession::fork_cow`] performs an inexpensive copy-on-write
+/// fork sharing the compiled [`CpuProgram`] and all materialized [`CpuRelation`]s
+/// (including cached join indexes) via `Arc`.
 #[derive(Debug, Clone)]
 pub struct CpuSession {
-    program: CpuProgram,
+    program: Arc<CpuProgram>,
     config: CpuConfig,
     /// Base extensional facts (static facts from source + dynamic typed EDB inserts/deletes).
-    edb_store: HashMap<String, CpuRelation>,
+    edb_store: RelationStore,
     /// Materialized relation store (user predicates + `__xlog_cpu_lower_*` / `__xlog_cpu_upper_*`
     /// + constraint/query relations).
-    store: HashMap<String, CpuRelation>,
+    store: RelationStore,
     /// Whether an initial full materialization has been completed.
     materialized: bool,
 }
@@ -159,14 +188,15 @@ impl CpuSession {
     /// Create a new pure-CPU session with explicit fail-closed resource quotas.
     pub fn with_config(program: CpuProgram, config: CpuConfig) -> Result<Self> {
         config.validate()?;
-        let mut edb_store: HashMap<String, CpuRelation> = HashMap::new();
-        let mut store: HashMap<String, CpuRelation> = HashMap::new();
+        let mut edb_store: RelationStore = HashMap::new();
+        let mut store: RelationStore = HashMap::new();
         for (name, schema) in &program.schemas {
-            edb_store.insert(name.clone(), CpuRelation::new(schema.clone()));
-            store.insert(name.clone(), CpuRelation::new(schema.clone()));
+            let empty = Arc::new(CpuRelation::new(schema.clone()));
+            edb_store.insert(name.clone(), Arc::clone(&empty));
+            store.insert(name.clone(), empty);
         }
         for (pred, tuples) in &program.static_facts {
-            let rel = edb_store.get_mut(pred).ok_or_else(|| {
+            let rel = try_relation_mut(&mut edb_store, pred).ok_or_else(|| {
                 XlogError::Compilation(format!("Missing EDB schema for static fact '{pred}'"))
             })?;
             for t in tuples {
@@ -174,12 +204,23 @@ impl CpuSession {
             }
         }
         Ok(Self {
-            program,
+            program: Arc::new(program),
             config,
             edb_store,
             store,
             materialized: false,
         })
+    }
+
+    /// Create an inexpensive copy-on-write fork of this session.
+    ///
+    /// Shares the compiled [`CpuProgram`] and all materialized [`CpuRelation`]s
+    /// (including cached join indexes) via `Arc`. Subsequent mutations via
+    /// [`Self::apply_delta`], [`Self::insert_edb`], or [`Self::delete_edb`] copy
+    /// only the specific relations modified by the fork, leaving the parent session
+    /// untouched (ideal for speculative what-if simulations).
+    pub fn fork_cow(&self) -> Self {
+        self.clone()
     }
 
     /// Return the compiled [`CpuProgram`] backing this session.
@@ -204,7 +245,7 @@ impl CpuSession {
     /// Prefer [`Self::apply_delta`] once the session has been materialized so
     /// updates run incrementally through 3-phase DRed IVM.
     pub fn insert_edb(&mut self, predicate: &str, tuple: impl Into<Tuple>) -> Result<bool> {
-        let rel = self.edb_store.get_mut(predicate).ok_or_else(|| {
+        let rel = try_relation_mut(&mut self.edb_store, predicate).ok_or_else(|| {
             XlogError::Compilation(format!("Unknown EDB predicate '{predicate}'"))
         })?;
         let inserted = rel.insert_checked(tuple.into())?;
@@ -216,7 +257,7 @@ impl CpuSession {
 
     /// Remove a typed EDB tuple before calling [`Self::evaluate`].
     pub fn delete_edb(&mut self, predicate: &str, tuple: impl Into<Tuple>) -> Result<bool> {
-        let rel = self.edb_store.get_mut(predicate).ok_or_else(|| {
+        let rel = try_relation_mut(&mut self.edb_store, predicate).ok_or_else(|| {
             XlogError::Compilation(format!("Unknown EDB predicate '{predicate}'"))
         })?;
         let tuple = tuple.into();
@@ -234,14 +275,13 @@ impl CpuSession {
         let started = Instant::now();
         let quota = QuotaTracker::start(&self.config)?;
 
-        let mut next_store: HashMap<String, CpuRelation> =
-            HashMap::with_capacity(self.program.schemas.len());
+        let mut next_store: RelationStore = HashMap::with_capacity(self.program.schemas.len());
         for (name, schema) in &self.program.schemas {
             let rel = self
                 .edb_store
                 .get(name)
-                .cloned()
-                .unwrap_or_else(|| CpuRelation::new(schema.clone()));
+                .map(Arc::clone)
+                .unwrap_or_else(|| Arc::new(CpuRelation::new(schema.clone())));
             quota.check_relation_tuples(rel.len(), name)?;
             next_store.insert(name.clone(), rel);
         }
@@ -283,15 +323,55 @@ impl CpuSession {
     /// `max_total_tuples`, `max_memory_bytes`, `max_eval_ms`) or integrity constraint
     /// fails, the session rolls back atomically to its exact pre-delta state.
     pub fn apply_delta(&mut self, delta: &EdbDelta) -> Result<EvalStats> {
+        self.apply_delta_inner(delta, false).map(|(stats, _)| stats)
+    }
+
+    /// Incrementally apply a typed [`EdbDelta`], returning both execution statistics
+    /// and the exact net [`RelationDelta`] (added/removed tuples) for every changed
+    /// user predicate (both EDB and derived IDB).
+    ///
+    /// When called before the first full evaluation (`!materialized`), every live
+    /// user tuple produced by the initial materialization is reported under `added`.
+    /// Preserves the exact transactional rollback guarantee of [`Self::apply_delta`].
+    pub fn apply_delta_with_changes(
+        &mut self,
+        delta: &EdbDelta,
+    ) -> Result<(EvalStats, HashMap<String, RelationDelta>)> {
+        self.apply_delta_inner(delta, true)
+    }
+
+    fn apply_delta_inner(
+        &mut self,
+        delta: &EdbDelta,
+        return_changes: bool,
+    ) -> Result<(EvalStats, HashMap<String, RelationDelta>)> {
         let started = Instant::now();
         let quota = QuotaTracker::start(&self.config)?;
 
         if !self.materialized {
             // Apply staged EDB updates and run initial materialization atomically.
             let prev_edb = self.edb_store.clone();
-            let apply_res = (|| -> Result<EvalStats> {
+            let apply_res = (|| -> Result<(EvalStats, HashMap<String, RelationDelta>)> {
                 validate_and_apply_edb_delta(&mut self.edb_store, delta)?;
-                self.evaluate()
+                let stats = self.evaluate()?;
+                let mut changes = HashMap::new();
+                if return_changes {
+                    for (name, rel) in &self.store {
+                        if !is_internal_bookkeeping_rel(name)
+                            && self.program.schemas.contains_key(name)
+                            && !rel.is_empty()
+                        {
+                            changes.insert(
+                                name.clone(),
+                                RelationDelta {
+                                    added: rel.iter().cloned().collect(),
+                                    removed: Vec::new(),
+                                },
+                            );
+                        }
+                    }
+                }
+                Ok((stats, changes))
             })();
             if apply_res.is_err() {
                 self.edb_store = prev_edb;
@@ -306,20 +386,20 @@ impl CpuSession {
                 ..EvalStats::default()
             };
             finalize_stats(&mut stats, &self.program, &self.store, started);
-            return Ok(stats);
+            return Ok((stats, HashMap::new()));
         }
 
         // Validate all predicates and tuple types BEFORE touching any state.
         validate_edb_delta(&self.edb_store, delta)?;
 
-        // Track rollback snapshots ONLY for relations actually mutated during this delta.
-        let mut edb_backup: HashMap<String, CpuRelation> = HashMap::new();
-        let mut store_backup: HashMap<String, CpuRelation> = HashMap::new();
+        // Track O(1) Arc rollback snapshots ONLY for relations actually mutated during this delta.
+        let mut edb_backup: RelationStore = HashMap::new();
+        let mut store_backup: RelationStore = HashMap::new();
 
-        let res = (|| -> Result<EvalStats> {
+        let res = (|| -> Result<(EvalStats, HashMap<String, RelationDelta>)> {
             let mut changed_deltas: HashMap<String, RelationDelta> = HashMap::new();
-            // Pre-update views for predicates that suffered deletions or edits, used by DRed Phase 1.
-            let mut pre_update_rels: HashMap<String, CpuRelation> = HashMap::new();
+            // O(1) Arc pre-update views for predicates that suffered deletions or edits (DRed Phase 1).
+            let mut pre_update_rels: RelationStore = HashMap::new();
 
             // Step 1: Apply EDB deletes & inserts and record exact net EDB deltas.
             let mut touched_edb: HashSet<&str> = HashSet::new();
@@ -331,38 +411,42 @@ impl CpuSession {
             }
 
             for pred in touched_edb {
-                let edb_rel = self.edb_store.get(pred).expect("validated above");
-                edb_backup
-                    .entry(pred.to_string())
-                    .or_insert_with(|| edb_rel.clone_rows_only());
-                let cur_store_rel = self.store.get(pred).expect("schema initialized");
+                let edb_arc = Arc::clone(self.edb_store.get(pred).expect("validated above"));
+                edb_backup.entry(pred.to_string()).or_insert(edb_arc);
+                let cur_store_arc = Arc::clone(self.store.get(pred).expect("schema initialized"));
                 store_backup
                     .entry(pred.to_string())
-                    .or_insert_with(|| cur_store_rel.clone_rows_only());
+                    .or_insert_with(|| Arc::clone(&cur_store_arc));
 
                 let mut net = RelationDelta::default();
                 let mut had_delete = false;
                 let mut had_insert = false;
 
                 if let Some(dels) = delta.deletes.get(pred) {
-                    let edb_mut = self.edb_store.get_mut(pred).expect("validated");
-                    for t in dels {
-                        if edb_mut.remove_tuple(t) {
-                            net.removed.push(t.clone());
-                            had_delete = true;
+                    let has_any = dels.iter().any(|t| self.edb_store[pred].contains_tuple(t));
+                    if has_any {
+                        let edb_mut = relation_mut(&mut self.edb_store, pred);
+                        for t in dels {
+                            if edb_mut.remove_tuple(t) {
+                                net.removed.push(t.clone());
+                                had_delete = true;
+                            }
                         }
                     }
                 }
                 if let Some(ins) = delta.inserts.get(pred) {
-                    let edb_mut = self.edb_store.get_mut(pred).expect("validated");
-                    for t in ins {
-                        if edb_mut.insert_unchecked(t.clone()) {
-                            // If a tuple was both deleted and re-inserted in the same delta, cancel it out.
-                            if let Some(pos) = net.removed.iter().position(|r| r == t) {
-                                net.removed.swap_remove(pos);
-                            } else {
-                                net.added.push(t.clone());
-                                had_insert = true;
+                    let has_any = ins.iter().any(|t| !self.edb_store[pred].contains_tuple(t));
+                    if has_any {
+                        let edb_mut = relation_mut(&mut self.edb_store, pred);
+                        for t in ins {
+                            if edb_mut.insert_unchecked(t.clone()) {
+                                // If a tuple was both deleted and re-inserted in the same delta, cancel it out.
+                                if let Some(pos) = net.removed.iter().position(|r| r == t) {
+                                    net.removed.swap_remove(pos);
+                                } else {
+                                    net.added.push(t.clone());
+                                    had_insert = true;
+                                }
                             }
                         }
                     }
@@ -373,13 +457,13 @@ impl CpuSession {
                         self.edb_store[pred].len(),
                         &format!("EDB '{pred}'"),
                     )?;
-                    // Capture pre-update store relation (with cached indexes intact) for Phase 1 DRed.
-                    pre_update_rels.insert(pred.to_string(), self.store[pred].clone());
+                    // Capture O(1) Arc pre-update store relation (with cached indexes intact) for Phase 1 DRed.
+                    pre_update_rels.insert(pred.to_string(), cur_store_arc);
                     // For pure-EDB predicates (not head of any rule), update `self.store` immediately.
                     // For hybrid EDB+IDB predicates, the stratum owning `pred` updates `self.store[pred]`.
                     let is_idb_head = self.program.rules_by_head.contains_key(pred);
                     if !is_idb_head {
-                        let st = self.store.get_mut(pred).expect("store initialized");
+                        let st = relation_mut(&mut self.store, pred);
                         if had_delete {
                             for t in &net.removed {
                                 st.remove_tuple(t);
@@ -401,7 +485,7 @@ impl CpuSession {
                     ..EvalStats::default()
                 };
                 finalize_stats(&mut stats, &self.program, &self.store, started);
-                return Ok(stats);
+                return Ok((stats, HashMap::new()));
             }
 
             let mut stats = EvalStats::default();
@@ -426,25 +510,21 @@ impl CpuSession {
 
                 stats.strata_evaluated += 1;
 
-                // Backup heads (and WFS L/U companions) before mutating this stratum.
+                // O(1) Arc backup of heads (and WFS L/U companions) before mutating this stratum.
                 for h in &stratum.head_predicates {
                     if let Some(rel) = self.store.get(h) {
                         store_backup
                             .entry(h.clone())
-                            .or_insert_with(|| rel.clone_rows_only());
+                            .or_insert_with(|| Arc::clone(rel));
                     }
                     if self.program.wfs_predicates.contains(h) {
                         let ln = lower_rel_name(h);
                         let un = upper_rel_name(h);
                         if let Some(rel) = self.store.get(&ln) {
-                            store_backup
-                                .entry(ln)
-                                .or_insert_with(|| rel.clone_rows_only());
+                            store_backup.entry(ln).or_insert_with(|| Arc::clone(rel));
                         }
                         if let Some(rel) = self.store.get(&un) {
-                            store_backup
-                                .entry(un)
-                                .or_insert_with(|| rel.clone_rows_only());
+                            store_backup.entry(un).or_insert_with(|| Arc::clone(rel));
                         }
                     }
                 }
@@ -494,11 +574,23 @@ impl CpuSession {
             }
 
             finalize_stats(&mut stats, &self.program, &self.store, started);
-            Ok(stats)
+            let user_changes = if return_changes {
+                changed_deltas
+                    .into_iter()
+                    .filter(|(name, d)| {
+                        !is_internal_bookkeeping_rel(name)
+                            && self.program.schemas.contains_key(name)
+                            && !d.is_empty()
+                    })
+                    .collect()
+            } else {
+                HashMap::new()
+            };
+            Ok((stats, user_changes))
         })();
 
         if res.is_err() {
-            // Atomic rollback of all touched EDB and derived relations.
+            // Atomic O(1) rollback of all touched EDB and derived relations.
             for (k, v) in edb_backup {
                 self.edb_store.insert(k, v);
             }
@@ -512,7 +604,7 @@ impl CpuSession {
 
     /// Return the materialized definitely-true (`L`) relation for `predicate`.
     pub fn relation(&self, predicate: &str) -> Option<&CpuRelation> {
-        self.store.get(predicate)
+        self.store.get(predicate).map(Arc::as_ref)
     }
 
     /// Return the materialized upper/possible (`U`) relation for `predicate`.
@@ -521,15 +613,15 @@ impl CpuSession {
     /// For 3-valued WFS/FAEEL predicates, this returns the upper bound `U` (`possible`).
     pub fn possible_relation(&self, predicate: &str) -> Option<&CpuRelation> {
         if self.program.wfs_predicates.contains(predicate) {
-            self.store.get(&upper_rel_name(predicate))
+            self.store.get(&upper_rel_name(predicate)).map(Arc::as_ref)
         } else {
-            self.store.get(predicate)
+            self.store.get(predicate).map(Arc::as_ref)
         }
     }
 
     /// Return the materialized base EDB relation for `predicate`.
     pub fn edb_relation(&self, predicate: &str) -> Option<&CpuRelation> {
-        self.edb_store.get(predicate)
+        self.edb_store.get(predicate).map(Arc::as_ref)
     }
 
     /// Query the 3-valued truth status (`True`, `Undefined`, `False`) of a ground atom.
@@ -573,33 +665,48 @@ impl CpuSession {
     /// Return materialized results for authored `query(...)` statement `query_index`.
     pub fn query_results(&self, query_index: usize) -> Option<&CpuRelation> {
         let q = self.program.queries.get(query_index)?;
-        self.store.get(&q.relation_name)
+        self.store.get(&q.relation_name).map(Arc::as_ref)
     }
 
-    /// Return any violated authored integrity constraints in the current materialized state.
+    /// Return the materialized witness relation for authored integrity constraint
+    /// `constraint_index` (empty when the constraint is satisfied).
+    pub fn constraint_witnesses(&self, constraint_index: usize) -> Option<&CpuRelation> {
+        let c = self
+            .program
+            .constraints
+            .iter()
+            .find(|c| c.index == constraint_index)?;
+        self.store.get(&c.relation_name).map(Arc::as_ref)
+    }
+
+    /// Return any violated authored integrity constraints in the current materialized state,
+    /// including concrete witness column names and sorted witness tuples.
     pub fn constraint_violations(&self) -> Vec<ConstraintViolation> {
         self.program
             .constraints
             .iter()
-            .filter(|c| {
-                self.store
-                    .get(&c.relation_name)
-                    .is_some_and(|r| !r.is_empty())
-            })
-            .map(|c| ConstraintViolation {
-                index: c.index,
-                description: c.description.clone(),
+            .filter_map(|c| {
+                let rel = self.store.get(&c.relation_name)?;
+                if rel.is_empty() {
+                    return None;
+                }
+                Some(ConstraintViolation {
+                    index: c.index,
+                    description: c.description.clone(),
+                    witness_columns: c.witness_columns.clone(),
+                    witnesses: rel.sorted_tuples(),
+                })
             })
             .collect()
     }
 
-    /// Access the internal store (used by on-demand Why-Provenance).
-    pub(crate) fn store_ref(&self) -> &HashMap<String, CpuRelation> {
-        &self.store
+    /// Look up any internal or user relation in the materialized store (used by Why-Provenance).
+    pub(crate) fn store_get(&self, name: &str) -> Option<&CpuRelation> {
+        self.store.get(name).map(Arc::as_ref)
     }
 }
 
-fn validate_edb_delta(edb_store: &HashMap<String, CpuRelation>, delta: &EdbDelta) -> Result<()> {
+fn validate_edb_delta(edb_store: &RelationStore, delta: &EdbDelta) -> Result<()> {
     for (pred, tuples) in &delta.deletes {
         let rel = edb_store
             .get(pred)
@@ -619,30 +726,28 @@ fn validate_edb_delta(edb_store: &HashMap<String, CpuRelation>, delta: &EdbDelta
     Ok(())
 }
 
-fn validate_and_apply_edb_delta(
-    edb_store: &mut HashMap<String, CpuRelation>,
-    delta: &EdbDelta,
-) -> Result<()> {
+fn validate_and_apply_edb_delta(edb_store: &mut RelationStore, delta: &EdbDelta) -> Result<()> {
     validate_edb_delta(edb_store, delta)?;
     for (pred, tuples) in &delta.deletes {
-        let rel = edb_store.get_mut(pred).expect("validated");
-        for t in tuples {
-            rel.remove_tuple(t);
+        if tuples.iter().any(|t| edb_store[pred].contains_tuple(t)) {
+            let rel = relation_mut(edb_store, pred);
+            for t in tuples {
+                rel.remove_tuple(t);
+            }
         }
     }
     for (pred, tuples) in &delta.inserts {
-        let rel = edb_store.get_mut(pred).expect("validated");
-        for t in tuples {
-            rel.insert_unchecked(t.clone());
+        if tuples.iter().any(|t| !edb_store[pred].contains_tuple(t)) {
+            let rel = relation_mut(edb_store, pred);
+            for t in tuples {
+                rel.insert_unchecked(t.clone());
+            }
         }
     }
     Ok(())
 }
 
-fn check_constraints_in_store(
-    program: &CpuProgram,
-    store: &HashMap<String, CpuRelation>,
-) -> Result<()> {
+fn check_constraints_in_store(program: &CpuProgram, store: &RelationStore) -> Result<()> {
     for c in &program.constraints {
         if let Some(rel) = store.get(&c.relation_name) {
             if !rel.is_empty() {
@@ -658,7 +763,7 @@ fn check_constraints_in_store(
 }
 
 fn check_store_global_quotas(
-    store: &HashMap<String, CpuRelation>,
+    store: &RelationStore,
     program: &CpuProgram,
     quota: &QuotaTracker<'_>,
     context: &str,
@@ -686,7 +791,7 @@ fn is_internal_bookkeeping_rel(name: &str) -> bool {
 fn finalize_stats(
     stats: &mut EvalStats,
     program: &CpuProgram,
-    store: &HashMap<String, CpuRelation>,
+    store: &RelationStore,
     started: Instant,
 ) {
     let mut total_tuples = 0usize;
@@ -708,8 +813,8 @@ fn finalize_stats(
 
 fn evaluate_ordinary_pass_full(
     pass: &CompiledOrdinaryPass,
-    edb_store: &HashMap<String, CpuRelation>,
-    store: &mut HashMap<String, CpuRelation>,
+    edb_store: &RelationStore,
+    store: &mut RelationStore,
     quota: &QuotaTracker<'_>,
 ) -> Result<()> {
     for stratum in &pass.plan.strata {
@@ -739,8 +844,8 @@ fn evaluate_ordinary_pass_full(
 fn evaluate_non_recursive_rules(
     rules: &[CompiledRule],
     pass: &CompiledOrdinaryPass,
-    edb_store: &HashMap<String, CpuRelation>,
-    store: &mut HashMap<String, CpuRelation>,
+    edb_store: &RelationStore,
+    store: &mut RelationStore,
     quota: &QuotaTracker<'_>,
 ) -> Result<()> {
     let mut head_outputs: HashMap<String, CpuRelation> = HashMap::new();
@@ -755,7 +860,7 @@ fn evaluate_non_recursive_rules(
         let entry = head_outputs.entry(rule.head.clone()).or_insert_with(|| {
             edb_store
                 .get(&rule.head)
-                .cloned()
+                .map(|r| r.clone_rows_only())
                 .unwrap_or_else(|| CpuRelation::new(target_schema.clone()))
         });
         for t in produced.iter() {
@@ -765,7 +870,7 @@ fn evaluate_non_recursive_rules(
         quota.check_memory_bytes(entry.estimated_bytes(), &rule.head)?;
     }
     for (head, rel) in head_outputs {
-        store.insert(head, rel);
+        store.insert(head, Arc::new(rel));
     }
     Ok(())
 }
@@ -774,8 +879,8 @@ fn evaluate_recursive_scc_seminaive(
     scc_preds: &[String],
     rules: &[CompiledRule],
     pass: &CompiledOrdinaryPass,
-    edb_store: &HashMap<String, CpuRelation>,
-    store: &mut HashMap<String, CpuRelation>,
+    edb_store: &RelationStore,
+    store: &mut RelationStore,
     quota: &QuotaTracker<'_>,
 ) -> Result<()> {
     let scc_set: HashSet<&str> = scc_preds.iter().map(String::as_str).collect();
@@ -791,8 +896,8 @@ fn evaluate_recursive_scc_seminaive(
             .unwrap_or_else(|| Schema::new(Vec::new()));
         let base = edb_store
             .get(pred)
-            .cloned()
-            .unwrap_or_else(|| CpuRelation::new(schema));
+            .map(Arc::clone)
+            .unwrap_or_else(|| Arc::new(CpuRelation::new(schema)));
         store.insert(pred.clone(), base);
     }
 
@@ -821,7 +926,10 @@ fn evaluate_recursive_scc_seminaive(
         }
     }
     for (head, rows) in initial_additions {
-        let st = store.get_mut(&head).expect("head seeded");
+        if rows.is_empty() {
+            continue;
+        }
+        let st = relation_mut(store, &head);
         let dt = deltas.get_mut(&head).expect("delta seeded");
         for t in rows {
             if st.insert_unchecked(t.clone()) {
@@ -878,7 +986,10 @@ fn evaluate_recursive_scc_seminaive(
             next_deltas.insert(pred.clone(), CpuRelation::new(store[pred].schema().clone()));
         }
         for (head, rows) in next_additions {
-            let st = store.get_mut(&head).expect("head exists");
+            if rows.is_empty() {
+                continue;
+            }
+            let st = relation_mut(store, &head);
             let dt = next_deltas.get_mut(&head).expect("delta exists");
             for t in rows {
                 if st.insert_unchecked(t.clone()) {
@@ -903,8 +1014,8 @@ fn evaluate_recursive_scc_seminaive(
 
 fn evaluate_wfs_pass_full(
     wfs: &CompiledWfsPass,
-    edb_store: &HashMap<String, CpuRelation>,
-    store: &mut HashMap<String, CpuRelation>,
+    edb_store: &RelationStore,
+    store: &mut RelationStore,
     quota: &QuotaTracker<'_>,
 ) -> Result<usize> {
     if !wfs.is_cyclic_negation {
@@ -912,23 +1023,23 @@ fn evaluate_wfs_pass_full(
         // (and positive recursion within this SCC), so one lower pass and one upper pass
         // compute exact `(L, U)` with zero snapshot overhead and zero full-store cloning.
         evaluate_ordinary_pass_full(&wfs.lower, edb_store, store, quota)?;
-        let lower_rels: HashMap<String, CpuRelation> = wfs
+        let lower_rels: RelationStore = wfs
             .head_predicates
             .iter()
-            .map(|p| (p.clone(), store[p].clone()))
+            .map(|p| (p.clone(), Arc::clone(&store[p])))
             .collect();
 
         evaluate_ordinary_pass_full(&wfs.upper, edb_store, store, quota)?;
-        let upper_rels: HashMap<String, CpuRelation> = wfs
+        let upper_rels: RelationStore = wfs
             .head_predicates
             .iter()
-            .map(|p| (p.clone(), store[p].clone()))
+            .map(|p| (p.clone(), Arc::clone(&store[p])))
             .collect();
 
         for p in &wfs.head_predicates {
-            let l = lower_rels[p].clone();
-            let u = upper_rels[p].clone();
-            store.insert(p.clone(), l.clone());
+            let l = Arc::clone(&lower_rels[p]);
+            let u = Arc::clone(&upper_rels[p]);
+            store.insert(p.clone(), Arc::clone(&l));
             store.insert(lower_rel_name(p), l);
             store.insert(upper_rel_name(p), u);
         }
@@ -941,24 +1052,22 @@ fn evaluate_wfs_pass_full(
         .max(1);
 
     // 1. Initial over-approximation U_0 (internal negations dropped).
-    // Operates directly on `store` (mutating only `wfs.head_predicates`) to avoid
-    // cloning untouched relations and their cached hash indexes.
     evaluate_ordinary_pass_full(&wfs.overapprox, edb_store, store, quota)?;
-    let mut upper_rels: HashMap<String, CpuRelation> = wfs
+    let mut upper_rels: RelationStore = wfs
         .head_predicates
         .iter()
-        .map(|p| (p.clone(), store[p].clone()))
+        .map(|p| (p.clone(), Arc::clone(&store[p])))
         .collect();
 
     // 2. Initial lower bound L_0 (base EDB facts only).
-    let mut lower_rels: HashMap<String, CpuRelation> = wfs
+    let mut lower_rels: RelationStore = wfs
         .head_predicates
         .iter()
         .map(|p| {
             let rel = edb_store
                 .get(p)
-                .cloned()
-                .unwrap_or_else(|| CpuRelation::new(store[p].schema().clone()));
+                .map(Arc::clone)
+                .unwrap_or_else(|| Arc::new(CpuRelation::new(store[p].schema().clone())));
             (p.clone(), rel)
         })
         .collect();
@@ -970,32 +1079,32 @@ fn evaluate_wfs_pass_full(
             iterations_done = iter + 1;
             quota.check_timeout(&format!("WFS iteration {}", iter + 1))?;
 
-            // Compute L_{k+1} using frozen U_k and L_k.
+            // Compute L_{k+1} using frozen U_k and L_k (O(1) Arc snapshot installs).
             for (src, snap) in &wfs.upper_snapshots {
-                store.insert(snap.clone(), upper_rels[src].clone());
+                store.insert(snap.clone(), Arc::clone(&upper_rels[src]));
             }
             for (src, snap) in &wfs.lower_snapshots {
-                store.insert(snap.clone(), lower_rels[src].clone());
+                store.insert(snap.clone(), Arc::clone(&lower_rels[src]));
             }
             evaluate_ordinary_pass_full(&wfs.lower, edb_store, store, quota)?;
-            let next_lower: HashMap<String, CpuRelation> = wfs
+            let next_lower: RelationStore = wfs
                 .head_predicates
                 .iter()
-                .map(|p| (p.clone(), store[p].clone()))
+                .map(|p| (p.clone(), Arc::clone(&store[p])))
                 .collect();
 
             // Compute U_{k+1} using frozen L_{k+1} and U_k.
             for (src, snap) in &wfs.lower_snapshots {
-                store.insert(snap.clone(), next_lower[src].clone());
+                store.insert(snap.clone(), Arc::clone(&next_lower[src]));
             }
             for (src, snap) in &wfs.upper_snapshots {
-                store.insert(snap.clone(), upper_rels[src].clone());
+                store.insert(snap.clone(), Arc::clone(&upper_rels[src]));
             }
             evaluate_ordinary_pass_full(&wfs.upper, edb_store, store, quota)?;
-            let next_upper: HashMap<String, CpuRelation> = wfs
+            let next_upper: RelationStore = wfs
                 .head_predicates
                 .iter()
-                .map(|p| (p.clone(), store[p].clone()))
+                .map(|p| (p.clone(), Arc::clone(&store[p])))
                 .collect();
 
             let converged = wfs.head_predicates.iter().all(|p| {
@@ -1026,7 +1135,7 @@ fn evaluate_wfs_pass_full(
     for p in &wfs.head_predicates {
         let l = lower_rels.remove(p).expect("present");
         let u = upper_rels.remove(p).expect("present");
-        store.insert(p.clone(), l.clone());
+        store.insert(p.clone(), Arc::clone(&l));
         store.insert(lower_rel_name(p), l);
         store.insert(upper_rel_name(p), u);
     }
@@ -1037,12 +1146,300 @@ fn evaluate_wfs_pass_full(
 // Incremental 3-Phase DRed IVM & Stratum Delta Propagation
 // =============================================================================
 
+fn evaluate_lower_insert_deltas(
+    rules: &[&CompiledRule],
+    head_set: &HashSet<&str>,
+    pass: &CompiledOrdinaryPass,
+    store: &mut RelationStore,
+    changed_deltas: &HashMap<String, RelationDelta>,
+    out_deltas: &mut HashMap<String, CpuRelation>,
+    quota: &QuotaTracker<'_>,
+) -> Result<()> {
+    let mut ins_additions: HashMap<String, Vec<Tuple>> = HashMap::new();
+    for rule in rules {
+        let scans = collect_scan_positions(&rule.body, &pass.id_to_name);
+        for (ordinal, rel_name) in scans {
+            if head_set.contains(rel_name.as_str()) {
+                continue;
+            }
+            let Some(dep_delta) = changed_deltas.get(&rel_name) else {
+                continue;
+            };
+            if dep_delta.added.is_empty() {
+                continue;
+            }
+            let mut delta_rel = CpuRelation::new(store[&rel_name].schema().clone());
+            for t in &dep_delta.added {
+                delta_rel.insert_unchecked(t.clone());
+            }
+            let produced = eval_rir(
+                &rule.body,
+                store,
+                &pass.id_to_name,
+                Some(ScanOverride {
+                    target_ordinal: ordinal,
+                    replacement: &delta_rel,
+                }),
+                quota,
+            )?;
+            let target_schema = store[&rule.head].schema().clone();
+            let out = ins_additions.entry(rule.head.clone()).or_default();
+            for t in produced.iter() {
+                let coerced = coerce_tuple_to_schema(t, &target_schema)?;
+                if !store[&rule.head].contains_tuple(&coerced) {
+                    out.push(coerced);
+                }
+            }
+        }
+    }
+    for (head, rows) in ins_additions {
+        if rows.is_empty() {
+            continue;
+        }
+        let st = relation_mut(store, &head);
+        let dt = out_deltas.get_mut(&head).expect("delta exists");
+        for t in rows {
+            if st.insert_unchecked(t.clone()) {
+                dt.insert_unchecked(t);
+            }
+        }
+        quota.check_relation_tuples(st.len(), &head)?;
+    }
+    Ok(())
+}
+
+struct ScanInfo {
+    ordinal: usize,
+    rel_name: String,
+}
+
+fn trace_output_column_origins(
+    node: &RirNode,
+    id_to_name: &HashMap<RelId, String>,
+    store: &RelationStore,
+    ordinal: &mut usize,
+    scans: &mut Vec<ScanInfo>,
+) -> Option<Vec<Option<(usize, usize)>>> {
+    match node {
+        RirNode::Unit => Some(Vec::new()),
+        RirNode::Scan { rel } => {
+            let cur_ord = *ordinal;
+            *ordinal += 1;
+            let name = id_to_name.get(rel)?;
+            let arity = store.get(name)?.schema().arity();
+            scans.push(ScanInfo {
+                ordinal: cur_ord,
+                rel_name: name.clone(),
+            });
+            Some((0..arity).map(|c| Some((cur_ord, c))).collect())
+        }
+        RirNode::Filter { input, .. } | RirNode::Distinct { input, .. } => {
+            trace_output_column_origins(input, id_to_name, store, ordinal, scans)
+        }
+        RirNode::Project { input, columns } => {
+            let child = trace_output_column_origins(input, id_to_name, store, ordinal, scans)?;
+            let mut out = Vec::with_capacity(columns.len());
+            for col in columns {
+                match col {
+                    ProjectExpr::Column(idx) => {
+                        out.push(child.get(*idx).copied().flatten());
+                    }
+                    ProjectExpr::Computed(_, _) => out.push(None),
+                }
+            }
+            Some(out)
+        }
+        RirNode::Join {
+            left,
+            right,
+            join_type,
+            ..
+        } => match join_type {
+            JoinType::Inner => {
+                let mut l = trace_output_column_origins(left, id_to_name, store, ordinal, scans)?;
+                let r = trace_output_column_origins(right, id_to_name, store, ordinal, scans)?;
+                l.extend(r);
+                Some(l)
+            }
+            JoinType::Semi => {
+                let l = trace_output_column_origins(left, id_to_name, store, ordinal, scans)?;
+                let mut skipped = Vec::new();
+                collect_scan_positions_inner(right, id_to_name, ordinal, &mut skipped);
+                Some(l)
+            }
+            JoinType::Anti | JoinType::LeftOuter => None,
+        },
+        RirNode::ChainJoin { fallback, .. } | RirNode::MultiWayJoin { fallback, .. } => {
+            trace_output_column_origins(fallback, id_to_name, store, ordinal, scans)
+        }
+        RirNode::Union { .. }
+        | RirNode::GroupBy { .. }
+        | RirNode::Diff { .. }
+        | RirNode::Fixpoint { .. }
+        | RirNode::TensorMaskedJoin { .. } => None,
+    }
+}
+
+enum Phase3Restriction {
+    Empty,
+    Restricted {
+        target_ordinal: usize,
+        replacement: CpuRelation,
+    },
+    Full,
+}
+
+fn build_phase3_key_restriction(
+    rule: &CompiledRule,
+    over_deleted_head: &CpuRelation,
+    id_to_name: &HashMap<RelId, String>,
+    store: &RelationStore,
+) -> Phase3Restriction {
+    if over_deleted_head.is_empty() {
+        return Phase3Restriction::Empty;
+    }
+    let mut ordinal = 0usize;
+    let mut scans = Vec::new();
+    let Some(origins) =
+        trace_output_column_origins(&rule.body, id_to_name, store, &mut ordinal, &mut scans)
+    else {
+        return Phase3Restriction::Full;
+    };
+    if origins.len() != over_deleted_head.schema().arity() {
+        return Phase3Restriction::Full;
+    }
+
+    let mut by_scan: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+    for (head_col, origin) in origins.iter().enumerate() {
+        if let Some((scan_ord, scan_col)) = *origin {
+            by_scan
+                .entry(scan_ord)
+                .or_default()
+                .push((head_col, scan_col));
+        }
+    }
+
+    let scan_names: HashMap<usize, &str> = scans
+        .iter()
+        .map(|s| (s.ordinal, s.rel_name.as_str()))
+        .collect();
+
+    let mut best: Option<(usize, CpuRelation)> = None;
+    for (scan_ord, col_pairs) in by_scan {
+        let Some(&rel_name) = scan_names.get(&scan_ord) else {
+            continue;
+        };
+        let Some(scan_rel) = store.get(rel_name) else {
+            continue;
+        };
+        if scan_rel.is_empty() {
+            return Phase3Restriction::Empty;
+        }
+
+        let scan_cols: Vec<usize> = col_pairs.iter().map(|&(_, sc)| sc).collect();
+        let scan_schema = scan_rel.schema();
+        let head_schema = over_deleted_head.schema();
+        // If head->scan coercion would narrow a float column back into an integer
+        // column (potentially lossy for large integers), skip restriction on this scan.
+        let has_lossy_narrowing = col_pairs.iter().any(|&(hc, sc)| {
+            matches!(
+                head_schema.column_type(hc),
+                Some(ScalarType::F32 | ScalarType::F64)
+            ) && !matches!(
+                scan_schema.column_type(sc),
+                Some(ScalarType::F32 | ScalarType::F64)
+            )
+        });
+        if has_lossy_narrowing {
+            continue;
+        }
+        let full_row_identity = scan_cols.len() == scan_schema.arity()
+            && scan_cols.iter().enumerate().all(|(i, &c)| i == c);
+
+        let mut restricted = CpuRelation::new(scan_schema.clone());
+        if full_row_identity {
+            for o_row in over_deleted_head.iter() {
+                let mut key_vals = Vec::with_capacity(col_pairs.len());
+                let mut ok = true;
+                for &(hc, sc) in &col_pairs {
+                    let expected_ty = scan_schema
+                        .column_type(sc)
+                        .unwrap_or(o_row[hc].scalar_type());
+                    match o_row[hc].coerce_to(expected_ty) {
+                        Ok(v) => key_vals.push(v),
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    let candidate = Tuple::new(key_vals);
+                    if scan_rel.contains_tuple(&candidate) {
+                        restricted.insert_unchecked(candidate);
+                    }
+                }
+            }
+        } else {
+            let index = scan_rel.get_or_build_index(&scan_cols);
+            let mut seen_keys: HashSet<JoinKey> = HashSet::new();
+            for o_row in over_deleted_head.iter() {
+                let mut key_vals = Vec::with_capacity(col_pairs.len());
+                let mut ok = true;
+                for &(hc, sc) in &col_pairs {
+                    let expected_ty = scan_schema
+                        .column_type(sc)
+                        .unwrap_or(o_row[hc].scalar_type());
+                    match o_row[hc].coerce_to(expected_ty) {
+                        Ok(v) => key_vals.push(v),
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                let key: JoinKey = key_vals.into_boxed_slice();
+                if seen_keys.insert(key.clone()) {
+                    if let Some(matches) = index.get(&key) {
+                        for m in matches {
+                            restricted.insert_unchecked(m.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        if restricted.is_empty() {
+            return Phase3Restriction::Empty;
+        }
+        if restricted.len() < scan_rel.len() {
+            let is_better = best
+                .as_ref()
+                .is_none_or(|(_, cur)| restricted.len() < cur.len());
+            if is_better {
+                best = Some((scan_ord, restricted));
+            }
+        }
+    }
+
+    match best {
+        Some((target_ordinal, replacement)) => Phase3Restriction::Restricted {
+            target_ordinal,
+            replacement,
+        },
+        None => Phase3Restriction::Full,
+    }
+}
+
 fn update_monotone_stratum_dred(
     stratum: &CompiledStratum,
     pass: &CompiledOrdinaryPass,
-    edb_store: &HashMap<String, CpuRelation>,
-    store: &mut HashMap<String, CpuRelation>,
-    pre_update_rels: &mut HashMap<String, CpuRelation>,
+    edb_store: &RelationStore,
+    store: &mut RelationStore,
+    pre_update_rels: &mut RelationStore,
     changed_deltas: &mut HashMap<String, RelationDelta>,
     quota: &QuotaTracker<'_>,
 ) -> Result<()> {
@@ -1057,11 +1454,15 @@ fn update_monotone_stratum_dred(
         .iter()
         .chain(stratum.head_predicates.iter())
         .any(|p| changed_deltas.get(p).is_some_and(|d| !d.removed.is_empty()));
+    let has_lower_inserts = stratum
+        .dependencies
+        .iter()
+        .any(|p| changed_deltas.get(p).is_some_and(|d| !d.added.is_empty()));
 
-    // Snapshot pre-update head relations so downstream strata can read R_old if needed.
-    let mut r_old_heads: HashMap<String, CpuRelation> = HashMap::new();
+    // O(1) Arc snapshot of pre-update head relations so downstream strata can read R_old.
+    let mut r_old_heads: RelationStore = HashMap::new();
     for h in &stratum.head_predicates {
-        r_old_heads.insert(h.clone(), store[h].clone_rows_only());
+        r_old_heads.insert(h.clone(), Arc::clone(&store[h]));
     }
 
     if !has_deletes {
@@ -1071,10 +1472,12 @@ fn update_monotone_stratum_dred(
             let mut d = CpuRelation::new(store[h].schema().clone());
             // Apply any direct EDB insertions on a hybrid head predicate.
             if let Some(edb_delta) = changed_deltas.get(h) {
-                let st = store.get_mut(h).expect("head exists");
-                for t in &edb_delta.added {
-                    if st.insert_unchecked(t.clone()) {
-                        d.insert_unchecked(t.clone());
+                if !edb_delta.added.is_empty() {
+                    let st = relation_mut(store, h);
+                    for t in &edb_delta.added {
+                        if st.insert_unchecked(t.clone()) {
+                            d.insert_unchecked(t.clone());
+                        }
                     }
                 }
             }
@@ -1082,53 +1485,15 @@ fn update_monotone_stratum_dred(
         }
 
         // Step 1: 1-step delta evaluation from changed lower-stratum dependencies.
-        let mut first_additions: HashMap<String, Vec<Tuple>> = HashMap::new();
-        for rule in &rules {
-            let scans = collect_scan_positions(&rule.body, &pass.id_to_name);
-            for (ordinal, rel_name) in scans {
-                if head_set.contains(rel_name.as_str()) {
-                    continue;
-                }
-                let Some(dep_delta) = changed_deltas.get(&rel_name) else {
-                    continue;
-                };
-                if dep_delta.added.is_empty() {
-                    continue;
-                }
-                let mut delta_rel = CpuRelation::new(store[&rel_name].schema().clone());
-                for t in &dep_delta.added {
-                    delta_rel.insert_unchecked(t.clone());
-                }
-                let produced = eval_rir(
-                    &rule.body,
-                    store,
-                    &pass.id_to_name,
-                    Some(ScanOverride {
-                        target_ordinal: ordinal,
-                        replacement: &delta_rel,
-                    }),
-                    quota,
-                )?;
-                let target_schema = store[&rule.head].schema().clone();
-                let out = first_additions.entry(rule.head.clone()).or_default();
-                for t in produced.iter() {
-                    let coerced = coerce_tuple_to_schema(t, &target_schema)?;
-                    if !store[&rule.head].contains_tuple(&coerced) {
-                        out.push(coerced);
-                    }
-                }
-            }
-        }
-        for (head, rows) in first_additions {
-            let st = store.get_mut(&head).expect("head exists");
-            let dt = cur_deltas.get_mut(&head).expect("delta exists");
-            for t in rows {
-                if st.insert_unchecked(t.clone()) {
-                    dt.insert_unchecked(t);
-                }
-            }
-            quota.check_relation_tuples(st.len(), &head)?;
-        }
+        evaluate_lower_insert_deltas(
+            &rules,
+            &head_set,
+            pass,
+            store,
+            changed_deltas,
+            &mut cur_deltas,
+            quota,
+        )?;
 
         // Step 2: If recursive, run semi-naive fixpoint from `cur_deltas`.
         if pass.is_recursive {
@@ -1149,11 +1514,8 @@ fn update_monotone_stratum_dred(
     // Full 3-Phase DRed (Deletions present on at least one dependency or head EDB)
     // -------------------------------------------------------------------------
 
-    // Build pre-update store view for Phase 1 over-deletion: clone ONLY dependencies
-    // that changed (plus this SCC's R_old heads), avoiding cloning untouched base tables.
-    // To keep `eval_rir` zero-copy against untouched tables, temporarily swap changed
-    // dep relations in `store` with `pre_update_rels`, then restore them immediately!
-    let mut swapped_deps: Vec<(String, CpuRelation)> = Vec::new();
+    // Temporarily swap changed dependency relations in `store` with O(1) Arc pre-update views.
+    let mut swapped_deps: Vec<(String, Arc<CpuRelation>)> = Vec::new();
     for dep in &stratum.dependencies {
         if let Some(old_rel) = pre_update_rels.remove(dep) {
             let new_rel = store.insert(dep.clone(), old_rel).expect("dep in store");
@@ -1306,15 +1668,15 @@ fn update_monotone_stratum_dred(
         let o_rel = &over_deleted[h];
         if !o_rel.is_empty() {
             any_over_deleted = true;
-            let st = store.get_mut(h).expect("head exists");
+            let st = relation_mut(store, h);
             for t in o_rel.iter() {
                 st.remove_tuple(t);
             }
         }
         // Re-assert surviving base EDB facts for hybrid predicates.
         if let Some(edb_rel) = edb_store.get(h) {
-            if !edb_rel.is_empty() {
-                let st = store.get_mut(h).expect("head exists");
+            if edb_rel.iter().any(|t| !store[h].contains_tuple(t)) {
+                let st = relation_mut(store, h);
                 let rd = rederive_deltas.get_mut(h).expect("delta");
                 for t in edb_rel.iter() {
                     if st.insert_unchecked(t.clone()) {
@@ -1325,15 +1687,33 @@ fn update_monotone_stratum_dred(
         }
     }
 
-    // Phase 3: Rederive alternative proofs from (R_new_deps, R_surviving) + apply new inserts.
+    // Phase 3: Key-restricted alternative-proof rederivation for over-deleted tuples
+    // + 1-step propagation for any newly inserted dependency tuples.
     if any_over_deleted {
-        // 1-step evaluation of all rules against (R_new_deps, R_surviving) simultaneously
-        // recovers every over-deleted tuple with a surviving alternative proof AND computes
-        // all 1-step derivations from newly inserted dependency tuples.
         let mut step1_additions: HashMap<String, Vec<Tuple>> = HashMap::new();
         for rule in &rules {
             quota.check_timeout(&format!("DRed rederive '{}'", rule.head))?;
-            let produced = eval_rir(&rule.body, store, &pass.id_to_name, None, quota)?;
+            let o_head = &over_deleted[&rule.head];
+            let produced = match build_phase3_key_restriction(rule, o_head, &pass.id_to_name, store)
+            {
+                Phase3Restriction::Empty => continue,
+                Phase3Restriction::Restricted {
+                    target_ordinal,
+                    replacement,
+                } => eval_rir(
+                    &rule.body,
+                    store,
+                    &pass.id_to_name,
+                    Some(ScanOverride {
+                        target_ordinal,
+                        replacement: &replacement,
+                    }),
+                    quota,
+                )?,
+                Phase3Restriction::Full => {
+                    eval_rir(&rule.body, store, &pass.id_to_name, None, quota)?
+                }
+            };
             let target_schema = store[&rule.head].schema().clone();
             let out = step1_additions.entry(rule.head.clone()).or_default();
             for t in produced.iter() {
@@ -1344,7 +1724,10 @@ fn update_monotone_stratum_dred(
             }
         }
         for (head, rows) in step1_additions {
-            let st = store.get_mut(&head).expect("head exists");
+            if rows.is_empty() {
+                continue;
+            }
+            let st = relation_mut(store, &head);
             let rd = rederive_deltas.get_mut(&head).expect("delta");
             for t in rows {
                 if st.insert_unchecked(t.clone()) {
@@ -1353,55 +1736,20 @@ fn update_monotone_stratum_dred(
             }
             quota.check_relation_tuples(st.len(), &head)?;
         }
-    } else {
-        // Nothing was actually over-deleted: only run 1-step delta propagation for insertions!
-        let mut ins_additions: HashMap<String, Vec<Tuple>> = HashMap::new();
-        for rule in &rules {
-            let scans = collect_scan_positions(&rule.body, &pass.id_to_name);
-            for (ordinal, rel_name) in scans {
-                if head_set.contains(rel_name.as_str()) {
-                    continue;
-                }
-                let Some(dep_delta) = changed_deltas.get(&rel_name) else {
-                    continue;
-                };
-                if dep_delta.added.is_empty() {
-                    continue;
-                }
-                let mut delta_rel = CpuRelation::new(store[&rel_name].schema().clone());
-                for t in &dep_delta.added {
-                    delta_rel.insert_unchecked(t.clone());
-                }
-                let produced = eval_rir(
-                    &rule.body,
-                    store,
-                    &pass.id_to_name,
-                    Some(ScanOverride {
-                        target_ordinal: ordinal,
-                        replacement: &delta_rel,
-                    }),
-                    quota,
-                )?;
-                let target_schema = store[&rule.head].schema().clone();
-                let out = ins_additions.entry(rule.head.clone()).or_default();
-                for t in produced.iter() {
-                    let coerced = coerce_tuple_to_schema(t, &target_schema)?;
-                    if !store[&rule.head].contains_tuple(&coerced) {
-                        out.push(coerced);
-                    }
-                }
-            }
-        }
-        for (head, rows) in ins_additions {
-            let st = store.get_mut(&head).expect("head exists");
-            let rd = rederive_deltas.get_mut(&head).expect("delta");
-            for t in rows {
-                if st.insert_unchecked(t.clone()) {
-                    rd.insert_unchecked(t);
-                }
-            }
-            quota.check_relation_tuples(st.len(), &head)?;
-        }
+    }
+
+    // Propagate any newly inserted lower-stratum dependency tuples (needed both when
+    // `!any_over_deleted` and on mixed delete+insert deltas under key-restricted Phase 3).
+    if has_lower_inserts {
+        evaluate_lower_insert_deltas(
+            &rules,
+            &head_set,
+            pass,
+            store,
+            changed_deltas,
+            &mut rederive_deltas,
+            quota,
+        )?;
     }
 
     // Propagate rederived + newly inserted tuples to fixpoint if recursive.
@@ -1423,7 +1771,7 @@ fn propagate_seminaive_deltas(
     rules: &[&CompiledRule],
     head_set: &HashSet<&str>,
     pass: &CompiledOrdinaryPass,
-    store: &mut HashMap<String, CpuRelation>,
+    store: &mut RelationStore,
     mut deltas: HashMap<String, CpuRelation>,
     quota: &QuotaTracker<'_>,
 ) -> Result<()> {
@@ -1471,7 +1819,10 @@ fn propagate_seminaive_deltas(
             .map(|&h| (h.to_string(), CpuRelation::new(store[h].schema().clone())))
             .collect();
         for (head, rows) in next_additions {
-            let st = store.get_mut(&head).expect("head");
+            if rows.is_empty() {
+                continue;
+            }
+            let st = relation_mut(store, &head);
             let dt = next_deltas.get_mut(&head).expect("delta");
             for t in rows {
                 if st.insert_unchecked(t.clone()) {
@@ -1495,16 +1846,16 @@ fn propagate_seminaive_deltas(
 fn update_non_monotone_ordinary_stratum(
     stratum: &CompiledStratum,
     pass: &CompiledOrdinaryPass,
-    edb_store: &HashMap<String, CpuRelation>,
-    store: &mut HashMap<String, CpuRelation>,
-    pre_update_rels: &mut HashMap<String, CpuRelation>,
+    edb_store: &RelationStore,
+    store: &mut RelationStore,
+    pre_update_rels: &mut RelationStore,
     changed_deltas: &mut HashMap<String, RelationDelta>,
     quota: &QuotaTracker<'_>,
 ) -> Result<()> {
-    let r_old_heads: HashMap<String, CpuRelation> = stratum
+    let r_old_heads: RelationStore = stratum
         .head_predicates
         .iter()
-        .map(|h| (h.clone(), store[h].clone_rows_only()))
+        .map(|h| (h.clone(), Arc::clone(&store[h])))
         .collect();
     evaluate_ordinary_pass_full(pass, edb_store, store, quota)?;
     record_net_deltas(
@@ -1519,20 +1870,20 @@ fn update_non_monotone_ordinary_stratum(
 
 fn update_wfs_stratum(
     wfs: &CompiledWfsPass,
-    edb_store: &HashMap<String, CpuRelation>,
-    store: &mut HashMap<String, CpuRelation>,
-    pre_update_rels: &mut HashMap<String, CpuRelation>,
+    edb_store: &RelationStore,
+    store: &mut RelationStore,
+    pre_update_rels: &mut RelationStore,
     changed_deltas: &mut HashMap<String, RelationDelta>,
     quota: &QuotaTracker<'_>,
 ) -> Result<usize> {
-    let mut old_rels: HashMap<String, CpuRelation> = HashMap::new();
+    let mut old_rels: RelationStore = HashMap::new();
     let mut tracked_names: Vec<String> = Vec::with_capacity(wfs.head_predicates.len() * 3);
     for p in &wfs.head_predicates {
         let ln = lower_rel_name(p);
         let un = upper_rel_name(p);
-        old_rels.insert(p.clone(), store[p].clone_rows_only());
-        old_rels.insert(ln.clone(), store[&ln].clone_rows_only());
-        old_rels.insert(un.clone(), store[&un].clone_rows_only());
+        old_rels.insert(p.clone(), Arc::clone(&store[p]));
+        old_rels.insert(ln.clone(), Arc::clone(&store[&ln]));
+        old_rels.insert(un.clone(), Arc::clone(&store[&un]));
         tracked_names.push(p.clone());
         tracked_names.push(ln);
         tracked_names.push(un);
@@ -1552,9 +1903,9 @@ fn update_wfs_stratum(
 
 fn record_net_deltas(
     predicates: &[String],
-    r_old: &HashMap<String, CpuRelation>,
-    store: &HashMap<String, CpuRelation>,
-    pre_update_rels: &mut HashMap<String, CpuRelation>,
+    r_old: &RelationStore,
+    store: &RelationStore,
+    pre_update_rels: &mut RelationStore,
     changed_deltas: &mut HashMap<String, RelationDelta>,
 ) {
     for pred in predicates {
@@ -1572,7 +1923,7 @@ fn record_net_deltas(
             }
         }
         if !net.is_empty() {
-            pre_update_rels.insert(pred.clone(), old.clone());
+            pre_update_rels.insert(pred.clone(), Arc::clone(old));
             changed_deltas.insert(pred.clone(), net);
         } else {
             changed_deltas.remove(pred);
@@ -1644,7 +1995,7 @@ fn collect_scan_positions_inner(
 
 fn eval_rir(
     node: &RirNode,
-    store: &mut HashMap<String, CpuRelation>,
+    store: &mut RelationStore,
     id_to_name: &HashMap<RelId, String>,
     scan_override: Option<ScanOverride<'_>>,
     quota: &QuotaTracker<'_>,
@@ -1655,7 +2006,7 @@ fn eval_rir(
 
 fn eval_rir_inner(
     node: &RirNode,
-    store: &mut HashMap<String, CpuRelation>,
+    store: &mut RelationStore,
     id_to_name: &HashMap<RelId, String>,
     scan_override: Option<ScanOverride<'_>>,
     ordinal: &mut usize,
@@ -1675,7 +2026,7 @@ fn eval_rir_inner(
             let name = id_to_name.get(rel).ok_or_else(|| {
                 XlogError::Execution(format!("RirNode::Scan references unregistered {rel:?}"))
             })?;
-            store.get(name).cloned().ok_or_else(|| {
+            store.get(name).map(|r| (**r).clone()).ok_or_else(|| {
                 XlogError::Execution(format!("Relation '{name}' missing from CPU store"))
             })
         }
@@ -1837,8 +2188,8 @@ fn eval_rir_inner(
                     return Ok(full);
                 }
                 quota.check_timeout(&format!("RIR Fixpoint iteration {}", iter + 1))?;
-                store.insert(delta_name.clone(), delta.clone());
-                store.insert(full_name.clone(), full.clone());
+                store.insert(delta_name.clone(), Arc::new(delta.clone()));
+                store.insert(full_name.clone(), Arc::new(full.clone()));
                 let mut rec_ord = 0usize;
                 let step =
                     eval_rir_inner(recursive, store, id_to_name, None, &mut rec_ord, quota)?;
@@ -1869,7 +2220,7 @@ fn eval_rir_inner(
 
 /// Evaluate a relational join, exploiting cached per-key hash indexes on direct
 /// `Scan` inputs (on BOTH left and right sides) so DRed delta probes (`|delta| << |base|`)
-/// execute in `O(|delta|)` with zero cloning of base relations.
+/// execute in `O(|delta|)` with zero cloning of base relations even across `fork_cow` handles.
 #[expect(
     clippy::too_many_arguments,
     reason = "join dispatch threads left/right RIR trees, join keys, store, scan override, ordinal cursor, and quota tracker"
@@ -1880,7 +2231,7 @@ fn eval_join(
     left_keys: &[usize],
     right_keys: &[usize],
     join_type: JoinType,
-    store: &mut HashMap<String, CpuRelation>,
+    store: &mut RelationStore,
     id_to_name: &HashMap<RelId, String>,
     scan_override: Option<ScanOverride<'_>>,
     ordinal: &mut usize,
@@ -1919,81 +2270,44 @@ fn eval_join(
         // Case 1: BOTH `left` and `right` are direct un-overridden `Scan`s -> ZERO clones!
         if let Some(right_name) = right_direct_name {
             *ordinal += 1;
-            let (l_len, l_schema) = {
-                let r = store.get(&left_name).ok_or_else(|| {
-                    XlogError::Execution(format!("Relation '{left_name}' missing from CPU store"))
-                })?;
-                (r.len(), r.schema().clone())
-            };
-            let (r_len, r_schema) = {
-                let r = store.get(&right_name).ok_or_else(|| {
-                    XlogError::Execution(format!("Relation '{right_name}' missing from CPU store"))
-                })?;
-                (r.len(), r.schema().clone())
-            };
-            if l_len == 0 {
+            let l_ref = store.get(&left_name).ok_or_else(|| {
+                XlogError::Execution(format!("Relation '{left_name}' missing from CPU store"))
+            })?;
+            let r_ref = store.get(&right_name).ok_or_else(|| {
+                XlogError::Execution(format!("Relation '{right_name}' missing from CPU store"))
+            })?;
+            if l_ref.is_empty() {
                 return Ok(CpuRelation::new(join_output_schema(
-                    &l_schema, &r_schema, join_type,
+                    l_ref.schema(),
+                    r_ref.schema(),
+                    join_type,
                 )));
             }
-            if join_type == JoinType::Inner && r_len < l_len && !left_keys.is_empty() {
-                store
-                    .get_mut(&left_name)
-                    .expect("checked")
-                    .ensure_index(left_keys);
-                let l_ref = store.get(&left_name).expect("checked");
-                let r_ref = store.get(&right_name).expect("checked");
-                return execute_inner_join_preindexed_left(
-                    l_ref, r_ref, left_keys, right_keys, quota,
-                );
+            if join_type == JoinType::Inner && r_ref.len() < l_ref.len() && !left_keys.is_empty() {
+                return execute_inner_join_indexed_left(l_ref, r_ref, left_keys, right_keys, quota);
             }
-            let right_full_row_keys = right_keys.len() == r_schema.arity()
-                && right_keys.iter().enumerate().all(|(i, &k)| i == k);
-            if !right_keys.is_empty()
-                && !(right_full_row_keys && matches!(join_type, JoinType::Semi | JoinType::Anti))
-            {
-                store
-                    .get_mut(&right_name)
-                    .expect("checked")
-                    .ensure_index(right_keys);
-            }
-            let l_ref = store.get(&left_name).expect("checked");
-            let r_ref = store.get(&right_name).expect("checked");
-            return execute_join_preindexed_right(
+            return execute_join_indexed_right(
                 l_ref, r_ref, left_keys, right_keys, join_type, quota,
             );
         }
 
         // Case 2: `left` is a direct un-overridden `Scan` and `right` is a computed/overridden
         // sub-tree (e.g., DRed delta on the right side!). Evaluate `right` first without cloning `left`!
-        let mut r = eval_rir_inner(right, store, id_to_name, scan_override, ordinal, quota)?;
-        let (l_len, l_schema) = {
-            let l_ref = store.get(&left_name).ok_or_else(|| {
-                XlogError::Execution(format!("Relation '{left_name}' missing from CPU store"))
-            })?;
-            (l_ref.len(), l_ref.schema().clone())
-        };
-        if l_len == 0 || (join_type == JoinType::Inner && r.is_empty()) {
+        let r = eval_rir_inner(right, store, id_to_name, scan_override, ordinal, quota)?;
+        let l_ref = store.get(&left_name).ok_or_else(|| {
+            XlogError::Execution(format!("Relation '{left_name}' missing from CPU store"))
+        })?;
+        if l_ref.is_empty() || (join_type == JoinType::Inner && r.is_empty()) {
             return Ok(CpuRelation::new(join_output_schema(
-                &l_schema,
+                l_ref.schema(),
                 r.schema(),
                 join_type,
             )));
         }
         if join_type == JoinType::Inner && !left_keys.is_empty() {
-            let l_mut = store.get_mut(&left_name).expect("checked");
-            l_mut.ensure_index(left_keys);
-            return execute_inner_join_preindexed_left(l_mut, &r, left_keys, right_keys, quota);
+            return execute_inner_join_indexed_left(l_ref, &r, left_keys, right_keys, quota);
         }
-        let right_full_row_keys = right_keys.len() == r.schema().arity()
-            && right_keys.iter().enumerate().all(|(i, &k)| i == k);
-        if !right_keys.is_empty()
-            && !(right_full_row_keys && matches!(join_type, JoinType::Semi | JoinType::Anti))
-        {
-            r.ensure_index(right_keys);
-        }
-        let l_ref = store.get(&left_name).expect("checked");
-        return execute_join_preindexed_right(l_ref, &r, left_keys, right_keys, join_type, quota);
+        return execute_join_indexed_right(l_ref, &r, left_keys, right_keys, join_type, quota);
     }
 
     // Standard path: `left` is computed or overridden (e.g., DRed delta on left side).
@@ -2014,28 +2328,20 @@ fn eval_join(
 
     if let Some(right_name) = right_is_direct_unoverridden_scan {
         *ordinal += 1;
-        // Fast empty left short-circuit (zero index build on right!).
+        let r_ref = store.get(&right_name).ok_or_else(|| {
+            XlogError::Execution(format!("Relation '{right_name}' missing from CPU store"))
+        })?;
         if l.is_empty() {
-            let right_schema = store
-                .get(&right_name)
-                .ok_or_else(|| {
-                    XlogError::Execution(format!("Relation '{right_name}' missing from CPU store"))
-                })?
-                .schema()
-                .clone();
             return Ok(CpuRelation::new(join_output_schema(
                 l.schema(),
-                &right_schema,
+                r_ref.schema(),
                 join_type,
             )));
         }
-        let r_mut = store.get_mut(&right_name).ok_or_else(|| {
-            XlogError::Execution(format!("Relation '{right_name}' missing from CPU store"))
-        })?;
-        return execute_join_with_indexed_right(&l, r_mut, left_keys, right_keys, join_type, quota);
+        return execute_join_indexed_right(&l, r_ref, left_keys, right_keys, join_type, quota);
     }
 
-    let mut r = eval_rir_inner(right, store, id_to_name, scan_override, ordinal, quota)?;
+    let r = eval_rir_inner(right, store, id_to_name, scan_override, ordinal, quota)?;
     if l.is_empty() {
         return Ok(CpuRelation::new(join_output_schema(
             l.schema(),
@@ -2044,10 +2350,9 @@ fn eval_join(
         )));
     }
     if join_type == JoinType::Inner && r.len() < l.len() && !left_keys.is_empty() {
-        let mut l_mut = l;
-        return execute_inner_join_indexed_left(&mut l_mut, &r, left_keys, right_keys, quota);
+        return execute_inner_join_indexed_left(&l, &r, left_keys, right_keys, quota);
     }
-    execute_join_with_indexed_right(&l, &mut r, left_keys, right_keys, join_type, quota)
+    execute_join_indexed_right(&l, &r, left_keys, right_keys, join_type, quota)
 }
 
 fn join_output_schema(left: &Schema, right: &Schema, join_type: JoinType) -> Schema {
@@ -2072,25 +2377,7 @@ fn join_output_schema(left: &Schema, right: &Schema, join_type: JoinType) -> Sch
     }
 }
 
-fn execute_join_with_indexed_right(
-    left: &CpuRelation,
-    right: &mut CpuRelation,
-    left_keys: &[usize],
-    right_keys: &[usize],
-    join_type: JoinType,
-    quota: &QuotaTracker<'_>,
-) -> Result<CpuRelation> {
-    let right_full_row_keys = right_keys.len() == right.schema().arity()
-        && right_keys.iter().enumerate().all(|(i, &k)| i == k);
-    if !right_keys.is_empty()
-        && !(right_full_row_keys && matches!(join_type, JoinType::Semi | JoinType::Anti))
-    {
-        right.ensure_index(right_keys);
-    }
-    execute_join_preindexed_right(left, right, left_keys, right_keys, join_type, quota)
-}
-
-fn execute_join_preindexed_right(
+fn execute_join_indexed_right(
     left: &CpuRelation,
     right: &CpuRelation,
     left_keys: &[usize],
@@ -2177,9 +2464,7 @@ fn execute_join_preindexed_right(
         return Ok(out);
     }
 
-    let r_index = right
-        .get_index(right_keys)
-        .expect("right join index must be populated before preindexed probe");
+    let r_index = right.get_or_build_index(right_keys);
 
     match join_type {
         JoinType::Semi => {
@@ -2245,19 +2530,6 @@ fn execute_join_preindexed_right(
 }
 
 fn execute_inner_join_indexed_left(
-    left: &mut CpuRelation,
-    right: &CpuRelation,
-    left_keys: &[usize],
-    right_keys: &[usize],
-    quota: &QuotaTracker<'_>,
-) -> Result<CpuRelation> {
-    if !left_keys.is_empty() {
-        left.ensure_index(left_keys);
-    }
-    execute_inner_join_preindexed_left(left, right, left_keys, right_keys, quota)
-}
-
-fn execute_inner_join_preindexed_left(
     left: &CpuRelation,
     right: &CpuRelation,
     left_keys: &[usize],
@@ -2278,9 +2550,7 @@ fn execute_inner_join_preindexed_left(
         }
         return Ok(out);
     }
-    let l_index = left
-        .get_index(left_keys)
-        .expect("left join index must be populated before preindexed probe");
+    let l_index = left.get_or_build_index(left_keys);
     for r_row in right.iter() {
         let key = extract_join_key(r_row, right_keys);
         if let Some(matches) = l_index.get(&key) {

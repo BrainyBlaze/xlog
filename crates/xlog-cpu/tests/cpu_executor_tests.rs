@@ -921,10 +921,16 @@ fn non_enforced_constraints_are_reportable_via_constraint_violations() {
         "unexpected constraint description formatting: {:?}",
         violations[0].description
     );
+    assert_eq!(violations[0].witness_columns, vec!["X"]);
+    assert_eq!(violations[0].witnesses, vec![sym1("oops")]);
+    assert_eq!(
+        session.constraint_witnesses(0).unwrap().sorted_tuples(),
+        vec![sym1("oops")]
+    );
 }
 
 #[test]
-fn wfs_cyclic_epistemic_constraints_fire_with_exact_lu_semantics() {
+fn wfs_cyclic_epistemic_constraints_fire_with_exact_lu_semantics_and_witnesses() {
     let src = r#"
         #pragma epistemic_mode = faeel
         pred node(symbol).
@@ -969,11 +975,349 @@ fn wfs_cyclic_epistemic_constraints_fire_with_exact_lu_semantics() {
     );
 
     let violations = session.constraint_violations();
-    let indices: std::collections::BTreeSet<usize> = violations.iter().map(|v| v.index).collect();
-    // Constraint 0 (`possible eff_superseded(a)`), 1 (`not know eff_superseded`), and 3 (`possible downstream(a)`) fire;
-    // Constraint 2 (`know eff_superseded`) must NOT fire on Undefined atom `a`.
-    assert!(indices.contains(&0));
-    assert!(indices.contains(&1));
-    assert!(!indices.contains(&2));
-    assert!(indices.contains(&3));
+    let by_idx: std::collections::HashMap<usize, _> =
+        violations.into_iter().map(|v| (v.index, v)).collect();
+
+    // Constraint 0: `:- possible eff_superseded(N), active_work(N).` -> fires for `a` (`U`), not `c`.
+    let c0 = by_idx
+        .get(&0)
+        .expect("possible eff_superseded(a) must trigger constraint 0");
+    assert_eq!(c0.witness_columns, vec!["N"]);
+    assert_eq!(c0.witnesses, vec![sym1("a")]);
+
+    // Constraint 1: `:- not know eff_superseded(N), active_work(N).` -> fires for BOTH `a` (Undefined) and `c` (False).
+    let c1 = by_idx
+        .get(&1)
+        .expect("not know eff_superseded must trigger constraint 1");
+    assert_eq!(c1.witness_columns, vec!["N"]);
+    let mut expected_c1 = vec![sym1("a"), sym1("c")];
+    expected_c1.sort();
+    assert_eq!(c1.witnesses, expected_c1);
+
+    // Constraint 2: `:- know eff_superseded(N), active_work(N).` -> must NOT fire (`a` is Undefined, not True).
+    assert!(
+        !by_idx.contains_key(&2),
+        "know eff_superseded must not fire on Undefined atom"
+    );
+
+    // Constraint 3: transitive dependent `downstream` -> fires for `a` via `possible downstream(a)`.
+    let c3 = by_idx
+        .get(&3)
+        .expect("possible downstream(a) must trigger constraint 3");
+    assert_eq!(c3.witness_columns, vec!["N"]);
+    assert_eq!(c3.witnesses, vec![sym1("a")]);
+}
+
+#[test]
+fn constraint_witness_tuples_report_multi_column_and_zero_arity_bindings() {
+    let src = r#"
+        pred edge(symbol, symbol).
+        pred bad_pair(symbol, symbol).
+        pred flag(symbol).
+
+        bad_pair(X, Y) :- edge(X, Y), edge(Y, X).
+
+        :- bad_pair(X, Y).
+        :- flag(_).
+    "#;
+    let program = CpuProgram::compile(src).expect("compile");
+    let mut session = CpuSession::with_config(
+        program,
+        CpuConfig::default().with_enforce_constraints(false),
+    )
+    .expect("session");
+    session
+        .apply_delta(
+            &EdbDelta::new()
+                .insert("edge", sym2("u", "v"))
+                .insert("edge", sym2("v", "u"))
+                .insert("flag", sym1("on")),
+        )
+        .expect("apply");
+
+    let violations = session.constraint_violations();
+    assert_eq!(violations.len(), 2);
+    assert_eq!(violations[0].index, 0);
+    assert_eq!(violations[0].witness_columns, vec!["X", "Y"]);
+    let mut expected_pairs = vec![sym2("u", "v"), sym2("v", "u")];
+    expected_pairs.sort();
+    assert_eq!(violations[0].witnesses, expected_pairs);
+
+    // Wildcard constraint compiles as 0-ary witness `{()}`.
+    assert_eq!(violations[1].index, 1);
+    assert!(violations[1].witness_columns.is_empty());
+    assert_eq!(violations[1].witnesses, vec![Tuple::empty()]);
+
+    // Enforced mode reports exact `witness_rows == 2` for constraint 0.
+    session
+        .set_config(CpuConfig::default().with_enforce_constraints(true))
+        .expect("config");
+    let err = session.evaluate().expect_err("must reject");
+    match err {
+        XlogError::ConstraintViolation {
+            constraint_index,
+            witness_rows,
+            ..
+        } => {
+            assert_eq!(constraint_index, 0);
+            assert_eq!(witness_rows, 2);
+        }
+        other => panic!("expected ConstraintViolation, got {other:?}"),
+    }
+}
+
+#[test]
+fn apply_delta_with_changes_returns_exact_net_user_deltas() {
+    let src = r#"
+        pred edge(symbol, symbol).
+        pred reach(symbol, symbol).
+        reach(X, Y) :- edge(X, Y).
+        reach(X, Z) :- reach(X, Y), edge(Y, Z).
+    "#;
+    let program = CpuProgram::compile(src).expect("compile");
+    let mut session = CpuSession::new(program).expect("session");
+
+    // 1. Unmaterialized initial delta returns full initial additions.
+    let (_stats, init_changes) = session
+        .apply_delta_with_changes(
+            &EdbDelta::new()
+                .insert("edge", sym2("a", "b"))
+                .insert("edge", sym2("b", "c")),
+        )
+        .expect("init delta");
+    assert_eq!(init_changes["edge"].added.len(), 2);
+    assert!(init_changes["edge"].removed.is_empty());
+    assert_eq!(init_changes["reach"].added.len(), 3);
+    assert!(init_changes.keys().all(|k| !k.starts_with("__xlog_cpu_")));
+
+    // 2. Mixed delete + insert delta returns exact net added/removed across EDB and IDB.
+    let (_stats, mixed) = session
+        .apply_delta_with_changes(
+            &EdbDelta::new()
+                .delete("edge", sym2("b", "c"))
+                .insert("edge", sym2("b", "d")),
+        )
+        .expect("mixed delta");
+    assert_eq!(mixed["edge"].added, vec![sym2("b", "d")]);
+    assert_eq!(mixed["edge"].removed, vec![sym2("b", "c")]);
+
+    let mut reach_added = mixed["reach"].added.clone();
+    reach_added.sort();
+    let mut exp_added = vec![sym2("a", "d"), sym2("b", "d")];
+    exp_added.sort();
+    assert_eq!(reach_added, exp_added);
+
+    let mut reach_removed = mixed["reach"].removed.clone();
+    reach_removed.sort();
+    let mut exp_removed = vec![sym2("a", "c"), sym2("b", "c")];
+    exp_removed.sort();
+    assert_eq!(reach_removed, exp_removed);
+
+    // 3. No-op delta returns empty change map.
+    let (_stats, noop) = session
+        .apply_delta_with_changes(&EdbDelta::new().insert("edge", sym2("a", "b")))
+        .expect("noop");
+    assert!(noop.is_empty());
+}
+
+#[test]
+fn fork_cow_shares_untouched_relations_and_isolates_mutations() {
+    let src = r#"
+        pred base_a(symbol).
+        pred base_b(symbol).
+        pred derived_a(symbol).
+        pred derived_b(symbol).
+        pred joined(symbol, symbol).
+
+        derived_a(X) :- base_a(X).
+        derived_b(Y) :- base_b(Y).
+        joined(X, Y) :- derived_a(X), derived_b(Y).
+    "#;
+    let program = CpuProgram::compile(src).expect("compile");
+    let mut parent = CpuSession::new(program).expect("session");
+    let mut init = EdbDelta::new();
+    for i in 0..50 {
+        init.push_insert("base_a", sym1(&format!("a_{i}")));
+    }
+    init.push_insert("base_b", sym1("b_0"));
+    parent.apply_delta(&init).expect("init");
+
+    let mut fork = parent.fork_cow();
+    // Before mutation, both `base_a` and `derived_a` share the exact same allocation.
+    assert!(std::ptr::eq(
+        parent.relation("base_a").unwrap(),
+        fork.relation("base_a").unwrap()
+    ));
+    assert!(std::ptr::eq(
+        parent.relation("derived_a").unwrap(),
+        fork.relation("derived_a").unwrap()
+    ));
+
+    // Mutate only `base_b` in the fork (which reads `derived_a` via join!).
+    fork.apply_delta(&EdbDelta::new().insert("base_b", sym1("b_1")))
+        .expect("fork delta");
+
+    // Untouched `base_a` and `derived_a` MUST remain zero-copy shared with parent!
+    assert!(std::ptr::eq(
+        parent.relation("base_a").unwrap(),
+        fork.relation("base_a").unwrap()
+    ));
+    assert!(std::ptr::eq(
+        parent.relation("derived_a").unwrap(),
+        fork.relation("derived_a").unwrap()
+    ));
+    // Mutated relations diverged cleanly without touching parent!
+    assert_eq!(parent.relation("derived_b").unwrap().len(), 1);
+    assert_eq!(fork.relation("derived_b").unwrap().len(), 2);
+    assert_eq!(parent.relation("joined").unwrap().len(), 50);
+    assert_eq!(fork.relation("joined").unwrap().len(), 100);
+}
+
+#[test]
+fn key_restricted_dred_phase3_matches_fresh_eval_across_mixed_and_diamond_deltas() {
+    let src = r#"
+        pred edge(symbol, symbol).
+        pred reach(symbol, symbol).
+        pred two_hop(symbol, symbol).
+        pred diag(symbol, symbol).
+
+        reach(X, Y) :- edge(X, Y).
+        reach(X, Z) :- edge(X, Y), reach(Y, Z).
+        two_hop(X, Z) :- edge(X, Y), edge(Y, Z).
+        diag(X, X) :- edge(X, X).
+    "#;
+    let program = CpuProgram::compile(src).expect("compile");
+    let mut inc = CpuSession::new(program.clone()).expect("inc");
+
+    // Seed a diamond + unrelated 40-edge chain so Phase 3 exercises key restriction.
+    let mut edges: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
+    for (u, v) in [
+        ("a", "b"),
+        ("b", "d"),
+        ("a", "c"),
+        ("c", "d"),
+        ("d", "e"),
+        ("e", "e"),
+    ] {
+        edges.insert((u.to_string(), v.to_string()));
+    }
+    for i in 0..40 {
+        edges.insert((format!("n{i}"), format!("n{}", i + 1)));
+    }
+    let mut seed = EdbDelta::new();
+    for (u, v) in &edges {
+        seed.push_insert("edge", sym2(u, v));
+    }
+    inc.apply_delta(&seed).expect("seed");
+
+    let steps: Vec<(Vec<(&str, &str)>, Vec<(&str, &str)>)> = vec![
+        // Delete one branch of the diamond: reach(a, d) and reach(a, e) MUST survive via a->c->d!
+        (vec![("a", "b")], vec![]),
+        // Mixed delete + insert: delete the second branch while adding a shortcut and a new unrelated edge.
+        (
+            vec![("a", "c"), ("e", "e")],
+            vec![("a", "d"), ("n40", "n41")],
+        ),
+        // Delete shortcut and break middle of chain, simultaneously bridging back.
+        (
+            vec![("a", "d"), ("n10", "n11")],
+            vec![("n10", "n12"), ("b", "b")],
+        ),
+        // Delete all remaining diamond edges.
+        (vec![("b", "d"), ("c", "d"), ("d", "e")], vec![("a", "e")]),
+    ];
+
+    for (dels, ins) in steps {
+        let mut delta = EdbDelta::new();
+        for (u, v) in dels {
+            edges.remove(&(u.to_string(), v.to_string()));
+            delta.push_delete("edge", sym2(u, v));
+        }
+        for (u, v) in ins {
+            edges.insert((u.to_string(), v.to_string()));
+            delta.push_insert("edge", sym2(u, v));
+        }
+        inc.apply_delta(&delta).expect("incremental delta");
+
+        // Compare against a fresh from-scratch session.
+        let mut fresh = CpuSession::new(program.clone()).expect("fresh");
+        for (u, v) in &edges {
+            fresh.insert_edb("edge", sym2(u, v)).expect("edb");
+        }
+        fresh.evaluate().expect("fresh eval");
+
+        for pred in ["edge", "reach", "two_hop", "diag"] {
+            assert_eq!(
+                sorted_symbols(&inc, pred),
+                sorted_symbols(&fresh, pred),
+                "DRed Phase 3 mismatch on predicate '{pred}'"
+            );
+        }
+    }
+}
+
+#[test]
+fn provenance_hash_indexed_truncation_flags_and_node_limit() {
+    let src = r#"
+        pred grounds(symbol, symbol).
+        pred base(symbol).
+        pred supported(symbol).
+
+        supported(T) :- grounds(S, T), base(S).
+    "#;
+    let program = CpuProgram::compile(src).expect("compile");
+    let mut session = CpuSession::new(program).expect("session");
+    let mut delta = EdbDelta::new();
+    for i in 0..12 {
+        let src_id = format!("ev_{i:02}");
+        delta.push_insert("base", sym1(&src_id));
+        delta.push_insert("grounds", sym2(&src_id, "rfc"));
+    }
+    // Add unrelated noise tuples to exercise hash-indexed filtering in `search_body`.
+    for i in 0..500 {
+        let noise = format!("noise_{i}");
+        delta.push_insert("base", sym1(&noise));
+        delta.push_insert("grounds", sym2(&noise, "other_target"));
+    }
+    session.apply_delta(&delta).expect("apply");
+
+    // 1. Cap at 8 of 12 -> marks `truncated_by_derivations == true`.
+    let cap8 = session
+        .explain_with_limits("supported", &[sym("rfc")], 4, 8)
+        .expect("explain cap 8");
+    assert_eq!(cap8.root().derivations.len(), 8);
+    assert!(cap8.root().truncated_by_derivations);
+    assert!(cap8.is_truncated());
+
+    // 2. Cap at exact count 12 -> ZERO false positive truncation!
+    let cap12 = session
+        .explain_with_limits("supported", &[sym("rfc")], 4, 12)
+        .expect("explain cap 12");
+    assert_eq!(cap12.root().derivations.len(), 12);
+    assert!(!cap12.root().truncated_by_derivations);
+    assert!(!cap12.truncated_by_node_limit);
+    assert!(!cap12.is_truncated());
+
+    // 3. Global `max_nodes = 4` bounds DAG node allocation and marks truncation explicitly.
+    let bounded = session
+        .explain_with_node_limit("supported", &[sym("rfc")], 4, 12, 4)
+        .expect("explain max_nodes 4");
+    assert_eq!(bounded.nodes.len(), 4);
+    assert!(bounded.truncated_by_node_limit);
+    assert!(bounded.root().truncated_by_node_limit);
+    assert!(bounded.is_truncated());
+}
+
+#[test]
+fn scalar_value_lookup_symbol_never_interns_unknown_strings() {
+    let unique = "xlog_cpu_never_interned_probe_9e3779b97f4a7c15";
+    let before = xlog_core::symbol::count();
+    assert_eq!(ScalarValue::lookup_symbol(unique), None);
+    assert_eq!(xlog_core::symbol::count(), before);
+
+    let interned = ScalarValue::symbol("xlog_cpu_known_probe_sym");
+    assert_eq!(
+        ScalarValue::lookup_symbol("xlog_cpu_known_probe_sym"),
+        Some(interned)
+    );
 }

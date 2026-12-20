@@ -16,7 +16,7 @@ use xlog_logic::ast::{ArithExpr, Atom, BodyLiteral, CompOp, EpistemicOp, Term};
 use crate::compiler::{lower_rel_name, upper_rel_name, ProvenanceRule};
 use crate::executor::{CpuSession, TruthValue};
 use crate::expr::{compare_values, eval_expr};
-use crate::value::{CpuRelation, ScalarValue, Tuple};
+use crate::value::{extract_join_key, CpuRelation, JoinKey, ScalarValue, Tuple};
 
 /// Default cap on distinct derivation instantiations expanded per atom in [`CpuSession::explain`].
 pub const DEFAULT_MAX_DERIVATIONS_PER_ATOM: usize = 16;
@@ -103,6 +103,10 @@ pub struct ProvenanceNode {
     pub truncated_by_depth: bool,
     /// `true` if at least one derivation referenced an ancestor currently on the active stack.
     pub truncated_by_cycle: bool,
+    /// `true` if additional rule derivations existed beyond `max_derivations_per_atom`.
+    pub truncated_by_derivations: bool,
+    /// `true` if at least one child premise could not be expanded due to `max_nodes`.
+    pub truncated_by_node_limit: bool,
     /// Concrete rule derivations supporting this atom.
     pub derivations: Vec<DerivationStep>,
 }
@@ -116,6 +120,8 @@ pub struct WhyProvenanceDag {
     pub root_id: usize,
     /// Deduplicated provenance nodes in deterministic discovery order.
     pub nodes: Vec<ProvenanceNode>,
+    /// `true` if expansion stopped creating new nodes upon reaching `max_nodes`.
+    pub truncated_by_node_limit: bool,
 }
 
 impl WhyProvenanceDag {
@@ -134,6 +140,18 @@ impl WhyProvenanceDag {
     pub fn is_explained(&self) -> bool {
         let root = self.root();
         root.atom.truth != TruthValue::False && (root.is_edb || !root.derivations.is_empty())
+    }
+
+    /// Return `true` if any node in the DAG was truncated by depth, derivation cap,
+    /// cycle guard, or global node limit.
+    pub fn is_truncated(&self) -> bool {
+        self.truncated_by_node_limit
+            || self.nodes.iter().any(|n| {
+                n.truncated_by_depth
+                    || n.truncated_by_cycle
+                    || n.truncated_by_derivations
+                    || n.truncated_by_node_limit
+            })
     }
 }
 
@@ -159,13 +177,36 @@ impl CpuSession {
     }
 
     /// Compute an on-demand targeted Why-Provenance DAG with explicit depth and
-    /// per-atom derivation caps.
+    /// per-atom derivation caps (unbounded node count).
     pub fn explain_with_limits(
         &self,
         predicate: &str,
         tuple: &[ScalarValue],
         max_depth: usize,
         max_derivations_per_atom: usize,
+    ) -> Result<WhyProvenanceDag> {
+        self.explain_with_node_limit(
+            predicate,
+            tuple,
+            max_depth,
+            max_derivations_per_atom,
+            usize::MAX,
+        )
+    }
+
+    /// Compute an on-demand targeted Why-Provenance DAG with explicit depth,
+    /// per-atom derivation fan-out, and total node budget caps.
+    ///
+    /// When `max_nodes` is reached, existing nodes are still reused by ID, while
+    /// unexpanded child atoms receive `node_id = None` and both the parent node's
+    /// and DAG's `truncated_by_node_limit` flags are set to `true`.
+    pub fn explain_with_node_limit(
+        &self,
+        predicate: &str,
+        tuple: &[ScalarValue],
+        max_depth: usize,
+        max_derivations_per_atom: usize,
+        max_nodes: usize,
     ) -> Result<WhyProvenanceDag> {
         let schema = self.program().schema(predicate).ok_or_else(|| {
             XlogError::Compilation(format!("Cannot explain unknown predicate '{predicate}'"))
@@ -184,16 +225,23 @@ impl CpuSession {
             session: self,
             max_depth,
             max_derivations_per_atom: max_derivations_per_atom.max(1),
+            max_nodes: max_nodes.max(1),
             nodes: Vec::new(),
             atom_to_id: HashMap::new(),
             active_stack: HashSet::new(),
+            truncated_by_node_limit: false,
+            index_cache: HashMap::new(),
+            sorted_cache: HashMap::new(),
         };
 
-        let root_id = builder.expand_atom(target.clone(), 0)?;
+        let root_id = builder
+            .expand_atom(target.clone(), 0)?
+            .expect("max_nodes >= 1 always admits the root provenance node");
         Ok(WhyProvenanceDag {
             target,
             root_id,
             nodes: builder.nodes,
+            truncated_by_node_limit: builder.truncated_by_node_limit,
         })
     }
 }
@@ -219,19 +267,31 @@ struct DagBuilder<'a> {
     session: &'a CpuSession,
     max_depth: usize,
     max_derivations_per_atom: usize,
+    max_nodes: usize,
     nodes: Vec<ProvenanceNode>,
     atom_to_id: HashMap<AtomKey, usize>,
     active_stack: HashSet<AtomKey>,
+    truncated_by_node_limit: bool,
+    /// Per-call hash indexes keyed by `(store_relation_key, bound_column_indices)`
+    /// with canonically sorted buckets for O(1) deterministic body lookups.
+    index_cache: HashMap<(String, Box<[usize]>), HashMap<JoinKey, Vec<Tuple>>>,
+    /// Per-call sorted tuple caches for unbound full-relation scans.
+    sorted_cache: HashMap<String, Vec<Tuple>>,
 }
 
 impl<'a> DagBuilder<'a> {
-    fn expand_atom(&mut self, atom: ProvenanceAtom, depth: usize) -> Result<usize> {
+    fn expand_atom(&mut self, atom: ProvenanceAtom, depth: usize) -> Result<Option<usize>> {
         let key = AtomKey::from_atom(&atom);
         if let Some(&existing_id) = self.atom_to_id.get(&key) {
             if self.active_stack.contains(&key) {
                 self.nodes[existing_id].truncated_by_cycle = true;
             }
-            return Ok(existing_id);
+            return Ok(Some(existing_id));
+        }
+
+        if self.nodes.len() >= self.max_nodes {
+            self.truncated_by_node_limit = true;
+            return Ok(None);
         }
 
         let is_edb = self
@@ -246,12 +306,14 @@ impl<'a> DagBuilder<'a> {
             is_edb,
             truncated_by_depth: false,
             truncated_by_cycle: false,
+            truncated_by_derivations: false,
+            truncated_by_node_limit: false,
             derivations: Vec::new(),
         });
         self.atom_to_id.insert(key.clone(), node_id);
 
         if atom.truth == TruthValue::False {
-            return Ok(node_id);
+            return Ok(Some(node_id));
         }
         if depth >= self.max_depth {
             if self
@@ -262,11 +324,11 @@ impl<'a> DagBuilder<'a> {
             {
                 self.nodes[node_id].truncated_by_depth = true;
             }
-            return Ok(node_id);
+            return Ok(Some(node_id));
         }
 
         let Some(rules) = self.session.program().rules_by_head.get(&atom.predicate) else {
-            return Ok(node_id);
+            return Ok(Some(node_id));
         };
 
         self.active_stack.insert(key.clone());
@@ -274,10 +336,29 @@ impl<'a> DagBuilder<'a> {
         let mut derivations: Vec<DerivationStep> = Vec::new();
         for prov_rule in rules {
             if derivations.len() >= self.max_derivations_per_atom {
-                break;
+                if !self.match_rule_for_head(prov_rule, &atom, 1)?.is_empty() {
+                    self.nodes[node_id].truncated_by_derivations = true;
+                    break;
+                }
+                continue;
             }
             let remaining = self.max_derivations_per_atom - derivations.len();
-            let raw_steps = self.match_rule_for_head(prov_rule, &atom, remaining)?;
+            let has_aggregate_head = prov_rule
+                .rule
+                .head
+                .terms
+                .iter()
+                .any(|t| matches!(t, Term::Aggregate(_)));
+            let probe_limit = if has_aggregate_head {
+                1
+            } else {
+                remaining.saturating_add(1)
+            };
+            let mut raw_steps = self.match_rule_for_head(prov_rule, &atom, probe_limit)?;
+            if !has_aggregate_head && raw_steps.len() > remaining {
+                raw_steps.truncate(remaining);
+                self.nodes[node_id].truncated_by_derivations = true;
+            }
             for raw in raw_steps {
                 let mut premises = Vec::with_capacity(raw.premises.len());
                 for p in raw.premises {
@@ -290,7 +371,13 @@ impl<'a> DagBuilder<'a> {
                             if self.active_stack.contains(&child_key) {
                                 self.nodes[node_id].truncated_by_cycle = true;
                             }
-                            Some(self.expand_atom(child_atom.clone(), depth + 1)?)
+                            match self.expand_atom(child_atom.clone(), depth + 1)? {
+                                Some(id) => Some(id),
+                                None => {
+                                    self.nodes[node_id].truncated_by_node_limit = true;
+                                    None
+                                }
+                            }
                         } else {
                             None
                         }
@@ -314,11 +401,11 @@ impl<'a> DagBuilder<'a> {
 
         self.active_stack.remove(&key);
         self.nodes[node_id].derivations = derivations;
-        Ok(node_id)
+        Ok(Some(node_id))
     }
 
     fn match_rule_for_head(
-        &self,
+        &mut self,
         prov_rule: &ProvenanceRule,
         target: &ProvenanceAtom,
         limit: usize,
@@ -365,9 +452,9 @@ impl<'a> DagBuilder<'a> {
             }
         }
 
-        // Order body literals so positive/modal atoms bind variables first, then
-        // `is` assignments, then comparisons and negative/negated-modal guards.
-        let ordered_body = order_body_literals(&rule.body);
+        // Order body literals so bound positive/modal atoms run first (enabling O(1)
+        // hash-indexed lookups), then `is` assignments, then comparisons and negative guards.
+        let ordered_body = order_body_literals(&rule.body, &init_env);
         let mut results: Vec<RawDerivation> = Vec::new();
         let mut current_premises: Vec<RawPremise> = Vec::new();
 
@@ -384,12 +471,83 @@ impl<'a> DagBuilder<'a> {
         Ok(results)
     }
 
+    fn candidate_rows_for_atom(
+        &mut self,
+        rel_key: &str,
+        rel: &CpuRelation,
+        atom: &Atom,
+        env: &HashMap<String, ScalarValue>,
+    ) -> Result<Vec<Tuple>> {
+        let arity = rel.schema().arity();
+        if atom.terms.len() != arity {
+            return Ok(Vec::new());
+        }
+
+        let mut bound_cols = Vec::new();
+        let mut probe_vals = Vec::new();
+        for (idx, term) in atom.terms.iter().enumerate() {
+            let col_ty = rel.schema().column_type(idx).unwrap_or(ScalarType::Symbol);
+            match term {
+                Term::Variable(var) => {
+                    if let Some(&bound) = env.get(var) {
+                        if bound.scalar_type() != col_ty {
+                            return Ok(Vec::new());
+                        }
+                        bound_cols.push(idx);
+                        probe_vals.push(bound);
+                    }
+                }
+                Term::Anonymous => {}
+                other => {
+                    let const_val = ScalarValue::from_ground_term(other, col_ty)?;
+                    bound_cols.push(idx);
+                    probe_vals.push(const_val);
+                }
+            }
+        }
+
+        if bound_cols.len() == arity {
+            let probe = Tuple::new(probe_vals);
+            return Ok(if rel.contains_tuple(&probe) {
+                vec![probe]
+            } else {
+                Vec::new()
+            });
+        }
+
+        if bound_cols.is_empty() {
+            if !self.sorted_cache.contains_key(rel_key) {
+                self.sorted_cache
+                    .insert(rel_key.to_string(), rel.sorted_tuples());
+            }
+            return Ok(self.sorted_cache[rel_key].clone());
+        }
+
+        let cache_key = (rel_key.to_string(), bound_cols.into_boxed_slice());
+        if !self.index_cache.contains_key(&cache_key) {
+            let mut map: HashMap<JoinKey, Vec<Tuple>> = HashMap::with_capacity(rel.len());
+            for row in rel.iter() {
+                let key = extract_join_key(row, &cache_key.1);
+                map.entry(key).or_default().push(row.clone());
+            }
+            for bucket in map.values_mut() {
+                bucket.sort();
+            }
+            self.index_cache.insert(cache_key.clone(), map);
+        }
+
+        Ok(self.index_cache[&cache_key]
+            .get(probe_vals.as_slice())
+            .cloned()
+            .unwrap_or_default())
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "backtracking body search threads literal slice, cursor, target truth, bindings, accumulator, and limit"
     )]
     fn search_body(
-        &self,
+        &mut self,
         body: &[&BodyLiteral],
         idx: usize,
         target_truth: TruthValue,
@@ -411,10 +569,13 @@ impl<'a> DagBuilder<'a> {
         let lit = body[idx];
         match lit {
             BodyLiteral::Positive(atom) => {
-                let Some(rel) = self.relation_for_positive(&atom.predicate, target_truth) else {
+                let Some((rel_key, rel)) =
+                    self.relation_for_positive(&atom.predicate, target_truth)
+                else {
                     return Ok(());
                 };
-                for row in rel.sorted_tuples() {
+                let candidates = self.candidate_rows_for_atom(&rel_key, rel, atom, env)?;
+                for row in candidates {
                     if out.len() >= limit {
                         break;
                     }
@@ -445,18 +606,16 @@ impl<'a> DagBuilder<'a> {
                 }
             }
             BodyLiteral::Epistemic(epi) if !epi.negated => {
-                let rel_opt = match epi.op {
-                    EpistemicOp::Know => self.session.relation(&epi.atom.predicate),
-                    EpistemicOp::Possible => self.session.possible_relation(&epi.atom.predicate),
-                };
-                let Some(rel) = rel_opt else {
+                let Some((rel_key, rel)) = self.relation_for_modal(&epi.atom.predicate, epi.op)
+                else {
                     return Ok(());
                 };
                 let (kind, prefix) = match epi.op {
                     EpistemicOp::Know => (PremiseKind::Know, "know"),
                     EpistemicOp::Possible => (PremiseKind::Possible, "possible"),
                 };
-                for row in rel.sorted_tuples() {
+                let candidates = self.candidate_rows_for_atom(&rel_key, rel, &epi.atom, env)?;
+                for row in candidates {
                     if out.len() >= limit {
                         break;
                     }
@@ -597,19 +756,42 @@ impl<'a> DagBuilder<'a> {
         &self,
         predicate: &str,
         target_truth: TruthValue,
-    ) -> Option<&CpuRelation> {
-        let store = self.session.store_ref();
+    ) -> Option<(String, &'a CpuRelation)> {
         if self.session.program().is_three_valued(predicate) {
-            match target_truth {
-                TruthValue::True => store
-                    .get(&lower_rel_name(predicate))
-                    .or_else(|| store.get(predicate)),
-                TruthValue::Undefined | TruthValue::False => store
-                    .get(&upper_rel_name(predicate))
-                    .or_else(|| store.get(predicate)),
+            let key = match target_truth {
+                TruthValue::True => lower_rel_name(predicate),
+                TruthValue::Undefined | TruthValue::False => upper_rel_name(predicate),
+            };
+            if let Some(rel) = self.session.store_get(&key) {
+                return Some((key, rel));
             }
-        } else {
-            store.get(predicate)
+        }
+        self.session
+            .store_get(predicate)
+            .map(|rel| (predicate.to_string(), rel))
+    }
+
+    fn relation_for_modal(
+        &self,
+        predicate: &str,
+        op: EpistemicOp,
+    ) -> Option<(String, &'a CpuRelation)> {
+        match op {
+            EpistemicOp::Know => self
+                .session
+                .relation(predicate)
+                .map(|rel| (predicate.to_string(), rel)),
+            EpistemicOp::Possible => {
+                if self.session.program().is_three_valued(predicate) {
+                    let key = upper_rel_name(predicate);
+                    if let Some(rel) = self.session.store_get(&key) {
+                        return Some((key, rel));
+                    }
+                }
+                self.session
+                    .store_get(predicate)
+                    .map(|rel| (predicate.to_string(), rel))
+            }
         }
     }
 
@@ -617,19 +799,17 @@ impl<'a> DagBuilder<'a> {
         &self,
         predicate: &str,
         target_truth: TruthValue,
-    ) -> Option<&CpuRelation> {
-        let store = self.session.store_ref();
+    ) -> Option<&'a CpuRelation> {
         if self.session.program().is_three_valued(predicate) {
-            match target_truth {
-                TruthValue::True => store
-                    .get(&upper_rel_name(predicate))
-                    .or_else(|| store.get(predicate)),
-                TruthValue::Undefined | TruthValue::False => store
-                    .get(&lower_rel_name(predicate))
-                    .or_else(|| store.get(predicate)),
-            }
+            let key = match target_truth {
+                TruthValue::True => upper_rel_name(predicate),
+                TruthValue::Undefined | TruthValue::False => lower_rel_name(predicate),
+            };
+            self.session
+                .store_get(&key)
+                .or_else(|| self.session.store_get(predicate))
         } else {
-            store.get(predicate)
+            self.session.store_get(predicate)
         }
     }
 }
@@ -667,10 +847,13 @@ fn validate_slice_against_schema(tuple: &[ScalarValue], schema: &Schema) -> Resu
     Ok(())
 }
 
-fn order_body_literals(body: &[BodyLiteral]) -> Vec<&BodyLiteral> {
-    let mut positive = Vec::new();
-    let mut assignments = Vec::new();
-    let mut guards = Vec::new();
+fn order_body_literals<'a>(
+    body: &'a [BodyLiteral],
+    init_env: &HashMap<String, ScalarValue>,
+) -> Vec<&'a BodyLiteral> {
+    let mut positive: Vec<&'a BodyLiteral> = Vec::new();
+    let mut assignments: Vec<&'a BodyLiteral> = Vec::new();
+    let mut guards: Vec<&'a BodyLiteral> = Vec::new();
     for lit in body {
         match lit {
             BodyLiteral::Positive(_) => positive.push(lit),
@@ -682,9 +865,49 @@ fn order_body_literals(body: &[BodyLiteral]) -> Vec<&BodyLiteral> {
             | BodyLiteral::Univ(_) => guards.push(lit),
         }
     }
-    positive.extend(assignments);
-    positive.extend(guards);
-    positive
+
+    // Greedily pick positive/modal literals that already have bound arguments
+    // (preserving authored order on ties) so `candidate_rows_for_atom` uses O(1)
+    // hash probes rather than full-table scans on reversed rule bodies.
+    let mut bound_vars: HashSet<&str> = init_env.keys().map(String::as_str).collect();
+    let mut ordered: Vec<&'a BodyLiteral> = Vec::with_capacity(body.len());
+    let mut remaining = positive;
+    while !remaining.is_empty() {
+        let best_idx = remaining
+            .iter()
+            .enumerate()
+            .max_by_key(|(pos, lit)| {
+                let Some(atom) = lit.atom() else {
+                    return (0usize, 0usize, usize::MAX - *pos);
+                };
+                let mut bound_terms = 0usize;
+                for term in &atom.terms {
+                    match term {
+                        Term::Variable(v) if bound_vars.contains(v.as_str()) => bound_terms += 1,
+                        Term::Variable(_) | Term::Anonymous => {}
+                        _ => bound_terms += 1,
+                    }
+                }
+                let fully_bound =
+                    usize::from(bound_terms == atom.terms.len() && !atom.terms.is_empty());
+                (fully_bound, bound_terms, usize::MAX - *pos)
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        let chosen = remaining.remove(best_idx);
+        if let Some(atom) = chosen.atom() {
+            for term in &atom.terms {
+                if let Term::Variable(v) = term {
+                    bound_vars.insert(v.as_str());
+                }
+            }
+        }
+        ordered.push(chosen);
+    }
+
+    ordered.extend(assignments);
+    ordered.extend(guards);
+    ordered
 }
 
 fn unify_atom_with_row(

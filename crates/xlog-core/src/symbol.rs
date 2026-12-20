@@ -41,6 +41,16 @@ pub fn intern(s: &str) -> u32 {
     intern_owned(s, None).expect("symbol registry allocation")
 }
 
+/// Look up an already-interned string's ID without mutating the registry.
+///
+/// Thread-safe and strictly read-only: returns `Some(id)` when `s` is already
+/// registered and `None` otherwise, without growing the global intern table.
+/// Note that symbol IDs are assigned in intern order (not UTF-8 lexical order).
+pub fn lookup(s: &str) -> Option<u32> {
+    let reg = registry().read().unwrap();
+    reg.to_id.get(s).copied()
+}
+
 /// Actual UTF-8 clone extent of an original symbol, without making a copy.
 pub fn resolved_allocation_bytes(id: u32) -> crate::Result<usize> {
     let reg = registry().read().unwrap();
@@ -517,6 +527,18 @@ mod tests {
             assert_eq!(final_snapshot.entries()[0].1.as_ref(), "old-left");
             assert_eq!(final_snapshot.entries()[1].1.as_ref(), "old-right");
         });
+    }
+
+    #[test]
+    #[serial]
+    fn test_lookup_is_read_only() {
+        setup();
+        assert_eq!(lookup("missing"), None);
+        assert_eq!(count(), 0);
+        let id = intern("present");
+        assert_eq!(lookup("present"), Some(id));
+        assert_eq!(lookup("still-missing"), None);
+        assert_eq!(count(), 1);
     }
 
     #[test]
