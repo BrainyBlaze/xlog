@@ -105,6 +105,8 @@ pub(crate) struct CompiledConstraint {
     pub(crate) relation_name: String,
     /// Human-readable constraint text.
     pub(crate) description: String,
+    /// Ordered distinct variable names projected into each witness tuple.
+    pub(crate) witness_columns: Vec<String>,
 }
 
 /// Compiled query descriptor.
@@ -354,10 +356,11 @@ fn compile_normalized_program(program: Program) -> Result<CpuProgram> {
     for (idx, constraint) in program.constraints.iter().enumerate() {
         let rel_name = format!("{CONSTRAINT_PREFIX}{idx}");
         let rewritten_body = rewrite_lower_modals_in_body(&constraint.body, &wfs_predicates);
+        let (head_terms, witness_columns) = build_constraint_witness_projection(&rewritten_body);
         let check_rule = Rule {
             head: Atom {
                 predicate: rel_name.clone(),
-                terms: Vec::new(),
+                terms: head_terms,
             },
             body: rewritten_body,
         };
@@ -370,8 +373,16 @@ fn compile_normalized_program(program: Program) -> Result<CpuProgram> {
             &empty_set,
             &wfs_predicates,
         );
-        schemas.insert(rel_name.clone(), Schema::new(Vec::new()));
+        if witness_columns.is_empty() {
+            schemas.insert(rel_name.clone(), Schema::new(Vec::new()));
+        }
         let pass = compile_ordinary_scc(std::slice::from_ref(&check_rule), &schemas, &program)?;
+        let witness_schema = pass
+            .schemas
+            .get(&rel_name)
+            .cloned()
+            .unwrap_or_else(|| Schema::new(Vec::new()));
+        schemas.insert(rel_name.clone(), witness_schema);
         strata.push(CompiledStratum {
             head_predicates: vec![rel_name.clone()],
             dependencies,
@@ -381,6 +392,7 @@ fn compile_normalized_program(program: Program) -> Result<CpuProgram> {
             index: constraint.authored_index.unwrap_or(idx),
             relation_name: rel_name,
             description: format_constraint_text(constraint),
+            witness_columns,
         });
     }
 
@@ -892,6 +904,44 @@ fn collect_external_dependencies(
         }
     }
     deps
+}
+
+fn build_constraint_witness_projection(body: &[BodyLiteral]) -> (Vec<Term>, Vec<String>) {
+    let mut seen = HashSet::new();
+    let mut head_terms = Vec::new();
+    let mut witness_columns = Vec::new();
+    for lit in body {
+        match lit {
+            BodyLiteral::Positive(atom) => {
+                for term in &atom.terms {
+                    if let Term::Variable(var) = term {
+                        if seen.insert(var.clone()) {
+                            head_terms.push(Term::Variable(var.clone()));
+                            witness_columns.push(var.clone());
+                        }
+                    }
+                }
+            }
+            BodyLiteral::Epistemic(epi) if !epi.negated => {
+                for term in &epi.atom.terms {
+                    if let Term::Variable(var) = term {
+                        if seen.insert(var.clone()) {
+                            head_terms.push(Term::Variable(var.clone()));
+                            witness_columns.push(var.clone());
+                        }
+                    }
+                }
+            }
+            BodyLiteral::IsExpr(is_expr) => {
+                if seen.insert(is_expr.target.clone()) {
+                    head_terms.push(Term::Variable(is_expr.target.clone()));
+                    witness_columns.push(is_expr.target.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    (head_terms, witness_columns)
 }
 
 fn build_query_projection(

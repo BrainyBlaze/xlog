@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::Deref;
+use std::sync::{Arc, RwLock};
 
 use serde::Serialize;
 use xlog_core::float_order::{f32_total_order_key, f64_total_order_key};
@@ -41,6 +42,15 @@ impl ScalarValue {
     /// Intern `text` in [`xlog_core::symbol`] and return a [`ScalarValue::Symbol`].
     pub fn symbol(text: &str) -> Self {
         Self::Symbol(symbol::intern(text))
+    }
+
+    /// Look up an already-interned symbol in [`xlog_core::symbol`] without interning `text`.
+    ///
+    /// Returns `None` if `text` is not currently registered, avoiding unbounded
+    /// growth of the global symbol registry on read-only queries.
+    /// Note: [`ScalarValue::Symbol`] compares and orders by integer ID, not UTF-8 order.
+    pub fn lookup_symbol(text: &str) -> Option<Self> {
+        symbol::lookup(text).map(Self::Symbol)
     }
 
     /// Resolve a symbol value back to its interned string text.
@@ -346,14 +356,36 @@ impl From<&[ScalarValue]> for Tuple {
 /// Key-column projection used for lazy hash indexes on [`CpuRelation`].
 pub(crate) type JoinKey = Box<[ScalarValue]>;
 
+/// Shared immutable per-key hash index built lazily on demand.
+pub(crate) type JoinIndex = Arc<HashMap<JoinKey, Vec<Tuple>>>;
+
 /// Typed set of tuples with lazy per-key-column hash indexes for fast DRed joins.
-#[derive(Debug, Clone)]
+///
+/// Lazy hash indexes use interior synchronization (`RwLock` + `Arc`) so copy-on-write
+/// forks (`CpuSession::fork_cow`) can probe and populate indexes on untouched shared
+/// relations without triggering row clones.
+#[derive(Debug)]
 pub struct CpuRelation {
     schema: Schema,
     rows: HashSet<Tuple>,
-    /// Lazily populated hash indexes keyed by sorted/ordered key-column indices.
+    /// Lazily populated hash indexes keyed by ordered key-column indices.
     /// Cleared whenever `rows` is mutated so stale rows are never served.
-    key_indexes: HashMap<Box<[usize]>, HashMap<JoinKey, Vec<Tuple>>>,
+    key_indexes: RwLock<HashMap<Box<[usize]>, JoinIndex>>,
+}
+
+impl Clone for CpuRelation {
+    fn clone(&self) -> Self {
+        let key_indexes = self
+            .key_indexes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        Self {
+            schema: self.schema.clone(),
+            rows: self.rows.clone(),
+            key_indexes: RwLock::new(key_indexes),
+        }
+    }
 }
 
 impl CpuRelation {
@@ -362,7 +394,7 @@ impl CpuRelation {
         Self {
             schema,
             rows: HashSet::new(),
-            key_indexes: HashMap::new(),
+            key_indexes: RwLock::new(HashMap::new()),
         }
     }
 
@@ -426,7 +458,7 @@ impl CpuRelation {
         self.validate_tuple(&tuple)?;
         let inserted = self.rows.insert(tuple);
         if inserted {
-            self.key_indexes.clear();
+            self.clear_indexes();
         }
         Ok(inserted)
     }
@@ -435,7 +467,7 @@ impl CpuRelation {
     pub(crate) fn insert_unchecked(&mut self, tuple: Tuple) -> bool {
         let inserted = self.rows.insert(tuple);
         if inserted {
-            self.key_indexes.clear();
+            self.clear_indexes();
         }
         inserted
     }
@@ -444,7 +476,7 @@ impl CpuRelation {
     pub fn remove_tuple(&mut self, tuple: &Tuple) -> bool {
         let removed = self.rows.remove(tuple);
         if removed {
-            self.key_indexes.clear();
+            self.clear_indexes();
         }
         removed
     }
@@ -453,8 +485,15 @@ impl CpuRelation {
     pub fn clear(&mut self) {
         if !self.rows.is_empty() {
             self.rows.clear();
-            self.key_indexes.clear();
+            self.clear_indexes();
         }
+    }
+
+    fn clear_indexes(&mut self) {
+        self.key_indexes
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     /// Validate that `tuple` matches the relation's arity and column types.
@@ -489,6 +528,8 @@ impl CpuRelation {
         let row_bytes = (self.rows.len() as u64).saturating_mul(per_row);
         let index_bytes: u64 = self
             .key_indexes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
             .values()
             .map(|idx| {
                 idx.values()
@@ -499,22 +540,26 @@ impl CpuRelation {
         row_bytes.saturating_add(index_bytes)
     }
 
-    /// Ensure a hash index on `keys` is populated without returning a borrow.
-    pub(crate) fn ensure_index(&mut self, keys: &[usize]) {
-        if !self.key_indexes.contains_key(keys) {
-            let mut map: HashMap<JoinKey, Vec<Tuple>> = HashMap::with_capacity(self.rows.len());
-            for row in &self.rows {
-                let key = extract_join_key(row, keys);
-                map.entry(key).or_default().push(row.clone());
+    /// Return a cached hash index on `keys`, lazily populating it under shared read access.
+    pub(crate) fn get_or_build_index(&self, keys: &[usize]) -> JoinIndex {
+        {
+            let guard = self.key_indexes.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard.get(keys) {
+                return Arc::clone(existing);
             }
-            self.key_indexes
-                .insert(keys.to_vec().into_boxed_slice(), map);
         }
-    }
-
-    /// Return a previously populated hash index on `keys` (immutable borrow).
-    pub(crate) fn get_index(&self, keys: &[usize]) -> Option<&HashMap<JoinKey, Vec<Tuple>>> {
-        self.key_indexes.get(keys)
+        let mut map: HashMap<JoinKey, Vec<Tuple>> = HashMap::with_capacity(self.rows.len());
+        for row in &self.rows {
+            let key = extract_join_key(row, keys);
+            map.entry(key).or_default().push(row.clone());
+        }
+        let built = Arc::new(map);
+        let mut guard = self.key_indexes.write().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            guard
+                .entry(keys.to_vec().into_boxed_slice())
+                .or_insert(built),
+        )
     }
 
     /// Return a reference to the backing row set.
@@ -524,13 +569,13 @@ impl CpuRelation {
 
     /// Clone the relation's schema and rows without copying lazy join index caches.
     ///
-    /// Used for rollback snapshots and DRed `R_old` set comparisons where cached
-    /// join indexes are unnecessary.
+    /// Used for copy-on-write mutation isolation and DRed `R_old` set comparisons
+    /// where cached join indexes are unnecessary.
     pub(crate) fn clone_rows_only(&self) -> Self {
         Self {
             schema: self.schema.clone(),
             rows: self.rows.clone(),
-            key_indexes: HashMap::new(),
+            key_indexes: RwLock::new(HashMap::new()),
         }
     }
 
