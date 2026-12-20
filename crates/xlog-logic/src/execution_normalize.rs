@@ -45,26 +45,30 @@ pub fn normalize_program_for_execution(mut program: Program) -> Result<Program> 
 /// materialization and the epistemic planner observe the helper relation (an EIR-only rewrite
 /// is accepted at planning but the helper is never materialized).
 ///
-/// Guarded to non-modal-derived targets (where the `know == possible == ordinary`
-/// equivalence holds); a constraint with a modal-derived target is left unchanged and falls
-/// through to the core compiler's existing shared-variable rejection. Single-occurrence
+/// Guarded to crisp targets (base/EDB or strictly stratified ordinary predicates where
+/// `know == possible == ordinary` holds); a constraint referencing any modal-derived or
+/// WFS/negation-cycle-derived (potentially 3-valued, `L != U`) predicate is left unchanged
+/// so founded WFS/FAEEL evaluators handle its exact `(L, U)` semantics directly and G91
+/// falls through to the core compiler's existing shared-variable rejection. Single-occurrence
 /// variable-keyed modal, distinct-variable multi-literal, and ground constraints have no
 /// repeated variable and are likewise untouched.
 fn desugar_shared_variable_epistemic_constraints(mut program: Program) -> Program {
-    // A predicate defined by any rule carrying an epistemic body literal is "modal-derived":
-    // for it `know p`/`possible p` is NOT equal to the ordinary `p`, so ordinary-izing it
-    // would be UNSOUND. Restrict the desugaring to base/EDB or purely-ordinary-derived
-    // targets (where `know p == possible p == p`), the case for base tuple-key targets.
-    let modal_derived: BTreeSet<String> = program
-        .rules
-        .iter()
-        .filter(|rule| {
-            rule.body
-                .iter()
-                .any(|lit| matches!(lit, BodyLiteral::Epistemic(_)))
-        })
-        .map(|rule| rule.head.predicate.clone())
-        .collect();
+    let has_candidate = program.constraints.iter().any(|constraint| {
+        constraint
+            .body
+            .iter()
+            .any(|lit| matches!(lit, BodyLiteral::Epistemic(_)))
+            && constraint_has_shared_variable(&constraint.body)
+    });
+    if !has_candidate {
+        return program;
+    }
+    // Any predicate that is modal-derived, participates in a non-monotone cycle
+    // (negative/aggregate SCC where WFS `L != U`), or transitively depends on one
+    // may violate `know p == possible p == p`. Ordinaryizing constraints touching
+    // such predicates would be UNSOUND (for example collapsing `possible wfs_pred(X)`
+    // onto `L` instead of `U`).
+    let non_crisp = non_crisp_epistemic_predicates(&program);
     let mut extraction_rules: Vec<Rule> = Vec::new();
     let mut counter = 0usize;
     for constraint in &mut program.constraints {
@@ -75,11 +79,13 @@ fn desugar_shared_variable_epistemic_constraints(mut program: Program) -> Progra
         if !has_epistemic || !constraint_has_shared_variable(&constraint.body) {
             continue;
         }
-        // Sound only when EVERY modal target is non-modal-derived (know == possible == ord).
-        let has_modal_derived_target = constraint.body.iter().any(|lit| {
-            matches!(lit, BodyLiteral::Epistemic(e) if modal_derived.contains(&e.atom.predicate))
+        // Sound only when EVERY referenced predicate in the constraint is crisp
+        // (`know p == possible p == p`).
+        let references_non_crisp = constraint.body.iter().any(|lit| {
+            lit.atom()
+                .is_some_and(|atom| non_crisp.contains(&atom.predicate))
         });
-        if has_modal_derived_target {
+        if references_non_crisp {
             continue;
         }
         let distinct = distinct_body_variables(&constraint.body);
@@ -110,6 +116,54 @@ fn desugar_shared_variable_epistemic_constraints(mut program: Program) -> Progra
     }
     program.rules.extend(extraction_rules);
     program
+}
+
+/// Return predicates whose epistemic modals (`know p` / `possible p`) may differ from
+/// the ordinary predicate `p` (modal-derived predicates, predicates in a cyclic
+/// negation/aggregation SCC where WFS `L != U`, and any predicate transitively
+/// depending on them).
+pub fn non_crisp_epistemic_predicates(program: &Program) -> BTreeSet<String> {
+    let graph = crate::stratify::build_dependency_graph(program);
+    let sccs = crate::stratify::find_sccs_for_lowering(&graph);
+
+    let mut non_crisp: BTreeSet<String> = program
+        .rules
+        .iter()
+        .filter(|rule| {
+            rule.body
+                .iter()
+                .any(|lit| matches!(lit, BodyLiteral::Epistemic(_)))
+        })
+        .map(|rule| rule.head.predicate.clone())
+        .collect();
+
+    // `find_sccs_for_lowering` emits SCCs in dependency-first topological order,
+    // so one forward pass marks non-monotone cycles and propagates non-crispness
+    // transitively to every dependent stratum.
+    for scc in &sccs {
+        let scc_set: BTreeSet<&str> = scc.iter().map(String::as_str).collect();
+        let mut scc_is_non_crisp = scc.iter().any(|p| non_crisp.contains(p));
+        if !scc_is_non_crisp {
+            'scan: for pred in scc {
+                for edge in graph.outgoing(pred) {
+                    let is_internal_non_positive = edge.dep_type
+                        != crate::stratify::DepType::Positive
+                        && scc_set.contains(edge.to.as_str());
+                    if is_internal_non_positive || non_crisp.contains(&edge.to) {
+                        scc_is_non_crisp = true;
+                        break 'scan;
+                    }
+                }
+            }
+        }
+        if scc_is_non_crisp {
+            for pred in scc {
+                non_crisp.insert(pred.clone());
+            }
+        }
+    }
+
+    non_crisp
 }
 
 /// Replace a modal literal with its ordinary counterpart (`know/possible r` -> `r`,
@@ -157,4 +211,75 @@ fn distinct_body_variables(body: &[BodyLiteral]) -> Vec<String> {
         }
     }
     order
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse_program;
+
+    #[test]
+    fn non_crisp_skips_desugar_for_wfs_cycle_and_dependents() {
+        let src = r#"
+            #pragma epistemic_mode = faeel
+            pred node(symbol).
+            pred active(symbol).
+            pred cyc(symbol).
+            pred downstream(symbol).
+            cyc(X) :- node(X), not cyc(X).
+            downstream(X) :- cyc(X).
+            :- possible cyc(X), active(X).
+            :- possible downstream(X), active(X).
+        "#;
+        let parsed = parse_program(src).unwrap();
+        let non_crisp = non_crisp_epistemic_predicates(&parsed);
+        assert!(non_crisp.contains("cyc"));
+        assert!(non_crisp.contains("downstream"));
+        assert!(!non_crisp.contains("node"));
+        assert!(!non_crisp.contains("active"));
+
+        let normalized = normalize_program_for_execution(parsed).unwrap();
+        assert!(
+            !normalized
+                .rules
+                .iter()
+                .any(|r| r.head.predicate.starts_with("__epi_join_")),
+            "WFS-cyclic epistemic constraints must NOT be desugared into ordinary joins"
+        );
+        assert_eq!(normalized.constraints.len(), 2);
+        assert_eq!(normalized.constraints[0].body.len(), 2);
+        assert_eq!(normalized.constraints[1].body.len(), 2);
+    }
+
+    #[test]
+    fn non_crisp_tracks_transitive_modal_derived_but_preserves_stratified_crisp() {
+        let src = r#"
+            #pragma epistemic_mode = g91
+            pred a(symbol).
+            pred b(symbol).
+            pred crisp(symbol).
+            pred modal_base(symbol).
+            pred modal_dep(symbol).
+            crisp(X) :- a(X), not b(X).
+            modal_base(X) :- a(X), not know b(X).
+            modal_dep(X) :- modal_base(X).
+            :- crisp(X), know crisp(X).
+            :- modal_dep(X), possible modal_dep(X).
+        "#;
+        let parsed = parse_program(src).unwrap();
+        let non_crisp = non_crisp_epistemic_predicates(&parsed);
+        assert!(!non_crisp.contains("crisp"));
+        assert!(non_crisp.contains("modal_base"));
+        assert!(non_crisp.contains("modal_dep"));
+
+        let normalized = normalize_program_for_execution(parsed).unwrap();
+        // Constraint 0 (`crisp`) still desugars to `__epi_join_0`.
+        assert!(normalized
+            .rules
+            .iter()
+            .any(|r| r.head.predicate == "__epi_join_0"));
+        assert_eq!(normalized.constraints[0].body.len(), 1);
+        // Constraint 1 (`modal_dep`, transitively modal-derived) is left untouched.
+        assert_eq!(normalized.constraints[1].body.len(), 2);
+    }
 }
