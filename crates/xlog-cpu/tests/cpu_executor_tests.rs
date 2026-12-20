@@ -922,3 +922,58 @@ fn non_enforced_constraints_are_reportable_via_constraint_violations() {
         violations[0].description
     );
 }
+
+#[test]
+fn wfs_cyclic_epistemic_constraints_fire_with_exact_lu_semantics() {
+    let src = r#"
+        #pragma epistemic_mode = faeel
+        pred node(symbol).
+        pred supersedes(symbol, symbol).
+        pred active_work(symbol).
+        pred eff_superseded(symbol).
+        pred downstream(symbol).
+
+        eff_superseded(Target) :-
+            supersedes(Src, Target),
+            not eff_superseded(Src).
+        downstream(N) :- eff_superseded(N).
+
+        node("a").
+        node("b").
+        node("c").
+        supersedes("a", "b").
+        supersedes("b", "a").
+        active_work("a").
+        active_work("c").
+
+        :- possible eff_superseded(N), active_work(N).
+        :- active_work(N), not know eff_superseded(N).
+        :- know eff_superseded(N), active_work(N).
+        :- possible downstream(N), active_work(N).
+    "#;
+    let program = CpuProgram::compile(src).expect("compile");
+    let mut session = CpuSession::with_config(
+        program,
+        CpuConfig::default().with_enforce_constraints(false),
+    )
+    .expect("session");
+    session.evaluate().expect("eval");
+
+    assert_eq!(
+        session.truth_value("eff_superseded", &[sym("a")]),
+        TruthValue::Undefined
+    );
+    assert_eq!(
+        session.truth_value("eff_superseded", &[sym("c")]),
+        TruthValue::False
+    );
+
+    let violations = session.constraint_violations();
+    let indices: std::collections::BTreeSet<usize> = violations.iter().map(|v| v.index).collect();
+    // Constraint 0 (`possible eff_superseded(a)`), 1 (`not know eff_superseded`), and 3 (`possible downstream(a)`) fire;
+    // Constraint 2 (`know eff_superseded`) must NOT fire on Undefined atom `a`.
+    assert!(indices.contains(&0));
+    assert!(indices.contains(&1));
+    assert!(!indices.contains(&2));
+    assert!(indices.contains(&3));
+}

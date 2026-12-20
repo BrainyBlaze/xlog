@@ -74,7 +74,7 @@ pub use diagnostics::{
     RuleSourceKind,
 };
 pub use eir::build_eir;
-pub use execution_normalize::normalize_program_for_execution;
+pub use execution_normalize::{non_crisp_epistemic_predicates, normalize_program_for_execution};
 pub use expand::{expand_program_functions, expand_program_functions_owned};
 pub use incremental_parse::{
     IncrementalParseResult, ParseCacheStats, ParserSession, StatementSpan, StatementUnit,

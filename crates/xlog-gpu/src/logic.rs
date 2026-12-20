@@ -7803,30 +7803,30 @@ fn desugar_shared_variable_epistemic_constraints_core(
     mut program: Program,
     scope: &mut Option<&mut CompilationAllocationScope<'_>>,
 ) -> Result<Program> {
-    // A predicate defined by any rule carrying an epistemic body literal is "modal-derived":
-    // for it `know p`/`possible p` is NOT equal to the ordinary `p`, so ordinary-izing it
-    // would be UNSOUND. Restrict the desugaring to base/EDB or purely-ordinary-derived
-    // targets (where `know p == possible p == p`), the case for base tuple-key targets.
-    let modal_count = program
-        .rules
-        .iter()
-        .filter(|rule| {
-            rule.body
-                .iter()
-                .any(|literal| matches!(literal, BodyLiteral::Epistemic(_)))
-        })
-        .count();
-    let _modal_owner = reserve_compilation_tree::<&str, ()>(scope, modal_count)?;
-    let modal_derived: BTreeSet<&str> = program
-        .rules
-        .iter()
-        .filter(|rule| {
-            rule.body
-                .iter()
-                .any(|lit| matches!(lit, BodyLiteral::Epistemic(_)))
-        })
-        .map(|rule| rule.head.predicate.as_str())
-        .collect();
+    let mut has_candidate = false;
+    for constraint in &program.constraints {
+        if constraint
+            .body
+            .iter()
+            .any(|lit| matches!(lit, BodyLiteral::Epistemic(_)))
+            && constraint_has_shared_variable_core(&constraint.body, scope)?
+        {
+            has_candidate = true;
+            break;
+        }
+    }
+    if !has_candidate {
+        return Ok(program);
+    }
+    // Any predicate that is modal-derived, participates in a non-monotone cycle
+    // (negative/aggregate SCC where WFS `L != U`), or transitively depends on one
+    // may violate `know p == possible p == p`. Ordinaryizing constraints touching
+    // such predicates would be UNSOUND.
+    let non_crisp = xlog_logic::non_crisp_epistemic_predicates(&program);
+    let _modal_owner = reserve_compilation_tree::<String, ()>(scope, non_crisp.len())?;
+    for pred in &non_crisp {
+        acquire_compilation(scope, pred.len() as u64)?;
+    }
     let mut extraction_rules: Vec<Rule> = Vec::new();
     let mut counter = 0usize;
     for constraint in &mut program.constraints {
@@ -7837,11 +7837,13 @@ fn desugar_shared_variable_epistemic_constraints_core(
         if !has_epistemic || !constraint_has_shared_variable_core(&constraint.body, scope)? {
             continue;
         }
-        // Sound only when EVERY modal target is non-modal-derived (know == possible == ord).
-        let has_modal_derived_target = constraint.body.iter().any(|lit| {
-            matches!(lit, BodyLiteral::Epistemic(e) if modal_derived.contains(e.atom.predicate.as_str()))
+        // Sound only when EVERY referenced predicate in the constraint is crisp
+        // (`know p == possible p == p`).
+        let references_non_crisp = constraint.body.iter().any(|lit| {
+            lit.atom()
+                .is_some_and(|atom| non_crisp.contains(&atom.predicate))
         });
-        if has_modal_derived_target {
+        if references_non_crisp {
             continue;
         }
         let distinct = distinct_body_variables_core(&constraint.body, scope)?;
@@ -7893,7 +7895,7 @@ fn desugar_shared_variable_epistemic_constraints_core(
             },
         })];
     }
-    drop(modal_derived);
+    drop(non_crisp);
     if program.rules.capacity().saturating_sub(program.rules.len()) < extraction_rules.len() {
         acquire_compilation_vector::<Rule>(
             scope,

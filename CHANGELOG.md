@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- *(logic,gpu)* guard shared-variable epistemic constraint desugaring (`xlog_logic::non_crisp_epistemic_predicates` in `execution_normalize.rs` and `xlog-gpu/src/logic.rs`) against predicates in non-monotone WFS negation/aggregation cycles (`L != U`) and their transitive dependents, preventing constraints such as `:- possible cyc(X), active(X).` from silently collapsing onto `L` while skipping SCC analysis when no shared-variable epistemic constraint is present
+
 ### Added
 
 - *(cpu)* add standalone opt-in pure-CPU execution crate `xlog-cpu` (`CpuProgram`, `CpuSession`, `CpuConfig`, `ScalarValue`, `Tuple`, `CpuRelation`, `EdbDelta`, `TruthValue`, `WhyProvenanceDag`) with zero Arrow and zero CUDA dependencies: compiles canonical `xlog-logic` / `xlog_ir::ExecutionPlan` strata for stratified Datalog (joins, filters, projections, arithmetic, comparisons, aggregates, recursion, queries, and integrity constraints), 3-valued Well-Founded Semantics (WFS) over negation cycles via Van Gelder alternating fixpoint `(L, U)` with cross-stratum 3-valued propagation, single-agent founded FAEEL (`#pragma epistemic_mode = faeel`, `know`, `possible`, `not know`, `not possible`, fail-closed rejection of `g91`), incremental 3-phase DRed view maintenance with cached per-key join indexes and atomic rollback on fail-closed resource quota (`max_iterations`, `max_tuples_per_relation`, `max_total_tuples`, `max_memory_bytes`, `max_eval_ms`) or constraint violations, on-demand targeted Why-Provenance DAG construction (`CpuSession::explain`) with zero hot-path overhead, and a reproducible 1,025-node incremental benchmark example (`examples/dred_bench.rs`)
