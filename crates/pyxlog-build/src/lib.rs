@@ -67,6 +67,15 @@ fn revision() -> Option<String> {
 
 /// Capture the source revision and enabled features of the calling Python crate.
 pub fn emit_build_info() {
+    // Maturin moves the Python project to the archive root. Track the relative
+    // path so a shared Cargo target cannot reuse the other layout's build data.
+    let project = [".", ROOT]
+        .into_iter()
+        .find(|dir| Path::new(dir).join("pyproject.toml").is_file())
+        .expect("Python bindings require pyproject.toml");
+    println!("cargo:rerun-if-changed={project}/pyproject.toml");
+    println!("cargo:rustc-env=PYXLOG_PROJECT_DIR={project}");
+
     if let Some(sha) = revision() {
         println!("cargo:rustc-env=XLOG_PYTHON_GIT_SHA={sha}");
     }

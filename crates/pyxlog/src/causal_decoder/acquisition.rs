@@ -96,6 +96,8 @@ pub(super) const PREDICATE_DEPENDENCIES_ENCODING: &str = "numerical-expressions-
 pub(super) const FINITE_FEATURE_ENCODING: &str = "numerical-expressions-v5";
 pub(super) const COUNTED_EXPRESSION_ENCODING: &str = "numerical-expressions-v6";
 const WIRE: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/",
     env!("PYXLOG_PROJECT_DIR"),
     "/python/pyxlog/acquired_funcdef_wire_v1.schema.json"
 ));
