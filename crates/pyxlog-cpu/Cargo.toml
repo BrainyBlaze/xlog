@@ -1,0 +1,27 @@
+[package]
+name = "pyxlog-cpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-CPU PyO3 bindings for xlog-cpu with zero CUDA and zero Arrow dependencies"
+readme = "README.md"
+publish = false
+
+[lib]
+name = "pyxlog_cpu"
+crate-type = ["cdylib"]
+test = true
+doctest = false
+
+[dependencies]
+pyo3 = { workspace = true }
+xlog-core = { workspace = true, default-features = false }
+xlog-cpu.workspace = true
+
+[features]
+default = []
+extension-module = ["pyo3/extension-module"]
+
+[lints]
+workspace = true

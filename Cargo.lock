@@ -1616,6 +1616,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pyxlog-cpu"
+version = "0.13.0"
+dependencies = [
+ "pyo3",
+ "xlog-core",
+ "xlog-cpu",
+]
+
+[[package]]
 name = "quick-error"
 version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -10,6 +10,7 @@ members = [
     "crates/xlog-prob",
     "crates/xlog-gpu",
     "crates/pyxlog",
+    "crates/pyxlog-cpu",
     "crates/xlog-stats",
     "crates/xlog-solve",
     "crates/xlog-cuda-tests",

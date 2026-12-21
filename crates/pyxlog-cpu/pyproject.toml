@@ -1,0 +1,49 @@
+[build-system]
+requires = ["maturin==1.16.0"]
+build-backend = "maturin"
+
+[project]
+name = "pyxlog-cpu"
+dynamic = ["version"]
+description = "Pure-CPU Python bindings for XLOG (stratified Datalog, 3-valued WFS, FAEEL, DRed IVM, copy-on-write forks, and on-demand Why-Provenance) with zero CUDA or Arrow dependencies"
+requires-python = ">=3.9"
+license = { text = "MIT OR Apache-2.0" }
+readme = "README.md"
+keywords = [
+  "datalog",
+  "logic-programming",
+  "well-founded-semantics",
+  "incremental-view-maintenance",
+  "provenance",
+  "cpu",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Programming Language :: Rust",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Operating System :: POSIX :: Linux",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Science/Research",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Topic :: Software Development :: Compilers",
+]
+
+[project.urls]
+Homepage = "https://github.com/BrainyBlaze/xlog"
+Repository = "https://github.com/BrainyBlaze/xlog"
+Issues = "https://github.com/BrainyBlaze/xlog/issues"
+
+[tool.maturin]
+python-source = "python"
+module-name = "pyxlog_cpu._native"
+compatibility = "manylinux_2_34"
+features = ["extension-module"]
+exclude = [
+  "**/__pycache__",
+  "**/*.pyc",
+  "**/*.pyo",
+]

@@ -187,6 +187,11 @@ impl CpuSession {
 
     /// Create a new pure-CPU session with explicit fail-closed resource quotas.
     pub fn with_config(program: CpuProgram, config: CpuConfig) -> Result<Self> {
+        Self::from_shared(Arc::new(program), config)
+    }
+
+    /// Create a new pure-CPU session sharing an already-compiled [`Arc<CpuProgram>`].
+    pub fn from_shared(program: Arc<CpuProgram>, config: CpuConfig) -> Result<Self> {
         config.validate()?;
         let mut edb_store: RelationStore = HashMap::new();
         let mut store: RelationStore = HashMap::new();
@@ -204,7 +209,7 @@ impl CpuSession {
             }
         }
         Ok(Self {
-            program: Arc::new(program),
+            program,
             config,
             edb_store,
             store,
@@ -226,6 +231,11 @@ impl CpuSession {
     /// Return the compiled [`CpuProgram`] backing this session.
     pub fn program(&self) -> &CpuProgram {
         &self.program
+    }
+
+    /// Return a shared [`Arc`] handle to the compiled [`CpuProgram`] backing this session.
+    pub fn shared_program(&self) -> Arc<CpuProgram> {
+        Arc::clone(&self.program)
     }
 
     /// Return the active [`CpuConfig`].
