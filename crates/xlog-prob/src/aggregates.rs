@@ -1,7 +1,7 @@
 use xlog_core::{f64_total_order_key_from_bits, Result, XlogError};
 use xlog_logic::ast::AggOp;
 
-use crate::provenance::Value;
+use crate::value::Value;
 
 #[derive(Debug, Clone)]
 pub(crate) enum AggState {

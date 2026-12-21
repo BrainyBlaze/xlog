@@ -38,7 +38,7 @@
 //! model with provenance formulas for true atoms.
 
 use crate::pir::{PirGraph, PirNodeId};
-use crate::provenance::Value;
+use crate::value::Value;
 use std::collections::{HashMap, HashSet};
 use xlog_core::{Result, XlogError};
 
