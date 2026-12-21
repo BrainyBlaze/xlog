@@ -874,29 +874,27 @@ fn collect_external_dependencies(
     for rule in rules {
         for lit in &rule.body {
             match lit {
-                BodyLiteral::Positive(a) | BodyLiteral::Negated(a) => {
-                    if !scc_set.contains(a.predicate.as_str()) {
-                        deps.insert(a.predicate.clone());
-                        if wfs_preds.contains(&a.predicate) {
-                            deps.insert(lower_rel_name(&a.predicate));
-                            deps.insert(upper_rel_name(&a.predicate));
-                        }
+                BodyLiteral::Positive(a) | BodyLiteral::Negated(a)
+                    if !scc_set.contains(a.predicate.as_str()) =>
+                {
+                    deps.insert(a.predicate.clone());
+                    if wfs_preds.contains(&a.predicate) {
+                        deps.insert(lower_rel_name(&a.predicate));
+                        deps.insert(upper_rel_name(&a.predicate));
                     }
                 }
-                BodyLiteral::Epistemic(epi) => {
-                    if !scc_set.contains(epi.atom.predicate.as_str()) {
-                        if wfs_preds.contains(&epi.atom.predicate) {
-                            match epi.op {
-                                EpistemicOp::Know => {
-                                    deps.insert(lower_rel_name(&epi.atom.predicate));
-                                }
-                                EpistemicOp::Possible => {
-                                    deps.insert(upper_rel_name(&epi.atom.predicate));
-                                }
+                BodyLiteral::Epistemic(epi) if !scc_set.contains(epi.atom.predicate.as_str()) => {
+                    if wfs_preds.contains(&epi.atom.predicate) {
+                        match epi.op {
+                            EpistemicOp::Know => {
+                                deps.insert(lower_rel_name(&epi.atom.predicate));
                             }
-                        } else {
-                            deps.insert(epi.atom.predicate.clone());
+                            EpistemicOp::Possible => {
+                                deps.insert(upper_rel_name(&epi.atom.predicate));
+                            }
                         }
+                    } else {
+                        deps.insert(epi.atom.predicate.clone());
                     }
                 }
                 _ => {}
@@ -932,11 +930,9 @@ fn build_constraint_witness_projection(body: &[BodyLiteral]) -> (Vec<Term>, Vec<
                     }
                 }
             }
-            BodyLiteral::IsExpr(is_expr) => {
-                if seen.insert(is_expr.target.clone()) {
-                    head_terms.push(Term::Variable(is_expr.target.clone()));
-                    witness_columns.push(is_expr.target.clone());
-                }
+            BodyLiteral::IsExpr(is_expr) if seen.insert(is_expr.target.clone()) => {
+                head_terms.push(Term::Variable(is_expr.target.clone()));
+                witness_columns.push(is_expr.target.clone());
             }
             _ => {}
         }

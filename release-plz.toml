@@ -67,6 +67,11 @@ release = true
 version_group = "xlog"
 
 [[package]]
+name = "xlog-cpu"
+release = true
+version_group = "xlog"
+
+[[package]]
 name = "xlog-solve"
 release = true
 version_group = "xlog"
@@ -104,6 +109,14 @@ git_release_body = """
 
 [[package]]
 name = "pyxlog"
+release = true
+version_group = "xlog"
+publish = false
+git_only = true
+changelog_update = false
+
+[[package]]
+name = "pyxlog-cpu"
 release = true
 version_group = "xlog"
 publish = false

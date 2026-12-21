@@ -112,6 +112,17 @@ jobs:
           cargo test --locked -p xlog-induce --lib
           cargo test --locked -p xlog-gpu --test test_compile_cache
 
+      - name: Run Clippy on pure-CPU crates
+        run: |
+          set -euo pipefail
+          cargo clippy --locked --no-deps -p xlog-core --no-default-features --lib -- -D warnings
+          cargo clippy --locked --no-deps -p xlog-ir -p xlog-stats --lib -- -D warnings
+          cargo clippy --locked --no-deps -p xlog-cpu --all-targets -- -D warnings
+          cargo clippy --locked --no-deps -p pyxlog-cpu --lib --no-default-features --features extension-module -- -D warnings
+          cargo clippy --locked --no-deps -p xlog-induce --no-default-features --lib -- -D warnings
+          cargo clippy --locked --no-deps -p xlog-prob --no-default-features --lib -- -D warnings
+          cargo clippy --locked --no-deps -p xlog-logic --lib
+
       - name: Verify pure-CPU no-CUDA no-Arrow profile
         run: |
           set -euo pipefail
@@ -128,7 +139,12 @@ jobs:
           trap 'rm -rf "$tmp_py"' EXIT
           cp -r crates/pyxlog-cpu/python/pyxlog_cpu "$tmp_py/pyxlog_cpu"
           cp "${CARGO_TARGET_DIR:-target}/debug/libpyxlog_cpu.so" "$tmp_py/pyxlog_cpu/_native${ext_suffix}"
-          PYTHONPATH="$tmp_py" python3 -m unittest discover -s crates/pyxlog-cpu/tests -v
+          if ! python3 -m pytest --version >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends python3-pytest
+          fi
+          PYTHONPATH="$tmp_py:crates/pyxlog/python" python3 -m pytest -v \
+            crates/pyxlog-cpu/tests crates/pyxlog/python/tests
           cargo test --locked -p xlog-core --no-default-features
           cargo test --locked -p xlog-cpu
           cargo test --locked -p xlog-induce --no-default-features

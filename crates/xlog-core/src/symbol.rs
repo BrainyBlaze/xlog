@@ -205,10 +205,13 @@ pub fn resolve_with_allocation_owner(
     Ok((text, owner.expect("original symbol allocation owner")))
 }
 
+type ResolveReserveFn<'a> = dyn FnMut(usize) -> crate::Result<Arc<dyn Send + Sync>> + 'a;
+type OwnedSymbolResolution = (String, Option<Arc<dyn Send + Sync>>);
+
 fn resolve_owned(
     id: u32,
-    reserve: Option<&mut dyn FnMut(usize) -> crate::Result<Arc<dyn Send + Sync>>>,
-) -> crate::Result<Option<(String, Option<Arc<dyn Send + Sync>>)>> {
+    reserve: Option<&mut ResolveReserveFn<'_>>,
+) -> crate::Result<Option<OwnedSymbolResolution>> {
     let reg = registry().read().unwrap();
     let Some(text) = reg.to_string.get(id as usize) else {
         return Ok(None);
@@ -308,14 +311,16 @@ pub fn snapshot_checked_with_allocation_owner(
     Ok((snapshot, owner.expect("original snapshot allocation owner")))
 }
 
+type SnapshotReserveFn<'a> =
+    dyn FnMut(usize, usize) -> Result<Arc<dyn Send + Sync>, SymbolSnapshotError> + 'a;
+type OwnedSnapshotResult = (SymbolSnapshot, Option<Arc<dyn Send + Sync>>);
+
 fn snapshot_owned(
     ids: &[u32],
     max_entries: usize,
     max_utf8_bytes: usize,
-    reserve: Option<
-        &mut dyn FnMut(usize, usize) -> Result<Arc<dyn Send + Sync>, SymbolSnapshotError>,
-    >,
-) -> Result<(SymbolSnapshot, Option<Arc<dyn Send + Sync>>), SymbolSnapshotError> {
+    reserve: Option<&mut SnapshotReserveFn<'_>>,
+) -> Result<OwnedSnapshotResult, SymbolSnapshotError> {
     if ids.len() > max_entries {
         return Err(SymbolSnapshotError::EntryLimit {
             requested: ids.len(),

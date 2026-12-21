@@ -416,8 +416,8 @@ impl TensorProgram {
                     return Err(invalid("acquired parameter reads require FP32"));
                 }
                 match parameter.shape.as_slice() {
-                    &[columns] => fp32(1, columns)?,
-                    &[rows, columns] => fp32(rows, columns)?,
+                    [columns] => fp32(1, *columns)?,
+                    [rows, columns] => fp32(*rows, *columns)?,
                     _ => return Err(invalid("numerical parameter must be a vector or matrix")),
                 }
             }

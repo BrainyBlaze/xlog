@@ -9,6 +9,9 @@ use crate::circuit_numeric::{
     validate_circuit_value,
 };
 
+/// Batched semiring evaluation output: `(root_values, grad_log_true, grad_log_false)`.
+pub type BatchedSemiringGrads = (Vec<f64>, Vec<Vec<f64>>, Vec<Vec<f64>>);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 /// Node opcode in the structure-of-arrays XLOG GPU Circuit Format.
@@ -1112,7 +1115,7 @@ impl Xgcf {
         semiring: SemiringKind,
         var_weights_batch: &[&[(f64, f64)]],
         grad_out: Option<&[f64]>,
-    ) -> Result<(Vec<f64>, Vec<Vec<f64>>, Vec<Vec<f64>>)> {
+    ) -> Result<BatchedSemiringGrads> {
         semiring.validate()?;
         if let Some(cotangents) = grad_out {
             if cotangents.len() != var_weights_batch.len() {
