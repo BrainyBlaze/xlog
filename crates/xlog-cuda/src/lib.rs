@@ -58,6 +58,7 @@ pub use cuda_compat::{
 pub use device::CudaDevice;
 pub use device_pool::GpuDevicePool;
 pub use dlpack::{DLManagedTensor, DlpackManagedTensor, DlpackTable};
+pub use embedded_kernel_data::BUILT_CUDA_ARCH_SPEC;
 pub use joint_constraint::{CarrierBufferId, CarrierError, CarrierExport, JointConstraintCarrier};
 pub use joint_solver::{
     Component, ConstraintGraph, Feasibility, FuelMeter, SolveStrategy, SolverError,

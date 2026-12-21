@@ -46,6 +46,32 @@ transfer measurements, not the final tensor's device field alone, establish resi
 For the full map of runtime introspection surfaces, see
 [Living-World Diagnostics](/guides/diagnostics).
 
+## Identifying an installed build
+
+The native extensions in `pyxlog` and `pyxlog_cpu` record their build settings.
+You can inspect them without creating a device or running a query.
+
+```python
+import pyxlog
+
+print(pyxlog.__version__, pyxlog.__git_sha__)
+print(pyxlog.__features__, pyxlog.__cuda_arch__)
+```
+
+- `__git_sha__` gives the full Git commit ID, with a `-dirty` suffix for a
+  modified checkout. For a source archive without Git metadata the value is
+  `None` unless the builder supplies the full ID in `XLOG_GIT_SHA`. A malformed
+  ID or one that disagrees with the checkout fails the build.
+- `__features__` lists the enabled Cargo features of the Python extension in
+  alphabetical order, including `default` when enabled.
+- `__cuda_arch__` gives the compiled cubin targets as a comma-separated string
+  such as `sm_80,sm_89,sm_90`. A build with only portable PTX reports
+  `"ptx-only"`. The CPU package and builds that skip kernel compilation report
+  `None`.
+
+These values belong to the imported extension. Changing the environment at
+import time or selecting another device leaves them unchanged.
+
 ## Installation
 
 To install a published wheel:

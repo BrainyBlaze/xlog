@@ -3,12 +3,26 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import unittest
+from pathlib import Path
 
 import pyxlog_cpu
 
 
 class TestPyxlogCpu(unittest.TestCase):
+    def test_native_build_identity(self) -> None:
+        self.assertIsNone(pyxlog_cpu.__cuda_arch__)
+        self.assertIn("extension-module", pyxlog_cpu.__features__)
+        self.assertEqual(pyxlog_cpu.__features__, sorted(set(pyxlog_cpu.__features__)))
+        self.assertLessEqual(set(pyxlog_cpu.__features__), {"default", "extension-module"})
+        root = Path(__file__).resolve().parents[3]
+        if (root / ".git").exists():
+            head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+            self.assertIn(pyxlog_cpu.__git_sha__, (head, f"{head}-dirty"))
+        elif pyxlog_cpu.__git_sha__ is not None:
+            self.assertRegex(pyxlog_cpu.__git_sha__, r"^[0-9a-f]{40}(?:[0-9a-f]{24})?(-dirty)?$")
+
     def test_compile_schemas_evaluate_and_incremental_deltas(self) -> None:
         source = """
         pred edge(u: symbol, v: symbol).

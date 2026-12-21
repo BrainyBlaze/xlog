@@ -1,0 +1,11 @@
+[package]
+name = "pyxlog-build"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Shared build metadata for the XLOG Python extensions"
+
+[lints]
+workspace = true

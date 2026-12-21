@@ -19,6 +19,9 @@ pyo3 = { workspace = true }
 xlog-core = { workspace = true, default-features = false }
 xlog-cpu.workspace = true
 
+[build-dependencies]
+pyxlog-build = { path = "../pyxlog-build" }
+
 [features]
 default = []
 extension-module = ["pyo3/extension-module"]

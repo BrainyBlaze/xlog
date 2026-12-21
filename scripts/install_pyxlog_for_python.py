@@ -26,8 +26,13 @@ if not kernels_dir.is_dir():
     raise SystemExit(f"pyxlog kernels directory is missing: {kernels_dir}")
 if not any(kernels_dir.glob("*.portable.ptx")):
     raise SystemExit(f"pyxlog kernels directory has no portable PTX: {kernels_dir}")
+targets = {path.stem.rsplit(".", 1)[-1] for path in kernels_dir.glob("*.cubin")}
+reported = pyxlog.__cuda_arch__
+if not reported or set(reported.split(",")) != (targets or {"ptx-only"}):
+    raise SystemExit(f"pyxlog reports {reported!r} but packaged cubin targets are {sorted(targets)}")
 print(f"pyxlog package: {package_dir}")
 print(f"pyxlog kernels: {kernels_dir}")
+print(f"pyxlog build: {pyxlog.__git_sha__}, {pyxlog.__features__}, {reported}")
 """
 
 

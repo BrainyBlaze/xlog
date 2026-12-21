@@ -20,6 +20,9 @@ from pyxlog_cpu._native import (
     RelationDelta,
     WhyProvenanceDag,
     XlogError,
+    __cuda_arch__,
+    __features__,
+    __git_sha__,
     __version__,
     intern_symbol,
     lookup_symbol,
@@ -28,6 +31,9 @@ from pyxlog_cpu._native import (
 
 __all__ = [
     "__version__",
+    "__git_sha__",
+    "__features__",
+    "__cuda_arch__",
     "DEFAULT_MAX_DERIVATIONS_PER_ATOM",
     "TRUTH_TRUE",
     "TRUTH_UNDEFINED",

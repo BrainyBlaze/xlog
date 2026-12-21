@@ -3,7 +3,6 @@ from pyxlog._kernel_paths import configure_kernel_search_path
 
 configure_kernel_search_path()
 
-# Re-export everything from the native Rust module
 import asyncio
 import ctypes
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -11,6 +10,7 @@ from typing import Any, Iterator
 
 try:
     import pyxlog._native as _native
+    # PyO3 includes the build identity attributes in the native module's __all__.
     from pyxlog._native import *  # noqa: F401,F403
     _NATIVE_AVAILABLE = True
 except ModuleNotFoundError as exc:

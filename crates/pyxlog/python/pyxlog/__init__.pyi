@@ -13,8 +13,11 @@ from typing import Any, Iterator, Optional
 
 # Re-export the full public surface of the native module.
 from pyxlog._native import (
-    # Module constant
+    # Native build identity
     __version__ as __version__,
+    __git_sha__ as __git_sha__,
+    __features__ as __features__,
+    __cuda_arch__ as __cuda_arch__,
     register_process_resource_observer as register_process_resource_observer,
     resource_observer_device_certificate as resource_observer_device_certificate,
     NativeCausalModel as NativeCausalModel,

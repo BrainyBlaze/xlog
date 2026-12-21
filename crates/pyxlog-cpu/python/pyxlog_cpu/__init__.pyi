@@ -1,6 +1,9 @@
 from typing import Any, Literal, Mapping, Sequence
 
 __version__: str
+__git_sha__: str | None
+__features__: list[str]
+__cuda_arch__: None
 DEFAULT_MAX_DERIVATIONS_PER_ATOM: int
 TRUTH_TRUE: Literal["true"]
 TRUTH_UNDEFINED: Literal["undefined"]

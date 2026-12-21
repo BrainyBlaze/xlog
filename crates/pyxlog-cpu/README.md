@@ -9,6 +9,14 @@ Pure-CPU Python bindings (PyO3) for the `xlog-cpu` execution engine, with **zero
 - `CpuSession(program, config=None)` — transactional execution session with `evaluate()`, incremental DRed/WFS `apply_delta()` and `apply_delta_with_changes()`, copy-on-write `fork_cow()`, `relation()`, `possible_relation()`, `edb_relation()`, `truth_value()`, `undefined_tuples()`, `query_results()`, `constraint_violations()`, `constraint_witnesses()`, and on-demand `explain()` returning a structured `WhyProvenanceDag`.
 - Read-only symbol lookup on read/query/delete paths (`lookup_symbol`, `intern_symbol`, `resolve_symbol`) so read queries never grow the global symbol table.
 
+## Identifying a build
+
+After `import pyxlog_cpu`, inspect `pyxlog_cpu.__git_sha__` for the commit and
+`pyxlog_cpu.__features__` for the sorted Cargo features. A modified checkout
+adds `-dirty` to the commit. When building an archive without Git metadata,
+set `XLOG_GIT_SHA` to the full commit ID or the package will report `None`
+for it. The CPU extension always reports `pyxlog_cpu.__cuda_arch__` as `None`.
+
 ## Building locally
 
 Build a wheel with Maturin:
