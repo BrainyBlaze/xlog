@@ -10,12 +10,9 @@ and stored-relation exports make device-to-device ownership copies so session
 state cannot be mutated through an external tensor.
 
 <Note>
-Always `import pyxlog`, never `pyxlog._native`. The package has two layers: a native
-PyO3 extension (`pyxlog._native`) and a pure-Python wrapper that re-exports it and adds
-convenience methods. Some documented methods — including `evaluate_async`,
-`evaluate_stream`, `progress_stats`, temporal provenance, and the `nn/4` lineage
-helpers — live only on the wrapped classes. Importing from `pyxlog._native` directly
-will make those methods appear missing.
+Use `import pyxlog` to configure the kernel search path and access the native
+classes together with the Python autograd helpers. Evaluation, network
+registration and diagnostics use the native methods directly.
 </Note>
 
 ## Overview
@@ -34,9 +31,8 @@ The `pyxlog` Python module provides:
 - DLPack GPU tensor exchange, with zero-copy transient inputs and query-result
   handoffs plus owned persistent relation storage
 - Optional, experimental Apache Arrow C Device interop (enabled by a build feature)
-- Runtime introspection surfaces ("living-world diagnostics"): rule provenance,
-  proof traces, incremental relation-change ("delta") debugging, temporal relation
-  metadata, native whole-fact relation evidence, and neural hot-loop audits
+- Runtime diagnostics for rule provenance, proof traces, incremental relation
+  changes, whole-fact evidence and neural inference
 
 Convenience outputs that must be read on the host CPU (probabilities, gradients,
 confidence intervals) are behind a `host-io` Cargo build feature. Keeping them
@@ -352,7 +348,7 @@ generation number. Building a callback payload does not export DLPack tensors or
 download relation data rows; use explicit `evaluate()` or `export_relation()`
 when you actually need the rows materialized.
 
-#### Rule, proof, temporal, and relation provenance
+#### Rule, proof, and relation provenance
 
 Compiled logic/probabilistic programs and sessions can report where their results
 came from (provenance):
@@ -367,48 +363,10 @@ def proof_traces() -> list[dict]: ...
 `counterexample_relation_ids` fields. `proof_traces()` returns each query's
 answer relation, deriving rule ids, source facts, and rejected alternatives.
 
-Temporal stream loads can keep provenance metadata next to the relation:
-
-```python
-session.put_temporal_relation(
-    "stream_row",
-    columns,
-    timestamp_column="event_ts",
-    dataset_id="hf-live",
-    row_hashes=row_hashes,
-    field_hashes=field_hashes,
-    uncertainty=uncertainty,
-    stream_id="camera-a",
-    order_column="seq",
-    source="hf://dataset/split",
-    process_boundary="observation_process",
-    temporal_order=["seq"],
-)
-session.temporal_provenance("stream_row")
-
-pyxlog.put_temporal_relation(
-    session,
-    "stream_row_copy",
-    columns,
-    timestamp_column="event_ts",
-    dataset_id="hf-live",
-    row_hashes=row_hashes,
-    field_hashes=field_hashes,
-    uncertainty=uncertainty,
-    stream_id="camera-a",
-    order_column="seq",
-    source="hf://dataset/split",
-    process_boundary="observation_process",
-    temporal_order=["seq"],
-)
-pyxlog.temporal_provenance(session, "stream_row_copy")
-```
-
-The temporal metadata shape preserves `timestamp_column`, `dataset_id`,
-`row_hashes`, `field_hashes`, `uncertainty`, `stream_id`, `source`,
-`order_column`, `process_boundary`, and `temporal_order`. Temporal metadata is a
-Python helper facility; it is separate from the native whole-fact evidence API
-below.
+For timestamped data, declare the timestamp as a column of the relation.
+Use `put_relation` to store the columns alone or `put_relation_with_provenance`
+to attach evidence. Ordering and windowing rules belong in the program.
+Replacing a relation with plain columns clears its stored evidence.
 
 Native relation evidence binds ordered semantic roles and provenance records to
 complete facts of any positive arity. The role order must match the compiled
@@ -617,35 +575,24 @@ operation.
 
 #### Runtime controls and diagnostics
 
-Long-running callers can submit logic or probabilistic evaluations to a
-background Python worker with `evaluate_async(...)`. The returned
-`AsyncEvaluation` is awaitable and also exposes `done()`, `cancel()`,
-`exception()`, and `result(timeout=None)` for synchronous orchestration.
+Call `evaluate()` on the compiled program or session. The call returns a
+materialized result. For a logic query, import each DLPack capsule once and
+slice the resulting tensors if your application processes a few rows at a time.
 
 ```python
-handle = session.evaluate_async(memory_mb=512)
-result = handle.result(timeout=30)
+import torch
+
+result = session.evaluate(memory_mb=512)
+for query in result.queries:
+    columns = [torch.from_dlpack(capsule) for capsule in query.tensors]
+    for start in range(0, query.num_rows, 1024):
+        batch = [column[start : start + 1024] for column in columns]
+        print(query.relation_name, start, [tuple(t.shape) for t in batch])
 ```
 
-Logic outputs can be consumed as DLPack-compatible CUDA tensor chunks:
-
-```python
-for chunk in session.evaluate_stream(memory_mb=512, chunk_rows=1024):
-    cols = chunk.tensors  # torch CUDA tensor views, DLPack-compatible
-    print(chunk.relation_name, chunk.offset, chunk.num_rows, cols)
-```
-
-`evaluate_stream` completes the ordinary evaluation before yielding slices of
-its materialized CUDA columns. It does not bound query execution memory or
-produce rows before evaluation finishes. Tensor chunking requires PyTorch.
-
-The same chunking is available from an already materialized result:
-
-```python
-result = session.evaluate()
-for chunk in result.iter_query_chunks(chunk_rows=1024):
-    ...
-```
+Slicing bounds the rows handled by each subsequent step. The evaluator
+materializes the full query before the first slice is available. Applications
+that need asynchronous scheduling or progress reporting manage it themselves.
 
 Per-call `memory_mb` is accepted by `CompiledLogicProgram.evaluate`,
 `LogicRelationSession.evaluate`, `CompiledProgram.evaluate`, and
@@ -654,19 +601,17 @@ below the provider's current tracked allocation raises `MemoryError` before the
 evaluation starts. The provider-level compile-time budget remains the hard GPU
 allocator budget.
 
-Runtime progress and diagnostics are exposed as stable dictionaries:
+Inspect memory, transfers and CUDA Graph activity on a session or a compiled
+probabilistic program. The latter also exposes neural diagnostics.
 
 ```python
-session.progress_stats()
 session.memory_stats()
 session.host_transfer_stats()
 session.cuda_graph_stats()
 
-program.progress_stats()
 program.memory_stats()
 program.host_transfer_stats()
 program.cuda_graph_stats()
-def neural_hot_loop_diagnostics() -> dict: ...
 program.neural_hot_loop_diagnostics()
 ```
 
@@ -690,39 +635,12 @@ classification form, which carries a list of output labels.) It reports
 `cuda_graph`, and nested `circuit_cache` diagnostics from the same runtime API.
 When this runtime cannot yet provide a separate control-plane or scalar-sync
 counter, the corresponding value is `None` and a `*_status` field explains why.
-The top-level `pyxlog` wrapper also carries `nn/4` training lineage:
 
-```python
-program.register_network(
-    "mnist_net",
-    net,
-    optimizer,
-    checkpoint_hash="sha256:...",
-    split_hashes={"train": "sha256:...", "validation": "sha256:..."},
-    calibration_metrics={"ece": 0.03},
-    cuda_device=0,
-    influence_audit={"calibration_set": "heldout-a"},
-)
-program.record_nn4_influence(
-    "mnist_net",
-    query="addition(0, 1, 1)",
-    changed_acceptance=True,
-    before=False,
-    after=True,
-)
-program.nn4_lineage()
-program.neural_hot_loop_diagnostics()["nn4_lineage"]
-```
+#### Network registration metadata
 
-The lineage payload contains `checkpoint_hash`, `split_hashes`,
-`calibration_metrics`, and `cuda_device`. Its `influence_audit` object keeps
-registration metadata under `registration` and copied event snapshots under
-`records`; each event includes the `changed_acceptance` evidence recorded through
-`record_nn4_influence(...)`. Reading named lineage or recording an event for an
-unregistered network is an error.
-
-`register_network` also accepts three keyword-only arguments that record and
-check the network's typed signature:
+Use the keyword-only arguments of `register_network` to record the network's
+artifact identity and validate its typed signature. Keep training splits,
+calibration metrics and influence assessments with your training records.
 
 ```python
 program.register_network(
@@ -1980,7 +1898,7 @@ for batch in data_loader:
 
 - [World models & direct semantic API](/reference/world-models) — `NativeCausalModel`, `NativeGridWorldModel`, `NativeAcquisitionMask`, and `DirectSemanticSession`
 - [MaxSAT and constraint solving](/solving/maxsat) — `solve_wcnf`, `solve_maxsat`, and `JointConstraintCarrier`
-- [Living-World Diagnostics](/guides/diagnostics) — Rule provenance, proof traces, delta debug, temporal metadata, and `nn/4` hot-loop audit surface
+- [Diagnostics and provenance](/guides/diagnostics) — Rule provenance, proof traces, relation evidence, delta debugging and neural diagnostics
 - [dILP Training Architecture](/neural/rule-learning) — System design, mask backends, and promotion pipeline
 - [Data Interoperability](/guides/interop) — DLPack and Arrow details
 - [Probabilistic Tier](/probabilistic/engines) — Exact, semiring, and Monte Carlo inference

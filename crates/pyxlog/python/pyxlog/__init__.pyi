@@ -9,8 +9,6 @@ the extension.
 
 from __future__ import annotations
 
-from typing import Any, Iterator, Optional
-
 # Re-export the full public surface of the native module.
 from pyxlog._native import (
     # Native build identity
@@ -108,87 +106,3 @@ try:
     )
 except ImportError:
     pass
-
-
-class AsyncEvaluation:
-    def done(self) -> bool: ...
-    def cancel(self) -> bool: ...
-    def cancelled(self) -> bool: ...
-    def exception(self, timeout: Optional[float] = None) -> BaseException | None: ...
-    def result(self, timeout: Optional[float] = None) -> Any: ...
-    def __await__(self) -> Any: ...
-
-
-class LogicQueryChunk:
-    relation_name: str
-    columns: list[str]
-    sort_labels: list[str]
-    tensors: list[Any]
-    offset: int
-    num_rows: int
-    is_true: bool
-
-
-class _RuntimeSessionApiMixin:
-    def evaluate_async(self, *args: Any, **kwargs: Any) -> AsyncEvaluation: ...
-    def progress_stats(self) -> dict[str, Any]: ...
-    def put_temporal_relation(
-        self,
-        name: str,
-        dlpack_columns: Any,
-        *,
-        timestamp_column: str,
-        dataset_id: Optional[str] = None,
-        row_hashes: Optional[list[str]] = None,
-        field_hashes: Optional[dict[str, list[str]]] = None,
-        uncertainty: Any = None,
-        stream_id: Optional[str] = None,
-        order_column: Optional[str] = None,
-        source: Optional[str] = None,
-        process_boundary: Optional[str] = None,
-        temporal_order: Any = None,
-    ) -> dict[str, Any]: ...
-    def temporal_provenance(self, name: Optional[str] = None) -> dict[str, Any]: ...
-
-
-def put_temporal_relation(
-    session: Any,
-    name: str,
-    dlpack_columns: Any,
-    *,
-    timestamp_column: str,
-    dataset_id: Optional[str] = None,
-    row_hashes: Any = None,
-    field_hashes: Any = None,
-    uncertainty: Any = None,
-    stream_id: Optional[str] = None,
-    order_column: Optional[str] = None,
-    source: Optional[str] = None,
-    process_boundary: Optional[str] = None,
-    temporal_order: Any = None,
-) -> dict[str, Any]: ...
-
-
-def temporal_provenance(session: Any, name: str) -> dict[str, Any]: ...
-
-
-class _StreamingResultMixin:
-    def iter_chunks(self, chunk_rows: int = 1024) -> Iterator[LogicQueryChunk]: ...
-    def iter_query_chunks(self, chunk_rows: int = 1024) -> Iterator[LogicQueryChunk]: ...
-
-
-# Package runtime extensions installed on the imported native classes:
-# def evaluate_async(self, *args: Any, **kwargs: Any) -> AsyncEvaluation: ...
-# def progress_stats(self) -> dict[str, Any]: ...
-# def put_temporal_relation(self, name: str, dlpack_columns: Any, *, timestamp_column: str, dataset_id: Optional[str] = None, row_hashes: Optional[list[str]] = None, field_hashes: Optional[dict[str, list[str]]] = None, uncertainty: Any = None, stream_id: Optional[str] = None, order_column: Optional[str] = None, source: Optional[str] = None, process_boundary: Optional[str] = None, temporal_order: Any = None) -> dict[str, Any]: ...
-# def temporal_provenance(self, name: Optional[str] = None) -> dict[str, Any]: ...
-# def iter_chunks(self, chunk_rows: int = 1024) -> Iterator[LogicQueryChunk]: ...
-# def iter_query_chunks(self, chunk_rows: int = 1024) -> Iterator[LogicQueryChunk]: ...
-# memory_mb: Optional[int] = None
-
-
-# Neural lineage package extensions:
-# def nn4_lineage(self, name: Optional[str] = None) -> dict[str, Any]: ...
-# def record_nn4_influence(self, name: str, *, query: str, changed_acceptance: bool, before: Any = None, after: Any = None, evidence: Optional[dict[str, Any]] = None) -> dict[str, Any]: ...
-# nn/4 lineage keys: checkpoint_hash, split_hashes, calibration_metrics,
-# cuda_device, influence_audit {registration, records}
