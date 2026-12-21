@@ -95,9 +95,10 @@ jobs:
           XLOG_NO_CUDA_CHECK: "1"
         run: |
           set -euo pipefail
-          cargo check --locked --workspace --lib --bins --exclude pyxlog
+          cargo check --locked --workspace --lib --bins --exclude pyxlog --exclude pyxlog-cpu
           cargo check --locked -p pyxlog --lib --features extension-module
           cargo check --locked -p pyxlog --lib --no-default-features --features host-io,extension-module
+          cargo check --locked -p pyxlog-cpu --lib --features extension-module
           cargo check --locked -p xlog-runtime --lib --tests
 
       - name: Run pure-CPU crate tests
@@ -114,12 +115,20 @@ jobs:
       - name: Verify pure-CPU no-CUDA no-Arrow profile
         run: |
           set -euo pipefail
-          for pkg in xlog-core xlog-ir xlog-stats xlog-logic xlog-cpu xlog-induce xlog-prob; do
+          for pkg in xlog-core xlog-ir xlog-stats xlog-logic xlog-cpu pyxlog-cpu xlog-induce xlog-prob; do
             if cargo tree --locked -p "$pkg" --no-default-features -e normal | grep -Eq 'arrow|cudarc|xlog-cuda|xlog-runtime|xlog-solve'; then
               printf 'Pure-CPU profile for %s unexpectedly pulls Arrow or CUDA dependencies\n' "$pkg" >&2
               exit 1
             fi
           done
+          cargo check --locked -p pyxlog-cpu --lib --no-default-features --features extension-module
+          cargo build --locked -p pyxlog-cpu --no-default-features --features extension-module
+          ext_suffix=$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')
+          tmp_py=$(mktemp -d)
+          trap 'rm -rf "$tmp_py"' EXIT
+          cp -r crates/pyxlog-cpu/python/pyxlog_cpu "$tmp_py/pyxlog_cpu"
+          cp "${CARGO_TARGET_DIR:-target}/debug/libpyxlog_cpu.so" "$tmp_py/pyxlog_cpu/_native${ext_suffix}"
+          PYTHONPATH="$tmp_py" python3 -m unittest discover -s crates/pyxlog-cpu/tests -v
           cargo test --locked -p xlog-core --no-default-features
           cargo test --locked -p xlog-cpu
           cargo test --locked -p xlog-induce --no-default-features
