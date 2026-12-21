@@ -21,7 +21,11 @@ def _col(values):
     return torch.tensor(values, device="cuda", dtype=torch.int32)
 
 
-def test_pyxlog_session_reuses_persistent_hash_index_after_relation_delta():
+@pytest.mark.parametrize("chain_enabled", [True, False], ids=["chain", "binary"])
+def test_pyxlog_session_reuses_persistent_hash_index_after_relation_delta(
+    monkeypatch, chain_enabled
+):
+    monkeypatch.setenv("XLOG_WCOJ_CHAIN_ENABLE", "1" if chain_enabled else "0")
     program = pyxlog.LogicProgram.compile(SOURCE, device=0, memory_mb=512)
     session = program.session()
     assert hasattr(session, "join_index_cache_stats")
@@ -41,13 +45,16 @@ def test_pyxlog_session_reuses_persistent_hash_index_after_relation_delta():
 
     cache_stats = session.join_index_cache_stats()
     dispatch_stats = session.wcoj_dispatch_stats()
-    transfer_stats = session.host_transfer_stats()
-
     assert cache_stats["builds"] >= 1
     assert cache_stats["hits"] >= 1
     assert cache_stats["entries"] >= 1
     assert cache_stats["stale_rejections"] == 0
+    assert dispatch_stats["wcoj_error_decline_count"] == 0
     fallback = dispatch_stats["wcoj_fallback"]
+    if chain_enabled:
+        assert fallback["chain"] == 0
+    else:
+        assert fallback["chain"] > 0
     assert fallback["total"] == sum(
         fallback[route]
         for route in (
@@ -59,5 +66,19 @@ def test_pyxlog_session_reuses_persistent_hash_index_after_relation_delta():
             "groupby_fusion",
         )
     )
+
+    # One new key already exists on the left. The other arrives in the next delta.
+    session.apply_relation_delta("right", insert_columns=[_col([10_000, 20_000])])
+    updated = session.join_index_cache_stats()
+    assert updated["invalidations"] > cache_stats["invalidations"]
+    session.apply_relation_delta("left", insert_columns=[_col([20_000])])
+    (query,) = session.evaluate().queries
+    (column,) = query.tensors
+    actual = torch.from_dlpack(column)
+    assert actual.is_cuda
+    expected = torch.cat((values, _col([10_000, 20_000])))
+    torch.testing.assert_close(actual.sort().values, expected)
+    assert session.join_index_cache_stats()["stale_rejections"] == 0
+    transfer_stats = session.host_transfer_stats()
     assert transfer_stats["dtoh_calls"] == 0
     assert transfer_stats["htod_calls"] == 0

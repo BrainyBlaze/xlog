@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use xlog_core::{AggOp, RelId, Result, ScalarType, Schema, XlogError};
 use xlog_cuda::provider::NESTED_LOOP_TOTAL_THRESHOLD;
-use xlog_cuda::{CudaBuffer, JoinType as CudaJoinType};
+use xlog_cuda::{CudaBuffer, CudaKernelProvider, JoinIndexV2, JoinType as CudaJoinType};
 use xlog_ir::{JoinType, ProjectExpr, RirNode};
 
 use crate::ilp_registry::{read_device_row_count, IlpMask, IlpTagEntry, IlpTaggedResult};
@@ -61,6 +61,36 @@ fn is_join_index_mismatch(err: &XlogError) -> bool {
             if msg.contains("Join index row count does not match right relation")
                 || msg.contains("Join index key columns do not match requested right_keys")
     )
+}
+
+struct HashJoin<'a> {
+    left: &'a CudaBuffer,
+    right: &'a CudaBuffer,
+    left_keys: &'a [usize],
+    right_keys: &'a [usize],
+    join_type: CudaJoinType,
+}
+
+impl HashJoin<'_> {
+    fn probe(
+        &self,
+        provider: &CudaKernelProvider,
+        index: &JoinIndexV2,
+    ) -> Result<Option<CudaBuffer>> {
+        match provider.hash_join_v2_with_index(
+            self.left,
+            self.right,
+            self.left_keys,
+            self.right_keys,
+            self.join_type,
+            index,
+            None,
+        ) {
+            Ok(joined) => Ok(Some(joined)),
+            Err(err) if is_join_index_mismatch(&err) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
 }
 
 impl Executor {
@@ -925,216 +955,33 @@ impl Executor {
             JoinType::LeftOuter => CudaJoinType::LeftOuter,
         };
 
-        // Output buffer set by nested-loop dispatch,
-        // adaptive indexing, or the hash fallback. All three
-        // paths flow through the shared `record_join_result`
-        // feedback block at the end of this fn.
-        let mut out: Option<CudaBuffer> = None;
-
-        // Nested-loop dispatch precedes adaptive indexing
-        // and hash fallback. On predicate + threshold pass,
-        // route to `nested_loop_join_v2_inner_u32_1key` and
-        // bump the dispatch counter; do NOT early-return —
-        // leave the result in `out` so the shared feedback
-        // block observes it. Otherwise leave `out` unchanged.
-        //
-        // Threshold check uses logical row counts via
-        // `provider.device_row_count(...)` (NOT `row_cap`), with
-        // `checked_mul` fail-closed on overflow before comparing
-        // against the nested-loop total-row threshold.
-        if eligible_for_nested_loop(left, right, left_keys, right_keys, join_type) {
+        // Compare logical row counts with the nested-loop threshold before indexing.
+        let nested = if eligible_for_nested_loop(left, right, left_keys, right_keys, join_type) {
             let num_left = self.provider.device_row_count(left)? as u64;
             let num_right = self.provider.device_row_count(right)? as u64;
-            let in_threshold = num_left
+            num_left
                 .checked_mul(num_right)
-                .map(|p| p <= NESTED_LOOP_TOTAL_THRESHOLD)
-                .unwrap_or(false);
-            if in_threshold {
-                out = Some(self.provider.nested_loop_join_v2_inner_u32_1key(
-                    left,
-                    right,
-                    left_keys[0],
-                    right_keys[0],
-                )?);
-                self.nested_loop_dispatch_count += 1;
-            }
-        }
-
-        // Adaptive indexing: opportunistically reuse cached
-        // build-side hash tables when the right side is a base
-        // relation scan and has become "hot" in runtime
-        // statistics. Only runs if nested-loop dispatch did not
-        // dispatch.
-        if out.is_none() && self.config.resolved_persistent_hash_indexes()? {
-            if let Some(build_rel) = right_rel {
-                let build_heat = self
-                    .stats
-                    .get_relation_stats(build_rel)
-                    .map(|s| s.heat)
-                    .unwrap_or(0.0);
-                let est_index_bytes = estimate_join_index_bytes(right, right_keys);
-                let budget_bytes = self.provider.memory().budget().device_bytes;
-                let remaining_bytes = self.provider.memory().remaining_bytes();
-
-                let should_index = self.join_index_cache.should_build(
-                    est_index_bytes,
-                    build_heat,
-                    remaining_bytes,
-                    budget_bytes,
-                );
-
-                if let Some(build_name) = self.get_rel_name(build_rel).map(|s| s.to_string()) {
-                    if let Some(version) = self.store.version(&build_name) {
-                        let key = JoinIndexKey::new(
-                            build_rel,
-                            version,
-                            right_keys.to_vec(),
-                            right.schema(),
-                            self.provider.device().ordinal() as u32,
-                        );
-
-                        let indexed_result = {
-                            self.join_index_cache.get(&key).map(|index| {
-                                self.provider.hash_join_v2_with_index(
-                                    left,
-                                    right,
-                                    left_keys,
-                                    right_keys,
-                                    cuda_join_type,
-                                    index,
-                                    None,
-                                )
-                            })
-                        };
-                        if let Some(indexed_result) = indexed_result {
-                            match indexed_result {
-                                Ok(joined) => out = Some(joined),
-                                Err(err) if is_join_index_mismatch(&err) => {
-                                    self.join_index_cache.remove_stale(&key);
-                                }
-                                Err(err) => return Err(err),
-                            }
-                        } else if should_index {
-                            let background_build = self
-                                .config
-                                .resolved_persistent_hash_index_background_build()?;
-                            if background_build {
-                                self.join_index_cache.record_background_build_request();
-                            }
-                            let build_result = if background_build {
-                                self.provider
-                                    .build_join_index_v2_background(right, right_keys)
-                            } else {
-                                self.provider.build_join_index_v2(right, right_keys)
-                            };
-                            match build_result {
-                                Ok(index) => {
-                                    if background_build {
-                                        self.join_index_cache.record_background_build_complete();
-                                        self.join_index_cache.insert(key, index);
-                                        self.join_index_cache.record_background_build_deferred();
-                                        if let Some(stats) =
-                                            self.stats.get_relation_stats_mut(build_rel)
-                                        {
-                                            stats.has_index = true;
-                                        }
-                                    } else {
-                                        match self.provider.hash_join_v2_with_index(
-                                            left,
-                                            right,
-                                            left_keys,
-                                            right_keys,
-                                            cuda_join_type,
-                                            &index,
-                                            None,
-                                        ) {
-                                            Ok(joined) => {
-                                                self.join_index_cache.insert(key, index);
-                                                if let Some(stats) =
-                                                    self.stats.get_relation_stats_mut(build_rel)
-                                                {
-                                                    stats.has_index = true;
-                                                }
-                                                out = Some(joined);
-                                            }
-                                            Err(err) if is_join_index_mismatch(&err) => {}
-                                            Err(err) => return Err(err),
-                                        }
-                                    }
-                                }
-                                Err(_) => {
-                                    // If indexing fails (e.g., memory pressure), fall back to normal join.
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if out.is_none() {
-                if let Some(cse_key) = right_cse_key {
-                    const CSE_JOIN_INDEX_MIN_ROWS: u32 = 256;
-                    const CSE_JOIN_INDEX_MAX_ENTRIES: usize = 32;
-                    let right_rows = self.buffer_row_count(right)?;
-                    if right_rows >= CSE_JOIN_INDEX_MIN_ROWS {
-                        let cache_key = (cse_key, right_keys.to_vec());
-                        let cached_res = self.cse_join_index_cache.get(&cache_key).map(|index| {
-                            self.provider.hash_join_v2_with_index(
-                                left,
-                                right,
-                                left_keys,
-                                right_keys,
-                                cuda_join_type,
-                                index,
-                                None,
-                            )
-                        });
-                        if let Some(res) = cached_res {
-                            match res {
-                                Ok(joined) => out = Some(joined),
-                                Err(err) if is_join_index_mismatch(&err) => {
-                                    self.cse_join_index_cache.remove(&cache_key);
-                                }
-                                Err(err) => return Err(err),
-                            }
-                        } else if self.cse_join_index_cache.len() < CSE_JOIN_INDEX_MAX_ENTRIES {
-                            let est_index_bytes = estimate_join_index_bytes(right, right_keys);
-                            let budget_bytes = self.provider.memory().budget().device_bytes;
-                            let remaining_bytes = self.provider.memory().remaining_bytes();
-                            if remaining_bytes >= est_index_bytes.saturating_add(budget_bytes / 10)
-                            {
-                                if let Ok(index) =
-                                    self.provider.build_join_index_v2(right, right_keys)
-                                {
-                                    match self.provider.hash_join_v2_with_index(
-                                        left,
-                                        right,
-                                        left_keys,
-                                        right_keys,
-                                        cuda_join_type,
-                                        &index,
-                                        None,
-                                    ) {
-                                        Ok(joined) => {
-                                            self.cse_join_index_cache.insert(cache_key, index);
-                                            out = Some(joined);
-                                        }
-                                        Err(err) if is_join_index_mismatch(&err) => {}
-                                        Err(err) => return Err(err),
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        } // end adaptive-indexing gate
-
-        let out = match out {
-            Some(buf) => buf,
-            None => {
-                self.provider
-                    .hash_join_v2(left, right, left_keys, right_keys, cuda_join_type)?
-            }
+                .is_some_and(|p| p <= NESTED_LOOP_TOTAL_THRESHOLD)
+        } else {
+            false
+        };
+        let out = if nested {
+            let joined = self.provider.nested_loop_join_v2_inner_u32_1key(
+                left,
+                right,
+                left_keys[0],
+                right_keys[0],
+            )?;
+            self.nested_loop_dispatch_count += 1;
+            joined
+        } else {
+            self.execute_hash_join(
+                (left, left_keys),
+                (right, right_keys),
+                cuda_join_type,
+                right_rel,
+                right_cse_key,
+            )?
         };
 
         if let (Some(l), Some(r)) = (left_rel, right_rel) {
@@ -1158,6 +1005,147 @@ impl Executor {
         }
 
         Ok(out)
+    }
+
+    /// Use the same build-side index policy for binary and chain hash joins.
+    pub(super) fn execute_hash_join(
+        &mut self,
+        (left, left_keys): (&CudaBuffer, &[usize]),
+        (right, right_keys): (&CudaBuffer, &[usize]),
+        cuda_join_type: CudaJoinType,
+        right_rel: Option<RelId>,
+        right_cse_key: Option<super::CommonSubexpressionKey>,
+    ) -> Result<CudaBuffer> {
+        if self.config.resolved_persistent_hash_indexes()? {
+            let join = HashJoin {
+                left,
+                right,
+                left_keys,
+                right_keys,
+                join_type: cuda_join_type,
+            };
+            if let Some(rel) = right_rel {
+                if let Some(joined) = self.try_relation_index(&join, rel)? {
+                    return Ok(joined);
+                }
+            }
+            if let Some(key) = right_cse_key {
+                if let Some(joined) = self.try_cse_index(&join, key)? {
+                    return Ok(joined);
+                }
+            }
+        }
+        self.provider
+            .hash_join_v2(left, right, left_keys, right_keys, cuda_join_type)
+    }
+
+    fn try_relation_index(
+        &mut self,
+        join: &HashJoin<'_>,
+        rel: RelId,
+    ) -> Result<Option<CudaBuffer>> {
+        let Some(version) = self
+            .get_rel_name(rel)
+            .and_then(|name| self.store.version(name))
+        else {
+            return Ok(None);
+        };
+        let key = JoinIndexKey::new(
+            rel,
+            version,
+            join.right_keys.to_vec(),
+            join.right.schema(),
+            self.provider.device().ordinal() as u32,
+        );
+        if let Some(index) = self.join_index_cache.get(&key) {
+            let result = join.probe(&self.provider, index)?;
+            if result.is_none() {
+                self.join_index_cache.remove_stale(&key);
+            }
+            return Ok(result);
+        }
+
+        let heat = self
+            .stats
+            .get_relation_stats(rel)
+            .map_or(0.0, |stats| stats.heat);
+        if !self.join_index_cache.should_build(
+            estimate_join_index_bytes(join.right, join.right_keys),
+            heat,
+            self.provider.memory().remaining_bytes(),
+            self.provider.memory().budget().device_bytes,
+        ) {
+            return Ok(None);
+        }
+
+        let background = self
+            .config
+            .resolved_persistent_hash_index_background_build()?;
+        let build = if background {
+            self.join_index_cache.record_background_build_request();
+            self.provider
+                .build_join_index_v2_background(join.right, join.right_keys)
+        } else {
+            self.provider
+                .build_join_index_v2(join.right, join.right_keys)
+        };
+        // Index allocation is optional. The ordinary hash join still has to succeed.
+        let Ok(index) = build else {
+            return Ok(None);
+        };
+        let result = if background {
+            self.join_index_cache.record_background_build_complete();
+            self.join_index_cache.record_background_build_deferred();
+            None
+        } else {
+            let Some(joined) = join.probe(&self.provider, &index)? else {
+                return Ok(None);
+            };
+            Some(joined)
+        };
+        self.join_index_cache.insert(key, index);
+        if let Some(stats) = self.stats.get_relation_stats_mut(rel) {
+            stats.has_index = true;
+        }
+        Ok(result)
+    }
+
+    fn try_cse_index(
+        &mut self,
+        join: &HashJoin<'_>,
+        key: super::CommonSubexpressionKey,
+    ) -> Result<Option<CudaBuffer>> {
+        const CSE_JOIN_INDEX_MIN_ROWS: u32 = 256;
+        const CSE_JOIN_INDEX_MAX_ENTRIES: usize = 32;
+        if self.buffer_row_count(join.right)? < CSE_JOIN_INDEX_MIN_ROWS {
+            return Ok(None);
+        }
+        let cache_key = (key, join.right_keys.to_vec());
+        if let Some(index) = self.cse_join_index_cache.get(&cache_key) {
+            let result = join.probe(&self.provider, index)?;
+            if result.is_none() {
+                self.cse_join_index_cache.remove(&cache_key);
+            }
+            return Ok(result);
+        }
+        let estimated_bytes = estimate_join_index_bytes(join.right, join.right_keys);
+        let reserve = self.provider.memory().budget().device_bytes / 10;
+        if self.cse_join_index_cache.len() >= CSE_JOIN_INDEX_MAX_ENTRIES
+            || self.provider.memory().remaining_bytes() < estimated_bytes.saturating_add(reserve)
+        {
+            return Ok(None);
+        }
+        let Ok(index) = self
+            .provider
+            .build_join_index_v2(join.right, join.right_keys)
+        else {
+            return Ok(None);
+        };
+        let result = join.probe(&self.provider, &index)?;
+        if result.is_some() {
+            self.cse_join_index_cache.insert(cache_key, index);
+        }
+        Ok(result)
     }
 
     /// Execute a GroupBy node

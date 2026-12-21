@@ -2737,7 +2737,7 @@ impl Executor {
     /// Route order:
     ///   1. sorted eligible U32/Symbol inputs -> sort-merge
     ///   2. threshold eligible U32/Symbol inputs -> nested loop
-    ///   3. otherwise -> existing hash_join_v2 provider path
+    ///   3. otherwise -> hash join with adaptive build-side indexing
     ///
     /// The final projection uses the captured `output_columns`, so
     /// row semantics match `MultiWayJoin.fallback`.
@@ -2783,58 +2783,51 @@ impl Executor {
             Some(WcojKeyWidth::FourByte)
         );
 
-        let mut used_nested_loop = false;
-        let joined = if four_byte {
-            let left_sorted = self
+        let sorted = four_byte
+            && self
                 .provider
                 .is_sorted_ascending_u32(left, matched.left_key)
-                .unwrap_or(false);
-            let right_sorted = self
+                .unwrap_or(false)
+            && self
                 .provider
                 .is_sorted_ascending_u32(right, matched.right_key)
                 .unwrap_or(false);
-            if left_sorted && right_sorted {
-                if in_threshold {
-                    self.provider.sort_merge_join_v2_inner_u32_1key(
-                        left,
-                        right,
-                        matched.left_key,
-                        matched.right_key,
-                    )
-                } else {
-                    let capacity = usize::try_from(num_left.min(num_right)).unwrap_or(usize::MAX);
-                    self.provider.sort_merge_join_v2_inner_u32_1key_bounded(
-                        left,
-                        right,
-                        matched.left_key,
-                        matched.right_key,
-                        capacity,
-                    )
-                }
-            } else if in_threshold {
-                used_nested_loop = true;
-                self.provider.nested_loop_join_v2_inner_u32_1key(
+        let used_nested_loop = four_byte && !sorted && in_threshold;
+        let joined = if sorted {
+            if in_threshold {
+                self.provider.sort_merge_join_v2_inner_u32_1key(
                     left,
                     right,
                     matched.left_key,
                     matched.right_key,
                 )
             } else {
-                self.provider.hash_join_v2(
+                let capacity = usize::try_from(num_left.min(num_right)).unwrap_or(usize::MAX);
+                self.provider.sort_merge_join_v2_inner_u32_1key_bounded(
                     left,
                     right,
-                    &[matched.left_key],
-                    &[matched.right_key],
-                    CudaJoinType::Inner,
+                    matched.left_key,
+                    matched.right_key,
+                    capacity,
                 )
             }
-        } else {
-            self.provider.hash_join_v2(
+        } else if used_nested_loop {
+            self.provider.nested_loop_join_v2_inner_u32_1key(
                 left,
                 right,
-                &[matched.left_key],
-                &[matched.right_key],
+                matched.left_key,
+                matched.right_key,
+            )
+        } else {
+            // Scans record the relation accesses that drive index admission.
+            let left = self.execute_scan(matched.rel_left)?;
+            let right = self.execute_scan(matched.rel_right)?;
+            self.execute_hash_join(
+                (&left, &[matched.left_key]),
+                (&right, &[matched.right_key]),
                 CudaJoinType::Inner,
+                Some(matched.rel_right),
+                None,
             )
         };
 
