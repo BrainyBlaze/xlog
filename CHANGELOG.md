@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Removed
+
+- *(pyxlog)* remove Python method overrides, background evaluation, result chunk helpers and process-wide progress, temporal and training records. Use native `evaluate()` and slice its DLPack outputs in the caller. Use `put_relation_with_provenance()` for fact evidence and `network_metadata()` for registered network details.
+
 ### Fixed
 
 - *(logic,gpu)* guard shared-variable epistemic constraint desugaring (`xlog_logic::non_crisp_epistemic_predicates` in `execution_normalize.rs` and `xlog-gpu/src/logic.rs`) against predicates in non-monotone WFS negation/aggregation cycles (`L != U`) and their transitive dependents, preventing constraints such as `:- possible cyc(X), active(X).` from silently collapsing onto `L` while skipping SCC analysis when no shared-variable epistemic constraint is present

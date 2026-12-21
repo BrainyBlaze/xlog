@@ -272,6 +272,36 @@ class TestRegistrationMetadata:
             }
         ]
 
+    def test_metadata_snapshots_follow_the_registered_network(self):
+        program = pyxlog.Program.compile("""
+            nn(classifier, [Input], Label, [negative, positive]) :: label(Input, Label).
+        """)
+        net = torch.nn.Linear(1, 2)
+        optimizer = torch.optim.Adam(net.parameters())
+        program.register_network(
+            "classifier", net, optimizer, arity=2, arg_sorts=[0, 1], artifact_hash="first"
+        )
+
+        snapshot = program.network_metadata("classifier")
+        snapshot["arg_sorts"].clear()
+        snapshot["declared"][0]["labels"].clear()
+        current = program.network_metadata("classifier")
+        assert current["arg_sorts"] == [0, 1]
+        assert current["declared"][0]["labels"] == ["negative", "positive"]
+
+        program.register_network("classifier", net, optimizer, artifact_hash="second")
+        updated = program.network_metadata("classifier")
+        assert updated["artifact_hash"] == "second"
+        assert updated["arg_sorts"] is None
+        assert current["artifact_hash"] == "first"
+        assert updated["declared"] == current["declared"]
+
+        diagnostics = program.neural_hot_loop_diagnostics()
+        assert diagnostics["cuda_graph"] == program.cuda_graph_stats()
+        transfers = program.host_transfer_stats()
+        for key in ("dtoh_bytes", "htod_bytes", "dtoh_calls", "htod_calls"):
+            assert diagnostics[f"post_load_{key}"] == transfers[key]
+
     def test_register_network_without_new_kwargs_is_byte_compatible(self):
         """Registering WITHOUT arity/arg_sorts/artifact_hash still succeeds
         exactly as before, and network_metadata reports None for all three

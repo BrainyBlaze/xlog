@@ -1,31 +1,31 @@
 import inspect
 
 import pytest
+import pyxlog
+import pyxlog._native as native
 
 
-def test_runtime_api_extensions_are_installed_on_native_types() -> None:
-    pyxlog = pytest.importorskip("pyxlog")
+def test_runtime_methods_are_native_descriptors() -> None:
+    evaluators = (
+        native.CompiledLogicProgram,
+        native.LogicRelationSession,
+        native.CompiledProgram,
+    )
+    for cls in (*evaluators, native.LogicQueryResult, native.LogicEvalResult):
+        assert getattr(pyxlog, cls.__name__) is cls
+        assert not inspect.getmembers(cls, inspect.isfunction)
 
-    assert callable(pyxlog.AsyncEvaluation)
-    assert callable(pyxlog.LogicQueryChunk)
+    for cls in evaluators:
+        for name in ("evaluate", "memory_stats", "rule_provenance", "proof_traces"):
+            method = vars(cls)[name]
+            assert inspect.ismethoddescriptor(method)
+            assert method.__objclass__ is cls
 
-    for class_name in ("CompiledLogicProgram", "LogicRelationSession", "CompiledProgram"):
-        cls = getattr(pyxlog, class_name)
-        assert callable(getattr(cls, "evaluate_async"))
-        assert callable(getattr(cls, "progress_stats"))
-        assert callable(getattr(cls, "memory_stats"))
-        assert callable(getattr(cls, "rule_provenance"))
-        assert callable(getattr(cls, "proof_traces"))
+    for name in ("register_network", "network_metadata", "neural_hot_loop_diagnostics"):
+        method = vars(native.CompiledProgram)[name]
+        assert inspect.ismethoddescriptor(method)
+        assert method.__objclass__ is native.CompiledProgram
 
-    assert callable(pyxlog.CompiledLogicProgram.evaluate_stream)
-    assert callable(pyxlog.LogicRelationSession.evaluate_stream)
-    assert callable(pyxlog.LogicRelationSession.put_temporal_relation)
-    assert callable(pyxlog.LogicRelationSession.temporal_provenance)
-    assert callable(pyxlog.CompiledProgram.nn4_lineage)
-    assert callable(pyxlog.CompiledProgram.record_nn4_influence)
-    assert callable(pyxlog.CompiledProgram.neural_hot_loop_diagnostics)
-    assert callable(pyxlog.LogicQueryResult.iter_chunks)
-    assert callable(pyxlog.LogicEvalResult.iter_query_chunks)
     assert callable(pyxlog.JointConstraintCarrier.note_producer_stream)
     assert callable(pyxlog.JointConstraintCarrier.note_consumer_stream)
 
@@ -54,15 +54,50 @@ def test_runtime_api_extensions_are_installed_on_native_types() -> None:
 
 
 def test_runtime_api_signatures_keep_public_controls() -> None:
-    pyxlog = pytest.importorskip("pyxlog")
+    for cls in (pyxlog.CompiledLogicProgram, pyxlog.LogicRelationSession):
+        params = inspect.signature(cls.evaluate).parameters
+        for name in (
+            "memory_mb",
+            "max_iterations",
+            "max_tuples_per_relation",
+            "max_total_tuples",
+            "max_eval_ms",
+        ):
+            assert params[name].default is None
 
-    async_parameters = inspect.signature(
-        pyxlog.CompiledLogicProgram.evaluate_async
-    ).parameters
-    assert "args" in async_parameters
-    assert "kwargs" in async_parameters
+    evaluation = inspect.signature(pyxlog.CompiledProgram.evaluate).parameters
+    assert evaluation["return_grads"].default is False
+    assert evaluation["allow_cpu_oracle"].default is False
+    for name in ("samples", "seed", "confidence", "max_nonmonotone_iterations"):
+        assert evaluation[name].default is None
 
-    stream_parameters = inspect.signature(
-        pyxlog.CompiledLogicProgram.evaluate_stream
-    ).parameters
-    assert stream_parameters["chunk_rows"].default == 1024
+    registration = inspect.signature(pyxlog.CompiledProgram.register_network).parameters
+    for name in ("arity", "arg_sorts", "artifact_hash"):
+        assert registration[name].kind is inspect.Parameter.KEYWORD_ONLY
+        assert registration[name].default is None
+
+
+def test_logic_evaluation_rejects_a_limit_below_live_allocations() -> None:
+    import torch
+    from conftest import skip_unless_pyxlog_cuda
+
+    skip_unless_pyxlog_cuda()
+    program = pyxlog.LogicProgram.compile(
+        """
+        pred edge(i64, i64).
+        pred reach(i64, i64).
+        reach(X, Y) :- edge(X, Y).
+        ?- reach(X, Y).
+        """,
+        device=0,
+        memory_mb=512,
+    )
+    left = torch.arange(200_000, device="cuda", dtype=torch.int64)
+    inputs = {"edge": [left, left + 1]}
+    result = program.evaluate(inputs, memory_mb=512)
+    assert result.queries[0].num_rows == left.numel()
+    assert program.memory_stats()["allocated_bytes"] > 1024 * 1024
+    with pytest.raises(MemoryError, match="per-call memory limit exceeded"):
+        program.evaluate(inputs, memory_mb=1)
+    with pytest.raises(ValueError, match="memory_mb must be > 0"):
+        program.evaluate(inputs, memory_mb=0)

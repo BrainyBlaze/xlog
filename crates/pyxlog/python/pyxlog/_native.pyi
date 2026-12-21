@@ -2064,15 +2064,6 @@ class LogicRelationSession:
         """Return CUDA Graph capture, launch, fallback, and cache-hit counters."""
         ...
 
-    def neural_hot_loop_diagnostics(self) -> dict[str, Any]:
-        """Return unified nn/4 hot-loop diagnostics.
-
-        Keys include ``post_load_dtoh_bytes``, ``post_load_htod_bytes``,
-        ``control_plane_bytes_per_iteration``, ``scalar_sync_checks``,
-        ``cuda_graph``, and ``circuit_cache``.
-        """
-        ...
-
     def memory_stats(self) -> dict[str, Any]:
         """Return memory-limit, current-allocation, and peak-memory diagnostics."""
         ...
@@ -2268,15 +2259,15 @@ class CompiledProgram:
     def evaluate(
         self,
         return_grads: bool = False,
-        samples: Optional[int] = None,
-        seed: Optional[int] = None,
-        confidence: float = 0.95,
-        max_nonmonotone_iterations: int = 1024,
-        sampling_method: Optional[str] = None,
-        memory_mb: Optional[int] = None,
+        samples: int | None = None,
+        seed: int | None = None,
+        confidence: float | None = None,
+        max_nonmonotone_iterations: int | None = None,
+        sampling_method: str | None = None,
+        memory_mb: int | None = None,
         allow_cpu_oracle: bool = False,
     ) -> EvalResult:
-        """Evaluate the program and return probabilities (host-side).
+        """Evaluate the program and return probability columns as CUDA DLPack capsules.
 
         For exact programs: *samples* / *seed* are not supported and must be
         ``None``.  Set *return_grads=True* to also compute marginal gradients.
@@ -2367,6 +2358,14 @@ class CompiledProgram:
         """Return memory-limit, current-allocation, and peak-memory diagnostics."""
         ...
 
+    def neural_hot_loop_diagnostics(self) -> dict[str, Any]:
+        """Return transfer counters, CUDA Graph statistics and circuit cache metrics.
+
+        Unavailable control-plane and scalar synchronization counters are
+        ``None`` with a corresponding status message.
+        """
+        ...
+
     # ------------------------------------------------------------------
     # NLL loss helpers (host-side scalars)
     # ------------------------------------------------------------------
@@ -2437,13 +2436,14 @@ class CompiledProgram:
             Cache network outputs (default ``True``).
         cache_size:
             Maximum number of cache entries (default 10000).
+        arity:
+            Predicate arity, checked against every declaration for the network.
+        arg_sorts:
+            One catalog sort identifier per argument. Requires ``arity``.
+        artifact_hash:
+            Caller-supplied artifact identity returned by ``network_metadata``.
         """
         ...
-
-    # Top-level pyxlog wraps register_network with nn/4 lineage metadata:
-    # checkpoint_hash, split_hashes, calibration_metrics, cuda_device,
-    # influence_audit {registration, records}, nn4_lineage,
-    # record_nn4_influence, changed_acceptance.
 
     def register_embedding(
         self,

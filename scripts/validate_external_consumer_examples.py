@@ -19,11 +19,11 @@ DEFAULT_OUTPUT = (
     ROOT / "docs-internal" / "evidence" / "external-consumer-examples" / "validation_summary.json"
 )
 EXAMPLES = [
-    "01_async_streaming_reachability",
+    "01_reachability",
     "02_relation_deltas",
     "03_neural_bridge_topk_belnap",
     "04_native_exact_induction",
-    "05_probabilistic_async_diagnostics",
+    "05_probabilistic_diagnostics",
 ]
 
 
@@ -77,29 +77,14 @@ def _aggregate(results: list[dict[str, Any]]) -> dict[str, Any]:
         "cuda_tensor_checks": {
             name: by_name[name].get("cuda_tensor_checks", {}) for name in EXAMPLES
         },
-        "zero_copy_diagnostics": {
-            "01_async_streaming_reachability": by_name["01_async_streaming_reachability"][
-                "cuda_tensor_checks"
-            ],
-        },
         "host_transfer_diagnostics": {
             name: by_name[name].get("host_transfer_diagnostics", {}) for name in EXAMPLES
         },
         "graph_diagnostics": {
             name: by_name[name].get("graph_diagnostics", {}) for name in EXAMPLES
         },
-        "async_completion": {
-            name: by_name[name]["async_completion"]
-            for name in [
-                "01_async_streaming_reachability",
-                "05_probabilistic_async_diagnostics",
-            ]
-        },
-        "streaming_chunk_counts": {
-            "01_async_streaming_reachability": by_name["01_async_streaming_reachability"][
-                "streaming_chunk_counts"
-            ],
-        },
+        "reachability_rows": by_name["01_reachability"]["reachability_rows"],
+        "probabilistic_modes": by_name["05_probabilistic_diagnostics"]["probabilistic_modes"],
         "relation_delta_equivalence": by_name["02_relation_deltas"][
             "relation_delta_equivalence"
         ],

@@ -1,10 +1,7 @@
 import inspect
-import os
 
-import pytest
 import pyxlog
 import pyxlog._native as native
-import torch
 
 
 def test_package_reexports_native_relation_metadata_objects_without_sidecar_hooks():
@@ -31,12 +28,11 @@ def test_package_reexports_native_relation_metadata_objects_without_sidecar_hook
     assert "_stable_hash" not in package_state
 
 
-def test_temporal_metadata_remains_separate_from_native_relation_evidence():
-    if not torch.cuda.is_available():
-        if os.environ.get("XLOG_REQUIRE_CUDA") == "1":
-            raise RuntimeError("XLOG_REQUIRE_CUDA=1 but PyTorch cannot access CUDA")
-        pytest.skip("CUDA is unavailable")
+def test_plain_replacement_clears_native_event_evidence():
+    import torch
+    from conftest import skip_unless_pyxlog_cuda
 
+    skip_unless_pyxlog_cuda()
     program = pyxlog.LogicProgram.compile(
         "pred event(entity: u32, event_time: i64).",
         device=0,
@@ -48,16 +44,7 @@ def test_temporal_metadata_remains_separate_from_native_relation_evidence():
         torch.tensor([1_700_000_000], device="cuda", dtype=torch.int64),
     ]
 
-    temporal = session.put_temporal_relation(
-        "event",
-        columns,
-        timestamp_column="event_time",
-        dataset_id="live-events",
-        row_hashes=["sha256:row"],
-        source="device-stream",
-    )
-    assert session.temporal_provenance("event") == temporal
-
+    session.put_relation("event", columns)
     plain_snapshot = session.relation("event").provenance()
     assert plain_snapshot == {
         "relation": "event",
@@ -80,4 +67,7 @@ def test_temporal_metadata_remains_separate_from_native_relation_evidence():
     )
     assert native_snapshot["metadata_present"] is True
     assert native_snapshot["facts"][0]["provenance"][0]["source"] == "native-evidence"
-    assert session.temporal_provenance("event") == temporal
+    assert session.relation("event").provenance() == native_snapshot
+
+    session.put_relation("event", columns)
+    assert session.relation("event").provenance() == plain_snapshot
