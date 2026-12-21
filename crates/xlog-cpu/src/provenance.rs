@@ -263,6 +263,9 @@ impl AtomKey {
     }
 }
 
+type ProvenanceIndexKey = (String, Box<[usize]>);
+type ProvenanceIndexTable = HashMap<JoinKey, Vec<Tuple>>;
+
 struct DagBuilder<'a> {
     session: &'a CpuSession,
     max_depth: usize,
@@ -274,7 +277,7 @@ struct DagBuilder<'a> {
     truncated_by_node_limit: bool,
     /// Per-call hash indexes keyed by `(store_relation_key, bound_column_indices)`
     /// with canonically sorted buckets for O(1) deterministic body lookups.
-    index_cache: HashMap<(String, Box<[usize]>), HashMap<JoinKey, Vec<Tuple>>>,
+    index_cache: HashMap<ProvenanceIndexKey, ProvenanceIndexTable>,
     /// Per-call sorted tuple caches for unbound full-relation scans.
     sorted_cache: HashMap<String, Vec<Tuple>>,
 }

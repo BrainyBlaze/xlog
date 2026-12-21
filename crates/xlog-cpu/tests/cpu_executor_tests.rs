@@ -1210,7 +1210,8 @@ fn key_restricted_dred_phase3_matches_fresh_eval_across_mixed_and_diamond_deltas
     }
     inc.apply_delta(&seed).expect("seed");
 
-    let steps: Vec<(Vec<(&str, &str)>, Vec<(&str, &str)>)> = vec![
+    type EdgeDeltaStep<'a> = (Vec<(&'a str, &'a str)>, Vec<(&'a str, &'a str)>);
+    let steps: Vec<EdgeDeltaStep<'_>> = vec![
         // Delete one branch of the diamond: reach(a, d) and reach(a, e) MUST survive via a->c->d!
         (vec![("a", "b")], vec![]),
         // Mixed delete + insert: delete the second branch while adding a shortcut and a new unrelated edge.
