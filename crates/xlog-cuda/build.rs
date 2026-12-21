@@ -1283,6 +1283,11 @@ mod semantic_policy_build_tests {
                     false,
                 ),
                 (
+                    fixture.replace("ScalarWorkTally* work;", "void* work;"),
+                    "supplied_policy::numeric",
+                    false,
+                ),
+                (
                     fixture.replace("void readout_scores(", "int readout_scores("),
                     "supplied_policy::numeric",
                     false,

@@ -20,6 +20,7 @@ struct DomainValue { double magnitude; ErrorEnvelope error; double ideal_magnitu
 struct CoherentCotangent { DomainValue actor; DomainValue full; };
 struct FieldErrorView { const PrimalEnvelope* embeddings; const PrimalEnvelope* biases; };
 struct FieldCotangentAdjoint { CoherentCotangent* embeddings; CoherentCotangent* biases; };
+struct ScalarWorkTally { std::uint64_t slots; std::uint64_t overflow; };
 struct ReadoutHiddenErrors {
     const PrimalEnvelope* z; const PrimalEnvelope* recurrent; const PrimalEnvelope* position;
     PrimalEnvelope* hidden;
@@ -35,12 +36,14 @@ struct ReadoutVjpErrors {
     const PrimalEnvelope* hidden; FieldErrorView field; const CoherentCotangent* score_cotangent;
     CoherentCotangent* z_adjoint; CoherentCotangent* recurrent_adjoint; CoherentCotangent* position_adjoint;
     FieldCotangentAdjoint field_adjoint;
+    ScalarWorkTally* work;
 };
 struct AdvanceVjpErrors {
     const PrimalEnvelope* recurrent; const PrimalEnvelope* recurrence; const PrimalEnvelope* successor;
     FieldErrorView field; const CoherentCotangent* successor_cotangent;
     CoherentCotangent* recurrent_adjoint; CoherentCotangent* recurrence_adjoint;
     CoherentCotangent* position_adjoint; FieldCotangentAdjoint field_adjoint;
+    ScalarWorkTally* work;
 };
 struct FieldDomainView {
     const DomainValue* embeddings; const DomainValue* biases;
