@@ -45,6 +45,15 @@ logic programming runtime:
 
 Requires Linux x86_64 with an NVIDIA GPU and CUDA 12.x or 13.x.
 
+## Identifying a build
+
+After `import pyxlog`, inspect `pyxlog.__git_sha__` for the commit,
+`pyxlog.__features__` for the sorted Cargo features, and `pyxlog.__cuda_arch__`
+for comma-separated cubin targets or `"ptx-only"`. A modified checkout adds
+`-dirty` to the commit. When building an archive without Git metadata, set
+`XLOG_GIT_SHA` to the full commit ID or the package will report `None` for it.
+Builds that skip kernel compilation report `None` for the CUDA targets.
+
 ## Quick start
 
 ```python

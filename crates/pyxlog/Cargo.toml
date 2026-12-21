@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "PyO3 extension crate backing the pyxlog Python package"
-readme = "../../README.md"
+readme = "README.md"
 publish = false
 
 [lib]
@@ -33,6 +33,9 @@ xlog-solve.workspace = true
 xlog-ir.workspace = true
 xlog-induce.workspace = true
 xlog-world-model = { workspace = true, optional = true }
+
+[build-dependencies]
+pyxlog-build = { path = "../pyxlog-build" }
 
 [features]
 default = ["host-io", "world-model"]

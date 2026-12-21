@@ -95,7 +95,10 @@ pub(super) const VALUE_DEPENDENCIES_ENCODING: &str = "numerical-expressions-v3";
 pub(super) const PREDICATE_DEPENDENCIES_ENCODING: &str = "numerical-expressions-v4";
 pub(super) const FINITE_FEATURE_ENCODING: &str = "numerical-expressions-v5";
 pub(super) const COUNTED_EXPRESSION_ENCODING: &str = "numerical-expressions-v6";
-const WIRE: &str = include_str!("../../python/pyxlog/acquired_funcdef_wire_v1.schema.json");
+const WIRE: &str = include_str!(concat!(
+    env!("PYXLOG_PROJECT_DIR"),
+    "/python/pyxlog/acquired_funcdef_wire_v1.schema.json"
+));
 
 fn wire_schema(matrix_product: bool) -> PyResult<Value> {
     let mut schema: Value = serde_json::from_str(WIRE).map_err(value_error)?;

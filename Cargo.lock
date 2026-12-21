@@ -1598,6 +1598,7 @@ dependencies = [
  "cudarc",
  "ed25519-dalek",
  "pyo3",
+ "pyxlog-build",
  "rand 0.8.6",
  "serde",
  "serde_json",
@@ -1616,10 +1617,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pyxlog-build"
+version = "0.13.0"
+
+[[package]]
 name = "pyxlog-cpu"
 version = "0.13.0"
 dependencies = [
  "pyo3",
+ "pyxlog-build",
  "xlog-core",
  "xlog-cpu",
 ]

@@ -29,6 +29,9 @@ _ReplayMaterialSource = SemanticMaterialSource
 # ---------------------------------------------------------------------------
 
 __version__: str
+__git_sha__: str | None
+__features__: list[str]
+__cuda_arch__: str | None
 
 class _ResourceDeviceCertificate(TypedDict):
     format: Literal["xlog.device-capacity/1"]

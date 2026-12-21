@@ -1476,6 +1476,14 @@ fn resolve_symbol(symbol_id: u32) -> String {
 #[pyo3(name = "_native")]
 fn pyxlog_cpu(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    m.add("__git_sha__", option_env!("XLOG_PYTHON_GIT_SHA"))?;
+    m.add(
+        "__features__",
+        env!("XLOG_PYTHON_FEATURES")
+            .split_whitespace()
+            .collect::<Vec<_>>(),
+    )?;
+    m.add("__cuda_arch__", py.None())?;
     m.add(
         "DEFAULT_MAX_DERIVATIONS_PER_ATOM",
         DEFAULT_MAX_DERIVATIONS_PER_ATOM,
