@@ -21,6 +21,7 @@ pub mod mc;
 pub mod neural_fast_path;
 pub mod pir;
 pub mod provenance;
+mod value;
 pub mod wfs;
 pub mod xgcf;
 

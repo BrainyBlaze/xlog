@@ -19,41 +19,11 @@ use crate::wfs::{evaluate_wfs_rules, WfsAtom, WfsConfig, WfsLiteral, WfsRule};
 
 use crate::aggregates::{AggState, AggStateKey};
 use crate::pir::{ChoiceVarId, LeafId, PirGraph, PirNodeId};
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-/// Canonical ground value used by probabilistic provenance.
-pub enum Value {
-    /// Signed 64-bit integer.
-    I64(i64),
-    /// IEEE-754 `f64` stored by its canonical bit representation.
-    F64(u64),
-    /// Interned symbol identifier.
-    Symbol(u32),
-    /// Source string value.
-    String(String),
-}
+pub use crate::value::Value;
 
 type ProvenanceBinding = HashMap<String, Value>;
 type ArithmeticBinding = HashMap<String, ArithmeticValue>;
 type ProvenanceEvaluationState = (ProvenanceBinding, ArithmeticBinding, PirNodeId);
-
-impl From<i64> for Value {
-    fn from(v: i64) -> Self {
-        Self::I64(v)
-    }
-}
-
-impl From<u32> for Value {
-    fn from(v: u32) -> Self {
-        Self::Symbol(v)
-    }
-}
-
-impl From<String> for Value {
-    fn from(v: String) -> Self {
-        Self::String(v)
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 /// Canonical ground predicate application.
