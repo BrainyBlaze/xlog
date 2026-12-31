@@ -6588,16 +6588,9 @@ impl LogicProgram {
                 ))
             })?;
 
-            if buf.num_rows() == 0 {
-                continue;
+            if provider.validated_logical_row_count(buf)? > 0 {
+                return Err(self.constraint_violation_error(i));
             }
-
-            let rows = provider.download_column::<u32>(buf, 0).unwrap_or_default();
-            if rows.is_empty() {
-                continue;
-            }
-
-            return Err(self.constraint_violation_error(i));
         }
 
         Ok(())
@@ -12737,6 +12730,61 @@ mod tests {
             .get("__xlog_query_0")
             .ok_or_else(|| XlogError::Execution("missing query result".to_string()))?;
         assert_eq!(provider.download_column::<u32>(query, 0)?, vec![7]);
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_constraints_use_validated_counts_without_payload_downloads() -> Result<()> {
+        let Some(provider) = ground_term_encoding_test_provider() else {
+            return Ok(());
+        };
+        let program = LogicProgram::compile(
+            "pred forbidden(u32). forbidden(9). :- forbidden(8). :- forbidden(X). ?- forbidden(X).",
+        )?;
+        let mut executor = program.prepare_executor(&provider, HashMap::new(), false)?;
+        executor.execute_plan(program.ordinary_plan("constraint count test")?)?;
+
+        provider.enable_strict_deterministic_d2h();
+        let violation = program.enforce_constraints(&provider, &executor);
+        provider.disable_strict_deterministic_d2h();
+        assert!(matches!(
+            violation,
+            Err(XlogError::Execution(message)) if message.contains("Constraint 1 violated")
+        ));
+        assert_eq!(provider.deterministic_d2h_violation_count(), 0);
+
+        // Keep the device count intact but make the reported capacity inconsistent.
+        executor
+            .store_mut()
+            .get_mut("__xlog_constraint_1")
+            .expect("second constraint result")
+            .set_row_capacity(0);
+        assert!(matches!(
+            program.enforce_constraints(&provider, &executor),
+            Err(XlogError::Kernel(message)) if message.contains("exceeds row capacity")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn recursive_query_with_satisfied_constraint_returns_exact_logical_rows() -> Result<()> {
+        let Some(provider) = ground_term_encoding_test_provider() else {
+            return Ok(());
+        };
+        let program = LogicProgram::compile(
+            "edge(1,2). edge(2,3). reach(X,Y) :- edge(X,Y). \
+             reach(X,Z) :- reach(X,Y), edge(Y,Z). :- reach(1,99). ?- reach(1,Z).",
+        )?;
+        let result = program.evaluate(provider.clone(), HashMap::new())?;
+        let query = &result.queries[0].buffer;
+        assert_eq!(provider.validated_logical_row_count(query)?, 2);
+        assert_eq!(
+            download_logic_rows(&provider, query)?,
+            vec![
+                vec![LogicScalarValue::U32(2)],
+                vec![LogicScalarValue::U32(3)]
+            ]
+        );
         Ok(())
     }
 
