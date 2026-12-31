@@ -51,7 +51,10 @@ mod wcoj_project;
 pub use csr::DeviceCsrMatrix;
 pub use fj::{FjNode, FjPlan, FjSubAtom};
 pub use fj_delta::{FjDeltaCols, FJ_DELTA_MAX_DOMAIN};
-pub use ilp_exact::{IlpExactTopkCandidate, IlpSoftScores, IlpSoftSemantics};
+pub use ilp_exact::{
+    IlpExactTopkCandidate, IlpSoftEnsembleVjpDevice, IlpSoftEnsembleVjpRequest, IlpSoftScores,
+    IlpSoftSemantics,
+};
 pub use ilp_exact_nary::{IlpExactNaryPatterns, IlpExactNaryRequest};
 
 /// Per-module PTX load timing (populated only when XLOG_WARMUP_PROFILE=1).
@@ -600,6 +603,12 @@ pub mod ilp_exact_kernels {
     pub const ILP_EXACT_SCORE_CHAIN_SMEM_U32: &str = "ilp_exact_score_chain_smem_u32";
     pub const ILP_EXACT_SELECT_TOPK: &str = "ilp_exact_select_topk";
     pub const ILP_SOFT_SCORE_F64: &str = "ilp_soft_score_f64";
+    pub const ILP_SOFT_ENSEMBLE_FORWARD_ACTIVATIONS_F64: &str =
+        "ilp_soft_ensemble_forward_activations_f64";
+    pub const ILP_SOFT_ENSEMBLE_COMBINE_VJP_F64: &str = "ilp_soft_ensemble_combine_vjp_f64";
+    pub const ILP_SOFT_ENSEMBLE_BACKPROP_FACTS_F64: &str = "ilp_soft_ensemble_backprop_facts_f64";
+    pub const ILP_SOFT_ENSEMBLE_FINALIZE_RULE_GRADS_F64: &str =
+        "ilp_soft_ensemble_finalize_rule_grads_f64";
 }
 
 /// Kernel function names in the n-ary exact-induction module.

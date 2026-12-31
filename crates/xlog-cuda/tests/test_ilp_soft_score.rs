@@ -5,7 +5,10 @@ mod common;
 use common::setup_provider;
 use xlog_core::{ScalarType, Schema};
 use xlog_cuda::kernel_manifest_data::KERNEL_MODULES;
-use xlog_cuda::{ilp_exact_kernels, CudaKernelProvider, IlpSoftSemantics, ILP_EXACT_MODULE};
+use xlog_cuda::{
+    ilp_exact_kernels, CudaKernelProvider, IlpSoftEnsembleVjpRequest, IlpSoftSemantics,
+    ILP_EXACT_MODULE,
+};
 
 #[test]
 fn ilp_soft_score_f64_is_registered_in_kernel_manifest() {
@@ -13,11 +16,18 @@ fn ilp_soft_score_f64_is_registered_in_kernel_manifest() {
         .iter()
         .find(|m| m.module_name == ILP_EXACT_MODULE)
         .expect("xlog_ilp_exact module must exist in kernel manifest");
-    assert!(
-        spec.kernels
-            .contains(&ilp_exact_kernels::ILP_SOFT_SCORE_F64),
-        "ilp_soft_score_f64 missing from xlog_ilp_exact kernel manifest"
-    );
+    for kernel in [
+        ilp_exact_kernels::ILP_SOFT_SCORE_F64,
+        ilp_exact_kernels::ILP_SOFT_ENSEMBLE_FORWARD_ACTIVATIONS_F64,
+        ilp_exact_kernels::ILP_SOFT_ENSEMBLE_COMBINE_VJP_F64,
+        ilp_exact_kernels::ILP_SOFT_ENSEMBLE_BACKPROP_FACTS_F64,
+        ilp_exact_kernels::ILP_SOFT_ENSEMBLE_FINALIZE_RULE_GRADS_F64,
+    ] {
+        assert!(
+            spec.kernels.contains(&kernel),
+            "{kernel} missing from xlog_ilp_exact kernel manifest"
+        );
+    }
 }
 
 #[test]
@@ -124,4 +134,79 @@ fn ilp_soft_score_f64_gpu_matches_analytic_expectations() {
         .expect("godel gpu score");
     assert!((godel.pos_soft_covered[1] - 0.8).abs() < 1e-12);
     assert!(godel.neg_soft_covered[1].abs() < 1e-12);
+}
+
+#[test]
+fn ilp_soft_ensemble_vjp_device_f64_zero_d2h_and_boundary_exactness() {
+    let Some(provider) = setup_provider() else {
+        eprintln!("Skipping: no CUDA device");
+        return;
+    };
+    let device = provider.device().inner();
+
+    // Rel 0: {(1,2,0.8), (1,3,1.0), (1,4,0.5)}
+    // Rel 1: {(2,4,0.9), (3,4,1.0), (1,4,0.7)}
+    // Includes exact 1.0 witness probability to exercise zero-safe Noisy-OR backward.
+    let rel0 = make_weighted_pair_buffer(&provider, &[1, 1, 1], &[2, 3, 4], &[0.8, 1.0, 0.5]);
+    let rel1 = make_weighted_pair_buffer(&provider, &[2, 3, 1], &[4, 4, 4], &[0.9, 1.0, 0.7]);
+    let queries = make_u64_pair_buffer(&provider, &[1, 9], &[4, 9]);
+
+    let upstream_host = [0.75f64, -0.25f64];
+    let mut d_upstream = provider.memory().alloc::<f64>(upstream_host.len()).unwrap();
+    device
+        .htod_sync_copy_into(&upstream_host, &mut d_upstream)
+        .unwrap();
+
+    // Cover all 4 topologies: Chain(0), Star(1), Fanout(2), Fanin(3).
+    let logits_host = [0.5f64, -0.3f64, 0.2f64, 1.1f64];
+    let mut d_logits = provider.memory().alloc::<f64>(logits_host.len()).unwrap();
+    device
+        .htod_sync_copy_into(&logits_host, &mut d_logits)
+        .unwrap();
+
+    for semantics in [
+        IlpSoftSemantics::ProbabilisticNoisyOr,
+        IlpSoftSemantics::GodelMaxMin,
+        IlpSoftSemantics::SmoothMaxProduct { beta: 3.5 },
+    ] {
+        provider.reset_host_transfer_stats();
+        let out = provider
+            .ilp_soft_ensemble_vjp_device_f64(&IlpSoftEnsembleVjpRequest {
+                candidate_buffers: &[&rel0, &rel1],
+                queries: &queries,
+                upstream_grad_pred: &d_upstream,
+                rule_topologies: &[0, 1, 2, 3],
+                rule_left_idx: &[0, 0, 0, 0],
+                rule_right_idx: &[1, 1, 1, 1],
+                rule_logits: &d_logits,
+                semantics,
+                l1_penalty: 0.05,
+            })
+            .expect("gpu batched vjp");
+        assert_eq!(
+            provider.d2h_transfer_count(),
+            0,
+            "ilp_soft_ensemble_vjp_device_f64 must perform zero D2H transfers"
+        );
+        assert_eq!(out.relation_offsets, vec![0, 3, 6]);
+
+        provider.device().synchronize().unwrap();
+        let mut preds = vec![0.0f64; 2];
+        let mut g_logits = vec![0.0f64; 4];
+        let mut g_facts = vec![0.0f64; 6];
+        device
+            .dtoh_sync_copy_into(&out.predictions, &mut preds)
+            .unwrap();
+        device
+            .dtoh_sync_copy_into(&out.grad_rule_logits, &mut g_logits)
+            .unwrap();
+        device
+            .dtoh_sync_copy_into(&out.grad_fact_probs, &mut g_facts)
+            .unwrap();
+
+        assert!(preds[0].is_finite() && preds[0] > 0.0 && preds[0] <= 1.0);
+        assert!(preds[1].abs() < 1e-12);
+        assert!(g_logits.iter().all(|v| v.is_finite()));
+        assert!(g_facts.iter().all(|v| v.is_finite()));
+    }
 }
