@@ -4027,7 +4027,7 @@ impl LogicProgram {
         &self,
         provider: &Arc<CudaKernelProvider>,
         runtime: &mut LogicSessionRuntime,
-        updated_edb: HashMap<String, CudaBuffer>,
+        mut updated_edb: HashMap<String, CudaBuffer>,
         preserve_edb: &[&str],
     ) -> Result<()> {
         self.validate_reusable_state_identity(&runtime.reusable_state_identity, "session runtime")?;
@@ -4068,7 +4068,16 @@ impl LogicProgram {
                 ))
             })?;
         }
-        let preserve_set: std::collections::HashSet<&str> = preserve_edb.iter().copied().collect();
+        let (reloaded_hybrid_base_facts, effective_preserve) = self
+            .prepare_reloaded_hybrid_base_facts(
+                provider,
+                plan,
+                &runtime.hybrid_base_facts,
+                &mut updated_edb,
+                preserve_edb,
+            )?;
+        let preserve_set: std::collections::HashSet<&str> =
+            effective_preserve.iter().copied().collect();
         let mut empty_relations: Vec<(&str, Schema)> = Vec::new();
         for (name, schema) in &self.schemas {
             if preserve_set.contains(name.as_str()) || updated_edb.contains_key(name) {
@@ -4076,15 +4085,8 @@ impl LogicProgram {
             }
             empty_relations.push((name.as_str(), schema.clone()));
         }
-        let reloaded_hybrid_base_facts = self.reload_hybrid_base_facts(
-            provider,
-            plan,
-            &runtime.hybrid_base_facts,
-            &updated_edb,
-            &preserve_set,
-        )?;
         runtime.executor.reload_relations_preserving_caches(
-            preserve_edb,
+            &effective_preserve,
             &empty_relations,
             updated_edb,
         )?;
@@ -4798,30 +4800,44 @@ impl LogicProgram {
         Ok(retained)
     }
 
-    fn reload_hybrid_base_facts(
+    fn prepare_reloaded_hybrid_base_facts<'a>(
         &self,
         provider: &Arc<CudaKernelProvider>,
         plan: &ExecutionPlan,
         prior_hybrid_base: &RelationStore,
-        updated_edb: &HashMap<String, CudaBuffer>,
-        preserve_set: &HashSet<&str>,
-    ) -> Result<RelationStore> {
-        let mut reloaded = RelationStore::new(provider.clone());
+        updated_edb: &mut HashMap<String, CudaBuffer>,
+        preserve_edb: &[&'a str],
+    ) -> Result<(RelationStore, Vec<&'a str>)> {
         let idb_heads = self.non_identity_idb_heads(plan);
-        for head in idb_heads {
-            if let Some(buffer) = updated_edb.get(head) {
+        let preserve_set: HashSet<&str> = preserve_edb.iter().copied().collect();
+        let mut reloaded = RelationStore::new(provider.clone());
+        // Preserved hybrid EDB+IDB heads cannot stay in `preserve_edb` verbatim
+        // because the executor store contains prior derived rows alongside base
+        // facts. Move non-empty retained base facts into `updated_edb` (unless
+        // explicitly replaced by caller `updated_edb`), and let empty hybrid
+        // heads clear via `empty_relations` so dependent caches invalidate.
+        for head in &idb_heads {
+            if let Some(buffer) = updated_edb.get(*head) {
                 if !buffer.is_empty() {
                     reloaded.put(head, provider.retain_buffer_shallow(buffer)?);
                 }
             } else if preserve_set.contains(head) {
                 if let Some(buffer) = prior_hybrid_base.get(head) {
                     if !buffer.is_empty() {
-                        reloaded.put(head, provider.retain_buffer_shallow(buffer)?);
+                        let base_for_store = provider.retain_buffer_shallow(buffer)?;
+                        let base_for_retain = provider.retain_buffer_shallow(buffer)?;
+                        updated_edb.insert((*head).to_string(), base_for_store);
+                        reloaded.put(head, base_for_retain);
                     }
                 }
             }
         }
-        Ok(reloaded)
+        let effective_preserve = preserve_edb
+            .iter()
+            .copied()
+            .filter(|name| !idb_heads.contains(name))
+            .collect();
+        Ok((reloaded, effective_preserve))
     }
 
     fn stage_ordinary_base_updates(
@@ -17949,6 +17965,55 @@ mod relation_delta_preparation_tests {
             sorted_u32(
                 &provider,
                 ip_runtime.materialized_store().get("cyc").expect("ip cyc")
+            ),
+            vec![1, 2, 3]
+        );
+        // Reloading `edge` to `{(1, 2)}` while preserving hybrid head `cyc` must
+        // drop prior derived tuples (`2`, `3`) and re-seed strictly from base `{1}`.
+        let mut reload_edges = HashMap::new();
+        reload_edges.insert(
+            "edge".to_string(),
+            provider.create_buffer_from_u32_columns(&[&[1], &[2]], ip_edge_schema.clone())?,
+        );
+        in_place_program.reload_edb_and_evaluate_session_runtime(
+            &provider,
+            &mut ip_runtime,
+            reload_edges,
+            &["cyc"],
+        )?;
+        assert_eq!(
+            sorted_u32(
+                &provider,
+                ip_runtime
+                    .materialized_store()
+                    .get("cyc")
+                    .expect("ip cyc after reload")
+            ),
+            vec![1],
+            "reload_edb preserving hybrid head must discard stale derived rows and keep base seed"
+        );
+        // Restore full graph before testing in-place delta retraction and base delete.
+        let mut restore_edges = HashMap::new();
+        restore_edges.insert(
+            "edge".to_string(),
+            provider.create_buffer_from_u32_columns(
+                &[&[1, 2, 3], &[2, 1, 1]],
+                ip_edge_schema.clone(),
+            )?,
+        );
+        in_place_program.reload_edb_and_evaluate_session_runtime(
+            &provider,
+            &mut ip_runtime,
+            restore_edges,
+            &["cyc"],
+        )?;
+        assert_eq!(
+            sorted_u32(
+                &provider,
+                ip_runtime
+                    .materialized_store()
+                    .get("cyc")
+                    .expect("ip cyc after restore reload")
             ),
             vec![1, 2, 3]
         );
