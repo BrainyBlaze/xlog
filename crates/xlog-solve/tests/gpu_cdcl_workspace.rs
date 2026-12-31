@@ -53,6 +53,62 @@ fn watch_propagation_crosses_chunk_boundaries() -> xlog_core::Result<()> {
 }
 
 #[test]
+fn shared_workspace_checks_learned_and_proof_storage_independently() -> xlog_core::Result<()> {
+    let _guard = solver_test_lock();
+    let Some(provider) = try_provider() else {
+        return Ok(());
+    };
+    let instance = SolveInstance::new(1, vec![Clause::new(vec![Literal::positive(0)])]);
+    let cnf = GpuCnf::from_host(&instance, &provider)?;
+    let mut config = GpuCdclConfig::default();
+    config.max_learned_clauses = 2;
+    config.max_learned_lits = 4;
+    config.max_proof_u32 = 8;
+    let owner = GpuCdclSolver::new(provider.clone(), config);
+    let mut ws = owner.new_workspace(1, 16)?;
+
+    // Spare base capacity lets the combined watch-list check pass in all cases.
+    let mut larger = config;
+    larger.max_learned_clauses += 1;
+    let solver = GpuCdclSolver::new(provider.clone(), larger);
+    assert!(matches!(
+        solver.solve_assumptions_ws(&mut ws, &cnf, 1, &[], 0),
+        Err(xlog_core::XlogError::CapacityExceeded {
+            required: 3,
+            limit: 2,
+            ..
+        })
+    ));
+    larger = config;
+    larger.max_learned_lits += 1;
+    let solver = GpuCdclSolver::new(provider.clone(), larger);
+    assert!(matches!(
+        solver.extract_mus_ws(&mut ws, &cnf, 1, &[], 0),
+        Err(xlog_core::XlogError::CapacityExceeded {
+            required: 5,
+            limit: 4,
+            ..
+        })
+    ));
+    larger = config;
+    larger.max_proof_u32 += 1;
+    let solver = GpuCdclSolver::new(provider, larger);
+    assert!(matches!(
+        solver.solve_cnf_ws(&mut ws, &cnf, 1, 1, 0),
+        Err(xlog_core::XlogError::CapacityExceeded {
+            required: 9,
+            limit: 8,
+            ..
+        })
+    ));
+    assert!(matches!(
+        owner.solve_assumptions_ws(&mut ws, &cnf, 1, &[], 0)?,
+        GpuCdclAssumptionOutcome::Sat { .. }
+    ));
+    Ok(())
+}
+
+#[test]
 fn assumption_queries_minimize_only_unsatisfiable_subsets_on_one_workspace() -> xlog_core::Result<()>
 {
     let _guard = solver_test_lock();

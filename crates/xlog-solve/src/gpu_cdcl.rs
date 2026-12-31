@@ -394,7 +394,30 @@ impl GpuCdclSolver {
             )));
         }
 
+        // The watch array covers both base and learned clauses. A larger
+        // base reservation cannot enlarge the separate learned arenas.
         let max_learned_clauses = self.config.max_learned_clauses as usize;
+        for (requested, available, unit) in [
+            (
+                max_learned_clauses,
+                ws.learned_deleted.len(),
+                "learned clauses",
+            ),
+            (
+                self.config.max_learned_lits as usize,
+                ws.learned_lits.len(),
+                "learned literals",
+            ),
+        ] {
+            if requested > available {
+                return Err(XlogError::CapacityExceeded {
+                    context: "GPU CDCL workspace".into(),
+                    required: requested as u64,
+                    limit: available as u64,
+                    unit: unit.into(),
+                });
+            }
+        }
         let max_total_clauses = (clause_cap as usize)
             .checked_add(max_learned_clauses)
             .ok_or_else(|| XlogError::Kernel("SAT clause capacity overflow".to_string()))?;
@@ -863,6 +886,14 @@ impl GpuCdclSolver {
             return Err(XlogError::Compilation(
                 "GpuCdclSolver requires max_proof_u32 >= 2".to_string(),
             ));
+        }
+        if self.config.max_proof_u32 as usize > ws.proof_data.len() {
+            return Err(XlogError::CapacityExceeded {
+                context: "GPU CDCL workspace proof storage".into(),
+                required: u64::from(self.config.max_proof_u32),
+                limit: ws.proof_data.len() as u64,
+                unit: "u32 words".into(),
+            });
         }
 
         // No-op: the sat_cdcl_solve kernel initializes all mutable state at launch.
