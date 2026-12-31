@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 
@@ -40,12 +41,18 @@ def validate_package_metadata(
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--cargo", default="Cargo.toml")
-    parser.add_argument("--metadata", default="cargo-metadata.json")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--metadata", default="cargo-metadata.json")
+    source.add_argument(
+        "--list-publishable",
+        action="store_true",
+        help="Validate the live workspace and list crates eligible for crates.io.",
+    )
     return parser.parse_args(argv)
 
 
-def load_metadata(metadata_path: Path, cargo_path: Path) -> dict:
-    if metadata_path.exists():
+def load_metadata(metadata_path: Path | None, cargo_path: Path) -> dict:
+    if metadata_path is not None and metadata_path.exists():
         return json.loads(metadata_path.read_text(encoding="utf-8"))
 
     proc = subprocess.run(
@@ -64,9 +71,7 @@ def load_metadata(metadata_path: Path, cargo_path: Path) -> dict:
     )
     if proc.returncode != 0:
         detail = proc.stderr.strip() or proc.stdout.strip() or "cargo metadata failed"
-        raise RuntimeError(
-            f"Could not load package metadata from {metadata_path}: {detail}"
-        )
+        raise RuntimeError(f"Could not load package metadata for {cargo_path}: {detail}")
 
     return json.loads(proc.stdout)
 
@@ -75,7 +80,7 @@ def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
 
     cargo_path = Path(args.cargo)
-    metadata_path = Path(args.metadata)
+    metadata_path = None if args.list_publishable else Path(args.metadata)
 
     metadata = load_metadata(metadata_path, cargo_path)
 
@@ -83,8 +88,15 @@ def main(argv: list[str] | None = None) -> int:
         metadata=metadata,
     )
     if errors:
-        print("\n".join(errors))
+        print("\n".join(errors), file=sys.stderr)
         return 1
+
+    if args.list_publishable:
+        for package in metadata["packages"]:
+            registries = package["publish"]
+            if registries is None or "crates-io" in registries:
+                print(package["name"])
+        return 0
 
     print("Workspace package metadata validated.")
     return 0

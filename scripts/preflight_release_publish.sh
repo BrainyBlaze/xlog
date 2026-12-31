@@ -7,6 +7,7 @@ usage: scripts/preflight_release_publish.sh [--dry-run]
 
 Validate the release publish surface that can be checked before crates.io knows
 about a new interdependent workspace version wave.
+Dry runs read locked workspace metadata but do not package or publish crates.
 EOF
 }
 
@@ -34,33 +35,12 @@ done
 
 cd "$repo_root"
 
-publishable_crates=(
-  xlog-core
-  xlog-ir
-  xlog-cuda
-  xlog-stats
-  xlog-runtime
-  xlog-logic
-  xlog-solve
-  xlog-gpu
-  xlog-prob
-  xlog-cli
-)
-
 print_cmd() {
   printf '+'
   for arg in "$@"; do
     printf ' %q' "$arg"
   done
   printf '\n'
-}
-
-run_cmd() {
-  print_cmd "$@"
-  if [[ "$dry_run" == "1" ]]; then
-    return 0
-  fi
-  "$@"
 }
 
 run_quiet_cmd() {
@@ -71,11 +51,17 @@ run_quiet_cmd() {
   "$@" >/dev/null
 }
 
-run_cmd python3 scripts/validate_package_metadata.py
+metadata_cmd=(python3 scripts/validate_package_metadata.py --list-publishable)
+print_cmd "${metadata_cmd[@]}"
+publishable_crates="$("${metadata_cmd[@]}")"
+if [[ -z "$publishable_crates" ]]; then
+  echo "No workspace packages are publishable to crates.io." >&2
+  exit 1
+fi
 
-for crate in "${publishable_crates[@]}"; do
+while IFS= read -r crate; do
   run_quiet_cmd cargo package --locked --allow-dirty --no-verify --list -p "$crate"
-done
+done <<< "$publishable_crates"
 
 if [[ "$dry_run" == "1" ]]; then
   echo "Dry run complete."
