@@ -10,18 +10,13 @@ use xlog_cuda::provider::{sat_kernels, SAT_MODULE};
 use xlog_cuda::{AsKernelParam, CudaKernelProvider, LaunchAsync};
 
 use crate::gpu_cnf::GpuCnf;
-use crate::Literal;
 
 mod assumptions;
+mod device;
 mod mus;
-use assumptions::{validate_assumptions, AssumptionBuffers};
+use assumptions::AssumptionBuffers;
+pub use device::GpuDeviceMus;
 pub use mus::GpuMusOutcome;
-
-enum AssumptionVerdict {
-    Sat,
-    Unsat(Vec<Literal>),
-    BudgetExhausted,
-}
 
 pub(crate) fn remaining_conflict_budget(max_conflicts: u32, used_conflicts: u64) -> Option<u32> {
     if max_conflicts == 0 {
@@ -42,6 +37,7 @@ const SAT_STATUS_SAT: i32 = 1;
 /// `SAT_STATUS_BUDGET_EXHAUSTED`). INDETERMINATE — the verifier must treat this
 /// as a fail-closed decline, never as a proof.
 const SAT_STATUS_BUDGET_EXHAUSTED: i32 = 2;
+const SAT_STATUS_TRIMMED: i32 = 3;
 
 const SAT_ERR_OK: i32 = 0;
 const SAT_ERR_LEARNED_CLAUSES_OVERFLOW: i32 = 1;
@@ -160,6 +156,27 @@ pub struct GpuCdclConfig {
     pub max_conflicts: u32,
 }
 
+impl GpuCdclConfig {
+    fn validate_arenas(&self) -> Result<()> {
+        if self.max_learned_clauses == 0 {
+            return Err(XlogError::Compilation(
+                "GpuCdclSolver requires max_learned_clauses > 0".to_string(),
+            ));
+        }
+        if self.max_learned_lits == 0 {
+            return Err(XlogError::Compilation(
+                "GpuCdclSolver requires max_learned_lits > 0".to_string(),
+            ));
+        }
+        if self.max_proof_u32 < 2 {
+            return Err(XlogError::Compilation(
+                "GpuCdclSolver requires max_proof_u32 >= 2".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl Default for GpuCdclConfig {
     fn default() -> Self {
         Self {
@@ -237,6 +254,7 @@ pub struct GpuCdclWorkspace {
     pub(crate) out_error: TrackedCudaSlice<i32>,  // 1
     pub(crate) out_learned_count: TrackedCudaSlice<u32>, // 1
     assumption_buffers: Option<AssumptionBuffers>,
+    assumption_scratch: Option<TrackedCudaSlice<i32>>,
 }
 
 impl GpuCdclWorkspace {
@@ -380,12 +398,44 @@ impl GpuCdclSolver {
         Ok(())
     }
 
+    fn require_decision_inputs(
+        &self,
+        cnf: &GpuCnf,
+        compile_needed: &TrackedCudaSlice<u32>,
+        decision_base_limit: &TrackedCudaSlice<u32>,
+        decision_extra_base: &TrackedCudaSlice<u32>,
+        decision_extra_count: &TrackedCudaSlice<u32>,
+    ) -> Result<()> {
+        cnf.require_provider_memory(&self.provider, "GPU CDCL solver provider boundary")?;
+        if cnf.var_cap == 0 {
+            return Err(XlogError::Compilation(
+                "GpuCdclSolver requires num_vars > 0".to_string(),
+            ));
+        }
+        for (name, value) in [
+            ("compile_needed", compile_needed),
+            ("decision_base_limit", decision_base_limit),
+            ("decision_extra_base", decision_extra_base),
+            ("decision_extra_count", decision_extra_count),
+        ] {
+            self.require_slice_on_provider(name, value)?;
+            if value.len() != 1 {
+                return Err(XlogError::Compilation(format!(
+                    "GpuCdclSolver requires {name} len=1, got {}",
+                    value.len()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn require_workspace_capacity_for_cnf(
         &self,
         ws: &GpuCdclWorkspace,
         var_cap: u32,
         clause_cap: u32,
     ) -> Result<()> {
+        self.config.validate_arenas()?;
         let num_vars_cap = var_cap as usize;
         if num_vars_cap > ws.var_cap {
             return Err(XlogError::Kernel(format!(
@@ -458,21 +508,7 @@ impl GpuCdclSolver {
                 "GpuCdclSolver workspace requires max_var_cap > 0".to_string(),
             ));
         }
-        if self.config.max_learned_clauses == 0 {
-            return Err(XlogError::Compilation(
-                "GpuCdclSolver requires max_learned_clauses > 0".to_string(),
-            ));
-        }
-        if self.config.max_learned_lits == 0 {
-            return Err(XlogError::Compilation(
-                "GpuCdclSolver requires max_learned_lits > 0".to_string(),
-            ));
-        }
-        if self.config.max_proof_u32 < 2 {
-            return Err(XlogError::Compilation(
-                "GpuCdclSolver requires max_proof_u32 >= 2".to_string(),
-            ));
-        }
+        self.config.validate_arenas()?;
 
         let max_total_clauses = num_clauses_cap
             .checked_add(max_learned_clauses)
@@ -534,6 +570,7 @@ impl GpuCdclSolver {
             out_error: memory.alloc::<i32>(1)?,
             out_learned_count: memory.alloc::<u32>(1)?,
             assumption_buffers: None,
+            assumption_scratch: None,
         })
     }
 
@@ -557,56 +594,14 @@ impl GpuCdclSolver {
         let num_vars_cap = cnf.var_cap as usize;
         let num_clauses_cap = cnf.clause_cap as usize;
 
-        cnf.require_provider_memory(&self.provider, "GPU CDCL solver provider boundary")?;
-        self.require_slice_on_provider("compile_needed", compile_needed)?;
-        self.require_slice_on_provider("decision_base_limit", decision_base_limit)?;
-        self.require_slice_on_provider("decision_extra_base", decision_extra_base)?;
-        self.require_slice_on_provider("decision_extra_count", decision_extra_count)?;
-        if compile_needed.len() != 1 {
-            return Err(XlogError::Compilation(format!(
-                "GpuCdclSolver requires compile_needed len=1, got {}",
-                compile_needed.len()
-            )));
-        }
-
-        if cnf.var_cap == 0 {
-            return Err(XlogError::Compilation(
-                "GpuCdclSolver requires num_vars > 0".to_string(),
-            ));
-        }
-        if decision_base_limit.len() != 1 {
-            return Err(XlogError::Compilation(format!(
-                "GpuCdclSolver requires decision_base_limit len=1, got {}",
-                decision_base_limit.len()
-            )));
-        }
-        if decision_extra_base.len() != 1 {
-            return Err(XlogError::Compilation(format!(
-                "GpuCdclSolver requires decision_extra_base len=1, got {}",
-                decision_extra_base.len()
-            )));
-        }
-        if decision_extra_count.len() != 1 {
-            return Err(XlogError::Compilation(format!(
-                "GpuCdclSolver requires decision_extra_count len=1, got {}",
-                decision_extra_count.len()
-            )));
-        }
-        if self.config.max_learned_clauses == 0 {
-            return Err(XlogError::Compilation(
-                "GpuCdclSolver requires max_learned_clauses > 0".to_string(),
-            ));
-        }
-        if self.config.max_learned_lits == 0 {
-            return Err(XlogError::Compilation(
-                "GpuCdclSolver requires max_learned_lits > 0".to_string(),
-            ));
-        }
-        if self.config.max_proof_u32 < 2 {
-            return Err(XlogError::Compilation(
-                "GpuCdclSolver requires max_proof_u32 >= 2".to_string(),
-            ));
-        }
+        self.require_decision_inputs(
+            cnf,
+            compile_needed,
+            decision_base_limit,
+            decision_extra_base,
+            decision_extra_count,
+        )?;
+        self.config.validate_arenas()?;
 
         let max_learned_clauses = self.config.max_learned_clauses as usize;
         let max_learned_lits = self.config.max_learned_lits as usize;
@@ -833,60 +828,15 @@ impl GpuCdclSolver {
         import_existing_learned: bool,
         max_conflicts: u32,
     ) -> Result<()> {
-        cnf.require_provider_memory(&self.provider, "GPU CDCL solver provider boundary")?;
+        self.require_decision_inputs(
+            cnf,
+            compile_needed,
+            decision_base_limit,
+            decision_extra_base,
+            decision_extra_count,
+        )?;
         self.require_workspace_on_provider(ws)?;
-        self.require_slice_on_provider("compile_needed", compile_needed)?;
-        self.require_slice_on_provider("decision_base_limit", decision_base_limit)?;
-        self.require_slice_on_provider("decision_extra_base", decision_extra_base)?;
-        self.require_slice_on_provider("decision_extra_count", decision_extra_count)?;
-        if compile_needed.len() != 1 {
-            return Err(XlogError::Compilation(format!(
-                "GpuCdclSolver requires compile_needed len=1, got {}",
-                compile_needed.len()
-            )));
-        }
-
         self.require_workspace_capacity_for_cnf(ws, cnf.var_cap, cnf.clause_cap)?;
-
-        // Replicate all validation checks from the existing launch method.
-        if cnf.var_cap == 0 {
-            return Err(XlogError::Compilation(
-                "GpuCdclSolver requires num_vars > 0".to_string(),
-            ));
-        }
-        if decision_base_limit.len() != 1 {
-            return Err(XlogError::Compilation(format!(
-                "GpuCdclSolver requires decision_base_limit len=1, got {}",
-                decision_base_limit.len()
-            )));
-        }
-        if decision_extra_base.len() != 1 {
-            return Err(XlogError::Compilation(format!(
-                "GpuCdclSolver requires decision_extra_base len=1, got {}",
-                decision_extra_base.len()
-            )));
-        }
-        if decision_extra_count.len() != 1 {
-            return Err(XlogError::Compilation(format!(
-                "GpuCdclSolver requires decision_extra_count len=1, got {}",
-                decision_extra_count.len()
-            )));
-        }
-        if self.config.max_learned_clauses == 0 {
-            return Err(XlogError::Compilation(
-                "GpuCdclSolver requires max_learned_clauses > 0".to_string(),
-            ));
-        }
-        if self.config.max_learned_lits == 0 {
-            return Err(XlogError::Compilation(
-                "GpuCdclSolver requires max_learned_lits > 0".to_string(),
-            ));
-        }
-        if self.config.max_proof_u32 < 2 {
-            return Err(XlogError::Compilation(
-                "GpuCdclSolver requires max_proof_u32 >= 2".to_string(),
-            ));
-        }
         if self.config.max_proof_u32 as usize > ws.proof_data.len() {
             return Err(XlogError::CapacityExceeded {
                 context: "GPU CDCL workspace proof storage".into(),
@@ -1101,211 +1051,6 @@ impl GpuCdclSolver {
             .iter()
             .map(|&value| value > 0)
             .collect())
-    }
-
-    /// Solve a GPU-resident CNF under a set of assumptions and extract a certified
-    /// UNSAT core on unsatisfiability, reusing a pre-allocated [`GpuCdclWorkspace`].
-    ///
-    /// Validates `num_vars` against the logical variable count on the device.
-    /// Checks every input literal, deduplicates repetitions and short-circuits
-    /// complementary assumptions (`+v` and `-v`) into a two-literal core.
-    /// For an inclusion-minimal result use [`Self::extract_mus_ws`].
-    /// `max_conflicts == 0` disables the per-call conflict cap. Fixed-capacity
-    /// learned-arena overflows surface as typed [`XlogError::CapacityExceeded`].
-    pub fn solve_assumptions_ws(
-        &self,
-        ws: &mut GpuCdclWorkspace,
-        cnf: &GpuCnf,
-        num_vars: u32,
-        assumptions: &[Literal],
-        max_conflicts: u32,
-    ) -> Result<GpuCdclAssumptionOutcome> {
-        cnf.require_provider_memory(
-            &self.provider,
-            "GPU CDCL assumption solver provider boundary",
-        )?;
-        self.require_workspace_on_provider(ws)?;
-        self.require_workspace_capacity_for_cnf(ws, cnf.var_cap, cnf.clause_cap)?;
-
-        let actual_vars = self.provider.dtoh_scalar_untracked(&cnf.num_vars, 0)?;
-        validate_assumptions(assumptions, num_vars, actual_vars, cnf.var_cap)?;
-        let (verdict, conflicts) = self.check_assumptions(ws, cnf, assumptions, max_conflicts)?;
-        Ok(match verdict {
-            AssumptionVerdict::Sat => GpuCdclAssumptionOutcome::Sat {
-                assignment: self.read_assignment(ws, num_vars)?,
-                conflicts,
-            },
-            AssumptionVerdict::Unsat(core) => GpuCdclAssumptionOutcome::Unsat { core, conflicts },
-            AssumptionVerdict::BudgetExhausted => {
-                GpuCdclAssumptionOutcome::BudgetExhausted { conflicts }
-            }
-        })
-    }
-
-    // Deletion trials reuse the validated CNF and never need a satisfying assignment.
-    fn check_assumptions(
-        &self,
-        ws: &mut GpuCdclWorkspace,
-        cnf: &GpuCnf,
-        assumptions: &[Literal],
-        max_conflicts: u32,
-    ) -> Result<(AssumptionVerdict, u32)> {
-        // Canonicalize assumptions to pairwise-distinct variables (required by kernel trail_lim).
-        let mut seen_var: std::collections::HashMap<u32, bool> =
-            std::collections::HashMap::with_capacity(assumptions.len());
-        let mut dimacs_assumptions: Vec<i32> = Vec::with_capacity(assumptions.len());
-        for &lit in assumptions {
-            if let Some(&prev_neg) = seen_var.get(&lit.var) {
-                if prev_neg != lit.negated {
-                    return Ok((
-                        AssumptionVerdict::Unsat(vec![Literal::new(lit.var, prev_neg), lit]),
-                        0,
-                    ));
-                }
-                continue;
-            }
-            seen_var.insert(lit.var, lit.negated);
-            dimacs_assumptions.push(lit.to_dimacs());
-        }
-
-        let buffers =
-            AssumptionBuffers::prepare(&mut ws.assumption_buffers, self, &dimacs_assumptions)?;
-
-        let sat_fn = self
-            .provider
-            .device()
-            .inner()
-            .get_func(SAT_MODULE, sat_kernels::SAT_CDCL_SOLVE_ASSUMPTIONS)
-            .ok_or_else(|| {
-                XlogError::Kernel("sat_cdcl_solve_assumptions kernel not found".to_string())
-            })?;
-
-        let cnf_var_cap = cnf.var_cap;
-        let cnf_clause_cap = cnf.clause_cap;
-        let cfg_max_learned_clauses = self.config.max_learned_clauses;
-        let cfg_max_learned_lits = self.config.max_learned_lits;
-        let cfg_restart_base = self.config.restart_base;
-        let cfg_reduce_interval = self.config.reduce_interval;
-        let cfg_max_conflicts = max_conflicts;
-
-        let mut params: Vec<*mut c_void> = vec![
-            (&buffers.compile_needed).as_kernel_param(),
-            (&cnf.clause_offsets).as_kernel_param(),
-            (&cnf.literals).as_kernel_param(),
-            (&cnf.num_vars).as_kernel_param(),
-            (&cnf.num_clauses).as_kernel_param(),
-            (&cnf.num_vars).as_kernel_param(), // decision_base_limit = all vars
-            (&buffers.input).as_kernel_param(),
-            (&buffers.count).as_kernel_param(),
-            cnf_var_cap.as_kernel_param(),
-            cnf_clause_cap.as_kernel_param(),
-            cfg_max_learned_clauses.as_kernel_param(),
-            cfg_max_learned_lits.as_kernel_param(),
-            cfg_restart_base.as_kernel_param(),
-            cfg_reduce_interval.as_kernel_param(),
-            cfg_max_conflicts.as_kernel_param(),
-            (&ws.assign).as_kernel_param(),
-            (&ws.level).as_kernel_param(),
-            (&ws.reason).as_kernel_param(),
-            (&ws.var_activity).as_kernel_param(),
-            (&ws.var_phase).as_kernel_param(),
-            (&ws.decision_heap).as_kernel_param(),
-            (&ws.decision_heap_pos).as_kernel_param(),
-            (&ws.trail).as_kernel_param(),
-            (&ws.trail_lim).as_kernel_param(),
-            (&ws.seen).as_kernel_param(),
-            (&ws.learnt_tmp).as_kernel_param(),
-            (&ws.proof_vars_tmp).as_kernel_param(),
-            (&ws.proof_reason_tmp).as_kernel_param(),
-            (&ws.watch0_pos).as_kernel_param(),
-            (&ws.watch1_pos).as_kernel_param(),
-            (&ws.watch_head).as_kernel_param(),
-            (&ws.watch_next).as_kernel_param(),
-            (&ws.watch_prev).as_kernel_param(),
-            (&ws.learned_offsets).as_kernel_param(),
-            (&ws.learned_lits).as_kernel_param(),
-            (&ws.learned_deleted).as_kernel_param(),
-            (&ws.learned_lbd).as_kernel_param(),
-            (&ws.learned_activity).as_kernel_param(),
-            (&ws.learned_locked).as_kernel_param(),
-            (&ws.out_status).as_kernel_param(),
-            (&ws.out_error).as_kernel_param(),
-            (&ws.out_learned_count).as_kernel_param(),
-            (&buffers.core).as_kernel_param(),
-            (&buffers.core_len).as_kernel_param(),
-        ];
-
-        // SAFETY: parameter order matches sat_cdcl_solve_assumptions. The input
-        // count bounds both arrays. The exclusive workspace owns them through
-        // synchronization, before reading the output or reusing the input.
-        unsafe {
-            sat_fn.clone().launch(
-                LaunchConfig {
-                    grid_dim: (1, 1, 1),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: 0,
-                },
-                &mut params,
-            )
-        }
-        .map_err(|e| {
-            XlogError::Kernel(format!(
-                "Failed to launch sat_cdcl_solve_assumptions kernel: {e}"
-            ))
-        })?;
-
-        self.provider.device().synchronize()?;
-
-        let status = self
-            .provider
-            .dtoh_scalar_untracked(&ws.out_status, 0)
-            .map_err(|e| XlogError::Kernel(format!("Failed to read GPU CDCL status: {e}")))?;
-        let error = self
-            .provider
-            .dtoh_scalar_untracked(&ws.out_error, 0)
-            .map_err(|e| XlogError::Kernel(format!("Failed to read GPU CDCL error: {e}")))?;
-        let conflicts = self
-            .provider
-            .dtoh_scalar_untracked(&ws.out_learned_count, 0)
-            .map_err(|e| XlogError::Kernel(format!("Failed to read GPU CDCL conflicts: {e}")))?;
-
-        if error != SAT_ERR_OK {
-            return match error {
-                SAT_ERR_LEARNED_CLAUSES_OVERFLOW => Err(XlogError::CapacityExceeded {
-                    context: "GPU CDCL assumption learned clause arena overflow".to_string(),
-                    required: u64::from(self.config.max_learned_clauses).saturating_add(1),
-                    limit: u64::from(self.config.max_learned_clauses),
-                    unit: "learned clauses".to_string(),
-                }),
-                SAT_ERR_LEARNED_LITS_OVERFLOW => Err(XlogError::CapacityExceeded {
-                    context: "GPU CDCL assumption learned literal arena overflow".to_string(),
-                    required: u64::from(self.config.max_learned_lits).saturating_add(1),
-                    limit: u64::from(self.config.max_learned_lits),
-                    unit: "learned literals".to_string(),
-                }),
-                SAT_ERR_WATCH_OVERFLOW => Err(XlogError::CapacityExceeded {
-                    context: "GPU CDCL assumption watch-list arena overflow".to_string(),
-                    required: (ws.clause_total_cap as u64).saturating_add(1),
-                    limit: ws.clause_total_cap as u64,
-                    unit: "clauses".to_string(),
-                }),
-                other => Err(XlogError::Kernel(format!(
-                    "GPU CDCL assumption kernel failed with status={status} error={other}"
-                ))),
-            };
-        }
-
-        match status {
-            SAT_STATUS_BUDGET_EXHAUSTED => Ok((AssumptionVerdict::BudgetExhausted, conflicts)),
-            SAT_STATUS_UNSAT => Ok((
-                AssumptionVerdict::Unsat(buffers.read_core(&self.provider, seen_var)?),
-                conflicts,
-            )),
-            SAT_STATUS_SAT => Ok((AssumptionVerdict::Sat, conflicts)),
-            other => Err(XlogError::Kernel(format!(
-                "GPU CDCL assumption solver returned unknown status {other}"
-            ))),
-        }
     }
 
     /// Launch CDCL and return raw device outputs without enforcing SAT/UNSAT on device.
