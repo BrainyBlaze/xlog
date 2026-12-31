@@ -96,6 +96,39 @@ pub(crate) struct ProvenanceRule {
     pub(crate) rule_text: String,
 }
 
+/// Rules with a common head share its strongly connected component (SCC).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ProvenanceHead {
+    pub(crate) rules: Vec<ProvenanceRule>,
+    pub(crate) component: Option<usize>,
+}
+
+pub(crate) fn index_provenance_rules<'a>(
+    rules: impl Iterator<Item = &'a Rule>,
+    components: &[Vec<String>],
+) -> HashMap<String, ProvenanceHead> {
+    let mut heads: HashMap<String, ProvenanceHead> = HashMap::new();
+    for (index, rule) in rules.enumerate() {
+        heads
+            .entry(rule.head.predicate.clone())
+            .or_default()
+            .rules
+            .push(ProvenanceRule {
+                index,
+                rule: rule.clone(),
+                rule_text: format_rule_text(rule),
+            });
+    }
+    for (id, members) in components.iter().enumerate() {
+        for name in members {
+            if let Some(head) = heads.get_mut(name) {
+                head.component = Some(id);
+            }
+        }
+    }
+    heads
+}
+
 /// Compiled constraint check descriptor.
 #[derive(Debug, Clone)]
 pub(crate) struct CompiledConstraint {
@@ -136,7 +169,7 @@ pub struct CpuProgram {
     /// Authored queries compiled into final query relations.
     pub(crate) queries: Vec<CompiledQuery>,
     /// Normalized derivation rules indexed by head predicate for on-demand Why-Provenance.
-    pub(crate) rules_by_head: HashMap<String, Vec<ProvenanceRule>>,
+    pub(crate) rules_by_head: HashMap<String, ProvenanceHead>,
     /// Whether the program explicitly declares `#pragma epistemic_mode = faeel` or modal literals.
     pub(crate) has_epistemic_modals: bool,
 }
@@ -243,27 +276,16 @@ fn compile_normalized_program(program: Program) -> Result<CpuProgram> {
         }
     }
 
-    // Step 3: Build rules-by-head inventory for on-demand Why-Provenance.
-    let mut rules_by_head: HashMap<String, Vec<ProvenanceRule>> = HashMap::new();
-    for (idx, rule) in derivation_rules.iter().enumerate() {
-        let rule_text = format_rule_text(rule);
-        rules_by_head
-            .entry(rule.head.predicate.clone())
-            .or_default()
-            .push(ProvenanceRule {
-                index: idx,
-                rule: rule.clone(),
-                rule_text,
-            });
-    }
-
-    // Step 4: Tarjan SCC decomposition over all derived predicates (treating
+    // Step 3: Tarjan SCC decomposition over all derived predicates (treating
     // positive, negated, and epistemic dependencies uniformly).
     let head_preds: BTreeSet<String> = derivation_rules
         .iter()
         .map(|r| r.head.predicate.clone())
         .collect();
     let sccs = compute_topological_sccs(&head_preds, &derivation_rules);
+
+    // Step 4: Retain the same component membership for on-demand explanations.
+    let rules_by_head = index_provenance_rules(derivation_rules.iter(), &sccs);
 
     // Step 5: Compile each SCC in bottom-up topological order.
     let mut strata: Vec<CompiledStratum> = Vec::with_capacity(sccs.len());
