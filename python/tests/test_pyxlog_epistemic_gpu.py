@@ -101,6 +101,45 @@ def test_fork_cow_keeps_both_wfs_bounds_and_separate_hypotheses() -> None:
         assert branch.explain("cyc", (3 - true_value,)).target.truth == "false"
 
 
+def test_recursive_know_premise_survives_fork_and_child_retraction() -> None:
+    program = pyxlog.LogicProgram.compile(
+        """
+        #pragma epistemic_mode = faeel
+        pred edge(u32, u32).
+        pred cyc(u32).
+        edge(1, 2).
+        edge(2, 1).
+        cyc(1).
+        cyc(X) :- edge(X, Y), know cyc(Y).
+        ?- cyc(X).
+        """,
+        memory_mb=256,
+    )
+    parent = program.session()
+    parent.evaluate()
+    proof = parent.explain("cyc", (2,))
+    assert proof.target.truth == "true"
+    support = proof.root().derivations[0].premises
+    expected = {
+        ("positive", (2, 1)),
+        ("know", (1,)),
+    }
+    assert {(p.kind, p.atom.tuple) for p in support} == expected
+    child = parent.fork_cow()
+    assert child.explain("cyc", (2,)).to_dict() == proof.to_dict()
+    columns = [torch.tensor([x], device="cuda", dtype=torch.int32) for x in (2, 1)]
+    child.delete_relation("edge", columns)
+    assert child.explain("cyc", (1,)).target.truth == "true"
+    assert child.explain("cyc", (2,)).target.truth == "false"
+    assert parent.explain("cyc", (2,)).to_dict() == proof.to_dict()
+    child.insert_relation("edge", columns)
+    restored = child.explain("cyc", (2,))
+    assert restored.target.truth == "true"
+    support = restored.root().derivations[0].premises
+    assert {(p.kind, p.atom.tuple) for p in support} == expected
+    assert parent.explain("cyc", (2,)).to_dict() == proof.to_dict()
+
+
 def test_session_uses_both_wfs_bounds_and_keeps_them_on_delta_rejection() -> None:
     session = _wfs_cycle_session()
 
