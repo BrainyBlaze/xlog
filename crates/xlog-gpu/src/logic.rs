@@ -4666,10 +4666,14 @@ impl LogicProgram {
             self.evaluate_with_session_runtime(provider.clone(), &mut working_runtime)?;
         }
 
-        let delta_stats = working_runtime.executor.apply_deltas_and_recompute(
-            self.ordinary_plan("session relation-delta recompute")?,
-            &deltas,
-        )?;
+        let ordinary_plan = self.ordinary_plan("session relation-delta recompute")?;
+        let delta_stats = working_runtime
+            .executor
+            .apply_deltas_and_recompute_with_base_facts(
+                ordinary_plan,
+                &deltas,
+                Some(relation_store),
+            )?;
         let violations = self.collect_violated_constraints_in_store(
             provider.as_ref(),
             working_runtime.executor.store(),
@@ -4684,22 +4688,14 @@ impl LogicProgram {
             ));
         }
 
-        let mut staged_base_updates = Vec::with_capacity(changed_relation_names.len());
-        for name in &changed_relation_names {
-            let updated = working_runtime.executor.store().get(name).ok_or_else(|| {
-                XlogError::Execution(format!(
-                    "Delta relation {} missing after runtime recompute",
-                    name
-                ))
-            })?;
-            let context = format!("cloning staged base relation '{name}'");
-            staged_base_updates.push((
-                name.clone(),
-                provider
-                    .clone_buffer(updated)
-                    .map_err(|error| relation_clone_error(context, error))?,
-            ));
-        }
+        let staged_base_updates = self.stage_ordinary_base_updates(
+            provider.as_ref(),
+            ordinary_plan,
+            relation_store,
+            working_runtime.executor.store(),
+            &deltas,
+            &changed_relation_names,
+        )?;
         let prospective_cached_store = Some(self.bind_materialized_store(
             self.clone_prepared_relation_snapshot(&provider, working_runtime.executor.store())?,
         ));
@@ -4732,6 +4728,116 @@ impl LogicProgram {
                 report,
             },
         ))
+    }
+
+    fn stage_ordinary_base_updates(
+        &self,
+        provider: &CudaKernelProvider,
+        ordinary_plan: &ExecutionPlan,
+        relation_store: &RelationStore,
+        working_store: &RelationStore,
+        deltas: &HashMap<String, RelationDelta>,
+        changed_relation_names: &[String],
+    ) -> Result<Vec<(String, CudaBuffer)>> {
+        let rel_names: HashMap<RelId, &str> = self
+            .rel_ids
+            .iter()
+            .map(|(name, rel_id)| (*rel_id, name.as_str()))
+            .collect();
+        let non_identity_idb_heads: HashSet<&str> = ordinary_plan
+            .rules_by_scc
+            .iter()
+            .flat_map(|rules| rules.iter())
+            .filter(|rule| {
+                !matches!(
+                    &rule.body,
+                    xlog_ir::RirNode::Scan { rel }
+                        if rel_names.get(rel).is_some_and(|name| *name == rule.head.as_str())
+                )
+            })
+            .map(|rule| rule.head.as_str())
+            .collect();
+
+        let mut staged_base_updates = Vec::with_capacity(changed_relation_names.len());
+        for name in changed_relation_names {
+            let context = format!("cloning staged base relation '{name}'");
+            let staged = if non_identity_idb_heads.contains(name.as_str()) {
+                self.stage_hybrid_base_update(provider, relation_store, deltas, name, &context)?
+            } else {
+                let updated = working_store.get(name).ok_or_else(|| {
+                    XlogError::Execution(format!(
+                        "Delta relation {} missing after runtime recompute",
+                        name
+                    ))
+                })?;
+                provider
+                    .clone_buffer(updated)
+                    .map_err(|error| relation_clone_error(context, error))?
+            };
+            staged_base_updates.push((name.clone(), staged));
+        }
+        Ok(staged_base_updates)
+    }
+
+    fn stage_hybrid_base_update(
+        &self,
+        provider: &CudaKernelProvider,
+        relation_store: &RelationStore,
+        deltas: &HashMap<String, RelationDelta>,
+        name: &str,
+        context: &str,
+    ) -> Result<CudaBuffer> {
+        let delta = deltas.get(name).ok_or_else(|| {
+            XlogError::Execution(format!(
+                "Delta relation {name} missing while staging hybrid base update"
+            ))
+        })?;
+        let existing = relation_store.get(name);
+        let schema = existing
+            .map(|buffer| buffer.schema().clone())
+            .or_else(|| delta.insert.as_ref().map(|buffer| buffer.schema().clone()))
+            .or_else(|| delta.delete.as_ref().map(|buffer| buffer.schema().clone()))
+            .ok_or_else(|| {
+                XlogError::Execution(format!(
+                    "Delta update for {name} has no existing relation and no schema"
+                ))
+            })?;
+        let mut updated = match existing {
+            Some(buffer) if delta.delete.is_some() || delta.insert.is_some() => provider
+                .retain_buffer_shallow(buffer)
+                .map_err(|error| relation_clone_error(context.to_string(), error))?,
+            Some(buffer) => provider
+                .clone_buffer(buffer)
+                .map_err(|error| relation_clone_error(context.to_string(), error))?,
+            None => provider
+                .create_empty_buffer(schema)
+                .map_err(|error| relation_clone_error(context.to_string(), error))?,
+        };
+        if let Some(delete_buf) = &delta.delete {
+            if provider.validated_logical_row_count(&updated)? > 0
+                && provider.validated_logical_row_count(delete_buf)? > 0
+            {
+                updated = provider
+                    .diff_gpu(&updated, delete_buf)
+                    .map_err(|error| relation_clone_error(context.to_string(), error))?;
+            }
+        }
+        if let Some(insert_buf) = &delta.insert {
+            if provider.validated_logical_row_count(insert_buf)? > 0 {
+                updated = if provider.validated_logical_row_count(&updated)? == 0 {
+                    provider
+                        .dedup_full_row(insert_buf)
+                        .map_err(|error| relation_clone_error(context.to_string(), error))?
+                } else {
+                    provider
+                        .union_gpu(&updated, insert_buf)
+                        .map_err(|error| relation_clone_error(context.to_string(), error))?
+                };
+            }
+        }
+        provider
+            .clone_buffer(&updated)
+            .map_err(|error| relation_clone_error(context.to_string(), error))
     }
 
     fn stage_wfs_relation_delta_commit<'a>(
@@ -17513,6 +17619,251 @@ mod relation_delta_preparation_tests {
                     .expect("authoritative stable input")
             ),
             stable_rows
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn hybrid_edb_idb_predicates_preserve_base_facts_across_dred_and_recompute() -> Result<()> {
+        let Some(provider) = test_provider() else {
+            return Ok(());
+        };
+
+        // 1) Recursive hybrid EDB+IDB cycle with surviving branch and fork isolation.
+        let rec_program = LogicProgram::compile(
+            r#"
+                #pragma epistemic_mode = faeel
+                pred edge(u32, u32).
+                pred cyc(u32).
+                edge(1, 2).
+                edge(2, 1).
+                edge(3, 1).
+                cyc(1).
+                cyc(X) :- edge(X, Y), know cyc(Y).
+                ?- cyc(X).
+            "#,
+        )?;
+        let edge_schema = rec_program.schema("edge").expect("edge schema").clone();
+        let cyc_schema = rec_program.schema("cyc").expect("cyc schema").clone();
+
+        let parent_base = rec_program.create_relation_store(provider.clone())?;
+        let (_, parent_mat) = rec_program.evaluate_with_relation_store_and_cache(
+            provider.clone(),
+            &parent_base,
+            false,
+        )?;
+        assert_eq!(
+            sorted_u32(
+                &provider,
+                parent_mat
+                    .as_relation_store()
+                    .get("cyc")
+                    .expect("parent cyc")
+            ),
+            vec![1, 2, 3]
+        );
+
+        let mut child_base = parent_base.fork_cow()?;
+        let mut child_cache = Some(parent_mat.fork_cow()?);
+        let mut child_runtime = None;
+
+        let del_edge =
+            provider.create_buffer_from_u32_columns(&[&[2], &[1]], edge_schema.clone())?;
+        rec_program.apply_relation_delta_batch_with_session_runtime(
+            provider.clone(),
+            &mut child_base,
+            &mut child_cache,
+            &mut child_runtime,
+            vec![(
+                "edge".to_string(),
+                RelationDelta {
+                    insert: None,
+                    delete: Some(del_edge),
+                },
+            )],
+        )?;
+        assert_eq!(
+            sorted_u32(
+                &provider,
+                child_cache
+                    .as_ref()
+                    .expect("child cache after delete")
+                    .as_relation_store()
+                    .get("cyc")
+                    .expect("child cyc")
+            ),
+            vec![1, 3],
+            "DRed must preserve inline base fact cyc(1) and rederive surviving branch cyc(3)"
+        );
+        assert_eq!(
+            sorted_u32(
+                &provider,
+                parent_mat
+                    .as_relation_store()
+                    .get("cyc")
+                    .expect("parent cyc")
+            ),
+            vec![1, 2, 3],
+            "parent CoW snapshot must remain unaffected by child retraction"
+        );
+
+        // Restoring edge(2, 1) must recover cyc(2).
+        let ins_edge = provider.create_buffer_from_u32_columns(&[&[2], &[1]], edge_schema)?;
+        rec_program.apply_relation_delta_batch_with_session_runtime(
+            provider.clone(),
+            &mut child_base,
+            &mut child_cache,
+            &mut child_runtime,
+            vec![(
+                "edge".to_string(),
+                RelationDelta {
+                    insert: Some(ins_edge),
+                    delete: None,
+                },
+            )],
+        )?;
+        assert_eq!(
+            sorted_u32(
+                &provider,
+                child_cache
+                    .as_ref()
+                    .expect("child cache after restore")
+                    .as_relation_store()
+                    .get("cyc")
+                    .expect("child cyc")
+            ),
+            vec![1, 2, 3]
+        );
+
+        // Direct deletion of hybrid base fact cyc(1) must clear cyc and its base store cleanly.
+        let del_cyc = provider.create_buffer_from_u32_columns(&[&[1]], cyc_schema)?;
+        rec_program.apply_relation_delta_batch_with_session_runtime(
+            provider.clone(),
+            &mut child_base,
+            &mut child_cache,
+            &mut child_runtime,
+            vec![(
+                "cyc".to_string(),
+                RelationDelta {
+                    insert: None,
+                    delete: Some(del_cyc),
+                },
+            )],
+        )?;
+        assert!(
+            sorted_u32(
+                &provider,
+                child_cache
+                    .as_ref()
+                    .expect("child cache after base delete")
+                    .as_relation_store()
+                    .get("cyc")
+                    .expect("child cyc")
+            )
+            .is_empty(),
+            "deleting sole base seed cyc(1) must remove self-supporting cycle tuples"
+        );
+        assert!(
+            sorted_u32(&provider, child_base.get("cyc").expect("child base cyc")).is_empty(),
+            "authoritative base store for hybrid predicate must not retain derived tuples"
+        );
+
+        // 2) Non-recursive hybrid EDB+IDB with full upstream deletion (DRed fast path 2).
+        let nonrec_program = LogicProgram::compile(
+            r#"
+                pred a(u32).
+                pred b(u32).
+                a(1).
+                b(10).
+                b(X) :- a(X).
+                ?- b(X).
+            "#,
+        )?;
+        let a_schema = nonrec_program.schema("a").expect("a schema").clone();
+        let mut nr_base = nonrec_program.create_relation_store(provider.clone())?;
+        let (_, nr_mat) = nonrec_program.evaluate_with_relation_store_and_cache(
+            provider.clone(),
+            &nr_base,
+            false,
+        )?;
+        let mut nr_cache = Some(nr_mat);
+        let mut nr_runtime = None;
+        let del_a = provider.create_buffer_from_u32_columns(&[&[1]], a_schema)?;
+        nonrec_program.apply_relation_delta_batch_with_session_runtime(
+            provider.clone(),
+            &mut nr_base,
+            &mut nr_cache,
+            &mut nr_runtime,
+            vec![(
+                "a".to_string(),
+                RelationDelta {
+                    insert: None,
+                    delete: Some(del_a),
+                },
+            )],
+        )?;
+        assert_eq!(
+            sorted_u32(
+                &provider,
+                nr_cache
+                    .as_ref()
+                    .expect("non-recursive cache")
+                    .as_relation_store()
+                    .get("b")
+                    .expect("b")
+            ),
+            vec![10]
+        );
+
+        // 3) Non-monotone (recompute) hybrid EDB+IDB predicate.
+        let nonmono_program = LogicProgram::compile(
+            r#"
+                pred a(u32).
+                pred block(u32).
+                pred b(u32).
+                a(1).
+                b(10).
+                b(X) :- a(X), not block(X).
+                ?- b(X).
+            "#,
+        )?;
+        let block_schema = nonmono_program
+            .schema("block")
+            .expect("block schema")
+            .clone();
+        let mut nm_base = nonmono_program.create_relation_store(provider.clone())?;
+        let (_, nm_mat) = nonmono_program.evaluate_with_relation_store_and_cache(
+            provider.clone(),
+            &nm_base,
+            false,
+        )?;
+        let mut nm_cache = Some(nm_mat);
+        let mut nm_runtime = None;
+        let ins_block = provider.create_buffer_from_u32_columns(&[&[1]], block_schema)?;
+        nonmono_program.apply_relation_delta_batch_with_session_runtime(
+            provider.clone(),
+            &mut nm_base,
+            &mut nm_cache,
+            &mut nm_runtime,
+            vec![(
+                "block".to_string(),
+                RelationDelta {
+                    insert: Some(ins_block),
+                    delete: None,
+                },
+            )],
+        )?;
+        assert_eq!(
+            sorted_u32(
+                &provider,
+                nm_cache
+                    .as_ref()
+                    .expect("non-monotone cache")
+                    .as_relation_store()
+                    .get("b")
+                    .expect("b")
+            ),
+            vec![10]
         );
         Ok(())
     }
