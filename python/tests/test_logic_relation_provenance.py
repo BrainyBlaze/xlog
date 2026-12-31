@@ -1227,6 +1227,29 @@ def test_delete_and_raw_combined_delta_use_complete_tuple_delete_then_insert_sem
     assert _exported_rows(session, "transfer") == [earlier]
 
 
+@pytest.mark.parametrize("row_count", [256, 257])
+def test_witness_count_is_independent_of_sample_limit_and_distinct_scenarios(row_count):
+    session = _session(
+        """
+        pred entry(u32, u32).
+        :- entry(S, K).
+        ?- entry(S, K).
+        """
+    )
+    session.evaluate()
+    row = torch.arange(row_count, dtype=torch.int32, device="cuda")
+    with pytest.raises(pyxlog.ConstraintViolationError) as caught:
+        session.apply_relation_delta("entry", insert_columns=[row % 256, row // 256])
+
+    violation = caught.value.violation
+    assert violation.witness_columns == ("S", "K")
+    assert violation.witness_count == row_count
+    assert violation.truncated is (row_count > 256)
+    assert len(violation.witnesses) == len(set(violation.witnesses)) == 256
+    assert set(violation.witnesses) <= {(i % 256, i // 256) for i in range(row_count)}
+    assert session.export_relation_rows("entry") == []
+
+
 @pytest.mark.parametrize("size", [1, 16, 64, 256])
 def test_conflicting_scenario_rejects_the_whole_batch_before_a_filtered_retry(size):
     session = _session(
