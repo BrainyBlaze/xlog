@@ -164,3 +164,116 @@ fn test_export_dlpack_rejects_logical_rows_above_row_cap() {
         "unexpected error: {err}"
     );
 }
+
+#[test]
+fn test_export_dlpack_cold_row_count_increments_untracked_metadata_counter() {
+    let Some(provider) = setup_provider() else {
+        eprintln!("Skipping: no CUDA device");
+        return;
+    };
+
+    let schema = Schema::new(vec![("id".to_string(), ScalarType::U32)]);
+    let buffer = buffer_with_row_cap(&provider, &[10, 20, 99, 100], 4, 2, schema);
+
+    provider.reset_untracked_metadata_dtoh_count();
+    let table = provider.to_dlpack_table(buffer);
+
+    let first = table.column(0).unwrap();
+    // SAFETY: first.as_ptr() is non-null and shape points to a valid 1-element array.
+    let shape0 = unsafe { *(*first.as_ptr()).dl_tensor.shape };
+    assert_eq!(shape0, 2);
+    assert_eq!(provider.untracked_metadata_dtoh_count(), 1);
+
+    // Subsequent export uses the cached row count without another metadata D2H.
+    let second = table.column(0).unwrap();
+    // SAFETY: second.as_ptr() is non-null and shape points to a valid 1-element array.
+    let shape1 = unsafe { *(*second.as_ptr()).dl_tensor.shape };
+    assert_eq!(shape1, 2);
+    assert_eq!(provider.untracked_metadata_dtoh_count(), 1);
+}
+
+#[test]
+fn test_export_dlpack_capacity_and_device_count_for_stream_zero_metadata_dtoh() {
+    let Some(provider) = setup_provider() else {
+        eprintln!("Skipping: no CUDA device");
+        return;
+    };
+
+    let schema = Schema::new(vec![("id".to_string(), ScalarType::U32)]);
+    let buffer = buffer_with_row_cap(&provider, &[10, 20, 99, 100], 4, 2, schema);
+    let expected_col_ptr = *buffer.column(0).unwrap().device_ptr();
+    let expected_count_ptr = *buffer.num_rows_device().device_ptr();
+    let same_stream = provider.device().inner().stream().cu_stream() as u64;
+
+    provider.reset_untracked_metadata_dtoh_count();
+    provider.reset_deterministic_d2h_violations();
+    provider.enable_strict_deterministic_d2h();
+
+    let table = provider.to_dlpack_table(buffer);
+    let col_same = table.column_capacity_for_stream(0, same_stream).unwrap();
+    let count_same = table
+        .logical_row_count_tensor_for_stream(same_stream)
+        .unwrap();
+    // Legacy default stream handle (0) exercises cross-stream CUDA event handoff.
+    let col_default = table.column_capacity_for_stream(0, 0).unwrap();
+    let count_default = table.logical_row_count_tensor_for_stream(0).unwrap();
+
+    provider.disable_strict_deterministic_d2h();
+    assert_eq!(provider.untracked_metadata_dtoh_count(), 0);
+    assert_eq!(provider.deterministic_d2h_violation_count(), 0);
+
+    for tensor in [&col_same, &col_default] {
+        // SAFETY: tensor.as_ptr() is owned for the duration of this test.
+        let managed = unsafe { &*tensor.as_ptr() };
+        let shape0 = unsafe { *managed.dl_tensor.shape };
+        assert_eq!(shape0, 4);
+        assert_eq!(managed.dl_tensor.data as u64, expected_col_ptr);
+    }
+
+    for tensor in [&count_same, &count_default] {
+        // SAFETY: tensor.as_ptr() is owned for the duration of this test.
+        let managed = unsafe { &*tensor.as_ptr() };
+        let shape0 = unsafe { *managed.dl_tensor.shape };
+        assert_eq!(shape0, 1);
+        assert_eq!(managed.dl_tensor.dtype.code, dlpack::K_DLUINT);
+        assert_eq!(managed.dl_tensor.dtype.bits, 32);
+        assert_eq!(managed.dl_tensor.data as u64, expected_count_ptr);
+    }
+
+    // Verify the exported device-count tensor actually holds logical row count 2.
+    let count_schema = Schema::new(vec![("n".to_string(), ScalarType::U32)]);
+    let imported_count = provider
+        .from_dlpack_tensors_with_schema(count_schema, vec![count_default])
+        .unwrap();
+    let host_count = provider.download_column::<u32>(&imported_count, 0).unwrap();
+    assert_eq!(host_count, vec![2]);
+}
+
+#[test]
+fn test_export_dlpack_column_for_stream_preserves_zero_dtoh_when_cached() {
+    let Some(provider) = setup_provider() else {
+        eprintln!("Skipping: no CUDA device");
+        return;
+    };
+
+    let schema = Schema::new(vec![("id".to_string(), ScalarType::U32)]);
+    let ids: Vec<u32> = vec![11, 22, 33, 44, 55];
+    let buffer = provider
+        .create_buffer_from_slices(&[bytemuck::cast_slice(&ids)], schema.clone())
+        .unwrap();
+
+    provider.reset_untracked_metadata_dtoh_count();
+    let table = provider.to_dlpack_table(buffer);
+    let tensor = table.column_for_stream(0, 0).unwrap();
+    assert_eq!(provider.untracked_metadata_dtoh_count(), 0);
+
+    // SAFETY: tensor.as_ptr() is owned for the duration of this test.
+    let shape0 = unsafe { *(*tensor.as_ptr()).dl_tensor.shape };
+    assert_eq!(shape0, 5);
+
+    let imported = provider
+        .from_dlpack_tensors_with_schema(schema, vec![tensor])
+        .unwrap();
+    let got = provider.download_column::<u32>(&imported, 0).unwrap();
+    assert_eq!(got, ids);
+}

@@ -4,16 +4,18 @@
 //! buffers to other ecosystems (e.g., Python cuDF) without device↔host copies.
 
 use std::ffi::c_void;
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
 use xlog_core::{Result, ScalarType, Schema, XlogError};
 
 use crate::device_runtime::Access;
 use crate::memory::{
-    validate_logical_row_count, with_memory_access, CudaBuffer, CudaColumn, DeviceRead,
+    validate_logical_row_count, with_memory_access, CudaBuffer, CudaColumn, DeviceMemoryAccess,
+    DeviceRead,
 };
 use crate::provider::CudaKernelProvider;
-use crate::CudaDevice;
+use crate::{CudaDevice, CudaStream};
 
 pub type DLDeviceType = i32;
 
@@ -304,11 +306,17 @@ pub(crate) unsafe fn dlpack_tensor_metadata(
     Ok((num_rows, scalar, ptr_with_offset as u64, len_bytes))
 }
 
-fn dlpack_logical_row_count(device: &Arc<CudaDevice>, buffer: &CudaBuffer) -> Result<usize> {
+fn dlpack_logical_row_count(
+    device: &Arc<CudaDevice>,
+    buffer: &CudaBuffer,
+    provider_identity: u64,
+    metadata_dtoh_count: &AtomicU64,
+) -> Result<usize> {
     if let Some(cached_rows) = buffer.cached_row_count() {
         return validate_logical_row_count(buffer.num_rows(), cached_rows as usize);
     }
 
+    CudaKernelProvider::record_external_metadata_dtoh(provider_identity, metadata_dtoh_count);
     let mut host_rows = [0u32];
     device
         .inner()
@@ -318,6 +326,80 @@ fn dlpack_logical_row_count(device: &Arc<CudaDevice>, buffer: &CudaBuffer) -> Re
     validate_logical_row_count(buffer.num_rows(), host_rows[0] as usize)
 }
 
+fn record_producer_to_consumer_stream_handoff(
+    producer_stream: &Arc<CudaStream>,
+    access: DeviceMemoryAccess,
+    consumer_stream: u64,
+) -> Result<()> {
+    let _ordinary = crate::cuda_graph::reserve_uncaptured_stream(producer_stream)
+        .map_err(|error| XlogError::Kernel(format!("DLPack export stream admission: {error}")))?;
+    with_memory_access(Arc::clone(producer_stream), vec![access], |_| {
+        let producer_raw = producer_stream.cu_stream() as u64;
+        if consumer_stream == producer_raw {
+            return Ok(());
+        }
+        // SAFETY: event is created on the current CUDA context, recorded on
+        // the live producer stream, waited on by the caller-supplied consumer
+        // stream (0 denotes the CUDA legacy default stream), and destroyed
+        // immediately (CUDA defers actual release until the wait completes).
+        unsafe {
+            let event = cudarc::driver::result::event::create(
+                cudarc::driver::sys::CUevent_flags::CU_EVENT_DISABLE_TIMING,
+            )?;
+            if let Err(e) =
+                cudarc::driver::result::event::record(event, producer_stream.cu_stream())
+            {
+                let _ = cudarc::driver::result::event::destroy(event);
+                return Err(e.into());
+            }
+            let wait = cudarc::driver::result::stream::wait_event(
+                consumer_stream as cudarc::driver::sys::CUstream,
+                event,
+                cudarc::driver::sys::CUevent_wait_flags::CU_EVENT_WAIT_DEFAULT,
+            );
+            let destroy = cudarc::driver::result::event::destroy(event);
+            wait?;
+            destroy?;
+        }
+        Ok(())
+    })
+    .map_err(|error| XlogError::Kernel(format!("DLPack producer stream handoff: {error}")))
+}
+
+fn wrap_buffer_1d_managed_tensor(
+    buffer: &Arc<CudaBuffer>,
+    device: DLDevice,
+    device_ptr: *mut c_void,
+    dtype: ScalarType,
+    len: usize,
+) -> DlpackManagedTensor {
+    let mut ctx = Box::new(DlpackCtx {
+        _buffer: Arc::clone(buffer),
+        shape: vec![len as i64].into_boxed_slice(),
+    });
+    let shape_ptr = ctx.shape.as_mut_ptr();
+
+    let dl_tensor = DLTensor {
+        data: device_ptr,
+        device,
+        ndim: 1,
+        dtype: scalar_to_dl_dtype(dtype),
+        shape: shape_ptr,
+        strides: std::ptr::null_mut(),
+        byte_offset: 0,
+    };
+
+    let managed = Box::new(DLManagedTensor {
+        dl_tensor,
+        manager_ctx: Box::into_raw(ctx) as *mut c_void,
+        deleter: Some(dlpack_deleter),
+    });
+
+    DlpackManagedTensor {
+        ptr: Box::into_raw(managed),
+    }
+}
+
 /// A table-like wrapper that can export individual columns as DLPack tensors without copies.
 ///
 /// The underlying `CudaBuffer` is reference-counted so multiple DLPack exports can share it.
@@ -325,13 +407,20 @@ pub struct DlpackTable {
     buffer: Arc<CudaBuffer>,
     cuda_device: Arc<CudaDevice>,
     device: DLDevice,
+    provider_identity: u64,
+    metadata_dtoh_count: Arc<AtomicU64>,
 }
 
 impl DlpackTable {
     /// Export a column after waiting for its recorded producer uses. This legacy
     /// managed-tensor interface has no consumer-stream argument or sync event.
     pub fn column(&self, col_idx: usize) -> Result<DlpackManagedTensor> {
-        let logical_rows = dlpack_logical_row_count(&self.cuda_device, &self.buffer)?;
+        let logical_rows = dlpack_logical_row_count(
+            &self.cuda_device,
+            &self.buffer,
+            self.provider_identity,
+            &self.metadata_dtoh_count,
+        )?;
         let dtype =
             self.buffer.schema().column_type(col_idx).ok_or_else(|| {
                 XlogError::Kernel(format!("Column index {} out of bounds", col_idx))
@@ -358,39 +447,136 @@ impl DlpackTable {
         .map_err(|error| XlogError::Kernel(format!("DLPack producer readiness: {error}")))?;
         let device_ptr = *col.device_ptr() as usize as *mut c_void;
 
-        let mut ctx = Box::new(DlpackCtx {
-            _buffer: self.buffer.clone(),
-            shape: vec![logical_rows as i64].into_boxed_slice(),
-        });
-        let shape_ptr = ctx.shape.as_mut_ptr();
+        Ok(wrap_buffer_1d_managed_tensor(
+            &self.buffer,
+            self.device,
+            device_ptr,
+            dtype,
+            logical_rows,
+        ))
+    }
 
-        let dl_tensor = DLTensor {
-            data: device_ptr,
-            device: self.device,
-            ndim: 1,
-            dtype: scalar_to_dl_dtype(dtype),
-            shape: shape_ptr,
-            strides: std::ptr::null_mut(),
-            byte_offset: 0,
-        };
+    /// Export a column with its logical row count ordered onto `consumer_stream`
+    /// via a one-shot CUDA event (no host stream synchronization).
+    ///
+    /// `consumer_stream` is a raw `CUstream` handle on this device (`0` denotes
+    /// the CUDA legacy default stream). When the buffer's logical row count is
+    /// already cached on the host, this performs zero device-to-host copies;
+    /// otherwise the single `u32` count read is recorded in the owning
+    /// provider's metadata D2H counter.
+    pub fn column_for_stream(
+        &self,
+        col_idx: usize,
+        consumer_stream: u64,
+    ) -> Result<DlpackManagedTensor> {
+        let logical_rows = dlpack_logical_row_count(
+            &self.cuda_device,
+            &self.buffer,
+            self.provider_identity,
+            &self.metadata_dtoh_count,
+        )?;
+        let dtype =
+            self.buffer.schema().column_type(col_idx).ok_or_else(|| {
+                XlogError::Kernel(format!("Column index {} out of bounds", col_idx))
+            })?;
+        let col = self
+            .buffer
+            .columns
+            .get(col_idx)
+            .ok_or_else(|| XlogError::Kernel(format!("Column {} not found", col_idx)))?;
 
-        let managed = Box::new(DLManagedTensor {
-            dl_tensor,
-            manager_ctx: Box::into_raw(ctx) as *mut c_void,
-            deleter: Some(dlpack_deleter),
-        });
+        let access = col
+            .device_view()
+            .access(Access::Read)
+            .map_err(|error| XlogError::Kernel(error.to_string()))?;
+        record_producer_to_consumer_stream_handoff(col.stream(), access, consumer_stream)?;
+        let device_ptr = *col.device_ptr() as usize as *mut c_void;
 
-        Ok(DlpackManagedTensor {
-            ptr: Box::into_raw(managed),
-        })
+        Ok(wrap_buffer_1d_managed_tensor(
+            &self.buffer,
+            self.device,
+            device_ptr,
+            dtype,
+            logical_rows,
+        ))
+    }
+
+    /// Export a column using its static physical capacity (`row_cap`) ordered
+    /// onto `consumer_stream` via a one-shot CUDA event, with zero device-to-host
+    /// transfers and zero host stream synchronization even when the logical row
+    /// count cache is cold.
+    ///
+    /// Pair with [`Self::logical_row_count_tensor_for_stream`] when the consumer
+    /// needs the exact valid prefix length on device.
+    pub fn column_capacity_for_stream(
+        &self,
+        col_idx: usize,
+        consumer_stream: u64,
+    ) -> Result<DlpackManagedTensor> {
+        let dtype =
+            self.buffer.schema().column_type(col_idx).ok_or_else(|| {
+                XlogError::Kernel(format!("Column index {} out of bounds", col_idx))
+            })?;
+        let col = self
+            .buffer
+            .columns
+            .get(col_idx)
+            .ok_or_else(|| XlogError::Kernel(format!("Column {} not found", col_idx)))?;
+
+        let access = col
+            .device_view()
+            .access(Access::Read)
+            .map_err(|error| XlogError::Kernel(error.to_string()))?;
+        record_producer_to_consumer_stream_handoff(col.stream(), access, consumer_stream)?;
+        let device_ptr = *col.device_ptr() as usize as *mut c_void;
+        let capacity = usize::try_from(self.buffer.num_rows()).map_err(|_| {
+            XlogError::Kernel(format!(
+                "DLPack column capacity {} overflows usize",
+                self.buffer.num_rows()
+            ))
+        })?;
+
+        Ok(wrap_buffer_1d_managed_tensor(
+            &self.buffer,
+            self.device,
+            device_ptr,
+            dtype,
+            capacity,
+        ))
+    }
+
+    /// Export the device-resident logical row count (`[1]` `u32` CUDA tensor)
+    /// ordered onto `consumer_stream` via a one-shot CUDA event, with zero
+    /// device-to-host transfers and zero host stream synchronization.
+    pub fn logical_row_count_tensor_for_stream(
+        &self,
+        consumer_stream: u64,
+    ) -> Result<DlpackManagedTensor> {
+        let count_slice = self.buffer.num_rows_device();
+        let access = count_slice
+            .view()
+            .access(Access::Read)
+            .map_err(|error| XlogError::Kernel(error.to_string()))?;
+        record_producer_to_consumer_stream_handoff(count_slice.stream(), access, consumer_stream)?;
+        let device_ptr = *count_slice.device_ptr() as usize as *mut c_void;
+
+        Ok(wrap_buffer_1d_managed_tensor(
+            &self.buffer,
+            self.device,
+            device_ptr,
+            ScalarType::U32,
+            1,
+        ))
     }
 }
 
 impl CudaKernelProvider {
     /// Convert a `CudaBuffer` into a DLPack-exportable table without device↔host copies.
     ///
-    /// Export each column with `DlpackTable::column(...)`.
+    /// Export each column with `DlpackTable::column(...)`, `column_for_stream(...)`,
+    /// or `column_capacity_for_stream(...)`.
     pub fn to_dlpack_table(&self, buffer: CudaBuffer) -> DlpackTable {
+        let (provider_identity, metadata_dtoh_count) = self.metadata_dtoh_tracker();
         DlpackTable {
             buffer: Arc::new(buffer),
             cuda_device: Arc::clone(self.device()),
@@ -398,6 +584,8 @@ impl CudaKernelProvider {
                 device_type: K_DLCUDA,
                 device_id: self.device().ordinal() as i32,
             },
+            provider_identity,
+            metadata_dtoh_count,
         }
     }
 
