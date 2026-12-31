@@ -1316,6 +1316,7 @@ fn pyxlog(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<CompiledLogicProgram>()?;
     m.add_class::<CompiledConditionedProgram>()?;
     m.add_class::<LogicRelationSession>()?;
+    logic::rows::register(m)?;
     #[cfg(feature = "semantic-policy")]
     m.add_class::<semantic_transition::direct_session::PyDirectSemanticSession>()?;
     m.add_class::<semantic_transition::program_image::PySemanticProgramImage>()?;

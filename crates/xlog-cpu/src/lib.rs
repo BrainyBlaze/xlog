@@ -24,18 +24,14 @@
 mod compiler;
 mod config;
 mod executor;
-mod expr;
 mod provenance;
-mod value;
 
 pub use compiler::CpuProgram;
 pub use config::CpuConfig;
-pub use executor::{
-    ConstraintViolation, CpuSession, EdbDelta, EvalStats, RelationDelta, TruthValue,
+pub use executor::{ConstraintViolation, CpuSession, EdbDelta, EvalStats, RelationDelta};
+pub use xlog_provenance::{
+    explain_with_source, explain_with_source_and_limits, CpuRelation, DerivationStep,
+    ExplainLimits, PremiseKind, PremiseRef, ProvenanceAtom, ProvenanceNode, ProvenanceProgram,
+    ProvenanceRelationSource, ScalarValue, TruthValue, Tuple, WhyProvenanceDag,
+    DEFAULT_MAX_DERIVATIONS_PER_ATOM,
 };
-pub use provenance::{
-    explain_with_source, explain_with_source_and_limits, DerivationStep, ExplainLimits,
-    PremiseKind, PremiseRef, ProvenanceAtom, ProvenanceNode, ProvenanceProgram,
-    ProvenanceRelationSource, WhyProvenanceDag, DEFAULT_MAX_DERIVATIONS_PER_ATOM,
-};
-pub use value::{CpuRelation, ScalarValue, Tuple};

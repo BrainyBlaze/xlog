@@ -531,6 +531,66 @@ fn undeclared_nullary_negative_modal_cycle_uses_inferred_wfs_schema() -> Result<
 }
 
 #[test]
+fn prepared_wfs_batch_distinguishes_matching_lower_and_different_upper_queries() -> Result<()> {
+    let Some(provider) = create_test_provider() else {
+        if std::env::var("XLOG_REQUIRE_CUDA").as_deref() == Ok("1") {
+            panic!("XLOG_REQUIRE_CUDA=1 but CUDA initialization failed");
+        }
+        eprintln!("Skipping runtime assertion: no CUDA device");
+        return Ok(());
+    };
+    let program = xlog_gpu::logic::LogicProgram::compile(
+        r#"
+        #pragma epistemic_mode = faeel
+        pred edge(u32, u32).
+        pred cyc(u32).
+        cyc(X) :- edge(X, Y), not know cyc(Y).
+        ?- cyc(X).
+        "#,
+    )?;
+    let mut base = program.create_relation_store(provider.clone())?;
+    let (_, empty) =
+        program.evaluate_with_relation_store_and_cache(provider.clone(), &base, false)?;
+    let edges = create_edge_buffer(&provider, &[(1, 2), (2, 1)])?;
+    let mut snapshot = None;
+    let mut runtime = None;
+    let staged = program.prepare_relation_deltas_commit_with_session_runtime(
+        provider.clone(),
+        &mut base,
+        &mut snapshot,
+        &mut runtime,
+        std::collections::HashMap::from([(
+            "edge".to_owned(),
+            xlog_runtime::RelationDelta::new(Some(edges), None),
+        )]),
+    )?;
+
+    // Both lower queries are empty, but the new cycle makes both rows possible.
+    assert!(program.relation_stores_query_equivalent(
+        &provider,
+        empty.as_relation_store(),
+        staged.prospective_derived_store(),
+    )?);
+    assert!(!program.relation_stores_query_equivalent(
+        &provider,
+        empty.upper_relation_store(),
+        staged
+            .prospective_upper_derived_store()
+            .expect("staged WFS upper bound"),
+    )?);
+    assert_eq!(staged.commit().changed_relations, 1);
+    let snapshot = snapshot.expect("committed WFS bounds");
+    assert_eq!(
+        snapshot.undefined_tuples(&provider, "cyc")?,
+        vec![
+            vec![xlog_gpu::logic::LogicScalarValue::U32(1)],
+            vec![xlog_gpu::logic::LogicScalarValue::U32(2)],
+        ],
+    );
+    Ok(())
+}
+
+#[test]
 fn wfs_constraints_use_three_valued_truth_after_convergence() -> Result<()> {
     let Some(provider) = create_test_provider() else {
         if std::env::var("XLOG_REQUIRE_CUDA").as_deref() == Ok("1") {

@@ -15,6 +15,8 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- *(pyxlog)* evaluate persistent WFS sessions, export undefined tuples, compare both query bounds in delta diagnostics and expose immutable constraint samples on rejection.
+
 - *(pyxlog)* add `GpuSatSession` to solve repeated assumption sets and extract minimal cores without uploading the base clauses again.
 - *(solve)* add `GpuCdclSolver::extract_mus_ws` for inclusion-minimal unsatisfiable assumptions on a resident CNF. Conflict limits apply across deletion checks and distinguish an unminimized core from an undecided solve.
 - *(pyxlog,pyxlog-cpu)* expose the source revision, enabled Cargo features and compiled CUDA targets through `__git_sha__`, `__features__` and `__cuda_arch__` on both Python packages

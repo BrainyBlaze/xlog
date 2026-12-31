@@ -287,6 +287,32 @@ impl Ord for ScalarValue {
     }
 }
 
+impl ScalarValue {
+    /// Compare two scalar values in a cross-session deterministic order.
+    ///
+    /// Unlike [`Ord::cmp`] (which compares [`Self::Symbol`] by process-local
+    /// intern ID for fast internal hashing/sorting), this method resolves
+    /// symbols lexicographically by their text, matching GPU export ordering
+    /// and ensuring canonical output and provenance truncation never depend on
+    /// prior symbol-interning history.
+    pub fn cmp_canonical(&self, other: &Self) -> Ordering {
+        match (*self, *other) {
+            (Self::Symbol(a), Self::Symbol(b)) => {
+                if a == b {
+                    return Ordering::Equal;
+                }
+                match (symbol::resolve_checked(a), symbol::resolve_checked(b)) {
+                    (Some(sa), Some(sb)) => sa.cmp(&sb).then_with(|| a.cmp(&b)),
+                    (Some(_), None) => Ordering::Less,
+                    (None, Some(_)) => Ordering::Greater,
+                    (None, None) => a.cmp(&b),
+                }
+            }
+            _ => self.cmp(other),
+        }
+    }
+}
+
 impl fmt::Display for ScalarValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
@@ -300,6 +326,17 @@ impl fmt::Display for ScalarValue {
             Self::Symbol(id) => write!(f, "{}", symbol::resolve(id)),
         }
     }
+}
+
+/// Three-valued truth status of a ground atom under Well-Founded / Founded FAEEL semantics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub enum TruthValue {
+    /// Definitely true (present in the lower / founded extension `L`).
+    True,
+    /// Undefined / contested (absent from `L`, present in the upper / possible extension `U`).
+    Undefined,
+    /// Definitely false / unfounded (absent from `U`).
+    False,
 }
 
 /// Compact immutable row of typed [`ScalarValue`] elements.
@@ -331,6 +368,18 @@ impl Tuple {
     pub fn estimated_bytes(&self) -> u64 {
         (std::mem::size_of::<Self>() + self.0.len() * std::mem::size_of::<ScalarValue>()) as u64
     }
+
+    /// Compare two tuples in cross-session canonical order (resolving
+    /// [`ScalarValue::Symbol`] columns lexicographically by symbol text).
+    pub fn cmp_canonical(&self, other: &Self) -> Ordering {
+        for (a, b) in self.0.iter().zip(other.0.iter()) {
+            let ord = a.cmp_canonical(b);
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        self.0.len().cmp(&other.0.len())
+    }
 }
 
 impl Deref for Tuple {
@@ -354,10 +403,10 @@ impl From<&[ScalarValue]> for Tuple {
 }
 
 /// Key-column projection used for lazy hash indexes on [`CpuRelation`].
-pub(crate) type JoinKey = Box<[ScalarValue]>;
+pub type JoinKey = Box<[ScalarValue]>;
 
 /// Shared immutable per-key hash index built lazily on demand.
-pub(crate) type JoinIndex = Arc<HashMap<JoinKey, Vec<Tuple>>>;
+pub type JoinIndex = Arc<HashMap<JoinKey, Vec<Tuple>>>;
 
 /// Typed set of tuples with lazy per-key-column hash indexes for fast DRed joins.
 ///
@@ -445,10 +494,11 @@ impl CpuRelation {
         self.rows.iter()
     }
 
-    /// Return all tuples sorted in canonical deterministic order.
+    /// Return all tuples sorted in cross-session canonical deterministic order
+    /// (with [`ScalarValue::Symbol`] columns ordered lexicographically by text).
     pub fn sorted_tuples(&self) -> Vec<Tuple> {
         let mut out: Vec<Tuple> = self.rows.iter().cloned().collect();
-        out.sort();
+        out.sort_by(Tuple::cmp_canonical);
         out
     }
 
@@ -464,7 +514,7 @@ impl CpuRelation {
     }
 
     /// Insert a tuple already validated to match `self.schema`.
-    pub(crate) fn insert_unchecked(&mut self, tuple: Tuple) -> bool {
+    pub fn insert_unchecked(&mut self, tuple: Tuple) -> bool {
         let inserted = self.rows.insert(tuple);
         if inserted {
             self.clear_indexes();
@@ -541,7 +591,7 @@ impl CpuRelation {
     }
 
     /// Return a cached hash index on `keys`, lazily populating it under shared read access.
-    pub(crate) fn get_or_build_index(&self, keys: &[usize]) -> JoinIndex {
+    pub fn get_or_build_index(&self, keys: &[usize]) -> JoinIndex {
         {
             let guard = self.key_indexes.read().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = guard.get(keys) {
@@ -563,7 +613,7 @@ impl CpuRelation {
     }
 
     /// Return a reference to the backing row set.
-    pub(crate) fn rows_set(&self) -> &HashSet<Tuple> {
+    pub fn rows_set(&self) -> &HashSet<Tuple> {
         &self.rows
     }
 
@@ -571,7 +621,7 @@ impl CpuRelation {
     ///
     /// Used for copy-on-write mutation isolation and DRed `R_old` set comparisons
     /// where cached join indexes are unnecessary.
-    pub(crate) fn clone_rows_only(&self) -> Self {
+    pub fn clone_rows_only(&self) -> Self {
         Self {
             schema: self.schema.clone(),
             rows: self.rows.clone(),
@@ -586,7 +636,7 @@ impl CpuRelation {
 }
 
 /// Extract a join key slice from `row` according to `key_cols`.
-pub(crate) fn extract_join_key(row: &[ScalarValue], key_cols: &[usize]) -> JoinKey {
+pub fn extract_join_key(row: &[ScalarValue], key_cols: &[usize]) -> JoinKey {
     key_cols
         .iter()
         .map(|&col| row[col])

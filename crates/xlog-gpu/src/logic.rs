@@ -1147,6 +1147,12 @@ impl PreparedRelationDeltaCommit<'_> {
         &*self.authoritative_relation_store
     }
 
+    /// Borrow the staged upper bound for a three-valued query comparison.
+    /// Two-valued plans and batches without a materialized snapshot return `None`.
+    pub fn prospective_upper_derived_store(&self) -> Option<&RelationStore> {
+        self.prospective_cached_store.as_ref()?.upper_store.as_ref()
+    }
+
     /// Clone the authoritative base snapshot with every staged base update overlaid.
     ///
     /// This fallible, on-demand snapshot is the correct seed for an independent
@@ -13312,17 +13318,17 @@ mod tests {
         let prov_program = program.provenance_program();
         let mut source =
             crate::provenance::GpuProvenanceSource::new(&provider, &edb_store, &materialized);
-        let dag = xlog_cpu::explain_with_source(
+        let dag = xlog_provenance::explain_with_source(
             &prov_program,
             &mut source,
             "ok_node",
-            &[xlog_cpu::ScalarValue::U32(10)],
+            &[xlog_provenance::ScalarValue::U32(10)],
             4,
         )?;
         assert!(dag.is_explained());
         assert!(!source.downloaded_predicates().contains("unused_heavy"));
         assert!(dag.root().derivations[0].premises.iter().any(|p| {
-            p.kind == xlog_cpu::PremiseKind::Negated
+            p.kind == xlog_provenance::PremiseKind::Negated
                 && p.text == "not edge(10, _)"
                 && p.atom.is_none()
         }));
