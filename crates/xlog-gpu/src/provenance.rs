@@ -320,7 +320,7 @@ impl LogicProgram {
     /// over GPU-materialized relation stores produced by this program.
     pub fn provenance_program(&self) -> ProvenanceProgram {
         ProvenanceProgram::from_normalized_program(
-            self.normalized_program(),
+            self.provenance_ast(),
             self.user_schemas(),
             self.wfs_predicates(),
         )
@@ -533,6 +533,113 @@ mod tests {
         let index = snapshot.provenance_program();
         assert!(index.is_three_valued("active"));
         assert!(index.has_rules("blocked"));
+
+        // Verify WFS modal rules preserve `not_know` rather than lowering to ordinary `negated`.
+        struct HostBoundsSource {
+            edb: HashMap<String, CpuRelation>,
+            lower: HashMap<String, CpuRelation>,
+            upper: HashMap<String, CpuRelation>,
+        }
+        impl ProvenanceRelationSource for HostBoundsSource {
+            fn edb_contains(&mut self, predicate: &str, tuple: &Tuple) -> Result<bool> {
+                Ok(self
+                    .edb
+                    .get(predicate)
+                    .is_some_and(|rel| rel.contains_tuple(tuple)))
+            }
+            fn lower_relation(&mut self, predicate: &str) -> Result<Option<&CpuRelation>> {
+                Ok(self.lower.get(predicate))
+            }
+            fn upper_relation(&mut self, predicate: &str) -> Result<Option<&CpuRelation>> {
+                Ok(self.upper.get(predicate))
+            }
+        }
+
+        let mut edge_rel = CpuRelation::new(wfs_prov.schema("edge").unwrap().clone());
+        edge_rel.insert_unchecked(Tuple::new(vec![ScalarValue::U32(1), ScalarValue::U32(2)]));
+        edge_rel.insert_unchecked(Tuple::new(vec![ScalarValue::U32(2), ScalarValue::U32(1)]));
+        let cyc_lower = CpuRelation::new(wfs_prov.schema("cyc").unwrap().clone());
+        let mut cyc_upper = CpuRelation::new(wfs_prov.schema("cyc").unwrap().clone());
+        cyc_upper.insert_unchecked(Tuple::new(vec![ScalarValue::U32(1)]));
+        cyc_upper.insert_unchecked(Tuple::new(vec![ScalarValue::U32(2)]));
+
+        let mut source = HostBoundsSource {
+            edb: HashMap::from([("edge".to_string(), edge_rel.clone())]),
+            lower: HashMap::from([
+                ("edge".to_string(), edge_rel.clone()),
+                ("cyc".to_string(), cyc_lower),
+            ]),
+            upper: HashMap::from([
+                ("edge".to_string(), edge_rel),
+                ("cyc".to_string(), cyc_upper),
+            ]),
+        };
+        let dag = explain_with_source_and_limits(
+            &wfs_prov,
+            &mut source,
+            "cyc",
+            &[ScalarValue::U32(1)],
+            ExplainLimits::with_max_depth(8),
+        )?;
+        assert_eq!(dag.target.truth, TruthValue::Undefined);
+        let root = dag.root();
+        assert!(!root.derivations.is_empty());
+        let kinds: Vec<PremiseKind> = root.derivations[0]
+            .premises
+            .iter()
+            .map(|p| p.kind)
+            .collect();
+        assert_eq!(kinds, vec![PremiseKind::Positive, PremiseKind::NotKnow]);
+
+        // Verify ordinary recursive modal reduction also preserves `know` instead of erasing it.
+        let rec_modal = LogicProgram::compile(
+            r#"
+                #pragma epistemic_mode = faeel
+                pred edge(u32, u32).
+                pred cyc(u32).
+                edge(1, 2). edge(2, 1).
+                cyc(1).
+                cyc(X) :- edge(X, Y), know cyc(Y).
+                ?- cyc(X).
+            "#,
+        )?;
+        assert!(!rec_modal.is_wfs_plan());
+        let rec_prov = rec_modal.provenance_program();
+        let mut rec_edge = CpuRelation::new(rec_prov.schema("edge").unwrap().clone());
+        rec_edge.insert_unchecked(Tuple::new(vec![ScalarValue::U32(1), ScalarValue::U32(2)]));
+        rec_edge.insert_unchecked(Tuple::new(vec![ScalarValue::U32(2), ScalarValue::U32(1)]));
+        let mut rec_cyc_edb = CpuRelation::new(rec_prov.schema("cyc").unwrap().clone());
+        rec_cyc_edb.insert_unchecked(Tuple::new(vec![ScalarValue::U32(1)]));
+        let mut rec_cyc = CpuRelation::new(rec_prov.schema("cyc").unwrap().clone());
+        rec_cyc.insert_unchecked(Tuple::new(vec![ScalarValue::U32(1)]));
+        rec_cyc.insert_unchecked(Tuple::new(vec![ScalarValue::U32(2)]));
+        let mut rec_source = HostBoundsSource {
+            edb: HashMap::from([
+                ("edge".to_string(), rec_edge.clone()),
+                ("cyc".to_string(), rec_cyc_edb),
+            ]),
+            lower: HashMap::from([
+                ("edge".to_string(), rec_edge.clone()),
+                ("cyc".to_string(), rec_cyc.clone()),
+            ]),
+            upper: HashMap::from([("edge".to_string(), rec_edge), ("cyc".to_string(), rec_cyc)]),
+        };
+        let rec_dag = explain_with_source_and_limits(
+            &rec_prov,
+            &mut rec_source,
+            "cyc",
+            &[ScalarValue::U32(2)],
+            ExplainLimits::with_max_depth(8),
+        )?;
+        assert_eq!(rec_dag.target.truth, TruthValue::True);
+        let rec_root = rec_dag.root();
+        assert!(!rec_root.derivations.is_empty());
+        let rec_kinds: Vec<PremiseKind> = rec_root.derivations[0]
+            .premises
+            .iter()
+            .map(|p| p.kind)
+            .collect();
+        assert_eq!(rec_kinds, vec![PremiseKind::Positive, PremiseKind::Know]);
         Ok(())
     }
 }
