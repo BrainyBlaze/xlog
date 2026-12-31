@@ -34,7 +34,8 @@ pub use executor::{
     ConstraintViolation, CpuSession, EdbDelta, EvalStats, RelationDelta, TruthValue,
 };
 pub use provenance::{
-    DerivationStep, PremiseKind, PremiseRef, ProvenanceAtom, ProvenanceNode, WhyProvenanceDag,
-    DEFAULT_MAX_DERIVATIONS_PER_ATOM,
+    explain_with_source, explain_with_source_and_limits, DerivationStep, ExplainLimits,
+    PremiseKind, PremiseRef, ProvenanceAtom, ProvenanceNode, ProvenanceProgram,
+    ProvenanceRelationSource, WhyProvenanceDag, DEFAULT_MAX_DERIVATIONS_PER_ATOM,
 };
 pub use value::{CpuRelation, ScalarValue, Tuple};

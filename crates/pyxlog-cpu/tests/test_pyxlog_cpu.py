@@ -304,6 +304,86 @@ class TestPyxlogCpu(unittest.TestCase):
         # Base session remains untouched
         self.assertEqual(session.relation("reach"), [("a", "b"), ("a", "c"), ("b", "c")])
 
+    def test_explain_anonymous_wildcards_under_negation(self) -> None:
+        source = """
+        pred base(x: i64).
+        pred blocked(x: i64, tag: i64).
+        pred flag(a: i64, b: i64).
+        pred allowed_right(x: i64).
+        pred allowed_left(x: i64).
+        pred allowed_all(x: i64).
+        pred allowed_ground(x: i64).
+
+        base(1).
+        base(2).
+        blocked(2, 7).
+
+        allowed_right(X) :- base(X), not blocked(X, _).
+        allowed_left(X) :- base(X), not blocked(_, X).
+        allowed_all(X) :- base(X), not flag(_, _).
+        allowed_ground(X) :- base(X), not blocked(X, 7).
+        """
+        program = pyxlog_cpu.CpuProgram.compile(source)
+        session = pyxlog_cpu.CpuSession(program)
+        session.evaluate()
+
+        self.assertEqual(session.relation("allowed_right"), [(1,)])
+
+        dag = session.explain("allowed_right", (1,))
+        self.assertEqual(dag.target.truth, "true")
+        self.assertTrue(dag.is_explained())
+        self.assertFalse(dag.is_truncated())
+        self.assertEqual(len(dag.root().derivations), 1)
+        neg = [p for p in dag.root().derivations[0].premises if p.kind == "negated"]
+        self.assertEqual(len(neg), 1)
+        self.assertEqual(neg[0].text, "not blocked(1, _)")
+        self.assertIsNone(neg[0].atom)
+        self.assertIsNone(neg[0].node_id)
+
+        dag_left = session.explain("allowed_left", (1,))
+        self.assertTrue(dag_left.is_explained())
+        self.assertTrue(
+            any(
+                p.kind == "negated" and p.text == "not blocked(_, 1)" and p.atom is None
+                for p in dag_left.root().derivations[0].premises
+            )
+        )
+
+        dag_all = session.explain("allowed_all", (1,))
+        self.assertTrue(dag_all.is_explained())
+        self.assertTrue(
+            any(
+                p.kind == "negated" and p.text == "not flag(_, _)" and p.atom is None
+                for p in dag_all.root().derivations[0].premises
+            )
+        )
+
+        dag_ground = session.explain("allowed_ground", (1,))
+        self.assertTrue(dag_ground.is_explained())
+        ground_neg = [p for p in dag_ground.root().derivations[0].premises if p.kind == "negated"][0]
+        self.assertEqual(ground_neg.text, "not blocked(1, 7)")
+        self.assertIsNotNone(ground_neg.atom)
+        self.assertEqual(ground_neg.atom.tuple, (1, 7))
+
+        # Insert matching blocker -> removes tuple and explanation; delete restores both.
+        session.apply_delta(inserts={"blocked": [(1, 99)]})
+        self.assertEqual(session.relation("allowed_right"), [])
+        dag_removed = session.explain("allowed_right", (1,))
+        self.assertEqual(dag_removed.target.truth, "false")
+        self.assertFalse(dag_removed.is_explained())
+
+        session.apply_delta(deletes={"blocked": [(1, 99)]})
+        self.assertEqual(session.relation("allowed_right"), [(1,)])
+        dag_restored = session.explain("allowed_right", (1,))
+        self.assertTrue(dag_restored.is_explained())
+        self.assertFalse(dag_restored.is_truncated())
+        self.assertTrue(
+            any(
+                p.kind == "negated" and p.text == "not blocked(1, _)" and p.atom is None
+                for p in dag_restored.root().derivations[0].premises
+            )
+        )
+
     def test_compilation_errors(self) -> None:
         with self.assertRaises(pyxlog_cpu.CompilationError):
             pyxlog_cpu.CpuProgram.compile("invalid ::: syntax")

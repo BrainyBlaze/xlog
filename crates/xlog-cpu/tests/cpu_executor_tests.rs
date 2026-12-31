@@ -2,9 +2,12 @@
 //! single-agent founded FAEEL, 3-phase DRed IVM differential equivalence,
 //! on-demand Why-Provenance DAGs, and fail-closed resource quotas with atomic rollback.
 
-use xlog_core::XlogError;
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use xlog_core::{Result as XlogResult, XlogError};
 use xlog_cpu::{
-    CpuConfig, CpuProgram, CpuSession, EdbDelta, PremiseKind, ScalarValue, TruthValue, Tuple,
+    explain_with_source, CpuConfig, CpuProgram, CpuRelation, CpuSession, EdbDelta, PremiseKind,
+    ProvenanceProgram, ProvenanceRelationSource, ScalarValue, TruthValue, Tuple,
 };
 
 fn sym(s: &str) -> ScalarValue {
@@ -1321,4 +1324,291 @@ fn scalar_value_lookup_symbol_never_interns_unknown_strings() {
         ScalarValue::lookup_symbol("xlog_cpu_known_probe_sym"),
         Some(interned)
     );
+}
+
+#[test]
+fn explain_handles_anonymous_wildcards_in_negated_and_modal_literals() {
+    let src = r#"
+        #pragma epistemic_mode = faeel
+
+        pred base(i64).
+        pred blocked(i64, i64).
+        pred flag(i64, i64).
+        pred tagged(i64, i64, i64).
+        pred allowed_right(i64).
+        pred allowed_left(i64).
+        pred allowed_all(i64).
+        pred allowed_const_mix(i64).
+        pred allowed_ground(i64).
+        pred cyc(i64, i64).
+        pred active(i64).
+        pred not_known_blocked(i64).
+        pred not_possible_blocked(i64).
+
+        base(1).
+        base(2).
+        blocked(2, 7).
+        tagged(2, 7, 99).
+        active(1).
+        active(2).
+        cyc(2, 10) :- active(2), not cyc(2, 10).
+
+        allowed_right(X) :- base(X), not blocked(X, _).
+        allowed_left(X) :- base(X), not blocked(_, X).
+        allowed_all(X) :- base(X), not flag(_, _).
+        allowed_const_mix(X) :- base(X), not tagged(X, 7, _).
+        allowed_ground(X) :- base(X), not blocked(X, 7).
+        not_known_blocked(X) :- active(X), not know cyc(X, _).
+        not_possible_blocked(X) :- active(X), not possible cyc(X, _).
+    "#;
+
+    let program = CpuProgram::compile(src).expect("compile");
+    let mut session = CpuSession::new(program).expect("session");
+    session.evaluate().expect("eval");
+
+    // 1. Right-side anonymous wildcard `not blocked(X, _)`: explains (1) without fabricating values.
+    let dag = session
+        .explain("allowed_right", &[ScalarValue::I64(1)], 4)
+        .expect("explain allowed_right(1)");
+    assert_eq!(dag.root().atom.truth, TruthValue::True);
+    assert!(dag.is_explained());
+    assert!(!dag.is_truncated());
+    assert_eq!(dag.root().derivations.len(), 1);
+    let neg_premise = dag.root().derivations[0]
+        .premises
+        .iter()
+        .find(|p| p.kind == PremiseKind::Negated)
+        .expect("negated wildcard premise");
+    assert_eq!(neg_premise.text, "not blocked(1, _)");
+    assert!(neg_premise.atom.is_none());
+    assert!(neg_premise.node_id.is_none());
+
+    // Blocked tuple (2) is False and not explained.
+    let dag_blocked = session
+        .explain("allowed_right", &[ScalarValue::I64(2)], 4)
+        .expect("explain allowed_right(2)");
+    assert_eq!(dag_blocked.root().atom.truth, TruthValue::False);
+    assert!(!dag_blocked.is_explained());
+
+    // 2. Reversed wildcard `not blocked(_, X)`: both 1 and 2 are not in col 1 (only 7 is).
+    let dag_left = session
+        .explain("allowed_left", &[ScalarValue::I64(1)], 4)
+        .expect("explain allowed_left(1)");
+    assert!(dag_left.is_explained());
+    let left_neg = dag_left.root().derivations[0]
+        .premises
+        .iter()
+        .find(|p| p.kind == PremiseKind::Negated)
+        .expect("reversed wildcard premise");
+    assert_eq!(left_neg.text, "not blocked(_, 1)");
+    assert!(left_neg.atom.is_none());
+
+    // 3. All-wildcard `not flag(_, _)`: holds while `flag` is empty.
+    let dag_all = session
+        .explain("allowed_all", &[ScalarValue::I64(1)], 4)
+        .expect("explain allowed_all(1)");
+    assert!(dag_all.is_explained());
+    let all_neg = dag_all.root().derivations[0]
+        .premises
+        .iter()
+        .find(|p| p.kind == PremiseKind::Negated)
+        .expect("all-wildcard premise");
+    assert_eq!(all_neg.text, "not flag(_, _)");
+    assert!(all_neg.atom.is_none());
+
+    // 4. Constant + wildcard mix `not tagged(X, 7, _)`.
+    let dag_mix = session
+        .explain("allowed_const_mix", &[ScalarValue::I64(1)], 4)
+        .expect("explain allowed_const_mix(1)");
+    assert!(dag_mix.is_explained());
+    let mix_neg = dag_mix.root().derivations[0]
+        .premises
+        .iter()
+        .find(|p| p.kind == PremiseKind::Negated)
+        .expect("const-wildcard premise");
+    assert_eq!(mix_neg.text, "not tagged(1, 7, _)");
+    assert!(mix_neg.atom.is_none());
+
+    // 5. Ground control `not blocked(X, 7)` keeps its structured ground `ProvenanceAtom`.
+    let dag_ground = session
+        .explain("allowed_ground", &[ScalarValue::I64(1)], 4)
+        .expect("explain allowed_ground(1)");
+    assert!(dag_ground.is_explained());
+    let ground_neg = dag_ground.root().derivations[0]
+        .premises
+        .iter()
+        .find(|p| p.kind == PremiseKind::Negated)
+        .expect("ground negated premise");
+    assert_eq!(ground_neg.text, "not blocked(1, 7)");
+    let ground_atom = ground_neg.atom.as_ref().expect("ground atom preserved");
+    assert_eq!(ground_atom.predicate, "blocked");
+    assert_eq!(
+        ground_atom.tuple,
+        Tuple::new(vec![ScalarValue::I64(1), ScalarValue::I64(7)])
+    );
+    assert_eq!(ground_atom.truth, TruthValue::False);
+
+    // 6. Negated epistemic modals with wildcard under 3-valued WFS:
+    // `cyc(2, 10)` is Undefined (`in U`, `not in L`), so for X=2:
+    // `not know cyc(2, _)` holds, while `not possible cyc(2, _)` fails.
+    let dag_not_know_2 = session
+        .explain("not_known_blocked", &[ScalarValue::I64(2)], 4)
+        .expect("explain not_known_blocked(2)");
+    assert!(dag_not_know_2.is_explained());
+    let nk_premise = dag_not_know_2.root().derivations[0]
+        .premises
+        .iter()
+        .find(|p| p.kind == PremiseKind::NotKnow)
+        .expect("not know wildcard premise");
+    assert_eq!(nk_premise.text, "not know cyc(2, _)");
+    assert!(nk_premise.atom.is_none());
+
+    let dag_not_possible_2 = session
+        .explain("not_possible_blocked", &[ScalarValue::I64(2)], 4)
+        .expect("explain not_possible_blocked(2)");
+    assert_eq!(dag_not_possible_2.root().atom.truth, TruthValue::False);
+    assert!(!dag_not_possible_2.is_explained());
+
+    let dag_not_possible_1 = session
+        .explain("not_possible_blocked", &[ScalarValue::I64(1)], 4)
+        .expect("explain not_possible_blocked(1)");
+    assert!(dag_not_possible_1.is_explained());
+    let np_premise = dag_not_possible_1.root().derivations[0]
+        .premises
+        .iter()
+        .find(|p| p.kind == PremiseKind::NotPossible)
+        .expect("not possible wildcard premise");
+    assert_eq!(np_premise.text, "not possible cyc(1, _)");
+    assert!(np_premise.atom.is_none());
+
+    // 7. Delta insert removes the tuple and explanation; delta delete restores both cleanly.
+    let mut insert_delta = EdbDelta::new();
+    insert_delta.push_insert(
+        "blocked",
+        Tuple::new(vec![ScalarValue::I64(1), ScalarValue::I64(42)]),
+    );
+    insert_delta.push_insert(
+        "flag",
+        Tuple::new(vec![ScalarValue::I64(5), ScalarValue::I64(6)]),
+    );
+    session.apply_delta(&insert_delta).expect("insert delta");
+
+    let after_insert = session
+        .explain("allowed_right", &[ScalarValue::I64(1)], 4)
+        .expect("explain after insert");
+    assert_eq!(after_insert.root().atom.truth, TruthValue::False);
+    assert!(!after_insert.is_explained());
+
+    let all_after_insert = session
+        .explain("allowed_all", &[ScalarValue::I64(1)], 4)
+        .expect("explain all-wildcard after insert");
+    assert_eq!(all_after_insert.root().atom.truth, TruthValue::False);
+    assert!(!all_after_insert.is_explained());
+
+    let mut delete_delta = EdbDelta::new();
+    delete_delta.push_delete(
+        "blocked",
+        Tuple::new(vec![ScalarValue::I64(1), ScalarValue::I64(42)]),
+    );
+    delete_delta.push_delete(
+        "flag",
+        Tuple::new(vec![ScalarValue::I64(5), ScalarValue::I64(6)]),
+    );
+    session.apply_delta(&delete_delta).expect("delete delta");
+
+    let after_restore = session
+        .explain("allowed_right", &[ScalarValue::I64(1)], 4)
+        .expect("explain after restore");
+    assert_eq!(after_restore.root().atom.truth, TruthValue::True);
+    assert!(after_restore.is_explained());
+    assert!(!after_restore.is_truncated());
+    assert_eq!(after_restore.root().derivations.len(), 1);
+    assert!(after_restore.root().derivations[0]
+        .premises
+        .iter()
+        .any(|p| p.kind == PremiseKind::Negated
+            && p.text == "not blocked(1, _)"
+            && p.atom.is_none()));
+}
+
+#[test]
+fn demand_driven_provenance_source_only_touches_predicates_in_target_cone() {
+    let src = r#"
+        pred base(symbol).
+        pred blocked(symbol, symbol).
+        pred unused_heavy(symbol, symbol).
+        pred allowed(symbol).
+        pred unused_derived(symbol).
+
+        base("a").
+        base("b").
+        blocked("b", "k1").
+        unused_heavy("x", "y").
+
+        allowed(X) :- base(X), not blocked(X, _).
+        unused_derived(X) :- unused_heavy(X, _).
+    "#;
+
+    let parsed = xlog_logic::parse_program(src).expect("parse");
+    let normalized = xlog_logic::normalize_program_for_execution(parsed).expect("normalize");
+    let cpu_prog = CpuProgram::compile(src).expect("compile");
+    let mut session = CpuSession::new(cpu_prog.clone()).expect("session");
+    session.evaluate().expect("eval");
+
+    let prov_prog = ProvenanceProgram::from_normalized_program(
+        &normalized,
+        cpu_prog.schemas().clone(),
+        HashSet::new(),
+    );
+
+    struct LazyCountingSource<'a> {
+        session: &'a CpuSession,
+        accessed_relations: BTreeSet<String>,
+        cache: HashMap<String, CpuRelation>,
+    }
+
+    impl ProvenanceRelationSource for LazyCountingSource<'_> {
+        fn edb_contains(&mut self, predicate: &str, tuple: &Tuple) -> XlogResult<bool> {
+            Ok(self
+                .session
+                .edb_relation(predicate)
+                .is_some_and(|rel| rel.contains_tuple(tuple)))
+        }
+
+        fn lower_relation(&mut self, predicate: &str) -> XlogResult<Option<&CpuRelation>> {
+            self.accessed_relations.insert(predicate.to_string());
+            if !self.cache.contains_key(predicate) {
+                if let Some(rel) = self.session.relation(predicate) {
+                    self.cache.insert(predicate.to_string(), rel.clone());
+                }
+            }
+            Ok(self.cache.get(predicate))
+        }
+    }
+
+    let mut lazy = LazyCountingSource {
+        session: &session,
+        accessed_relations: BTreeSet::new(),
+        cache: HashMap::new(),
+    };
+
+    let dag_from_source =
+        explain_with_source(&prov_prog, &mut lazy, "allowed", &[sym("a")], 4).expect("explain");
+    let dag_from_session = session
+        .explain("allowed", &[sym("a")], 4)
+        .expect("session explain");
+
+    assert_eq!(dag_from_source, dag_from_session);
+    assert!(dag_from_source.is_explained());
+    assert!(
+        !lazy.accessed_relations.contains("unused_heavy"),
+        "demand-driven provenance must not touch unrelated EDB predicates"
+    );
+    assert!(
+        !lazy.accessed_relations.contains("unused_derived"),
+        "demand-driven provenance must not touch unrelated IDB predicates"
+    );
+    assert!(lazy.accessed_relations.contains("allowed"));
+    assert!(lazy.accessed_relations.contains("base"));
+    assert!(lazy.accessed_relations.contains("blocked"));
 }
