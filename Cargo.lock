@@ -1626,8 +1626,18 @@ version = "0.13.0"
 dependencies = [
  "pyo3",
  "pyxlog-build",
+ "pyxlog-provenance",
  "xlog-core",
  "xlog-cpu",
+]
+
+[[package]]
+name = "pyxlog-provenance"
+version = "0.13.0"
+dependencies = [
+ "pyo3",
+ "xlog-core",
+ "xlog-provenance",
 ]
 
 [[package]]

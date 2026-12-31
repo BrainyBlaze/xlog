@@ -6,19 +6,16 @@ use std::sync::{Arc, Mutex};
 use pyo3::create_exception;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{
-    PyBool, PyByteArray, PyBytes, PyDict, PyInt, PyList, PyMapping, PySequence, PyString, PyTuple,
+use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList, PyMapping, PySequence, PyString};
+use pyxlog_provenance::{
+    explanation_limits, parse_py_tuple, truth_value_str, tuple_to_py, ExplanationTarget,
+    ParsedTuple, PyWhyProvenanceDag, SymbolMode, DEFAULT_MAX_DERIVATIONS_PER_ATOM,
 };
-
-use xlog_core::{symbol, ScalarType, Schema, XlogError as CoreXlogError};
+use xlog_core::{symbol, ScalarType, XlogError as CoreXlogError};
 use xlog_cpu::{
     ConstraintViolation as NativeConstraintViolation, CpuConfig as NativeCpuConfig,
-    CpuProgram as NativeCpuProgram, CpuRelation, CpuSession as NativeCpuSession,
-    DerivationStep as NativeDerivationStep, EdbDelta, EvalStats as NativeEvalStats, PremiseKind,
-    PremiseRef as NativePremiseRef, ProvenanceAtom as NativeProvenanceAtom,
-    ProvenanceNode as NativeProvenanceNode, RelationDelta as NativeRelationDelta, ScalarValue,
-    TruthValue, Tuple, WhyProvenanceDag as NativeWhyProvenanceDag,
-    DEFAULT_MAX_DERIVATIONS_PER_ATOM,
+    CpuProgram as NativeCpuProgram, CpuRelation, CpuSession as NativeCpuSession, EdbDelta,
+    EvalStats as NativeEvalStats, RelationDelta as NativeRelationDelta, Tuple,
 };
 
 create_exception!(
@@ -80,49 +77,6 @@ fn scalar_type_name(ty: ScalarType) -> &'static str {
     }
 }
 
-fn truth_value_str(truth: TruthValue) -> &'static str {
-    match truth {
-        TruthValue::True => "true",
-        TruthValue::Undefined => "undefined",
-        TruthValue::False => "false",
-    }
-}
-
-fn premise_kind_str(kind: PremiseKind) -> &'static str {
-    match kind {
-        PremiseKind::Positive => "positive",
-        PremiseKind::Negated => "negated",
-        PremiseKind::Know => "know",
-        PremiseKind::NotKnow => "not_know",
-        PremiseKind::Possible => "possible",
-        PremiseKind::NotPossible => "not_possible",
-        PremiseKind::Comparison => "comparison",
-        PremiseKind::Assignment => "assignment",
-    }
-}
-
-fn scalar_to_py(py: Python<'_>, value: ScalarValue) -> PyResult<Py<PyAny>> {
-    let obj = match value {
-        ScalarValue::Bool(v) => v.into_pyobject(py)?.to_owned().into_any().unbind(),
-        ScalarValue::U32(v) => v.into_pyobject(py)?.into_any().unbind(),
-        ScalarValue::I32(v) => v.into_pyobject(py)?.into_any().unbind(),
-        ScalarValue::U64(v) => v.into_pyobject(py)?.into_any().unbind(),
-        ScalarValue::I64(v) => v.into_pyobject(py)?.into_any().unbind(),
-        ScalarValue::F32(v) => f64::from(v).into_pyobject(py)?.into_any().unbind(),
-        ScalarValue::F64(v) => v.into_pyobject(py)?.into_any().unbind(),
-        ScalarValue::Symbol(id) => symbol::resolve(id).into_pyobject(py)?.into_any().unbind(),
-    };
-    Ok(obj)
-}
-
-fn tuple_to_py(py: Python<'_>, tuple: &Tuple) -> PyResult<Py<PyTuple>> {
-    let mut items = Vec::with_capacity(tuple.len());
-    for value in tuple.iter() {
-        items.push(scalar_to_py(py, *value)?);
-    }
-    Ok(PyTuple::new(py, items)?.unbind())
-}
-
 fn tuples_to_py_list(py: Python<'_>, tuples: &[Tuple]) -> PyResult<Py<PyList>> {
     let mut rows = Vec::with_capacity(tuples.len());
     for tuple in tuples {
@@ -134,214 +88,6 @@ fn tuples_to_py_list(py: Python<'_>, tuples: &[Tuple]) -> PyResult<Py<PyList>> {
 fn relation_to_py_list(py: Python<'_>, relation: &CpuRelation) -> PyResult<Py<PyList>> {
     let sorted = relation.sorted_tuples();
     tuples_to_py_list(py, &sorted)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SymbolMode {
-    /// Intern symbol strings (for inserts).
-    Intern,
-    /// Look up existing symbols only; never grow the global symbol registry.
-    ReadOnlyLookup,
-}
-
-enum ParsedTuple {
-    /// Every column matched the schema and every symbol existed (or was interned).
-    Present(Tuple),
-    /// Every column matched the schema, but at least one symbol argument is not interned.
-    MissingSymbol {
-        py_values: Vec<Py<PyAny>>,
-        formatted_args: Vec<String>,
-    },
-}
-
-fn format_scalar_for_missing_atom(value: ScalarValue) -> String {
-    value.to_string()
-}
-
-fn parse_py_scalar(
-    obj: &Bound<'_, PyAny>,
-    ty: ScalarType,
-    predicate: &str,
-    col_idx: usize,
-    mode: SymbolMode,
-) -> PyResult<Option<ScalarValue>> {
-    match ty {
-        ScalarType::Bool => {
-            if !obj.is_instance_of::<PyBool>() {
-                return Err(PyValueError::new_err(format!(
-                    "Predicate '{predicate}' column {col_idx} expects bool"
-                )));
-            }
-            Ok(Some(ScalarValue::Bool(obj.extract::<bool>()?)))
-        }
-        ScalarType::U32 => {
-            if obj.is_instance_of::<PyBool>() || !obj.is_instance_of::<PyInt>() {
-                return Err(PyValueError::new_err(format!(
-                    "Predicate '{predicate}' column {col_idx} expects u32 integer"
-                )));
-            }
-            let v = obj.extract::<u32>().map_err(|_| {
-                PyValueError::new_err(format!(
-                    "Predicate '{predicate}' column {col_idx} value out of range for u32"
-                ))
-            })?;
-            Ok(Some(ScalarValue::U32(v)))
-        }
-        ScalarType::I32 => {
-            if obj.is_instance_of::<PyBool>() || !obj.is_instance_of::<PyInt>() {
-                return Err(PyValueError::new_err(format!(
-                    "Predicate '{predicate}' column {col_idx} expects i32 integer"
-                )));
-            }
-            let v = obj.extract::<i32>().map_err(|_| {
-                PyValueError::new_err(format!(
-                    "Predicate '{predicate}' column {col_idx} value out of range for i32"
-                ))
-            })?;
-            Ok(Some(ScalarValue::I32(v)))
-        }
-        ScalarType::U64 => {
-            if obj.is_instance_of::<PyBool>() || !obj.is_instance_of::<PyInt>() {
-                return Err(PyValueError::new_err(format!(
-                    "Predicate '{predicate}' column {col_idx} expects u64 integer"
-                )));
-            }
-            let v = obj.extract::<u64>().map_err(|_| {
-                PyValueError::new_err(format!(
-                    "Predicate '{predicate}' column {col_idx} value out of range for u64"
-                ))
-            })?;
-            Ok(Some(ScalarValue::U64(v)))
-        }
-        ScalarType::I64 => {
-            if obj.is_instance_of::<PyBool>() || !obj.is_instance_of::<PyInt>() {
-                return Err(PyValueError::new_err(format!(
-                    "Predicate '{predicate}' column {col_idx} expects i64 integer"
-                )));
-            }
-            let v = obj.extract::<i64>().map_err(|_| {
-                PyValueError::new_err(format!(
-                    "Predicate '{predicate}' column {col_idx} value out of range for i64"
-                ))
-            })?;
-            Ok(Some(ScalarValue::I64(v)))
-        }
-        ScalarType::F32 => {
-            if obj.is_instance_of::<PyBool>() {
-                return Err(PyValueError::new_err(format!(
-                    "Predicate '{predicate}' column {col_idx} expects f32 float"
-                )));
-            }
-            let v = obj.extract::<f64>().map_err(|_| {
-                PyValueError::new_err(format!(
-                    "Predicate '{predicate}' column {col_idx} expects f32 float"
-                ))
-            })?;
-            Ok(Some(ScalarValue::F32(v as f32)))
-        }
-        ScalarType::F64 => {
-            if obj.is_instance_of::<PyBool>() {
-                return Err(PyValueError::new_err(format!(
-                    "Predicate '{predicate}' column {col_idx} expects f64 float"
-                )));
-            }
-            let v = obj.extract::<f64>().map_err(|_| {
-                PyValueError::new_err(format!(
-                    "Predicate '{predicate}' column {col_idx} expects f64 float"
-                ))
-            })?;
-            Ok(Some(ScalarValue::F64(v)))
-        }
-        ScalarType::Symbol => {
-            if !obj.is_instance_of::<PyString>() {
-                return Err(PyValueError::new_err(format!(
-                    "Predicate '{predicate}' column {col_idx} expects symbol str"
-                )));
-            }
-            let text = obj.extract::<&str>()?;
-            match mode {
-                SymbolMode::Intern => Ok(Some(ScalarValue::symbol(text))),
-                SymbolMode::ReadOnlyLookup => Ok(ScalarValue::lookup_symbol(text)),
-            }
-        }
-    }
-}
-
-fn parse_py_tuple(
-    py: Python<'_>,
-    obj: &Bound<'_, PyAny>,
-    predicate: &str,
-    schema: &Schema,
-    mode: SymbolMode,
-    capture_missing_details: bool,
-) -> PyResult<ParsedTuple> {
-    if obj.is_instance_of::<PyString>()
-        || obj.is_instance_of::<PyBytes>()
-        || obj.is_instance_of::<PyByteArray>()
-    {
-        return Err(PyTypeError::new_err(format!(
-            "Predicate '{predicate}' expects a sequence of column values (e.g. tuple/list), not str/bytes"
-        )));
-    }
-    let seq = obj.cast::<PySequence>().map_err(|_| {
-        PyTypeError::new_err(format!(
-            "Predicate '{predicate}' expects a sequence of column values"
-        ))
-    })?;
-    let got_len = seq.len()?;
-    if got_len != schema.arity() {
-        return Err(PyValueError::new_err(format!(
-            "Predicate '{predicate}' arity mismatch: expected {}, got {got_len}",
-            schema.arity()
-        )));
-    }
-
-    let mut values = Vec::with_capacity(got_len);
-    let mut missing = false;
-    for (idx, (_, col_ty)) in schema.columns.iter().enumerate() {
-        let item = seq.get_item(idx)?;
-        let parsed = parse_py_scalar(&item, *col_ty, predicate, idx, mode)?;
-        if parsed.is_none() {
-            missing = true;
-        }
-        // A Python sequence may yield a different symbol on a second read.
-        values.push(parsed.ok_or(item));
-    }
-
-    if !missing {
-        let row: Vec<ScalarValue> = values
-            .into_iter()
-            .map(|v| v.expect("non-missing scalar"))
-            .collect();
-        return Ok(ParsedTuple::Present(Tuple::new(row)));
-    }
-
-    if !capture_missing_details {
-        return Ok(ParsedTuple::MissingSymbol {
-            py_values: Vec::new(),
-            formatted_args: Vec::new(),
-        });
-    }
-
-    let mut py_values = Vec::with_capacity(got_len);
-    let mut formatted_args = Vec::with_capacity(got_len);
-    for cell in values {
-        match cell {
-            Ok(val) => {
-                py_values.push(scalar_to_py(py, val)?);
-                formatted_args.push(format_scalar_for_missing_atom(val));
-            }
-            Err(item) => {
-                let text = item.extract::<String>()?;
-                py_values.push(text.clone().into_pyobject(py)?.into_any().unbind());
-                formatted_args.push(text);
-            }
-        }
-    }
-    Ok(ParsedTuple::MissingSymbol {
-        py_values,
-        formatted_args,
-    })
 }
 
 fn parse_delta_mapping(
@@ -765,381 +511,6 @@ impl PyConstraintViolation {
     }
 }
 
-/// Ground atom paired with its 3-valued truth status (`"true"`, `"undefined"`, `"false"`).
-#[pyclass(name = "ProvenanceAtom", frozen)]
-struct PyProvenanceAtom {
-    #[pyo3(get)]
-    predicate: String,
-    tuple: Py<PyTuple>,
-    #[pyo3(get)]
-    truth: String,
-    formatted: String,
-}
-
-impl PyProvenanceAtom {
-    fn from_native(py: Python<'_>, atom: &NativeProvenanceAtom) -> PyResult<Self> {
-        let tuple = tuple_to_py(py, &atom.tuple)?;
-        Ok(Self {
-            predicate: atom.predicate.clone(),
-            tuple,
-            truth: truth_value_str(atom.truth).to_string(),
-            formatted: atom.format_atom(),
-        })
-    }
-
-    fn clone_ref_py(&self, py: Python<'_>) -> Self {
-        Self {
-            predicate: self.predicate.clone(),
-            tuple: self.tuple.clone_ref(py),
-            truth: self.truth.clone(),
-            formatted: self.formatted.clone(),
-        }
-    }
-}
-
-#[pymethods]
-impl PyProvenanceAtom {
-    #[getter]
-    fn tuple(&self, py: Python<'_>) -> Py<PyTuple> {
-        self.tuple.clone_ref(py)
-    }
-
-    fn format_atom(&self) -> &str {
-        &self.formatted
-    }
-
-    fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
-        let d = PyDict::new(py);
-        d.set_item("predicate", &self.predicate)?;
-        d.set_item("tuple", self.tuple.bind(py))?;
-        d.set_item("truth", &self.truth)?;
-        Ok(d.unbind())
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "ProvenanceAtom({:?}, truth={:?})",
-            self.formatted, self.truth
-        )
-    }
-}
-
-/// One grounded body premise supporting a `DerivationStep`.
-#[pyclass(name = "PremiseRef", frozen)]
-struct PyPremiseRef {
-    #[pyo3(get)]
-    kind: String,
-    #[pyo3(get)]
-    text: String,
-    atom: Option<Py<PyProvenanceAtom>>,
-    #[pyo3(get)]
-    node_id: Option<usize>,
-}
-
-impl PyPremiseRef {
-    fn from_native(py: Python<'_>, premise: &NativePremiseRef) -> PyResult<Self> {
-        let atom = match &premise.atom {
-            Some(a) => Some(Py::new(py, PyProvenanceAtom::from_native(py, a)?)?),
-            None => None,
-        };
-        Ok(Self {
-            kind: premise_kind_str(premise.kind).to_string(),
-            text: premise.text.clone(),
-            atom,
-            node_id: premise.node_id,
-        })
-    }
-}
-
-#[pymethods]
-impl PyPremiseRef {
-    #[getter]
-    fn atom(&self, py: Python<'_>) -> Option<Py<PyProvenanceAtom>> {
-        self.atom.as_ref().map(|a| a.clone_ref(py))
-    }
-
-    fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
-        let d = PyDict::new(py);
-        d.set_item("kind", &self.kind)?;
-        d.set_item("text", &self.text)?;
-        match &self.atom {
-            Some(a) => d.set_item("atom", a.borrow(py).to_dict(py)?)?,
-            None => d.set_item("atom", py.None())?,
-        }
-        d.set_item("node_id", self.node_id)?;
-        Ok(d.unbind())
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "PremiseRef(kind={:?}, text={:?}, node_id={:?})",
-            self.kind, self.text, self.node_id
-        )
-    }
-}
-
-/// One concrete rule instantiation justifying a `ProvenanceNode`.
-#[pyclass(name = "DerivationStep", frozen)]
-struct PyDerivationStep {
-    #[pyo3(get)]
-    rule_index: usize,
-    #[pyo3(get)]
-    rule_text: String,
-    premises: Vec<Py<PyPremiseRef>>,
-}
-
-impl PyDerivationStep {
-    fn from_native(py: Python<'_>, step: &NativeDerivationStep) -> PyResult<Self> {
-        let mut premises = Vec::with_capacity(step.premises.len());
-        for p in &step.premises {
-            premises.push(Py::new(py, PyPremiseRef::from_native(py, p)?)?);
-        }
-        Ok(Self {
-            rule_index: step.rule_index,
-            rule_text: step.rule_text.clone(),
-            premises,
-        })
-    }
-}
-
-#[pymethods]
-impl PyDerivationStep {
-    #[getter]
-    fn premises(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
-        let items: Vec<Py<PyPremiseRef>> = self.premises.iter().map(|p| p.clone_ref(py)).collect();
-        Ok(PyList::new(py, items)?.unbind())
-    }
-
-    fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
-        let d = PyDict::new(py);
-        d.set_item("rule_index", self.rule_index)?;
-        d.set_item("rule_text", &self.rule_text)?;
-        let mut prem_dicts = Vec::with_capacity(self.premises.len());
-        for p in &self.premises {
-            prem_dicts.push(p.borrow(py).to_dict(py)?);
-        }
-        d.set_item("premises", prem_dicts)?;
-        Ok(d.unbind())
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "DerivationStep(rule_index={}, premises={})",
-            self.rule_index,
-            self.premises.len()
-        )
-    }
-}
-
-/// One node in a `WhyProvenanceDag`, corresponding to a unique ground atom.
-#[pyclass(name = "ProvenanceNode", frozen)]
-struct PyProvenanceNode {
-    #[pyo3(get)]
-    id: usize,
-    atom: Py<PyProvenanceAtom>,
-    #[pyo3(get)]
-    is_edb: bool,
-    #[pyo3(get)]
-    truncated_by_depth: bool,
-    #[pyo3(get)]
-    truncated_by_cycle: bool,
-    #[pyo3(get)]
-    truncated_by_derivations: bool,
-    #[pyo3(get)]
-    truncated_by_node_limit: bool,
-    derivations: Vec<Py<PyDerivationStep>>,
-}
-
-impl PyProvenanceNode {
-    fn from_native(py: Python<'_>, node: &NativeProvenanceNode) -> PyResult<Self> {
-        let atom = Py::new(py, PyProvenanceAtom::from_native(py, &node.atom)?)?;
-        let mut derivations = Vec::with_capacity(node.derivations.len());
-        for step in &node.derivations {
-            derivations.push(Py::new(py, PyDerivationStep::from_native(py, step)?)?);
-        }
-        Ok(Self {
-            id: node.id,
-            atom,
-            is_edb: node.is_edb,
-            truncated_by_depth: node.truncated_by_depth,
-            truncated_by_cycle: node.truncated_by_cycle,
-            truncated_by_derivations: node.truncated_by_derivations,
-            truncated_by_node_limit: node.truncated_by_node_limit,
-            derivations,
-        })
-    }
-}
-
-#[pymethods]
-impl PyProvenanceNode {
-    #[getter]
-    fn atom(&self, py: Python<'_>) -> Py<PyProvenanceAtom> {
-        self.atom.clone_ref(py)
-    }
-
-    #[getter]
-    fn derivations(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
-        let items: Vec<Py<PyDerivationStep>> =
-            self.derivations.iter().map(|s| s.clone_ref(py)).collect();
-        Ok(PyList::new(py, items)?.unbind())
-    }
-
-    fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
-        let d = PyDict::new(py);
-        d.set_item("id", self.id)?;
-        d.set_item("atom", self.atom.borrow(py).to_dict(py)?)?;
-        d.set_item("is_edb", self.is_edb)?;
-        d.set_item("truncated_by_depth", self.truncated_by_depth)?;
-        d.set_item("truncated_by_cycle", self.truncated_by_cycle)?;
-        d.set_item("truncated_by_derivations", self.truncated_by_derivations)?;
-        d.set_item("truncated_by_node_limit", self.truncated_by_node_limit)?;
-        let mut deriv_dicts = Vec::with_capacity(self.derivations.len());
-        for step in &self.derivations {
-            deriv_dicts.push(step.borrow(py).to_dict(py)?);
-        }
-        d.set_item("derivations", deriv_dicts)?;
-        Ok(d.unbind())
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "ProvenanceNode(id={}, is_edb={}, derivations={})",
-            self.id,
-            self.is_edb,
-            self.derivations.len()
-        )
-    }
-}
-
-/// On-demand targeted Why-Provenance DAG explaining one ground atom.
-#[pyclass(name = "WhyProvenanceDag", frozen)]
-struct PyWhyProvenanceDag {
-    target: Py<PyProvenanceAtom>,
-    #[pyo3(get)]
-    root_id: usize,
-    nodes: Vec<Py<PyProvenanceNode>>,
-    #[pyo3(get)]
-    truncated_by_node_limit: bool,
-    explained: bool,
-    any_truncated: bool,
-}
-
-impl PyWhyProvenanceDag {
-    fn from_native(py: Python<'_>, dag: &NativeWhyProvenanceDag) -> PyResult<Self> {
-        let target = Py::new(py, PyProvenanceAtom::from_native(py, &dag.target)?)?;
-        let mut nodes = Vec::with_capacity(dag.nodes.len());
-        for node in &dag.nodes {
-            nodes.push(Py::new(py, PyProvenanceNode::from_native(py, node)?)?);
-        }
-        Ok(Self {
-            target,
-            root_id: dag.root_id,
-            nodes,
-            truncated_by_node_limit: dag.truncated_by_node_limit,
-            explained: dag.is_explained(),
-            any_truncated: dag.is_truncated(),
-        })
-    }
-
-    fn false_uninterned(
-        py: Python<'_>,
-        predicate: String,
-        py_values: Vec<Py<PyAny>>,
-        formatted_args: Vec<String>,
-    ) -> PyResult<Self> {
-        let tuple = PyTuple::new(py, py_values)?.unbind();
-        let formatted = if formatted_args.is_empty() {
-            format!("{predicate}()")
-        } else {
-            format!("{predicate}({})", formatted_args.join(", "))
-        };
-        let atom = PyProvenanceAtom {
-            predicate,
-            tuple,
-            truth: "false".to_string(),
-            formatted,
-        };
-        let target_atom = Py::new(py, atom.clone_ref_py(py))?;
-        let root_atom = Py::new(py, atom)?;
-        let root_node = Py::new(
-            py,
-            PyProvenanceNode {
-                id: 0,
-                atom: root_atom,
-                is_edb: false,
-                truncated_by_depth: false,
-                truncated_by_cycle: false,
-                truncated_by_derivations: false,
-                truncated_by_node_limit: false,
-                derivations: Vec::new(),
-            },
-        )?;
-        Ok(Self {
-            target: target_atom,
-            root_id: 0,
-            nodes: vec![root_node],
-            truncated_by_node_limit: false,
-            explained: false,
-            any_truncated: false,
-        })
-    }
-}
-
-#[pymethods]
-impl PyWhyProvenanceDag {
-    #[getter]
-    fn target(&self, py: Python<'_>) -> Py<PyProvenanceAtom> {
-        self.target.clone_ref(py)
-    }
-
-    #[getter]
-    fn nodes(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
-        let items: Vec<Py<PyProvenanceNode>> = self.nodes.iter().map(|n| n.clone_ref(py)).collect();
-        Ok(PyList::new(py, items)?.unbind())
-    }
-
-    fn root(&self, py: Python<'_>) -> Py<PyProvenanceNode> {
-        self.nodes[self.root_id].clone_ref(py)
-    }
-
-    fn node(&self, py: Python<'_>, node_id: usize) -> Option<Py<PyProvenanceNode>> {
-        self.nodes.get(node_id).map(|n| n.clone_ref(py))
-    }
-
-    fn is_explained(&self) -> bool {
-        self.explained
-    }
-
-    fn is_truncated(&self) -> bool {
-        self.any_truncated
-    }
-
-    fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
-        let d = PyDict::new(py);
-        d.set_item("target", self.target.borrow(py).to_dict(py)?)?;
-        d.set_item("root_id", self.root_id)?;
-        let mut node_dicts = Vec::with_capacity(self.nodes.len());
-        for node in &self.nodes {
-            node_dicts.push(node.borrow(py).to_dict(py)?);
-        }
-        d.set_item("nodes", node_dicts)?;
-        d.set_item("truncated_by_node_limit", self.truncated_by_node_limit)?;
-        d.set_item("is_explained", self.explained)?;
-        d.set_item("is_truncated", self.any_truncated)?;
-        Ok(d.unbind())
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "WhyProvenanceDag(root_id={}, nodes={}, is_explained={}, is_truncated={})",
-            self.root_id,
-            self.nodes.len(),
-            self.explained,
-            self.any_truncated
-        )
-    }
-}
-
 /// Stateful pure-CPU execution session with DRed IVM, 3-valued WFS/FAEEL,
 /// copy-on-write forks, integrity constraint witnesses, and on-demand provenance.
 #[pyclass(name = "CpuSession", frozen)]
@@ -1393,56 +764,24 @@ impl PyCpuSession {
         max_derivations_per_atom: usize,
         max_nodes: Option<usize>,
     ) -> PyResult<PyWhyProvenanceDag> {
-        if max_derivations_per_atom == 0 {
-            return Err(PyValueError::new_err(
-                "max_derivations_per_atom must be >= 1",
-            ));
-        }
-        let node_limit = match max_nodes {
-            Some(0) => return Err(PyValueError::new_err("max_nodes must be >= 1")),
-            Some(n) => n,
-            None => usize::MAX,
-        };
-
+        let limits = explanation_limits(max_depth, max_derivations_per_atom, max_nodes)?;
         let schema = self.program.schema(predicate).ok_or_else(|| {
             CompilationError::new_err(format!("Cannot explain unknown predicate '{predicate}'"))
         })?;
-        let parsed = match parse_py_tuple(
-            py,
-            tuple,
-            predicate,
-            schema,
-            SymbolMode::ReadOnlyLookup,
-            true,
-        )? {
-            ParsedTuple::Present(t) => t,
-            ParsedTuple::MissingSymbol {
-                py_values,
-                formatted_args,
-            } => {
-                return PyWhyProvenanceDag::false_uninterned(
-                    py,
-                    predicate.to_string(),
-                    py_values,
-                    formatted_args,
-                );
-            }
-        };
-
-        let pred_owned = predicate.to_string();
-        let dag = py.detach(|| {
-            let guard = self.lock_session()?;
-            guard
-                .explain_with_node_limit(
-                    &pred_owned,
-                    &parsed,
-                    max_depth,
-                    max_derivations_per_atom,
-                    node_limit,
-                )
-                .map_err(map_xlog_err)
-        })?;
-        PyWhyProvenanceDag::from_native(py, &dag)
+        let target = ExplanationTarget::parse(py, predicate, tuple, schema)?;
+        target.explain(py, |name, values| {
+            py.detach(|| {
+                self.lock_session()?
+                    .explain_with_node_limit(
+                        name,
+                        values,
+                        limits.max_depth,
+                        limits.max_derivations_per_atom,
+                        limits.max_nodes,
+                    )
+                    .map_err(map_xlog_err)
+            })
+        })
     }
 
     fn __repr__(&self) -> String {
@@ -1484,10 +823,6 @@ fn pyxlog_cpu(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
             .collect::<Vec<_>>(),
     )?;
     m.add("__cuda_arch__", py.None())?;
-    m.add(
-        "DEFAULT_MAX_DERIVATIONS_PER_ATOM",
-        DEFAULT_MAX_DERIVATIONS_PER_ATOM,
-    )?;
     m.add("TRUTH_TRUE", "true")?;
     m.add("TRUTH_UNDEFINED", "undefined")?;
     m.add("TRUTH_FALSE", "false")?;
@@ -1506,11 +841,7 @@ fn pyxlog_cpu(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyEvalStats>()?;
     m.add_class::<PyRelationDelta>()?;
     m.add_class::<PyConstraintViolation>()?;
-    m.add_class::<PyProvenanceAtom>()?;
-    m.add_class::<PyPremiseRef>()?;
-    m.add_class::<PyDerivationStep>()?;
-    m.add_class::<PyProvenanceNode>()?;
-    m.add_class::<PyWhyProvenanceDag>()?;
+    pyxlog_provenance::register(m)?;
 
     m.add_function(wrap_pyfunction!(lookup_symbol, m)?)?;
     m.add_function(wrap_pyfunction!(intern_symbol, m)?)?;

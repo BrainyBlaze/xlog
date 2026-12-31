@@ -16,6 +16,7 @@ doctest = false
 
 [dependencies]
 pyo3 = { workspace = true }
+pyxlog-provenance = { path = "../pyxlog-provenance" }
 xlog-core = { workspace = true, default-features = false }
 xlog-cpu.workspace = true
 
