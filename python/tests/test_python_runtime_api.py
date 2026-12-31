@@ -43,6 +43,9 @@ def test_runtime_methods_are_native_descriptors() -> None:
     assert pyxlog.ConstraintViolationError is native.ConstraintViolationError
     assert issubclass(pyxlog.ConstraintViolationError, RuntimeError)
     for name in (
+        "ConstraintKeys",
+        "DeviceColumn",
+        "DeviceRelation",
         "ProvenanceAtom",
         "PremiseRef",
         "DerivationStep",
@@ -72,6 +75,16 @@ def test_runtime_methods_are_native_descriptors() -> None:
 
 
 def test_runtime_api_signatures_keep_public_controls() -> None:
+    batch = inspect.signature(pyxlog.LogicRelationSession.apply_relation_delta_batch)
+    for name in ("constraint_key", "constraint_tensors"):
+        assert batch.parameters[name].kind is inspect.Parameter.KEYWORD_ONLY
+    assert batch.parameters["constraint_key"].default is None
+    assert batch.parameters["constraint_tensors"].default is False
+    export = inspect.signature(pyxlog.DeviceColumn.__dlpack__)
+    for name in ("stream", "max_version", "dl_device", "copy"):
+        assert export.parameters[name].kind is inspect.Parameter.KEYWORD_ONLY
+        assert export.parameters[name].default is None
+
     for method in (pyxlog.LogicRelationSession.explain, pyxlog.LogicRelationSession.explain_many):
         params = inspect.signature(method).parameters
         assert params["max_depth"].default == 16

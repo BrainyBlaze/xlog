@@ -1,10 +1,8 @@
 """Type stubs for pyxlog._native (Rust/PyO3 bindings).
 
-All tensor-valued attributes (``prob``, ``log_prob``, ``query_counts``, etc.)
-are returned as DLPack capsule objects (PyCapsule with name ``"dltensor"``).
-Consumers should call ``torch.from_dlpack(x)`` or the DLPack protocol on these
-values.  The stubs represent them as ``Any`` because the capsule type is not
-importable from Python.
+Some tensor attributes return single-use DLPack capsules (typed as ``Any``).
+``DeviceColumn`` implements the producer protocol and can issue a fresh
+capsule on each call. Both work with ``torch.from_dlpack(x)``.
 """
 
 from __future__ import annotations
@@ -1797,8 +1795,55 @@ class WhyProvenanceDag:
     def is_truncated(self) -> bool: ...
     def to_dict(self) -> dict[str, Any]: ...
 
+class DeviceColumn:
+    """One CUDA allocation viewed through the unversioned DLPack protocol."""
+
+    @property
+    def scalar_type(self) -> str: ...
+    @property
+    def shape(self) -> tuple[int]: ...
+    def __dlpack_device__(self) -> tuple[int, int]: ...
+    def __dlpack__(
+        self,
+        *,
+        stream: Optional[int] = None,
+        max_version: Optional[tuple[int, int]] = None,
+        dl_device: Optional[tuple[int, int]] = None,
+        copy: Optional[bool] = None,
+    ) -> Any: ...
+
+class DeviceRelation:
+    """Fixed-capacity CUDA columns with a device-resident u32 row count.
+
+    Only rows below the logical count are valid. Repeated imports of one
+    column share its storage. The exported storage is isolated from the session.
+    """
+
+    @property
+    def capacity(self) -> int: ...
+    @property
+    def columns(self) -> tuple[DeviceColumn, ...]: ...
+    @property
+    def row_count(self) -> DeviceColumn: ...
+
+class ConstraintKeys:
+    """Distinct keys from all violations matching a witness variable or index.
+
+    Host values and scalar types are parallel tuples. A device projection
+    has a single homogeneous column, or no table if no constraint matched.
+    """
+
+    @property
+    def values(self) -> Optional[tuple[_LogicScalar, ...]]: ...
+    @property
+    def scalar_types(self) -> Optional[tuple[str, ...]]: ...
+    @property
+    def device(self) -> Optional[DeviceRelation]: ...
+    @property
+    def unmatched_constraint_indices(self) -> tuple[int, ...]: ...
+
 class ConstraintViolation:
-    """Immutable snapshot of the first violated constraint before rollback.
+    """Immutable snapshot of one violated constraint before rollback.
 
     The count and sample describe projected rows of this constraint only.
     A truncated sample can be empty under strict device transfer controls.
@@ -1818,11 +1863,15 @@ class ConstraintViolation:
     def witness_count(self) -> int: ...
     @property
     def truncated(self) -> bool: ...
+    @property
+    def device(self) -> Optional[DeviceRelation]: ...
 
 class ConstraintViolationError(RuntimeError):
     """The staged change was rejected or the evaluated store violated a constraint."""
 
     violation: ConstraintViolation
+    violations: Optional[tuple[ConstraintViolation, ...]]
+    constraint_keys: Optional[ConstraintKeys]
 
 class JointConstraintCarrier:
     def __init__(
@@ -2108,7 +2157,11 @@ class LogicRelationSession:
         ...
 
     def apply_relation_delta_batch(
-        self, updates: Sequence[_RelationDeltaUpdate]
+        self,
+        updates: Sequence[_RelationDeltaUpdate],
+        *,
+        constraint_key: Optional[Union[str, int]] = None,
+        constraint_tensors: bool = False,
     ) -> dict[str, Any]:
         """Apply a batch of relation deltas with device-side coalescing.
 
@@ -2118,6 +2171,11 @@ class LogicRelationSession:
         emits no callback or generation increment. Returned stats include ``input_delta_count``,
         ``coalesced_insert_rows``, ``coalesced_delete_rows``, and
         ``canceled_rows``.
+
+        A staged rejection reports all violated ordinary constraints. Select
+        a witness variable or zero-based column for complete distinct keys.
+        With ``constraint_tensors=True``, keep those keys on CUDA or, without
+        a key, expose the full witness tables. Device keys must have one type.
         """
         ...
 
