@@ -6805,7 +6805,12 @@ impl LogicProgram {
                 eval_started_at,
             )?;
             collect_iterative_execution_stats(stats, &next_upper_executor);
-            let next_upper = next_upper_executor.into_store();
+            let mut next_upper = next_upper_executor.into_store();
+            // Drop internal fixed-input aliases referencing `next_lower` so converged
+            // lower bounds keep exclusive storage ownership for zero-copy device handoff.
+            for (_, fixed) in &wfs.lower_fixed_names {
+                next_upper.remove(fixed);
+            }
 
             let lower_converged =
                 self.wfs_gpu_stores_equivalent(provider, wfs, &lower_store, &next_lower)?;
@@ -14529,6 +14534,10 @@ mod tests {
             )],
         )?;
         let parent_mat = base_cache.as_ref().expect("parent WFS materialized store");
+        assert!(
+            !parent_mat.has_shared_relation("cyc") && !parent_mat.has_shared_relation("edge"),
+            "unforked WFS snapshot must keep exclusive ownership across lower and upper bounds"
+        );
         let parent_edge_ptr = *base_store
             .get("edge")
             .expect("parent edge")
