@@ -82,6 +82,77 @@ pub struct IlpSoftScores {
     pub mean_bce: Vec<f64>,
 }
 
+/// Device-resident request for [`CudaKernelProvider::ilp_soft_ensemble_vjp_device_f64`].
+pub struct IlpSoftEnsembleVjpRequest<'a> {
+    /// Candidate binary relations with schema `(U64, U64, F64)` (`arg0, arg1, prob`).
+    pub candidate_buffers: &'a [&'a CudaBuffer],
+    /// Query pairs with schema `(U64, U64)` (`arg0, arg1`) and populated `cached_row_count()`.
+    pub queries: &'a CudaBuffer,
+    /// Upstream loss cotangents `∂L / ∂pred[q]` on device (`len == num_queries`).
+    pub upstream_grad_pred: &'a TrackedCudaSlice<f64>,
+    /// Rule topology tags (`0=Chain, 1=Star, 2=Fanout, 3=Fanin`), length `M`.
+    pub rule_topologies: &'a [u32],
+    /// Left relation index per rule (`< candidate_buffers.len()`), length `M`.
+    pub rule_left_idx: &'a [u32],
+    /// Right relation index per rule (`< candidate_buffers.len()`), length `M`.
+    pub rule_right_idx: &'a [u32],
+    /// Rule logits `z` on device (`len == M`).
+    pub rule_logits: &'a TrackedCudaSlice<f64>,
+    /// Differentiable conjunction/disjunction semantics.
+    pub semantics: IlpSoftSemantics,
+    /// Non-negative L1 penalty added to `grad_rule_weights` before the sigmoid Jacobian.
+    pub l1_penalty: f64,
+}
+
+/// Device-resident outputs from [`CudaKernelProvider::ilp_soft_ensemble_vjp_device_f64`].
+///
+/// Zero device-to-host transfers are performed during execution. Callers can
+/// consume all output tensors directly on GPU or slice `grad_fact_probs` per
+/// relation using `relation_offsets[r]..relation_offsets[r + 1]`.
+pub struct IlpSoftEnsembleVjpDevice {
+    /// Per-query ensemble predictions (`len == num_queries`).
+    pub predictions: TrackedCudaSlice<f64>,
+    /// Sigmoid rule weights `sigmoid(rule_logits)` (`len == num_rules`).
+    pub rule_weights: TrackedCudaSlice<f64>,
+    /// Reverse-mode gradient `∂L / ∂w_r + l1_penalty` (`len == num_rules`).
+    pub grad_rule_weights: TrackedCudaSlice<f64>,
+    /// Reverse-mode gradient `∂L / ∂z_r` (`len == num_rules`).
+    pub grad_rule_logits: TrackedCudaSlice<f64>,
+    /// Packed reverse-mode gradients `∂L / ∂p_fact` (`len == total_facts`).
+    pub grad_fact_probs: TrackedCudaSlice<f64>,
+    /// Exclusive prefix offsets into `grad_fact_probs` per input relation (`len == C + 1`).
+    pub relation_offsets: Vec<u32>,
+}
+
+#[repr(C)]
+struct IlpSoftEnsembleKernelParams {
+    cand_arg0: u64,
+    cand_arg1: u64,
+    cand_probs: u64,
+    cand_offsets: u64,
+    rule_topologies: u64,
+    rule_left_idx: u64,
+    rule_right_idx: u64,
+    query_arg0: u64,
+    query_arg1: u64,
+    beta: f64,
+    num_rules: u32,
+    num_queries: u32,
+    semantics: u32,
+    _pad0: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<IlpSoftEnsembleKernelParams>() == 96);
+
+struct PackedSoftCandidateRelations {
+    cand_arg0_buf: TrackedCudaSlice<u8>,
+    cand_arg1_buf: TrackedCudaSlice<u8>,
+    cand_probs_buf: TrackedCudaSlice<u8>,
+    cand_offsets_buf: TrackedCudaSlice<u32>,
+    cand_offsets_host: Vec<u32>,
+    total_rows: usize,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IlpExactTopkCandidate {
     pub topology_idx: u32,
@@ -489,6 +560,100 @@ impl super::CudaKernelProvider {
         })
     }
 
+    fn pack_soft_candidate_relations(
+        &self,
+        candidate_buffers: &[&CudaBuffer],
+        op_name: &str,
+    ) -> Result<PackedSoftCandidateRelations> {
+        let c = candidate_buffers.len();
+        let mut cand_rows: Vec<u32> = Vec::with_capacity(c);
+        for (i, buf) in candidate_buffers.iter().enumerate() {
+            let label = format!("candidate[{i}]");
+            validate_soft_weighted_pair_buffer(buf, &label, op_name)?;
+            cand_rows.push(cached_rows(buf, &label)?);
+        }
+
+        let mut cand_offsets_host: Vec<u32> = Vec::with_capacity(c + 1);
+        let mut running: u32 = 0;
+        cand_offsets_host.push(0);
+        for &r in &cand_rows {
+            running = running.checked_add(r).ok_or_else(|| {
+                XlogError::Kernel(format!("{op_name}: candidate row count overflow u32"))
+            })?;
+            cand_offsets_host.push(running);
+        }
+        let total_rows = running as usize;
+        let total_u64_bytes = total_rows
+            .checked_mul(std::mem::size_of::<u64>())
+            .ok_or_else(|| {
+                XlogError::Kernel(format!("{op_name}: candidate byte count overflow"))
+            })?;
+        let total_f64_bytes = total_rows
+            .checked_mul(std::mem::size_of::<f64>())
+            .ok_or_else(|| {
+                XlogError::Kernel(format!("{op_name}: candidate prob byte count overflow"))
+            })?;
+
+        let device = self.device.inner();
+        let mut cand_arg0_buf = self.memory.alloc::<u8>(total_u64_bytes)?;
+        let mut cand_arg1_buf = self.memory.alloc::<u8>(total_u64_bytes)?;
+        let mut cand_probs_buf = self.memory.alloc::<u8>(total_f64_bytes)?;
+        if total_rows > 0 {
+            let mut u64_byte_offset = 0usize;
+            let mut f64_byte_offset = 0usize;
+            for (i, buf) in candidate_buffers.iter().enumerate() {
+                let rows = cand_rows[i] as usize;
+                if rows == 0 {
+                    continue;
+                }
+                let u64_bytes = rows * std::mem::size_of::<u64>();
+                let f64_bytes = rows * std::mem::size_of::<f64>();
+                let src0 = buf
+                    .column(0)
+                    .ok_or_else(|| XlogError::Kernel(format!("candidate[{i}] missing column 0")))?;
+                let src1 = buf
+                    .column(1)
+                    .ok_or_else(|| XlogError::Kernel(format!("candidate[{i}] missing column 1")))?;
+                let src2 = buf
+                    .column(2)
+                    .ok_or_else(|| XlogError::Kernel(format!("candidate[{i}] missing column 2")))?;
+                let src_view0 = self.column_bytes_view(src0, u64_bytes)?;
+                let src_view1 = self.column_bytes_view(src1, u64_bytes)?;
+                let src_view2 = self.column_bytes_view(src2, f64_bytes)?;
+                let mut dst0 =
+                    cand_arg0_buf.slice_mut(u64_byte_offset..u64_byte_offset + u64_bytes);
+                let mut dst1 =
+                    cand_arg1_buf.slice_mut(u64_byte_offset..u64_byte_offset + u64_bytes);
+                let mut dst2 =
+                    cand_probs_buf.slice_mut(f64_byte_offset..f64_byte_offset + f64_bytes);
+                device.dtod_copy(&src_view0, &mut dst0).map_err(|e| {
+                    XlogError::Kernel(format!("{op_name}: d2d concat arg0 (candidate {i}): {e}"))
+                })?;
+                device.dtod_copy(&src_view1, &mut dst1).map_err(|e| {
+                    XlogError::Kernel(format!("{op_name}: d2d concat arg1 (candidate {i}): {e}"))
+                })?;
+                device.dtod_copy(&src_view2, &mut dst2).map_err(|e| {
+                    XlogError::Kernel(format!("{op_name}: d2d concat prob (candidate {i}): {e}"))
+                })?;
+                u64_byte_offset += u64_bytes;
+                f64_byte_offset += f64_bytes;
+            }
+        }
+
+        let mut cand_offsets_buf = self.memory.alloc::<u32>(c + 1)?;
+        self.htod_sync_copy_into_tracked(&cand_offsets_host, &mut cand_offsets_buf)
+            .map_err(|e| XlogError::Kernel(format!("{op_name}: h2d offsets: {e}")))?;
+
+        Ok(PackedSoftCandidateRelations {
+            cand_arg0_buf,
+            cand_arg1_buf,
+            cand_probs_buf,
+            cand_offsets_buf,
+            cand_offsets_host,
+            total_rows,
+        })
+    }
+
     /// Score all `4 * C * C` `(topology, L, R)` candidate rules over continuous
     /// probabilistic binary relations on GPU in a single batched launch.
     ///
@@ -524,93 +689,8 @@ impl super::CudaKernelProvider {
         let pos_rows = cached_rows(positives, "positives")?;
         let neg_rows = cached_rows(negatives, "negatives")?;
 
-        let mut cand_rows: Vec<u32> = Vec::with_capacity(c);
-        for (i, buf) in candidate_buffers.iter().enumerate() {
-            let label = format!("candidate[{}]", i);
-            validate_soft_weighted_pair_buffer(buf, &label)?;
-            cand_rows.push(cached_rows(buf, &label)?);
-        }
-
-        let mut cand_offsets_host: Vec<u32> = Vec::with_capacity(c + 1);
-        let mut running: u32 = 0;
-        cand_offsets_host.push(0);
-        for &r in &cand_rows {
-            running = running.checked_add(r).ok_or_else(|| {
-                XlogError::Kernel("ilp_soft_score_f64: candidate row count overflow u32".into())
-            })?;
-            cand_offsets_host.push(running);
-        }
-        let total_rows = running as usize;
-        let total_u64_bytes = total_rows
-            .checked_mul(std::mem::size_of::<u64>())
-            .ok_or_else(|| {
-                XlogError::Kernel("ilp_soft_score_f64: candidate byte count overflow".into())
-            })?;
-        let total_f64_bytes = total_rows
-            .checked_mul(std::mem::size_of::<f64>())
-            .ok_or_else(|| {
-                XlogError::Kernel("ilp_soft_score_f64: candidate prob byte count overflow".into())
-            })?;
-
+        let packed = self.pack_soft_candidate_relations(candidate_buffers, "ilp_soft_score_f64")?;
         let device = self.device.inner();
-
-        let mut cand_arg0_buf = self.memory.alloc::<u8>(total_u64_bytes)?;
-        let mut cand_arg1_buf = self.memory.alloc::<u8>(total_u64_bytes)?;
-        let mut cand_probs_buf = self.memory.alloc::<u8>(total_f64_bytes)?;
-        if total_rows > 0 {
-            let mut u64_byte_offset = 0usize;
-            let mut f64_byte_offset = 0usize;
-            for (i, buf) in candidate_buffers.iter().enumerate() {
-                let rows = cand_rows[i] as usize;
-                if rows == 0 {
-                    continue;
-                }
-                let u64_bytes = rows * std::mem::size_of::<u64>();
-                let f64_bytes = rows * std::mem::size_of::<f64>();
-                let src0 = buf.column(0).ok_or_else(|| {
-                    XlogError::Kernel(format!("candidate[{}] missing column 0", i))
-                })?;
-                let src1 = buf.column(1).ok_or_else(|| {
-                    XlogError::Kernel(format!("candidate[{}] missing column 1", i))
-                })?;
-                let src2 = buf.column(2).ok_or_else(|| {
-                    XlogError::Kernel(format!("candidate[{}] missing column 2", i))
-                })?;
-                let src_view0 = self.column_bytes_view(src0, u64_bytes)?;
-                let src_view1 = self.column_bytes_view(src1, u64_bytes)?;
-                let src_view2 = self.column_bytes_view(src2, f64_bytes)?;
-                let mut dst0 =
-                    cand_arg0_buf.slice_mut(u64_byte_offset..u64_byte_offset + u64_bytes);
-                let mut dst1 =
-                    cand_arg1_buf.slice_mut(u64_byte_offset..u64_byte_offset + u64_bytes);
-                let mut dst2 =
-                    cand_probs_buf.slice_mut(f64_byte_offset..f64_byte_offset + f64_bytes);
-                device.dtod_copy(&src_view0, &mut dst0).map_err(|e| {
-                    XlogError::Kernel(format!(
-                        "ilp_soft_score_f64: d2d concat arg0 (candidate {}): {}",
-                        i, e
-                    ))
-                })?;
-                device.dtod_copy(&src_view1, &mut dst1).map_err(|e| {
-                    XlogError::Kernel(format!(
-                        "ilp_soft_score_f64: d2d concat arg1 (candidate {}): {}",
-                        i, e
-                    ))
-                })?;
-                device.dtod_copy(&src_view2, &mut dst2).map_err(|e| {
-                    XlogError::Kernel(format!(
-                        "ilp_soft_score_f64: d2d concat prob (candidate {}): {}",
-                        i, e
-                    ))
-                })?;
-                u64_byte_offset += u64_bytes;
-                f64_byte_offset += f64_bytes;
-            }
-        }
-
-        let mut cand_offsets_buf = self.memory.alloc::<u32>(c + 1)?;
-        self.htod_sync_copy_into_tracked(&cand_offsets_host, &mut cand_offsets_buf)
-            .map_err(|e| XlogError::Kernel(format!("ilp_soft_score_f64: h2d offsets: {}", e)))?;
 
         let n_slots = 4usize
             .checked_mul(c)
@@ -621,18 +701,18 @@ impl super::CudaKernelProvider {
         })?;
         let mut out_metrics_buf = self.memory.alloc::<f64>(out_len)?;
 
-        let cand_arg0_view = unsafe { cand_arg0_buf.device_view().cast::<u64>() }
-            .and_then(|view| view.try_slice(..total_rows))
+        let cand_arg0_view = unsafe { packed.cand_arg0_buf.device_view().cast::<u64>() }
+            .and_then(|view| view.try_slice(..packed.total_rows))
             .ok_or_else(|| {
                 XlogError::Kernel("ilp_soft_score_f64: invalid cand_arg0 view".into())
             })?;
-        let cand_arg1_view = unsafe { cand_arg1_buf.device_view().cast::<u64>() }
-            .and_then(|view| view.try_slice(..total_rows))
+        let cand_arg1_view = unsafe { packed.cand_arg1_buf.device_view().cast::<u64>() }
+            .and_then(|view| view.try_slice(..packed.total_rows))
             .ok_or_else(|| {
                 XlogError::Kernel("ilp_soft_score_f64: invalid cand_arg1 view".into())
             })?;
-        let cand_probs_view = unsafe { cand_probs_buf.device_view().cast::<f64>() }
-            .and_then(|view| view.try_slice(..total_rows))
+        let cand_probs_view = unsafe { packed.cand_probs_buf.device_view().cast::<f64>() }
+            .and_then(|view| view.try_slice(..packed.total_rows))
             .ok_or_else(|| {
                 XlogError::Kernel("ilp_soft_score_f64: invalid cand_probs view".into())
             })?;
@@ -670,7 +750,7 @@ impl super::CudaKernelProvider {
         let p0 = (&cand_arg0_view).into_kernel_param_storage();
         let p1 = (&cand_arg1_view).into_kernel_param_storage();
         let p2 = (&cand_probs_view).into_kernel_param_storage();
-        let p3 = (&cand_offsets_buf).into_kernel_param_storage();
+        let p3 = (&packed.cand_offsets_buf).into_kernel_param_storage();
         let p4 = c_u32.into_kernel_param_storage();
         let p5 = (&pos_arg0_view).into_kernel_param_storage();
         let p6 = (&pos_arg1_view).into_kernel_param_storage();
@@ -733,12 +813,350 @@ impl super::CudaKernelProvider {
             mean_bce,
         })
     }
+
+    /// Evaluate a differentiable soft-rule ensemble across a query batch and
+    /// compute exact reverse-mode VJP gradients with respect to rule weights,
+    /// rule logits, and every input fact probability entirely on GPU with zero
+    /// device-to-host transfers.
+    pub fn ilp_soft_ensemble_vjp_device_f64(
+        &self,
+        request: &IlpSoftEnsembleVjpRequest<'_>,
+    ) -> Result<IlpSoftEnsembleVjpDevice> {
+        let op = "ilp_soft_ensemble_vjp_device_f64";
+        let (num_queries, num_rules) = validate_soft_ensemble_vjp_request(request, op)?;
+        let packed = self.pack_soft_candidate_relations(request.candidate_buffers, op)?;
+        let device = self.device.inner();
+
+        let mut predictions = self.memory.alloc::<f64>(num_queries as usize)?;
+        let mut rule_weights = self.memory.alloc::<f64>(num_rules as usize)?;
+        let mut grad_rule_weights = self.memory.alloc::<f64>(num_rules as usize)?;
+        let mut grad_rule_logits = self.memory.alloc::<f64>(num_rules as usize)?;
+        let mut grad_fact_probs = self.memory.alloc::<f64>(packed.total_rows)?;
+
+        if num_rules > 0 {
+            device
+                .memset_zeros(&mut grad_rule_weights)
+                .map_err(|e| XlogError::Kernel(format!("{op}: memset grad_rule_weights: {e}")))?;
+        }
+        if packed.total_rows > 0 {
+            device
+                .memset_zeros(&mut grad_fact_probs)
+                .map_err(|e| XlogError::Kernel(format!("{op}: memset grad_fact_probs: {e}")))?;
+        }
+
+        if num_queries > 0 && num_rules > 0 {
+            self.launch_soft_ensemble_vjp_stages(
+                request,
+                &packed,
+                num_queries,
+                num_rules,
+                &mut predictions,
+                &mut grad_rule_weights,
+                &mut grad_fact_probs,
+            )?;
+        } else if num_queries > 0 {
+            device
+                .memset_zeros(&mut predictions)
+                .map_err(|e| XlogError::Kernel(format!("{op}: memset predictions: {e}")))?;
+        }
+
+        if num_rules > 0 {
+            self.launch_soft_ensemble_finalize_rule_grads(
+                request.rule_logits,
+                num_rules,
+                request.l1_penalty,
+                &mut rule_weights,
+                &mut grad_rule_weights,
+                &mut grad_rule_logits,
+            )?;
+        }
+
+        Ok(IlpSoftEnsembleVjpDevice {
+            predictions,
+            rule_weights,
+            grad_rule_weights,
+            grad_rule_logits,
+            grad_fact_probs,
+            relation_offsets: packed.cand_offsets_host,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_soft_ensemble_vjp_stages(
+        &self,
+        request: &IlpSoftEnsembleVjpRequest<'_>,
+        packed: &PackedSoftCandidateRelations,
+        num_queries: u32,
+        num_rules: u32,
+        predictions: &mut TrackedCudaSlice<f64>,
+        grad_rule_weights: &mut TrackedCudaSlice<f64>,
+        grad_fact_probs: &mut TrackedCudaSlice<f64>,
+    ) -> Result<()> {
+        let op = "ilp_soft_ensemble_vjp_device_f64";
+        let device = self.device.inner();
+        let num_rules_usize = num_rules as usize;
+        let qm_total = (num_queries as usize)
+            .checked_mul(num_rules_usize)
+            .ok_or_else(|| XlogError::Kernel(format!("{op}: query * rule count overflow")))?;
+
+        let mut rule_meta_host: Vec<u32> = Vec::with_capacity(num_rules_usize * 3);
+        rule_meta_host.extend_from_slice(request.rule_topologies);
+        rule_meta_host.extend_from_slice(request.rule_left_idx);
+        rule_meta_host.extend_from_slice(request.rule_right_idx);
+        let mut rule_meta_buf = self.memory.alloc::<u32>(rule_meta_host.len())?;
+        self.htod_sync_copy_into_tracked(&rule_meta_host, &mut rule_meta_buf)
+            .map_err(|e| XlogError::Kernel(format!("{op}: h2d rule metadata: {e}")))?;
+        let d_rule_topos = rule_meta_buf.slice(0..num_rules_usize);
+        let d_rule_left = rule_meta_buf.slice(num_rules_usize..num_rules_usize * 2);
+        let d_rule_right = rule_meta_buf.slice(num_rules_usize * 2..num_rules_usize * 3);
+
+        let mut activations = self.memory.alloc::<f64>(qm_total)?;
+        let mut grad_activations = self.memory.alloc::<f64>(qm_total)?;
+
+        let cand_arg0_view = unsafe { packed.cand_arg0_buf.device_view().cast::<u64>() }
+            .and_then(|view| view.try_slice(..packed.total_rows))
+            .ok_or_else(|| XlogError::Kernel(format!("{op}: invalid cand_arg0 view")))?;
+        let cand_arg1_view = unsafe { packed.cand_arg1_buf.device_view().cast::<u64>() }
+            .and_then(|view| view.try_slice(..packed.total_rows))
+            .ok_or_else(|| XlogError::Kernel(format!("{op}: invalid cand_arg1 view")))?;
+        let cand_probs_view = unsafe { packed.cand_probs_buf.device_view().cast::<f64>() }
+            .and_then(|view| view.try_slice(..packed.total_rows))
+            .ok_or_else(|| XlogError::Kernel(format!("{op}: invalid cand_probs view")))?;
+
+        let q_col0 = request
+            .queries
+            .column(0)
+            .ok_or_else(|| XlogError::Kernel("queries: missing column 0".to_string()))?;
+        let q_col1 = request
+            .queries
+            .column(1)
+            .ok_or_else(|| XlogError::Kernel("queries: missing column 1".to_string()))?;
+        let q_arg0_view = self.column_as_u64_view(q_col0, num_queries as usize)?;
+        let q_arg1_view = self.column_as_u64_view(q_col1, num_queries as usize)?;
+
+        let mut kernel_params = IlpSoftEnsembleKernelParams {
+            cand_arg0: *cand_arg0_view.device_ptr(),
+            cand_arg1: *cand_arg1_view.device_ptr(),
+            cand_probs: *cand_probs_view.device_ptr(),
+            cand_offsets: *packed.cand_offsets_buf.device_ptr(),
+            rule_topologies: *d_rule_topos.device_ptr(),
+            rule_left_idx: *d_rule_left.device_ptr(),
+            rule_right_idx: *d_rule_right.device_ptr(),
+            query_arg0: *q_arg0_view.device_ptr(),
+            query_arg1: *q_arg1_view.device_ptr(),
+            beta: request.semantics.beta(),
+            num_rules,
+            num_queries,
+            semantics: request.semantics.tag(),
+            _pad0: 0,
+        };
+        let qm_grid = capped_1d_grid(qm_total as u64, ILP_EXACT_BLOCK_SIZE);
+        let q_grid = capped_1d_grid(num_queries as u64, ILP_EXACT_BLOCK_SIZE);
+
+        // Stage 1: per-(query, rule) activations.
+        let fwd_fn = device
+            .get_func(
+                ILP_EXACT_MODULE,
+                ilp_exact_kernels::ILP_SOFT_ENSEMBLE_FORWARD_ACTIVATIONS_F64,
+            )
+            .ok_or_else(|| {
+                XlogError::Kernel(format!(
+                    "{} kernel not loaded",
+                    ilp_exact_kernels::ILP_SOFT_ENSEMBLE_FORWARD_ACTIVATIONS_F64
+                ))
+            })?;
+        let s1_out = (&mut activations).into_kernel_param_storage();
+        let mut s1_params: Vec<*mut c_void> = vec![
+            (&mut kernel_params as *mut IlpSoftEnsembleKernelParams).cast(),
+            s1_out.as_kernel_param(),
+        ];
+        unsafe {
+            fwd_fn.clone().launch(
+                LaunchConfig {
+                    grid_dim: (qm_grid, 1, 1),
+                    block_dim: (ILP_EXACT_BLOCK_SIZE, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                &mut s1_params,
+            )
+        }
+        .map_err(|e| XlogError::Kernel(format!("{op}: stage 1 launch: {e}")))?;
+
+        // Stage 2: per-query Noisy-OR combination + rule-weight VJP + activation cotangents.
+        let comb_fn = device
+            .get_func(
+                ILP_EXACT_MODULE,
+                ilp_exact_kernels::ILP_SOFT_ENSEMBLE_COMBINE_VJP_F64,
+            )
+            .ok_or_else(|| {
+                XlogError::Kernel(format!(
+                    "{} kernel not loaded",
+                    ilp_exact_kernels::ILP_SOFT_ENSEMBLE_COMBINE_VJP_F64
+                ))
+            })?;
+        unsafe {
+            comb_fn.clone().launch(
+                LaunchConfig {
+                    grid_dim: (q_grid, 1, 1),
+                    block_dim: (ILP_EXACT_BLOCK_SIZE, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                (
+                    &activations,
+                    request.rule_logits,
+                    request.upstream_grad_pred,
+                    num_queries,
+                    num_rules,
+                    predictions,
+                    grad_rule_weights,
+                    &mut grad_activations,
+                ),
+            )
+        }
+        .map_err(|e| XlogError::Kernel(format!("{op}: stage 2 launch: {e}")))?;
+
+        // Stage 3: backprop activation cotangents into input fact probabilities.
+        if packed.total_rows > 0 {
+            let bwd_fn = device
+                .get_func(
+                    ILP_EXACT_MODULE,
+                    ilp_exact_kernels::ILP_SOFT_ENSEMBLE_BACKPROP_FACTS_F64,
+                )
+                .ok_or_else(|| {
+                    XlogError::Kernel(format!(
+                        "{} kernel not loaded",
+                        ilp_exact_kernels::ILP_SOFT_ENSEMBLE_BACKPROP_FACTS_F64
+                    ))
+                })?;
+            let s3_grad_act = (&grad_activations).into_kernel_param_storage();
+            let s3_grad_facts = (&mut *grad_fact_probs).into_kernel_param_storage();
+            let mut s3_params: Vec<*mut c_void> = vec![
+                (&mut kernel_params as *mut IlpSoftEnsembleKernelParams).cast(),
+                s3_grad_act.as_kernel_param(),
+                s3_grad_facts.as_kernel_param(),
+            ];
+            unsafe {
+                bwd_fn.clone().launch(
+                    LaunchConfig {
+                        grid_dim: (qm_grid, 1, 1),
+                        block_dim: (ILP_EXACT_BLOCK_SIZE, 1, 1),
+                        shared_mem_bytes: 0,
+                    },
+                    &mut s3_params,
+                )
+            }
+            .map_err(|e| XlogError::Kernel(format!("{op}: stage 3 launch: {e}")))?;
+        }
+        Ok(())
+    }
+
+    fn launch_soft_ensemble_finalize_rule_grads(
+        &self,
+        rule_logits: &TrackedCudaSlice<f64>,
+        num_rules: u32,
+        l1_penalty: f64,
+        rule_weights: &mut TrackedCudaSlice<f64>,
+        grad_rule_weights: &mut TrackedCudaSlice<f64>,
+        grad_rule_logits: &mut TrackedCudaSlice<f64>,
+    ) -> Result<()> {
+        let op = "ilp_soft_ensemble_vjp_device_f64";
+        let device = self.device.inner();
+        let fin_fn = device
+            .get_func(
+                ILP_EXACT_MODULE,
+                ilp_exact_kernels::ILP_SOFT_ENSEMBLE_FINALIZE_RULE_GRADS_F64,
+            )
+            .ok_or_else(|| {
+                XlogError::Kernel(format!(
+                    "{} kernel not loaded",
+                    ilp_exact_kernels::ILP_SOFT_ENSEMBLE_FINALIZE_RULE_GRADS_F64
+                ))
+            })?;
+        let r_grid = capped_1d_grid(num_rules as u64, ILP_EXACT_BLOCK_SIZE);
+        unsafe {
+            fin_fn.clone().launch(
+                LaunchConfig {
+                    grid_dim: (r_grid, 1, 1),
+                    block_dim: (ILP_EXACT_BLOCK_SIZE, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                (
+                    rule_logits,
+                    num_rules,
+                    l1_penalty,
+                    rule_weights,
+                    grad_rule_weights,
+                    grad_rule_logits,
+                ),
+            )
+        }
+        .map_err(|e| XlogError::Kernel(format!("{op}: stage 4 launch: {e}")))?;
+        Ok(())
+    }
 }
 
-fn validate_soft_weighted_pair_buffer(buf: &CudaBuffer, label: &str) -> Result<()> {
+fn capped_1d_grid(total: u64, block_size: u32) -> u32 {
+    let blocks = total.div_ceil(u64::from(block_size));
+    blocks.clamp(1, 65_535) as u32
+}
+
+fn validate_soft_ensemble_vjp_request(
+    request: &IlpSoftEnsembleVjpRequest<'_>,
+    op: &str,
+) -> Result<(u32, u32)> {
+    request.semantics.validate()?;
+    if !request.l1_penalty.is_finite() || request.l1_penalty < 0.0 {
+        return Err(XlogError::Kernel(format!(
+            "{op}: l1_penalty must be finite and >= 0, got {}",
+            request.l1_penalty
+        )));
+    }
+    require_exact_pair_layout(request.queries, "queries", ExactPairLayout::U64)?;
+    let num_queries = cached_rows(request.queries, "queries")?;
+    if request.upstream_grad_pred.len() != num_queries as usize {
+        return Err(XlogError::Kernel(format!(
+            "{op}: upstream_grad_pred len {} != queries row count {}",
+            request.upstream_grad_pred.len(),
+            num_queries
+        )));
+    }
+    let m = request.rule_topologies.len();
+    if request.rule_left_idx.len() != m
+        || request.rule_right_idx.len() != m
+        || request.rule_logits.len() != m
+    {
+        return Err(XlogError::Kernel(format!(
+            "{op}: rule array lengths must match (topologies={}, left={}, right={}, logits={})",
+            m,
+            request.rule_left_idx.len(),
+            request.rule_right_idx.len(),
+            request.rule_logits.len()
+        )));
+    }
+    let num_rules = u32::try_from(m)
+        .map_err(|_| XlogError::Kernel(format!("{op}: rule count {m} exceeds u32::MAX")))?;
+    let c = request.candidate_buffers.len();
+    for r in 0..m {
+        if request.rule_topologies[r] >= 4 {
+            return Err(XlogError::Kernel(format!(
+                "{op}: rule[{r}] topology tag {} out of range 0..4",
+                request.rule_topologies[r]
+            )));
+        }
+        if request.rule_left_idx[r] as usize >= c || request.rule_right_idx[r] as usize >= c {
+            return Err(XlogError::Kernel(format!(
+                "{op}: rule[{r}] relation indices ({}, {}) out of bounds for {} relations",
+                request.rule_left_idx[r], request.rule_right_idx[r], c
+            )));
+        }
+    }
+    Ok((num_queries, num_rules))
+}
+
+fn validate_soft_weighted_pair_buffer(buf: &CudaBuffer, label: &str, op: &str) -> Result<()> {
     if buf.arity() != 3 {
         return Err(XlogError::Kernel(format!(
-            "ilp_soft_score_f64: {} buffer arity = {}, expected 3 (arg0: U64, arg1: U64, prob: F64)",
+            "{op}: {} buffer arity = {}, expected 3 (arg0: U64, arg1: U64, prob: F64)",
             label,
             buf.arity(),
         )));
@@ -747,13 +1165,13 @@ fn validate_soft_weighted_pair_buffer(buf: &CudaBuffer, label: &str) -> Result<(
     for (col_idx, exp) in expected.iter().enumerate() {
         let actual = buf.schema().column_type(col_idx).ok_or_else(|| {
             XlogError::Kernel(format!(
-                "ilp_soft_score_f64: {} buffer missing column {} type",
-                label, col_idx,
+                "{op}: {} buffer missing column {} type",
+                label, col_idx
             ))
         })?;
         if actual != *exp {
             return Err(XlogError::Kernel(format!(
-                "ilp_soft_score_f64: {} buffer column {} type = {:?}, expected {:?}",
+                "{op}: {} buffer column {} type = {:?}, expected {:?}",
                 label, col_idx, actual, exp,
             )));
         }

@@ -1279,3 +1279,705 @@ extern "C" __global__ void ilp_soft_score_f64(
             (total_queries > 0u) ? (bce_scratch[0] / static_cast<double>(total_queries)) : 0.0;
     }
 }
+
+// ── GPU-native batched reverse-mode VJP for differentiable soft-ILP ensembles ──
+
+struct IlpSoftRelView {
+    const uint64_t* a0;
+    const uint64_t* a1;
+    const double* probs;
+    uint32_t rows;
+};
+
+struct IlpSoftQueryCtx {
+    uint64_t qx;
+    uint64_t qy;
+    uint32_t semantics;
+    double beta;
+};
+
+struct IlpChainRScan {
+    uint32_t idx[ILP_CHAIN_SERIAL_R_CACHE];
+    uint32_t count;
+    uint32_t first;
+    uint32_t last;
+    bool use_cache;
+};
+
+struct IlpSoftEnsembleParams {
+    uint64_t cand_arg0;
+    uint64_t cand_arg1;
+    uint64_t cand_probs;
+    uint64_t cand_offsets;
+    uint64_t rule_topologies;
+    uint64_t rule_left_idx;
+    uint64_t rule_right_idx;
+    uint64_t query_arg0;
+    uint64_t query_arg1;
+    double beta;
+    uint32_t num_rules;
+    uint32_t num_queries;
+    uint32_t semantics;
+    uint32_t _pad0;
+};
+
+static_assert(sizeof(IlpSoftEnsembleParams) == 96, "IlpSoftEnsembleParams ABI size mismatch");
+
+__device__ inline IlpSoftRelView ilp_soft_rel_view(
+    const IlpSoftEnsembleParams& p,
+    uint32_t rel_idx,
+    uint32_t* out_off
+) {
+    const uint32_t* offsets = reinterpret_cast<const uint32_t*>(p.cand_offsets);
+    uint32_t off = offsets[rel_idx];
+    uint32_t rows = offsets[rel_idx + 1u] - off;
+    *out_off = off;
+    IlpSoftRelView view;
+    view.a0 = reinterpret_cast<const uint64_t*>(p.cand_arg0) + off;
+    view.a1 = reinterpret_cast<const uint64_t*>(p.cand_arg1) + off;
+    view.probs = reinterpret_cast<const double*>(p.cand_probs) + off;
+    view.rows = rows;
+    return view;
+}
+
+__device__ inline double ilp_sigmoid_f64(double z) {
+    if (z >= 0.0) {
+        return 1.0 / (1.0 + exp(-z));
+    }
+    double e = exp(z);
+    return e / (1.0 + e);
+}
+
+__device__ inline void ilp_atomic_add_f64(double* addr, double val) {
+    if (val == 0.0) {
+        return;
+    }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 600
+    atomicAdd(addr, val);
+#else
+    unsigned long long int* addr_as_ull = reinterpret_cast<unsigned long long int*>(addr);
+    unsigned long long int old = *addr_as_ull;
+    unsigned long long int assumed;
+    do {
+        assumed = old;
+        old = atomicCAS(
+            addr_as_ull,
+            assumed,
+            __double_as_longlong(val + __longlong_as_double(assumed))
+        );
+    } while (assumed != old);
+#endif
+}
+
+__device__ inline void ilp_soft_conj_backward_f64(
+    uint32_t semantics,
+    double a,
+    double b,
+    double grad_out,
+    double* out_da,
+    double* out_db
+) {
+    if (semantics == ILP_SOFT_SEMANTICS_GODEL_MAX_MIN) {
+        if (a < b) {
+            *out_da = grad_out;
+            *out_db = 0.0;
+        } else if (b < a) {
+            *out_da = 0.0;
+            *out_db = grad_out;
+        } else {
+            *out_da = 0.5 * grad_out;
+            *out_db = 0.5 * grad_out;
+        }
+        return;
+    }
+    *out_da = grad_out * b;
+    *out_db = grad_out * a;
+}
+
+__device__ inline double ilp_soft_noisy_or_grad_term_f64(
+    uint32_t zero_count,
+    double sum_log,
+    double v,
+    double grad_out
+) {
+    double one_minus = 1.0 - v;
+    if (zero_count == 0u) {
+        return grad_out * exp(sum_log - log(one_minus));
+    }
+    if (zero_count == 1u) {
+        return (one_minus == 0.0) ? (grad_out * exp(sum_log)) : 0.0;
+    }
+    return 0.0;
+}
+
+__device__ inline bool ilp_soft_match_row(
+    uint32_t match_mode,
+    uint64_t a0,
+    uint64_t a1,
+    uint64_t qx,
+    uint64_t qy
+) {
+    if (match_mode == 0u) {
+        return a0 == qx && a1 == qy;
+    }
+    if (match_mode == 1u) {
+        return a0 == qx;
+    }
+    return a1 == qy;
+}
+
+__device__ inline void ilp_soft_disj_bwd_noisy_or(
+    IlpSoftRelView rel,
+    uint32_t match_mode,
+    IlpSoftQueryCtx q,
+    double grad_out,
+    double* out_grad
+) {
+    uint32_t zero_count = 0u;
+    double sum_log = 0.0;
+    uint32_t matched = 0u;
+    for (uint32_t i = 0u; i < rel.rows; i++) {
+        if (!ilp_soft_match_row(match_mode, rel.a0[i], rel.a1[i], q.qx, q.qy)) continue;
+        matched++;
+        double one_minus = 1.0 - rel.probs[i];
+        if (one_minus == 0.0) {
+            zero_count++;
+        } else {
+            sum_log += log(one_minus);
+        }
+    }
+    if (matched == 0u || zero_count >= 2u) {
+        return;
+    }
+    for (uint32_t i = 0u; i < rel.rows; i++) {
+        if (!ilp_soft_match_row(match_mode, rel.a0[i], rel.a1[i], q.qx, q.qy)) continue;
+        double g = ilp_soft_noisy_or_grad_term_f64(zero_count, sum_log, rel.probs[i], grad_out);
+        ilp_atomic_add_f64(out_grad + i, g);
+    }
+}
+
+__device__ inline void ilp_soft_disj_bwd_godel(
+    IlpSoftRelView rel,
+    uint32_t match_mode,
+    IlpSoftQueryCtx q,
+    double grad_out,
+    double* out_grad
+) {
+    double max_p = -1.0;
+    uint32_t tie_count = 0u;
+    for (uint32_t i = 0u; i < rel.rows; i++) {
+        if (!ilp_soft_match_row(match_mode, rel.a0[i], rel.a1[i], q.qx, q.qy)) continue;
+        double p = rel.probs[i];
+        if (tie_count == 0u || p > max_p) {
+            max_p = p;
+            tie_count = 1u;
+        } else if (p == max_p) {
+            tie_count++;
+        }
+    }
+    if (tie_count == 0u) {
+        return;
+    }
+    double share = grad_out / static_cast<double>(tie_count);
+    for (uint32_t i = 0u; i < rel.rows; i++) {
+        if (ilp_soft_match_row(match_mode, rel.a0[i], rel.a1[i], q.qx, q.qy) &&
+            rel.probs[i] == max_p) {
+            ilp_atomic_add_f64(out_grad + i, share);
+        }
+    }
+}
+
+__device__ inline void ilp_soft_disj_bwd_smooth_max(
+    IlpSoftRelView rel,
+    uint32_t match_mode,
+    IlpSoftQueryCtx q,
+    double grad_out,
+    double* out_grad
+) {
+    double max_p = -1.0;
+    uint32_t has_any = 0u;
+    for (uint32_t i = 0u; i < rel.rows; i++) {
+        if (!ilp_soft_match_row(match_mode, rel.a0[i], rel.a1[i], q.qx, q.qy)) continue;
+        double p = rel.probs[i];
+        if (!has_any || p > max_p) {
+            max_p = p;
+            has_any = 1u;
+        }
+    }
+    if (!has_any) {
+        return;
+    }
+    double z = 0.0;
+    double num = 0.0;
+    for (uint32_t i = 0u; i < rel.rows; i++) {
+        if (!ilp_soft_match_row(match_mode, rel.a0[i], rel.a1[i], q.qx, q.qy)) continue;
+        double p = rel.probs[i];
+        double u = exp(q.beta * (p - max_p));
+        z += u;
+        num += u * p;
+    }
+    if (!(z > 0.0) || !isfinite(z)) {
+        return;
+    }
+    double mean = num / z;
+    for (uint32_t i = 0u; i < rel.rows; i++) {
+        if (!ilp_soft_match_row(match_mode, rel.a0[i], rel.a1[i], q.qx, q.qy)) continue;
+        double p = rel.probs[i];
+        double w = exp(q.beta * (p - max_p)) / z;
+        if (w != 0.0) {
+            ilp_atomic_add_f64(out_grad + i, grad_out * w * (1.0 + q.beta * (p - mean)));
+        }
+    }
+}
+
+__device__ inline void ilp_soft_disj_filtered_backward_f64(
+    IlpSoftRelView rel,
+    uint32_t match_mode,
+    IlpSoftQueryCtx q,
+    double grad_out,
+    double* out_grad
+) {
+    if (rel.rows == 0u || grad_out == 0.0) {
+        return;
+    }
+    if (q.semantics == ILP_SOFT_SEMANTICS_NOISY_OR) {
+        ilp_soft_disj_bwd_noisy_or(rel, match_mode, q, grad_out, out_grad);
+    } else if (q.semantics == ILP_SOFT_SEMANTICS_GODEL_MAX_MIN) {
+        ilp_soft_disj_bwd_godel(rel, match_mode, q, grad_out, out_grad);
+    } else {
+        ilp_soft_disj_bwd_smooth_max(rel, match_mode, q, grad_out, out_grad);
+    }
+}
+
+__device__ inline void ilp_chain_scan_r(IlpSoftRelView R, uint64_t qy, IlpChainRScan* scan) {
+    scan->count = 0u;
+    scan->first = R.rows;
+    scan->last = 0u;
+    for (uint32_t j = 0u; j < R.rows; j++) {
+        if (R.a1[j] != qy) continue;
+        if (scan->count == 0u) scan->first = j;
+        scan->last = j;
+        if (scan->count < ILP_CHAIN_SERIAL_R_CACHE) scan->idx[scan->count] = j;
+        scan->count++;
+    }
+    scan->use_cache = (scan->count <= ILP_CHAIN_SERIAL_R_CACHE);
+}
+
+__device__ inline void ilp_chain_emit_pair_grad(
+    uint32_t semantics,
+    double pl,
+    double pr,
+    double g_s,
+    double* out_l,
+    double* out_r
+) {
+    if (g_s == 0.0) {
+        return;
+    }
+    double d_l = 0.0;
+    double d_r = 0.0;
+    ilp_soft_conj_backward_f64(semantics, pl, pr, g_s, &d_l, &d_r);
+    ilp_atomic_add_f64(out_l, d_l);
+    ilp_atomic_add_f64(out_r, d_r);
+}
+
+__device__ inline bool ilp_chain_match_r(
+    IlpSoftRelView R,
+    const IlpChainRScan* scan,
+    uint32_t k,
+    uint64_t z,
+    uint64_t qy,
+    uint32_t* out_j
+) {
+    uint32_t j = scan->use_cache ? scan->idx[k] : k;
+    *out_j = j;
+    return (scan->use_cache || R.a1[j] == qy) && R.a0[j] == z;
+}
+
+__device__ inline void ilp_chain_k_bounds(
+    const IlpChainRScan* scan,
+    uint32_t* k_start,
+    uint32_t* k_end
+) {
+    *k_start = scan->use_cache ? 0u : scan->first;
+    *k_end = scan->use_cache ? scan->count : (scan->last + 1u);
+}
+
+__device__ inline void ilp_soft_chain_bwd_noisy_or(
+    IlpSoftRelView L,
+    IlpSoftRelView R,
+    const IlpChainRScan* scan,
+    IlpSoftQueryCtx q,
+    double grad_out,
+    double* out_grad_L,
+    double* out_grad_R
+) {
+    uint32_t zero_count = 0u;
+    double sum_log = 0.0;
+    uint32_t witness_count = 0u;
+    uint32_t k_start = 0u;
+    uint32_t k_end = 0u;
+    ilp_chain_k_bounds(scan, &k_start, &k_end);
+    for (uint32_t i = 0u; i < L.rows; i++) {
+        if (L.a0[i] != q.qx) continue;
+        uint64_t z = L.a1[i];
+        double pl = L.probs[i];
+        for (uint32_t k = k_start; k < k_end; k++) {
+            uint32_t j = 0u;
+            if (!ilp_chain_match_r(R, scan, k, z, q.qy, &j)) continue;
+            witness_count++;
+            double one_minus = 1.0 - (pl * R.probs[j]);
+            if (one_minus == 0.0) {
+                zero_count++;
+            } else {
+                sum_log += log(one_minus);
+            }
+        }
+    }
+    if (witness_count == 0u || zero_count >= 2u) {
+        return;
+    }
+    for (uint32_t i = 0u; i < L.rows; i++) {
+        if (L.a0[i] != q.qx) continue;
+        uint64_t z = L.a1[i];
+        double pl = L.probs[i];
+        for (uint32_t k = k_start; k < k_end; k++) {
+            uint32_t j = 0u;
+            if (!ilp_chain_match_r(R, scan, k, z, q.qy, &j)) continue;
+            double pr = R.probs[j];
+            double g_s = ilp_soft_noisy_or_grad_term_f64(zero_count, sum_log, pl * pr, grad_out);
+            ilp_chain_emit_pair_grad(q.semantics, pl, pr, g_s, out_grad_L + i, out_grad_R + j);
+        }
+    }
+}
+
+__device__ inline void ilp_soft_chain_bwd_godel(
+    IlpSoftRelView L,
+    IlpSoftRelView R,
+    const IlpChainRScan* scan,
+    IlpSoftQueryCtx q,
+    double grad_out,
+    double* out_grad_L,
+    double* out_grad_R
+) {
+    double max_s = -1.0;
+    uint32_t tie_count = 0u;
+    uint32_t k_start = 0u;
+    uint32_t k_end = 0u;
+    ilp_chain_k_bounds(scan, &k_start, &k_end);
+    for (uint32_t i = 0u; i < L.rows; i++) {
+        if (L.a0[i] != q.qx) continue;
+        uint64_t z = L.a1[i];
+        double pl = L.probs[i];
+        for (uint32_t k = k_start; k < k_end; k++) {
+            uint32_t j = 0u;
+            if (!ilp_chain_match_r(R, scan, k, z, q.qy, &j)) continue;
+            double s = fmin(pl, R.probs[j]);
+            if (tie_count == 0u || s > max_s) {
+                max_s = s;
+                tie_count = 1u;
+            } else if (s == max_s) {
+                tie_count++;
+            }
+        }
+    }
+    if (tie_count == 0u) {
+        return;
+    }
+    double share = grad_out / static_cast<double>(tie_count);
+    for (uint32_t i = 0u; i < L.rows; i++) {
+        if (L.a0[i] != q.qx) continue;
+        uint64_t z = L.a1[i];
+        double pl = L.probs[i];
+        for (uint32_t k = k_start; k < k_end; k++) {
+            uint32_t j = 0u;
+            if (!ilp_chain_match_r(R, scan, k, z, q.qy, &j)) continue;
+            double pr = R.probs[j];
+            if (fmin(pl, pr) == max_s) {
+                ilp_chain_emit_pair_grad(
+                    q.semantics, pl, pr, share, out_grad_L + i, out_grad_R + j);
+            }
+        }
+    }
+}
+
+__device__ inline bool ilp_chain_smooth_max_stats(
+    IlpSoftRelView L,
+    IlpSoftRelView R,
+    const IlpChainRScan* scan,
+    IlpSoftQueryCtx q,
+    double* out_max_s,
+    double* out_z_sum,
+    double* out_mean
+) {
+    double max_s = -1.0;
+    uint32_t has_any = 0u;
+    uint32_t k_start = 0u;
+    uint32_t k_end = 0u;
+    ilp_chain_k_bounds(scan, &k_start, &k_end);
+    for (uint32_t i = 0u; i < L.rows; i++) {
+        if (L.a0[i] != q.qx) continue;
+        uint64_t z = L.a1[i];
+        double pl = L.probs[i];
+        for (uint32_t k = k_start; k < k_end; k++) {
+            uint32_t j = 0u;
+            if (!ilp_chain_match_r(R, scan, k, z, q.qy, &j)) continue;
+            double s = pl * R.probs[j];
+            if (!has_any || s > max_s) {
+                max_s = s;
+                has_any = 1u;
+            }
+        }
+    }
+    if (!has_any) {
+        return false;
+    }
+    double z_sum = 0.0;
+    double num = 0.0;
+    for (uint32_t i = 0u; i < L.rows; i++) {
+        if (L.a0[i] != q.qx) continue;
+        uint64_t z = L.a1[i];
+        double pl = L.probs[i];
+        for (uint32_t k = k_start; k < k_end; k++) {
+            uint32_t j = 0u;
+            if (!ilp_chain_match_r(R, scan, k, z, q.qy, &j)) continue;
+            double s = pl * R.probs[j];
+            double u = exp(q.beta * (s - max_s));
+            z_sum += u;
+            num += u * s;
+        }
+    }
+    if (!(z_sum > 0.0) || !isfinite(z_sum)) {
+        return false;
+    }
+    *out_max_s = max_s;
+    *out_z_sum = z_sum;
+    *out_mean = num / z_sum;
+    return true;
+}
+
+__device__ inline void ilp_soft_chain_bwd_smooth_max(
+    IlpSoftRelView L,
+    IlpSoftRelView R,
+    const IlpChainRScan* scan,
+    IlpSoftQueryCtx q,
+    double grad_out,
+    double* out_grad_L,
+    double* out_grad_R
+) {
+    double max_s = 0.0;
+    double z_sum = 0.0;
+    double mean = 0.0;
+    if (!ilp_chain_smooth_max_stats(L, R, scan, q, &max_s, &z_sum, &mean)) {
+        return;
+    }
+    uint32_t k_start = 0u;
+    uint32_t k_end = 0u;
+    ilp_chain_k_bounds(scan, &k_start, &k_end);
+    for (uint32_t i = 0u; i < L.rows; i++) {
+        if (L.a0[i] != q.qx) continue;
+        uint64_t z = L.a1[i];
+        double pl = L.probs[i];
+        for (uint32_t k = k_start; k < k_end; k++) {
+            uint32_t j = 0u;
+            if (!ilp_chain_match_r(R, scan, k, z, q.qy, &j)) continue;
+            double pr = R.probs[j];
+            double s = pl * pr;
+            double w = exp(q.beta * (s - max_s)) / z_sum;
+            double g_s = (w != 0.0) ? (grad_out * w * (1.0 + q.beta * (s - mean))) : 0.0;
+            ilp_chain_emit_pair_grad(q.semantics, pl, pr, g_s, out_grad_L + i, out_grad_R + j);
+        }
+    }
+}
+
+__device__ inline void ilp_soft_chain_backward_f64(
+    IlpSoftRelView L,
+    IlpSoftRelView R,
+    IlpSoftQueryCtx q,
+    double grad_out,
+    double* out_grad_L,
+    double* out_grad_R
+) {
+    if (L.rows == 0u || R.rows == 0u || grad_out == 0.0) {
+        return;
+    }
+    IlpChainRScan scan;
+    ilp_chain_scan_r(R, q.qy, &scan);
+    if (scan.count == 0u) {
+        return;
+    }
+    if (q.semantics == ILP_SOFT_SEMANTICS_NOISY_OR) {
+        ilp_soft_chain_bwd_noisy_or(L, R, &scan, q, grad_out, out_grad_L, out_grad_R);
+    } else if (q.semantics == ILP_SOFT_SEMANTICS_GODEL_MAX_MIN) {
+        ilp_soft_chain_bwd_godel(L, R, &scan, q, grad_out, out_grad_L, out_grad_R);
+    } else {
+        ilp_soft_chain_bwd_smooth_max(L, R, &scan, q, grad_out, out_grad_L, out_grad_R);
+    }
+}
+
+// Stage 1: Compute per-(query, rule) activations `a[q * M + r]`.
+extern "C" __global__ void ilp_soft_ensemble_forward_activations_f64(
+    IlpSoftEnsembleParams p,
+    double* out_activations
+) {
+    const uint32_t* rule_topologies = reinterpret_cast<const uint32_t*>(p.rule_topologies);
+    const uint32_t* rule_left_idx = reinterpret_cast<const uint32_t*>(p.rule_left_idx);
+    const uint32_t* rule_right_idx = reinterpret_cast<const uint32_t*>(p.rule_right_idx);
+    const uint64_t* query_arg0 = reinterpret_cast<const uint64_t*>(p.query_arg0);
+    const uint64_t* query_arg1 = reinterpret_cast<const uint64_t*>(p.query_arg1);
+
+    uint64_t total = static_cast<uint64_t>(p.num_queries) * static_cast<uint64_t>(p.num_rules);
+    uint64_t stride = static_cast<uint64_t>(gridDim.x) * static_cast<uint64_t>(blockDim.x);
+    for (uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += stride) {
+        uint32_t q = static_cast<uint32_t>(idx / p.num_rules);
+        uint32_t r = static_cast<uint32_t>(idx % p.num_rules);
+        uint32_t l_off = 0u;
+        uint32_t r_off = 0u;
+        IlpSoftRelView L = ilp_soft_rel_view(p, rule_left_idx[r], &l_off);
+        IlpSoftRelView R = ilp_soft_rel_view(p, rule_right_idx[r], &r_off);
+        out_activations[idx] = ilp_soft_eval_query_f64(
+            rule_topologies[r],
+            L.a0, L.a1, L.probs, L.rows,
+            R.a0, R.a1, R.probs, R.rows,
+            query_arg0[q],
+            query_arg1[q],
+            p.semantics,
+            p.beta
+        );
+    }
+}
+
+// Stage 2: Combine rule activations via Noisy-OR per query, accumulate
+// `grad_rule_weights[r]`, and emit per-(query, rule) activation cotangents.
+extern "C" __global__ void ilp_soft_ensemble_combine_vjp_f64(
+    const double* activations,
+    const double* rule_logits,
+    const double* upstream_grad_pred,
+    uint32_t num_queries,
+    uint32_t num_rules,
+    double* out_predictions,
+    double* out_grad_rule_weights,
+    double* out_grad_activations
+) {
+    uint64_t stride = static_cast<uint64_t>(gridDim.x) * static_cast<uint64_t>(blockDim.x);
+    for (uint64_t q = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         q < static_cast<uint64_t>(num_queries);
+         q += stride) {
+        uint64_t base = q * static_cast<uint64_t>(num_rules);
+        double prod_not = 1.0;
+        uint32_t zero_count = 0u;
+        double sum_log = 0.0;
+        for (uint32_t r = 0u; r < num_rules; r++) {
+            double w = ilp_sigmoid_f64(rule_logits[r]);
+            double c = w * activations[base + r];
+            double one_minus = 1.0 - c;
+            prod_not *= one_minus;
+            if (one_minus == 0.0) {
+                zero_count++;
+            } else {
+                sum_log += log(one_minus);
+            }
+        }
+        out_predictions[q] = 1.0 - prod_not;
+
+        double grad_pred = upstream_grad_pred[q];
+        if (grad_pred == 0.0 || zero_count >= 2u) {
+            for (uint32_t r = 0u; r < num_rules; r++) {
+                out_grad_activations[base + r] = 0.0;
+            }
+            continue;
+        }
+        for (uint32_t r = 0u; r < num_rules; r++) {
+            double w = ilp_sigmoid_f64(rule_logits[r]);
+            double a = activations[base + r];
+            double c = w * a;
+            double g_c = ilp_soft_noisy_or_grad_term_f64(zero_count, sum_log, c, grad_pred);
+            ilp_atomic_add_f64(out_grad_rule_weights + r, g_c * a);
+            out_grad_activations[base + r] = g_c * w;
+        }
+    }
+}
+
+// Stage 3: Backpropagate per-(query, rule) activation cotangents into
+// input fact probabilities `out_grad_fact_probs` across all four topologies.
+extern "C" __global__ void ilp_soft_ensemble_backprop_facts_f64(
+    IlpSoftEnsembleParams p,
+    const double* grad_activations,
+    double* out_grad_fact_probs
+) {
+    const uint32_t* rule_topologies = reinterpret_cast<const uint32_t*>(p.rule_topologies);
+    const uint32_t* rule_left_idx = reinterpret_cast<const uint32_t*>(p.rule_left_idx);
+    const uint32_t* rule_right_idx = reinterpret_cast<const uint32_t*>(p.rule_right_idx);
+    const uint64_t* query_arg0 = reinterpret_cast<const uint64_t*>(p.query_arg0);
+    const uint64_t* query_arg1 = reinterpret_cast<const uint64_t*>(p.query_arg1);
+
+    uint64_t total = static_cast<uint64_t>(p.num_queries) * static_cast<uint64_t>(p.num_rules);
+    uint64_t stride = static_cast<uint64_t>(gridDim.x) * static_cast<uint64_t>(blockDim.x);
+    for (uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += stride) {
+        double grad_a = grad_activations[idx];
+        if (grad_a == 0.0) {
+            continue;
+        }
+        uint32_t q_idx = static_cast<uint32_t>(idx / p.num_rules);
+        uint32_t r = static_cast<uint32_t>(idx % p.num_rules);
+        uint32_t topology = rule_topologies[r];
+        uint32_t l_off = 0u;
+        uint32_t r_off = 0u;
+        IlpSoftRelView L = ilp_soft_rel_view(p, rule_left_idx[r], &l_off);
+        IlpSoftRelView R = ilp_soft_rel_view(p, rule_right_idx[r], &r_off);
+        IlpSoftQueryCtx q_ctx;
+        q_ctx.qx = query_arg0[q_idx];
+        q_ctx.qy = query_arg1[q_idx];
+        q_ctx.semantics = p.semantics;
+        q_ctx.beta = p.beta;
+
+        if (topology == ILP_EXACT_TOPO_CHAIN) {
+            ilp_soft_chain_backward_f64(
+                L, R, q_ctx, grad_a, out_grad_fact_probs + l_off, out_grad_fact_probs + r_off);
+            continue;
+        }
+
+        uint32_t left_mode = (topology == ILP_EXACT_TOPO_FANOUT) ? 1u : 0u;
+        uint32_t right_mode = (topology == ILP_EXACT_TOPO_FANIN) ? 2u : 0u;
+        double p_l = ilp_soft_disj_filtered_f64(
+            L.a0, L.a1, L.probs, L.rows, left_mode, q_ctx.qx, q_ctx.qy, p.semantics, p.beta);
+        double p_r = ilp_soft_disj_filtered_f64(
+            R.a0, R.a1, R.probs, R.rows, right_mode, q_ctx.qx, q_ctx.qy, p.semantics, p.beta);
+        double g_l = 0.0;
+        double g_r = 0.0;
+        ilp_soft_conj_backward_f64(p.semantics, p_l, p_r, grad_a, &g_l, &g_r);
+        if (g_l != 0.0) {
+            ilp_soft_disj_filtered_backward_f64(
+                L, left_mode, q_ctx, g_l, out_grad_fact_probs + l_off);
+        }
+        if (g_r != 0.0) {
+            ilp_soft_disj_filtered_backward_f64(
+                R, right_mode, q_ctx, g_r, out_grad_fact_probs + r_off);
+        }
+    }
+}
+
+// Stage 4: Finalize rule weights, L1 penalty term, and sigmoid logit gradients.
+extern "C" __global__ void ilp_soft_ensemble_finalize_rule_grads_f64(
+    const double* rule_logits,
+    uint32_t num_rules,
+    double l1_penalty,
+    double* out_rule_weights,
+    double* out_grad_rule_weights,
+    double* out_grad_rule_logits
+) {
+    uint64_t stride = static_cast<uint64_t>(gridDim.x) * static_cast<uint64_t>(blockDim.x);
+    for (uint64_t r = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         r < static_cast<uint64_t>(num_rules);
+         r += stride) {
+        double w = ilp_sigmoid_f64(rule_logits[r]);
+        double g_w = out_grad_rule_weights[r] + l1_penalty;
+        out_rule_weights[r] = w;
+        out_grad_rule_weights[r] = g_w;
+        out_grad_rule_logits[r] = g_w * w * (1.0 - w);
+    }
+}

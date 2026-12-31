@@ -71,9 +71,9 @@ pub use provider::{
     ilp_kernels, join_kernels, pack_kernels, pir_kernels, scan_kernels, set_ops_kernels,
     sort_kernels, CompareOp, CudaKernelProvider, CudaProviderBuilder, DeviceCsrMatrix, FjDeltaCols,
     FjNode, FjPlan, FjSubAtom, IlpExactNaryPatterns, IlpExactNaryRequest, IlpExactTopkCandidate,
-    IlpSoftScores, IlpSoftSemantics, JoinIndexV2, JoinType, CIRCUIT_MODULE, DEDUP_MODULE,
-    GROUPBY_MODULE, ILP_EXACT_MODULE, ILP_MODULE, JOIN_MODULE, PACK_MODULE, PIR_MODULE,
-    SCAN_MODULE, SET_OPS_MODULE, SORT_MODULE,
+    IlpSoftEnsembleVjpDevice, IlpSoftEnsembleVjpRequest, IlpSoftScores, IlpSoftSemantics,
+    JoinIndexV2, JoinType, CIRCUIT_MODULE, DEDUP_MODULE, GROUPBY_MODULE, ILP_EXACT_MODULE,
+    ILP_MODULE, JOIN_MODULE, PACK_MODULE, PIR_MODULE, SCAN_MODULE, SET_OPS_MODULE, SORT_MODULE,
 };
 pub use semantic_hypergraph::{
     SemanticAdmission, SemanticAdmissionLimits, SemanticAdmissionRecords, SemanticArgument,

@@ -24,7 +24,12 @@ use xlog_core::{RelId, Result, XlogError};
 #[cfg(feature = "cuda")]
 use xlog_core::{ScalarType, Schema};
 #[cfg(feature = "cuda")]
-use xlog_cuda::{CudaBuffer, CudaKernelProvider, IlpSoftSemantics};
+use xlog_cuda::memory::TrackedCudaSlice;
+#[cfg(feature = "cuda")]
+use xlog_cuda::{
+    CudaBuffer, CudaKernelProvider, IlpSoftEnsembleVjpDevice, IlpSoftEnsembleVjpRequest,
+    IlpSoftSemantics,
+};
 
 use crate::types::Topology;
 
@@ -495,6 +500,216 @@ pub fn induce_soft_gpu(
         candidate_count,
         positive_count: pos_count,
         negative_count: neg_count,
+    })
+}
+
+/// GPU-resident request for [`evaluate_ensemble_vjp_device_gpu`].
+#[cfg(feature = "cuda")]
+pub struct EvaluateEnsembleVjpGpuRequest<'a> {
+    /// Candidate binary relations with schema `(U64, U64, F64)` (`arg0, arg1, prob`).
+    pub candidate_buffers: &'a [&'a CudaBuffer],
+    /// Query pairs with schema `(U64, U64)` (`arg0, arg1`) and populated `cached_row_count()`.
+    pub queries: &'a CudaBuffer,
+    /// Upstream loss cotangents `∂L / ∂pred[q]` on GPU (`len == num_queries`).
+    pub upstream_grad_pred: &'a TrackedCudaSlice<f64>,
+    /// Candidate rules defining the ensemble.
+    pub rules: &'a [SoftCandidateRule],
+    /// Rule logits on GPU (`len == rules.len()`).
+    pub rule_logits: &'a TrackedCudaSlice<f64>,
+    /// Differentiable conjunction/disjunction semantics.
+    pub semantics: SoftLogicSemantics,
+    /// Non-negative L1 penalty added to `grad_rule_weights` before the sigmoid Jacobian.
+    pub l1_penalty: f64,
+}
+
+/// Evaluate a [`SoftRuleEnsemble`] and compute exact reverse-mode VJP gradients
+/// entirely on GPU with zero device-to-host transfers.
+#[cfg(feature = "cuda")]
+pub fn evaluate_ensemble_vjp_device_gpu(
+    provider: &CudaKernelProvider,
+    request: &EvaluateEnsembleVjpGpuRequest<'_>,
+) -> Result<IlpSoftEnsembleVjpDevice> {
+    let cuda_semantics = request.semantics.to_cuda()?;
+    let mut rule_topologies = Vec::with_capacity(request.rules.len());
+    let mut rule_left_idx = Vec::with_capacity(request.rules.len());
+    let mut rule_right_idx = Vec::with_capacity(request.rules.len());
+    for (r_idx, rule) in request.rules.iter().enumerate() {
+        let left = u32::try_from(rule.left_idx).map_err(|_| {
+            XlogError::Execution(format!(
+                "soft_ilp: rule[{r_idx}] left_idx {} exceeds u32::MAX",
+                rule.left_idx
+            ))
+        })?;
+        let right = u32::try_from(rule.right_idx).map_err(|_| {
+            XlogError::Execution(format!(
+                "soft_ilp: rule[{r_idx}] right_idx {} exceeds u32::MAX",
+                rule.right_idx
+            ))
+        })?;
+        let topology_id = match rule.topology {
+            Topology::Chain => 0u32,
+            Topology::Star => 1u32,
+            Topology::Fanout => 2u32,
+            Topology::Fanin => 3u32,
+        };
+        rule_topologies.push(topology_id);
+        rule_left_idx.push(left);
+        rule_right_idx.push(right);
+    }
+    provider.ilp_soft_ensemble_vjp_device_f64(&IlpSoftEnsembleVjpRequest {
+        candidate_buffers: request.candidate_buffers,
+        queries: request.queries,
+        upstream_grad_pred: request.upstream_grad_pred,
+        rule_topologies: &rule_topologies,
+        rule_left_idx: &rule_left_idx,
+        rule_right_idx: &rule_right_idx,
+        rule_logits: request.rule_logits,
+        semantics: cuda_semantics,
+        l1_penalty: request.l1_penalty,
+    })
+}
+
+/// GPU-accelerated equivalent of [`evaluate_ensemble_vjp`] for host-slice inputs.
+///
+/// Uploads relation facts, queries, logits, and upstream cotangents to GPU,
+/// executes the batched CUDA VJP kernels via [`evaluate_ensemble_vjp_device_gpu`],
+/// and downloads the resulting predictions and gradients.
+#[cfg(feature = "cuda")]
+pub fn evaluate_ensemble_vjp_gpu(
+    provider: &CudaKernelProvider,
+    relations: &[WeightedPairRelation],
+    query_pairs: &[(u64, u64)],
+    ensemble: &SoftRuleEnsemble,
+    semantics: SoftLogicSemantics,
+    upstream_grad_pred: &[f64],
+) -> Result<SoftEnsembleVjp> {
+    semantics.validate()?;
+    validate_relations(relations)?;
+    validate_ensemble(ensemble, relations.len())?;
+    if upstream_grad_pred.len() != query_pairs.len() {
+        return Err(XlogError::Execution(format!(
+            "soft_ilp: upstream_grad_pred length {} != query_pairs length {}",
+            upstream_grad_pred.len(),
+            query_pairs.len()
+        )));
+    }
+    for (q_idx, &g) in upstream_grad_pred.iter().enumerate() {
+        if !g.is_finite() {
+            return Err(XlogError::Execution(format!(
+                "soft_ilp: upstream_grad_pred[{q_idx}] must be finite, got {g}"
+            )));
+        }
+    }
+
+    let fact_schema = Schema::new(vec![
+        ("arg0".to_string(), ScalarType::U64),
+        ("arg1".to_string(), ScalarType::U64),
+        ("prob".to_string(), ScalarType::F64),
+    ]);
+    let mut owned_rels = Vec::with_capacity(relations.len());
+    for rel in relations {
+        if rel.facts.is_empty() {
+            owned_rels.push(provider.create_empty_buffer(fact_schema.clone())?);
+            continue;
+        }
+        let mut col0 = Vec::with_capacity(rel.facts.len() * 8);
+        let mut col1 = Vec::with_capacity(rel.facts.len() * 8);
+        let mut col2 = Vec::with_capacity(rel.facts.len() * 8);
+        for fact in &rel.facts {
+            col0.extend_from_slice(&fact.arg0.to_le_bytes());
+            col1.extend_from_slice(&fact.arg1.to_le_bytes());
+            col2.extend_from_slice(&fact.prob.to_le_bytes());
+        }
+        owned_rels
+            .push(provider.create_buffer_from_slices(&[&col0, &col1, &col2], fact_schema.clone())?);
+    }
+
+    let query_schema = Schema::new(vec![
+        ("arg0".to_string(), ScalarType::U64),
+        ("arg1".to_string(), ScalarType::U64),
+    ]);
+    let queries_buf = if query_pairs.is_empty() {
+        provider.create_empty_buffer(query_schema)?
+    } else {
+        let mut q0 = Vec::with_capacity(query_pairs.len() * 8);
+        let mut q1 = Vec::with_capacity(query_pairs.len() * 8);
+        for &(a0, a1) in query_pairs {
+            q0.extend_from_slice(&a0.to_le_bytes());
+            q1.extend_from_slice(&a1.to_le_bytes());
+        }
+        provider.create_buffer_from_slices(&[&q0, &q1], query_schema)?
+    };
+
+    let device = provider.device().inner();
+    let mut d_upstream = provider.memory().alloc::<f64>(upstream_grad_pred.len())?;
+    if !upstream_grad_pred.is_empty() {
+        device
+            .htod_sync_copy_into(upstream_grad_pred, &mut d_upstream)
+            .map_err(|e| XlogError::Kernel(format!("soft_ilp: h2d upstream_grad_pred: {e}")))?;
+    }
+    let mut d_logits = provider.memory().alloc::<f64>(ensemble.rule_logits.len())?;
+    if !ensemble.rule_logits.is_empty() {
+        device
+            .htod_sync_copy_into(&ensemble.rule_logits, &mut d_logits)
+            .map_err(|e| XlogError::Kernel(format!("soft_ilp: h2d rule_logits: {e}")))?;
+    }
+
+    let rel_refs: Vec<&CudaBuffer> = owned_rels.iter().collect();
+    let dev_out = evaluate_ensemble_vjp_device_gpu(
+        provider,
+        &EvaluateEnsembleVjpGpuRequest {
+            candidate_buffers: &rel_refs,
+            queries: &queries_buf,
+            upstream_grad_pred: &d_upstream,
+            rules: &ensemble.rules,
+            rule_logits: &d_logits,
+            semantics,
+            l1_penalty: ensemble.l1_penalty,
+        },
+    )?;
+
+    provider.device().synchronize()?;
+    let mut predictions = vec![0.0f64; query_pairs.len()];
+    if !predictions.is_empty() {
+        device
+            .dtoh_sync_copy_into(&dev_out.predictions, &mut predictions)
+            .map_err(|e| XlogError::Kernel(format!("soft_ilp: d2h predictions: {e}")))?;
+    }
+    let m = ensemble.rules.len();
+    let mut rule_weights = vec![0.0f64; m];
+    let mut grad_rule_weights = vec![0.0f64; m];
+    let mut grad_rule_logits = vec![0.0f64; m];
+    if m > 0 {
+        device
+            .dtoh_sync_copy_into(&dev_out.rule_weights, &mut rule_weights)
+            .map_err(|e| XlogError::Kernel(format!("soft_ilp: d2h rule_weights: {e}")))?;
+        device
+            .dtoh_sync_copy_into(&dev_out.grad_rule_weights, &mut grad_rule_weights)
+            .map_err(|e| XlogError::Kernel(format!("soft_ilp: d2h grad_rule_weights: {e}")))?;
+        device
+            .dtoh_sync_copy_into(&dev_out.grad_rule_logits, &mut grad_rule_logits)
+            .map_err(|e| XlogError::Kernel(format!("soft_ilp: d2h grad_rule_logits: {e}")))?;
+    }
+    let total_facts = dev_out.grad_fact_probs.len();
+    let mut flat_fact_grads = vec![0.0f64; total_facts];
+    if total_facts > 0 {
+        device
+            .dtoh_sync_copy_into(&dev_out.grad_fact_probs, &mut flat_fact_grads)
+            .map_err(|e| XlogError::Kernel(format!("soft_ilp: d2h grad_fact_probs: {e}")))?;
+    }
+    let mut grad_fact_probs = Vec::with_capacity(relations.len());
+    for r_idx in 0..relations.len() {
+        let start = dev_out.relation_offsets[r_idx] as usize;
+        let end = dev_out.relation_offsets[r_idx + 1] as usize;
+        grad_fact_probs.push(flat_fact_grads[start..end].to_vec());
+    }
+
+    Ok(SoftEnsembleVjp {
+        predictions,
+        rule_weights,
+        grad_rule_weights,
+        grad_rule_logits,
+        grad_fact_probs,
     })
 }
 
@@ -1906,6 +2121,193 @@ mod tests {
                         (vjp.grad_fact_probs[rel_idx][f_idx] - fd).abs() < 1e-5,
                         "fact[{rel_idx}][{f_idx}] analytic={} fd={fd}",
                         vjp.grad_fact_probs[rel_idx][f_idx]
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn evaluate_ensemble_vjp_gpu_matches_cpu_across_topologies_and_semantics() {
+        let provider = match xlog_cuda::CudaProviderBuilder::new(
+            0,
+            xlog_core::MemoryBudget::with_limit(256 * 1024 * 1024),
+        )
+        .build()
+        {
+            Ok(p) => p,
+            Err(err) if std::env::var("XLOG_REQUIRE_CUDA").as_deref() == Ok("1") => {
+                panic!("XLOG_REQUIRE_CUDA=1 but CUDA provider construction failed: {err}")
+            }
+            Err(_) => return,
+        };
+        let relations = vec![
+            WeightedPairRelation {
+                rel_id: RelId(1),
+                facts: vec![
+                    WeightedPairFact {
+                        arg0: 1,
+                        arg1: 2,
+                        prob: 0.85,
+                    },
+                    WeightedPairFact {
+                        arg0: 1,
+                        arg1: 3,
+                        prob: 1.0,
+                    },
+                    WeightedPairFact {
+                        arg0: 1,
+                        arg1: 4,
+                        prob: 0.45,
+                    },
+                    WeightedPairFact {
+                        arg0: 2,
+                        arg1: 5,
+                        prob: 0.0,
+                    },
+                ],
+            },
+            WeightedPairRelation {
+                rel_id: RelId(2),
+                facts: vec![
+                    WeightedPairFact {
+                        arg0: 2,
+                        arg1: 4,
+                        prob: 0.9,
+                    },
+                    WeightedPairFact {
+                        arg0: 3,
+                        arg1: 4,
+                        prob: 1.0,
+                    },
+                    WeightedPairFact {
+                        arg0: 1,
+                        arg1: 4,
+                        prob: 0.7,
+                    },
+                    WeightedPairFact {
+                        arg0: 5,
+                        arg1: 4,
+                        prob: 0.6,
+                    },
+                ],
+            },
+            WeightedPairRelation {
+                rel_id: RelId(3),
+                facts: Vec::new(),
+            },
+        ];
+        let rules = vec![
+            SoftCandidateRule {
+                topology: Topology::Chain,
+                head_rel_idx: RelId(99),
+                left_idx: 0,
+                right_idx: 1,
+                left_rel_idx: RelId(1),
+                right_rel_idx: RelId(2),
+            },
+            SoftCandidateRule {
+                topology: Topology::Star,
+                head_rel_idx: RelId(99),
+                left_idx: 0,
+                right_idx: 1,
+                left_rel_idx: RelId(1),
+                right_rel_idx: RelId(2),
+            },
+            SoftCandidateRule {
+                topology: Topology::Fanout,
+                head_rel_idx: RelId(99),
+                left_idx: 0,
+                right_idx: 1,
+                left_rel_idx: RelId(1),
+                right_rel_idx: RelId(2),
+            },
+            SoftCandidateRule {
+                topology: Topology::Fanin,
+                head_rel_idx: RelId(99),
+                left_idx: 0,
+                right_idx: 1,
+                left_rel_idx: RelId(1),
+                right_rel_idx: RelId(2),
+            },
+            SoftCandidateRule {
+                topology: Topology::Chain,
+                head_rel_idx: RelId(99),
+                left_idx: 0,
+                right_idx: 2,
+                left_rel_idx: RelId(1),
+                right_rel_idx: RelId(3),
+            },
+        ];
+        let ensemble = SoftRuleEnsemble {
+            rules,
+            rule_logits: vec![0.4, -0.7, 1.2, -0.1, 0.0],
+            l1_penalty: 0.03,
+        };
+        let query_pairs = vec![(1, 4), (2, 4), (1, 5), (9, 9)];
+        let upstream = vec![0.8, -0.6, 0.0, 0.5];
+
+        for sem in [
+            SoftLogicSemantics::ProbabilisticNoisyOr,
+            SoftLogicSemantics::GodelMaxMin,
+            SoftLogicSemantics::SmoothMaxProduct { beta: 4.5 },
+        ] {
+            let cpu =
+                evaluate_ensemble_vjp(&relations, &query_pairs, &ensemble, sem, &upstream).unwrap();
+            let gpu = evaluate_ensemble_vjp_gpu(
+                &provider,
+                &relations,
+                &query_pairs,
+                &ensemble,
+                sem,
+                &upstream,
+            )
+            .unwrap();
+            for (i, (&c, &g)) in cpu
+                .predictions
+                .iter()
+                .zip(gpu.predictions.iter())
+                .enumerate()
+            {
+                assert!((c - g).abs() < 1e-11, "{sem:?} pred[{i}] cpu={c} gpu={g}");
+            }
+            for (i, (&c, &g)) in cpu
+                .rule_weights
+                .iter()
+                .zip(gpu.rule_weights.iter())
+                .enumerate()
+            {
+                assert!((c - g).abs() < 1e-11, "{sem:?} w[{i}] cpu={c} gpu={g}");
+            }
+            for (i, (&c, &g)) in cpu
+                .grad_rule_weights
+                .iter()
+                .zip(gpu.grad_rule_weights.iter())
+                .enumerate()
+            {
+                assert!((c - g).abs() < 1e-11, "{sem:?} gw[{i}] cpu={c} gpu={g}");
+            }
+            for (i, (&c, &g)) in cpu
+                .grad_rule_logits
+                .iter()
+                .zip(gpu.grad_rule_logits.iter())
+                .enumerate()
+            {
+                assert!((c - g).abs() < 1e-11, "{sem:?} gz[{i}] cpu={c} gpu={g}");
+            }
+            assert_eq!(cpu.grad_fact_probs.len(), gpu.grad_fact_probs.len());
+            for (r, (cv, gv)) in cpu
+                .grad_fact_probs
+                .iter()
+                .zip(gpu.grad_fact_probs.iter())
+                .enumerate()
+            {
+                assert_eq!(cv.len(), gv.len());
+                for (f, (&c, &g)) in cv.iter().zip(gv.iter()).enumerate() {
+                    assert!(
+                        (c - g).abs() < 1e-11,
+                        "{sem:?} grad_fact[{r}][{f}] cpu={c} gpu={g}"
                     );
                 }
             }
