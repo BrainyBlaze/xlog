@@ -29,6 +29,7 @@ mod causal_decoder;
 mod diagnostic_serialization;
 mod dlpack;
 mod epistemic;
+mod gpu_context;
 mod ilp;
 mod ilp_exact;
 mod ilp_gpu;
@@ -220,6 +221,35 @@ pub(crate) fn arrow_device_from_py(obj: &Bound<'_, PyAny>) -> PyResult<ArrowDevi
 
     // SAFETY: ptr is non-null (checked above) and points to an ArrowDeviceArray matching the Arrow C Data Interface layout
     Ok(unsafe { ArrowDeviceArrayOwned::from_raw(ptr as *mut ArrowDeviceArray) })
+}
+
+fn gpu_config(device: usize, memory_mb: u64) -> PyResult<GpuConfig> {
+    if memory_mb == 0 {
+        return Err(PyValueError::new_err("memory_mb must be > 0"));
+    }
+    let memory_bytes = memory_mb
+        .checked_mul(1024 * 1024)
+        .ok_or_else(|| PyValueError::new_err("memory_mb overflows byte count"))?;
+    let mut config = GpuConfig::default();
+    config.device_ordinal = device;
+    config.memory_bytes = memory_bytes;
+    Ok(config)
+}
+
+/// Resolve a provider only after parsing the program or validating the CNF.
+/// Standalone constructors keep independent budgets and transfer settings.
+enum ProviderSource {
+    New(GpuConfig),
+    Shared(Arc<CudaKernelProvider>),
+}
+
+impl ProviderSource {
+    fn acquire(self) -> xlog_core::Result<Arc<CudaKernelProvider>> {
+        match self {
+            Self::New(config) => provider_from_config(config).map(Arc::new),
+            Self::Shared(provider) => Ok(provider),
+        }
+    }
 }
 
 pub(crate) fn provider_from_config(config: GpuConfig) -> xlog_core::Result<CudaKernelProvider> {
@@ -1283,6 +1313,7 @@ pub struct CompiledIlpProgram {
 }
 
 fn register_logic_bindings(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<gpu_context::GpuContext>()?;
     m.add_class::<LogicProgram>()?;
     m.add_class::<CompiledLogicProgram>()?;
     m.add_class::<CompiledConditionedProgram>()?;

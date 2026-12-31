@@ -1598,6 +1598,92 @@ def _read_device_table(result):
     return sorted(zip(*(column[:n].cpu().tolist() for column in columns)))
 
 
+def test_undefined_buffer_preserves_the_snapshot_and_owns_its_cuda_views():
+    session = _session(
+        """
+        #pragma epistemic_mode = faeel
+        pred edge(u32, u32, u32).
+        pred cyc(u32, u32).
+        cyc(K, X) :- edge(K, X, Y), not know cyc(K, Y).
+        ?- cyc(K, X).
+        """
+    )
+    edges = [(7, 1, 2), (7, 2, 1), (19, 2, 1)]
+    session.put_relation_rows("edge", [list(map(str, row)) for row in edges])
+    with pytest.raises(RuntimeError, match="evaluate"):
+        session.undefined_buffer("cyc")
+    session.evaluate()
+    for name in ("absent", "__xlog_query_0"):
+        with pytest.raises(KeyError, match="Unknown predicate"):
+            session.undefined_buffer(name)
+
+    child = session.fork_cow()
+    stream = torch.cuda.Stream(device="cuda:0")
+    child.reset_host_transfer_stats()
+    child.reset_deterministic_d2h_violations()
+    child.set_strict_deterministic_d2h(True)
+    try:
+        table = child.undefined_buffer("cyc")
+        reads = child.untracked_metadata_dtoh_count()
+        with torch.cuda.stream(stream):
+            columns, count = _import_device_table(table)
+            saved = ([col.clone() for col in columns], count.clone())
+        assert child.untracked_metadata_dtoh_count() == reads
+        assert child.host_transfer_stats()["dtoh_calls"] == 0
+        assert child.deterministic_d2h_violation_count() == 0
+    finally:
+        child.set_strict_deterministic_d2h(False)
+    stream.synchronize()
+    expected = [(7, 1), (7, 2)]
+    assert _read_device_table(saved) == expected
+    for col in columns:
+        col.view(torch.int32).fill_(99)
+    count.zero_()
+    torch.cuda.synchronize()
+    assert session.undefined_tuples("cyc") == child.undefined_tuples("cyc") == expected
+    held = _import_device_table(child.undefined_buffer("cyc"))
+    child.delete_relation("edge", [_witness_column([value]) for value in (7, 2, 1)])
+    assert child.undefined_tuples("cyc") == []
+    assert session.undefined_tuples("cyc") == expected
+    del session, child
+    gc.collect()
+    assert _read_device_table(held) == expected
+
+
+def test_undefined_buffer_preserves_empty_schemas_and_nullary_truth():
+    session = _session(
+        """
+        pred edge(i32, i32).
+        pred out(i32).
+        pred unused(u64, i32).
+        edge(1, 2).
+        out(X) :- edge(X, Y).
+        ?- out(X).
+        """
+    )
+    session.evaluate()
+    for name, types in [("out", ["i32"]), ("unused", ["u64", "i32"])]:
+        table = session.undefined_buffer(name)
+        assert [c.scalar_type for c in table.columns] == types
+        assert all(c.shape == (0,) for c in table.columns)
+        assert torch.from_dlpack(table.row_count).item() == 0
+        assert session.undefined_tuples(name) == []
+
+    nullary = _session(
+        """
+        #pragma epistemic_mode = faeel
+        pred p().
+        p() :- not know p().
+        ?- p().
+        """
+    )
+    nullary.evaluate()
+    result = nullary.undefined_buffer("p")
+    assert result.columns == ()
+    assert torch.from_dlpack(result.row_count).item() == 1
+    assert nullary.undefined_tuples("p") == [()]
+
+
 def test_take_device_bounds_separates_scenarios_streams_and_lifetimes():
     session = _session(
         """

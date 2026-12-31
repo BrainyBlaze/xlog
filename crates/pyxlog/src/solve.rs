@@ -4,7 +4,7 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PySequence};
 use xlog_core::{ScalarType, Schema};
-use xlog_cuda::{CudaBuffer, CudaKernelProvider};
+use xlog_cuda::{CudaBuffer, CudaKernelProvider, DlpackManagedTensor};
 use xlog_prob::exact::GpuConfig;
 use xlog_solve::{
     GpuCdclAssumptionOutcome, GpuCdclConfig, GpuCdclSolver, GpuCdclWorkspace, GpuCnf, GpuDeviceMus,
@@ -13,9 +13,9 @@ use xlog_solve::{
 };
 
 use super::{
-    dlpack_from_py,
+    dlpack_from_py, gpu_config,
     logic::{device_columns, DeviceColumn},
-    provider_from_config, types,
+    provider_from_config, types, ProviderSource,
 };
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -25,31 +25,51 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(solve_maxsat, m)?)
 }
 
-fn solver_gpu_config(device: usize, memory_mb: u64) -> PyResult<GpuConfig> {
-    if memory_mb == 0 {
-        return Err(PyValueError::new_err("memory_mb must be > 0"));
-    }
-    let memory_bytes = memory_mb
-        .checked_mul(1024 * 1024)
-        .ok_or_else(|| PyValueError::new_err("memory_mb overflows byte count"))?;
-    let mut config = GpuConfig::default();
-    config.device_ordinal = device;
-    config.memory_bytes = memory_bytes;
-    Ok(config)
-}
-
 /// A fixed CNF and reusable GPU workspace for successive assumption sets.
 ///
 /// Use signed, one-based DIMACS literals, without zero terminators. Supply
 /// num_vars when variables occur only in assumptions. Each method replaces
 /// the entire assumption list and leaves the original clauses unchanged.
 #[pyclass(module = "pyxlog._native")]
-struct GpuSatSession {
+pub(super) struct GpuSatSession {
     provider: Arc<CudaKernelProvider>,
     solver: GpuCdclSolver,
     cnf: GpuCnf,
     workspace: GpuCdclWorkspace,
     num_vars: u32,
+}
+
+impl GpuSatSession {
+    pub(super) fn from_clauses(
+        py: Python<'_>,
+        clauses: Vec<Vec<i32>>,
+        num_vars: Option<u32>,
+        source: ProviderSource,
+    ) -> PyResult<Self> {
+        let parsed =
+            WcnfInstance::from_dimacs_clauses(num_vars, clauses, vec![]).map_err(types::val_err)?;
+        let num_vars = parsed.num_vars;
+        if num_vars == 0 || num_vars > i32::MAX as u32 {
+            return Err(PyValueError::new_err(
+                "num_vars must be a positive DIMACS variable count",
+            ));
+        }
+        let instance = SolveInstance::new(num_vars, parsed.hard_clauses);
+        py.detach(move || -> xlog_core::Result<Self> {
+            let provider = source.acquire()?;
+            let cnf = GpuCnf::from_host(&instance, &provider)?;
+            let solver = GpuCdclSolver::new(provider.clone(), GpuCdclConfig::default());
+            let workspace = solver.new_workspace(cnf.var_cap, cnf.clause_cap)?;
+            Ok(Self {
+                provider,
+                solver,
+                cnf,
+                workspace,
+                num_vars,
+            })
+        })
+        .map_err(types::xlog_err)
+    }
 }
 
 #[pymethods]
@@ -63,30 +83,8 @@ impl GpuSatSession {
         device: usize,
         memory_mb: u64,
     ) -> PyResult<Self> {
-        let config = solver_gpu_config(device, memory_mb)?;
-        let parsed =
-            WcnfInstance::from_dimacs_clauses(num_vars, clauses, vec![]).map_err(types::val_err)?;
-        let num_vars = parsed.num_vars;
-        if num_vars == 0 || num_vars > i32::MAX as u32 {
-            return Err(PyValueError::new_err(
-                "num_vars must be a positive DIMACS variable count",
-            ));
-        }
-        let instance = SolveInstance::new(num_vars, parsed.hard_clauses);
-        py.detach(move || -> xlog_core::Result<Self> {
-            let provider = Arc::new(provider_from_config(config)?);
-            let cnf = GpuCnf::from_host(&instance, &provider)?;
-            let solver = GpuCdclSolver::new(provider.clone(), GpuCdclConfig::default());
-            let workspace = solver.new_workspace(cnf.var_cap, cnf.clause_cap)?;
-            Ok(Self {
-                provider,
-                solver,
-                cnf,
-                workspace,
-                num_vars,
-            })
-        })
-        .map_err(types::xlog_err)
+        let source = ProviderSource::New(gpu_config(device, memory_mb)?);
+        Self::from_clauses(py, clauses, num_vars, source)
     }
 
     /// Return a satisfying assignment, an unsatisfiable core, or an undecided result.
@@ -164,9 +162,10 @@ impl GpuSatSession {
         pack_assumption_result(py, status, assignment, core, conflicts)
     }
 
-    /// Minimize one contiguous int32 CUDA vector of signed DIMACS assumptions.
-    /// The input and result stay on device. Read DeviceMusResult.status for the
-    /// search outcome. A zero conflict limit means unlimited search.
+    /// Minimize a signed int32 CUDA vector of DIMACS assumptions.
+    /// A native column from this provider uses its current device count.
+    /// Other DLPack inputs use the whole vector. Read DeviceMusResult.status
+    /// for the outcome. A zero conflict limit means unlimited search.
     #[pyo3(signature = (assumptions, *, max_conflicts=0))]
     fn extract_mus_device(
         &mut self,
@@ -174,10 +173,22 @@ impl GpuSatSession {
         assumptions: &Bound<'_, PyAny>,
         max_conflicts: u32,
     ) -> PyResult<DeviceMusResult> {
-        let tensor = dlpack_from_py(assumptions)?;
+        enum Assumptions {
+            Column(CudaBuffer),
+            Tensor(DlpackManagedTensor),
+        }
+        let input = match assumptions.cast::<DeviceColumn>() {
+            Ok(column) => Assumptions::Column(column.get().retain_buffer()?),
+            Err(_) => Assumptions::Tensor(dlpack_from_py(assumptions)?),
+        };
         let result = py
             .detach(|| {
-                let buffer = self.provider.from_dlpack_tensors(vec![tensor])?;
+                let buffer = match input {
+                    Assumptions::Column(buffer) => buffer,
+                    Assumptions::Tensor(tensor) => {
+                        self.provider.from_dlpack_tensors(vec![tensor])?
+                    }
+                };
                 self.solver.extract_mus_device_ws(
                     &mut self.workspace,
                     &self.cnf,
@@ -467,7 +478,7 @@ fn solve_wcnf(
     max_learned_lits: u32,
     max_proof_u32: u32,
 ) -> PyResult<Py<PyAny>> {
-    let gpu_cfg = solver_gpu_config(device, memory_mb)?;
+    let gpu_cfg = gpu_config(device, memory_mb)?;
     let config = build_maxsat_config(
         timeout_ms,
         max_conflicts,
@@ -507,7 +518,7 @@ fn solve_maxsat(
     max_learned_lits: u32,
     max_proof_u32: u32,
 ) -> PyResult<Py<PyAny>> {
-    let gpu_cfg = solver_gpu_config(device, memory_mb)?;
+    let gpu_cfg = gpu_config(device, memory_mb)?;
     let config = build_maxsat_config(
         timeout_ms,
         max_conflicts,

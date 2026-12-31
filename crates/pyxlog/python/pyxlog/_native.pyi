@@ -1914,6 +1914,19 @@ class JointConstraintCarrier:
 # Logic (pure Datalog, no probabilities)
 # ---------------------------------------------------------------------------
 
+class GpuContext:
+    """One CUDA provider with a shared allocation budget and transfer settings."""
+
+    def __init__(self, device: int = 0, memory_mb: int = 32768) -> None: ...
+    def compile_logic(self, source: str) -> CompiledLogicProgram: ...
+    def compile_logic_file(
+        self, entrypoint: _Path, module_paths: Sequence[_Path] = ()
+    ) -> CompiledLogicProgram: ...
+    def sat_session(
+        self, clauses: Sequence[Sequence[int]], *, num_vars: Optional[int] = None
+    ) -> GpuSatSession: ...
+    def memory_stats(self) -> dict[str, Any]: ...
+
 class LogicProgram:
     """Factory for compiling pure Datalog programs (no probabilistic facts)."""
 
@@ -2133,6 +2146,15 @@ class LogicRelationSession:
         Errors leave the snapshot available. Success retains the base and
         invalidates the whole evaluated snapshot, including unselected bounds.
         Call evaluate() or apply a new delta before asking for derived data.
+        """
+        ...
+
+    def undefined_buffer(self, predicate: str) -> DeviceRelation:
+        """Compute the upper bound minus the lower bound on CUDA without consuming the snapshot.
+
+        Only the prefix selected by row_count is valid. The result owns its
+        storage independently of the session. Computing the difference can
+        read scalar counts. Exporting the columns leaves row_count on CUDA.
         """
         ...
 
@@ -3620,7 +3642,7 @@ class GpuSatSession:
     def extract_mus_device(
         self, assumptions: Any, *, max_conflicts: int = 0
     ) -> DeviceMusResult:
-        """Consume a 1D int32 CUDA DLPack vector. Search outcomes stay on device."""
+        """Use a same-provider int32 DeviceColumn prefix or a full 1D int32 CUDA DLPack vector."""
         ...
     def host_transfer_stats(self) -> dict[str, int]:
         """Cumulative provider counts including launch metadata and final observations."""

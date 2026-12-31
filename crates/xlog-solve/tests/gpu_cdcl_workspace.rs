@@ -151,6 +151,118 @@ fn check_device_core(
     Ok(())
 }
 
+fn retained_literal_input(provider: &CudaKernelProvider) -> xlog_core::Result<CudaBuffer> {
+    let schema = Schema::new(vec![
+        ("batch".into(), ScalarType::U32),
+        ("literal".into(), ScalarType::I32),
+    ])
+    .with_sort_labels(vec!["batch".into(), "signed".into()])
+    .expect("one sort label per column");
+    let batches = [1u32; 4].map(u32::to_ne_bytes).concat();
+    let data = [5i32, 2, -3, 0].map(i32::to_ne_bytes).concat();
+    let mut buffer = provider.create_buffer_from_slices(&[&batches, &data], schema)?;
+    provider
+        .device()
+        .inner()
+        .htod_sync_copy_into(&[3u32], buffer.num_rows_device_mut())
+        .expect("set logical length");
+    let col_ptr = *buffer.column(1).unwrap().device_ptr();
+    let count_ptr = *buffer.num_rows_device().device_ptr();
+    let table = provider.to_dlpack_table(buffer);
+    // Populate the legacy host cache before measuring native retention.
+    drop(table.column(1)?);
+    let allocations = provider.memory().alloc_count();
+    let reads = provider.untracked_metadata_dtoh_count();
+    assert!(table.retain_owned_column(2).is_err());
+    let retained = table.retain_owned_column(1)?;
+    assert_eq!(provider.memory().alloc_count(), allocations);
+    assert_eq!(provider.untracked_metadata_dtoh_count(), reads);
+    assert!(retained.has_shared_storage());
+    drop(table);
+    assert_eq!(retained.cached_row_count(), None);
+    assert_eq!(retained.arity(), 1);
+    assert_eq!(retained.schema().column_sort_label(0), Some("signed"));
+    assert_eq!(retained.schema().column_index("literal"), Some(0));
+    assert_eq!(retained.num_rows(), 4);
+    assert_eq!(*retained.column(0).unwrap().device_ptr(), col_ptr);
+    assert_eq!(*retained.num_rows_device().device_ptr(), count_ptr);
+    Ok(retained)
+}
+
+#[test]
+fn retained_literals_survive_table_drop_and_match_proof_and_model_checks() -> xlog_core::Result<()>
+{
+    let _guard = solver_test_lock();
+    let Some(provider) = try_provider() else {
+        return Ok(());
+    };
+    let retained = retained_literal_input(&provider)?;
+    // Once 2 and -3 hold, the four clauses exclude all assignments to
+    // variables 1 and 4. The proof requires branching. Variable 5 is unused.
+    let clauses = (0..4)
+        .map(|pair| {
+            Clause::new(vec![
+                Literal::negative(1),
+                Literal::positive(2),
+                Literal::new(0, pair & 1 != 0),
+                Literal::new(3, pair & 2 != 0),
+            ])
+        })
+        .collect();
+    let instance = SolveInstance::new(5, clauses);
+    let cnf = GpuCnf::from_host(&instance, &provider)?;
+    let solver = GpuCdclSolver::new(provider.clone(), GpuCdclConfig::default());
+    let mut ws = solver.new_workspace(5, 4)?;
+    let result = solver.extract_mus_device_ws(&mut ws, &cnf, &retained, 0)?;
+    drop(retained);
+    let expected = [-3, 2];
+    check_device_core(&provider, &result, GpuDeviceMus::MINIMAL, 0, &expected)?;
+    assert!(provider.dtoh_scalar_untracked(&result.conflicts, 0)? > 0);
+
+    // Check the obstruction and both deletions with the ordinary CDCL
+    // proof and model verifiers, independently of assumption analysis.
+    let with_units = |units: &[i32]| {
+        let mut formula = instance.clone();
+        for &lit in units {
+            formula.add_clause(Clause::unit(Literal::from_dimacs(lit)));
+        }
+        GpuCnf::from_host(&formula, &provider)
+    };
+    solver.solve_expect_unsat(&with_units(&expected)?)?;
+    for lit in expected {
+        let _model = solver.solve_expect_sat(&with_units(&[lit])?)?;
+    }
+    provider.device().synchronize()?;
+    Ok(())
+}
+
+#[test]
+fn retained_literal_column_rejects_foreign_or_invalid_storage() -> xlog_core::Result<()> {
+    let _guard = solver_test_lock();
+    let Some(provider) = try_provider() else {
+        return Ok(());
+    };
+    let original = provider.to_dlpack_table(assumption_column(&provider, &[1, 2], 2)?);
+    let tensor = original.column_capacity_for_stream(0, 0)?;
+    let imported = provider.from_dlpack_tensors(vec![tensor])?;
+    let table = provider.to_dlpack_table(imported);
+    assert!(table.retain_owned_column(0).is_err());
+
+    let mut small = assumption_column(&provider, &[1], 1)?;
+    small.set_row_capacity(2);
+    assert!(provider
+        .to_dlpack_table(small)
+        .retain_owned_column(0)
+        .is_err());
+    let mut many = assumption_column(&provider, &[1], 1)?;
+    *many.num_rows_device_mut() = provider.memory().alloc::<u32>(2)?;
+    assert!(provider
+        .to_dlpack_table(many)
+        .retain_owned_column(0)
+        .is_err());
+    Ok(())
+}
+
 #[test]
 fn device_cores_keep_distinct_storage_and_do_not_transfer_counts_or_payloads(
 ) -> xlog_core::Result<()> {

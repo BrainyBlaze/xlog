@@ -112,6 +112,34 @@ same Python interpreter your downstream project uses:
 python scripts/install_pyxlog_for_python.py --python /usr/local/bin/python --user
 ```
 
+## Reuse a CUDA provider
+
+Create one `GpuContext` to share a device memory budget and stream pool across
+logic programs and SAT formulas. Use `compile_logic_file` for programs with
+module imports. Each logic session has its own relation data, and each SAT
+session has its own clauses and solver workspace.
+
+```python
+import pyxlog
+
+gpu = pyxlog.GpuContext(device=0, memory_mb=1024)
+program = gpu.compile_logic("pred p(i64). p(2). ?- p(X).")
+session = program.session()
+solver = gpu.sat_session([[1], [-2, -3]], num_vars=4)
+print(gpu.memory_stats()["allocated_bytes"])
+```
+
+All clients created from `gpu` contribute to the same live and peak allocation
+totals. A per-call memory limit includes memory held by other clients of that
+context. Resetting transfer counters or changing strict transfer checks in a
+logic session affects every client of the same provider. Use separate contexts
+for independent budgets or settings. The standalone `LogicProgram` and
+`GpuSatSession` constructors still create separate providers.
+
+Programs and sessions retain the provider after the Python context object is
+released. Reuse avoids repeated provider construction. Tensor imports and
+exports still follow the stream rules for each operation.
+
 ## Three-valued relation sessions
 
 A `LogicRelationSession` evaluates a well-founded program on the GPU. Its
@@ -136,6 +164,27 @@ session = program.session()
 session.evaluate()
 assert session.undefined_tuples("cyc") == [(1,), (2,)]
 ```
+
+Use `undefined_buffer(predicate)` to keep these rows on the GPU. It returns
+a writable `DeviceRelation` independent of the evaluated snapshot and any
+forked sessions. For example, the same session above can export a vector
+and its valid prefix to PyTorch.
+
+```python
+import torch
+
+rows = session.undefined_buffer("cyc")
+values = torch.from_dlpack(rows.columns[0])
+count = torch.from_dlpack(rows.row_count)
+valid = torch.arange(rows.capacity, device=values.device) < count.long()
+```
+
+Only entries selected by `valid` represent rows. For a predicate with no
+columns, the count alone distinguishes an empty set from one empty tuple.
+Two-valued predicates return a typed empty relation. Computing the difference
+can read scalar counts and upload kernel metadata. Exporting columns and the
+count through DLPack performs no host read. Use `take_device_bounds` to take
+ownership of both existing bounds instead of computing a difference.
 
 A changed WFS batch recomputes both bounds before commit. A rejected
 batch preserves the base inputs and the previous WFS snapshot. Use
@@ -373,6 +422,22 @@ valid = proven & (torch.arange(core.numel(), device=core.device) < length.long()
 one-element `uint32` tensor. The mask above keeps the shape fixed without
 reading the count on the host. A zero length proves the base unsatisfiable
 only for `MINIMAL`.
+
+Pass an XLOG `DeviceColumn` directly to reuse its current logical length on
+the GPU. The producing program or solver must share the receiving solver's
+provider. Use the same solver or create both sessions with one `GpuContext`.
+For example, the following repeats the search over just the returned prefix.
+
+```python
+again = session.extract_mus_device(result.core)
+```
+
+The same rule applies to signed `int32` literal columns from
+`take_device_bounds`. A column carries values and the current device count.
+Check the original status before treating a result as a proven core. A plain DLPack
+tensor such as `torch.from_dlpack(result.core)` covers the full capacity, so zero padding
+is invalid input. Order any external writes to either the data or count
+onto the default CUDA stream before reusing a native column.
 
 | Device status (one `int32`) | Meaning |
 | --- | --- |

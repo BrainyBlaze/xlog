@@ -12,7 +12,7 @@ use xlog_cuda::DlpackManagedTensor;
 use xlog_gpu::logic as gpu_logic;
 use xlog_logic::ast::ProbEngine;
 use xlog_neural::{NetworkRegistry, TensorSourceRegistry};
-use xlog_prob::exact::{ExactDdnnfProgram, GpuConfig};
+use xlog_prob::exact::ExactDdnnfProgram;
 use xlog_prob::mc::McProgram;
 use xlog_runtime::RelationDelta;
 
@@ -25,11 +25,11 @@ use super::relation_metadata::{
     RelationEvidence, RelationMetadataStore, RelationReplacementRequest, RelationSnapshot,
 };
 use super::{
-    dlpack_capsule_from_tensor, dlpack_from_py, enforce_call_memory_limit, pack_query_proof_traces,
-    pack_rule_provenance, parse_prob_engine_override, provider_from_config, provider_memory_stats,
-    types, CompiledLogicProgram, CompiledProbProgram, CompiledProgram, LogicDeltaStats,
-    LogicEvalResult, LogicProgram, LogicQueryResult, LogicRelationSession, Program,
-    RelationChangeCallback,
+    dlpack_capsule_from_tensor, dlpack_from_py, enforce_call_memory_limit, gpu_config,
+    pack_query_proof_traces, pack_rule_provenance, parse_prob_engine_override,
+    provider_from_config, provider_memory_stats, types, CompiledLogicProgram, CompiledProbProgram,
+    CompiledProgram, LogicDeltaStats, LogicEvalResult, LogicProgram, LogicQueryResult,
+    LogicRelationSession, Program, ProviderSource, RelationChangeCallback,
 };
 
 mod device;
@@ -67,13 +67,7 @@ impl Program {
         memory_mb: u64,
         prob_engine: Option<String>,
     ) -> PyResult<CompiledProgram> {
-        if memory_mb == 0 {
-            return Err(PyValueError::new_err("memory_mb must be > 0"));
-        }
-
-        let mut config = GpuConfig::default();
-        config.device_ordinal = device;
-        config.memory_bytes = memory_mb * 1024 * 1024;
+        let config = gpu_config(device, memory_mb)?;
 
         // Parse the AST to get prob_engine and neural predicates
         let ast = xlog_logic::parse_program(source).map_err(types::xlog_err)?;
@@ -150,9 +144,7 @@ impl LogicProgram {
     #[staticmethod]
     #[pyo3(signature = (source, device=0, memory_mb=32768))]
     pub fn compile(source: &str, device: usize, memory_mb: u64) -> PyResult<CompiledLogicProgram> {
-        require_logic_memory_budget(memory_mb)?;
-        let program = gpu_logic::LogicProgram::compile(source).map_err(types::xlog_err)?;
-        compiled_logic_program(program, device, memory_mb)
+        ProviderSource::New(gpu_config(device, memory_mb)?).compile_logic(source)
     }
 
     #[staticmethod]
@@ -163,18 +155,9 @@ impl LogicProgram {
         device: usize,
         memory_mb: u64,
     ) -> PyResult<CompiledLogicProgram> {
-        require_logic_memory_budget(memory_mb)?;
-        let program = gpu_logic::LogicProgram::compile_file(&entrypoint, module_paths)
-            .map_err(types::xlog_err)?;
-        compiled_logic_program(program, device, memory_mb)
+        ProviderSource::New(gpu_config(device, memory_mb)?)
+            .compile_logic_file(entrypoint, module_paths)
     }
-}
-
-fn require_logic_memory_budget(memory_mb: u64) -> PyResult<()> {
-    if memory_mb == 0 {
-        return Err(PyValueError::new_err("memory_mb must be > 0"));
-    }
-    Ok(())
 }
 
 fn build_logic_runtime_config(
@@ -195,21 +178,28 @@ fn build_logic_runtime_config(
     Ok(config)
 }
 
-fn compiled_logic_program(
-    program: gpu_logic::LogicProgram,
-    device: usize,
-    memory_mb: u64,
-) -> PyResult<CompiledLogicProgram> {
-    let mut config = GpuConfig::default();
-    config.device_ordinal = device;
-    config.memory_bytes = memory_mb * 1024 * 1024;
+impl ProviderSource {
+    pub(super) fn compile_logic(self, source: &str) -> PyResult<CompiledLogicProgram> {
+        let program = gpu_logic::LogicProgram::compile(source).map_err(types::xlog_err)?;
+        self.bind_logic(program)
+    }
 
-    let provider = provider_from_config(config).map_err(types::xlog_err)?;
+    pub(super) fn compile_logic_file(
+        self,
+        entrypoint: PathBuf,
+        module_paths: Vec<PathBuf>,
+    ) -> PyResult<CompiledLogicProgram> {
+        let program = gpu_logic::LogicProgram::compile_file(&entrypoint, module_paths)
+            .map_err(types::xlog_err)?;
+        self.bind_logic(program)
+    }
 
-    Ok(CompiledLogicProgram {
-        program: Arc::new(program),
-        provider: Arc::new(provider),
-    })
+    fn bind_logic(self, program: gpu_logic::LogicProgram) -> PyResult<CompiledLogicProgram> {
+        Ok(CompiledLogicProgram {
+            program: Arc::new(program),
+            provider: self.acquire().map_err(types::xlog_err)?,
+        })
+    }
 }
 
 pub(crate) fn parse_logic_dlpack_inputs(
