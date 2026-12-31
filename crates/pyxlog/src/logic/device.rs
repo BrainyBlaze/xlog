@@ -166,6 +166,29 @@ pub(super) struct DeviceBounds {
 
 #[pymethods]
 impl LogicRelationSession {
+    /// Compute the undefined rows on CUDA and keep the evaluated snapshot.
+    /// Computing the difference can read scalar counts. Exporting the result
+    /// does not read a count or transfer any rows to the host.
+    fn undefined_buffer(&self, py: Python<'_>, predicate: &str) -> PyResult<Py<DeviceRelation>> {
+        let snapshot = self.evaluated_snapshot()?;
+        let schema = self.device_predicate_schema(predicate)?;
+        let provider = &self.provider;
+        let mut buffer = py
+            .detach(|| match snapshot.undefined_buffer(provider, predicate)? {
+                Some(buffer) => Ok(buffer),
+                None => provider.create_empty_buffer(schema.clone()),
+            })
+            .map_err(types::xlog_err)?;
+        // Compaction can reserve the whole upper bound but fill only a prefix.
+        // Hide unused capacity whenever the exact count is already available.
+        if let Some(rows) = buffer.cached_row_count() {
+            if u64::from(rows) < buffer.num_rows() {
+                buffer.set_row_capacity(u64::from(rows));
+            }
+        }
+        DeviceRelation::from_buffer(py, provider, buffer)
+    }
+
     /// Transfer selected bounds out of the evaluated snapshot. The base is retained.
     /// A shared allocation requires explicit permission to copy on this GPU.
     #[pyo3(signature = (predicates, *, copy_shared=false))]
@@ -181,9 +204,7 @@ impl LogicRelationSession {
         }
         let mut seen = HashSet::with_capacity(predicates.len());
         for name in &predicates {
-            if name.starts_with("__") || self.program.schema(name).is_none() {
-                return Err(PyKeyError::new_err(format!("Unknown predicate '{name}'")));
-            }
+            self.device_predicate_schema(name)?;
             if !seen.insert(name) {
                 return Err(PyValueError::new_err(format!(
                     "Repeated predicate '{name}'"
@@ -215,6 +236,13 @@ impl LogicRelationSession {
 }
 
 impl LogicRelationSession {
+    fn device_predicate_schema(&self, name: &str) -> PyResult<&xlog_core::Schema> {
+        self.program
+            .schema(name)
+            .filter(|_| !name.starts_with("__"))
+            .ok_or_else(|| PyKeyError::new_err(format!("Unknown predicate '{name}'")))
+    }
+
     fn prepare_device_bound(
         &self,
         py: Python<'_>,

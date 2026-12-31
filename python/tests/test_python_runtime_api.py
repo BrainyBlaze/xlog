@@ -66,6 +66,7 @@ def test_runtime_methods_are_native_descriptors() -> None:
         "explain",
         "explain_many",
         "fork_cow",
+        "undefined_buffer",
         "take_device_bounds",
         "untracked_metadata_dtoh_count",
     ):
@@ -107,6 +108,8 @@ def test_runtime_api_signatures_keep_public_controls() -> None:
     assert device_mus.parameters["max_conflicts"].default == 0
 
     assert list(inspect.signature(pyxlog.LogicRelationSession.fork_cow).parameters) == ["self"]
+    undefined = inspect.signature(pyxlog.LogicRelationSession.undefined_buffer)
+    assert list(undefined.parameters) == ["self", "predicate"]
     bounds = inspect.signature(pyxlog.LogicRelationSession.take_device_bounds)
     assert list(bounds.parameters) == ["self", "predicates", "copy_shared"]
     assert bounds.parameters["copy_shared"].kind is inspect.Parameter.KEYWORD_ONLY

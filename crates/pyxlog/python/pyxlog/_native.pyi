@@ -2149,6 +2149,15 @@ class LogicRelationSession:
         """
         ...
 
+    def undefined_buffer(self, predicate: str) -> DeviceRelation:
+        """Compute the upper bound minus the lower bound on CUDA without consuming the snapshot.
+
+        Only the prefix selected by row_count is valid. The result owns its
+        storage independently of the session. Computing the difference can
+        read scalar counts. Exporting the columns leaves row_count on CUDA.
+        """
+        ...
+
     def undefined_tuples(self, predicate: str) -> list[_LogicRow]:
         """Download the current upper bound minus the lower bound in sorted order.
 

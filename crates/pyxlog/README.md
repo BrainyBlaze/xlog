@@ -165,6 +165,27 @@ session.evaluate()
 assert session.undefined_tuples("cyc") == [(1,), (2,)]
 ```
 
+Use `undefined_buffer(predicate)` to keep these rows on the GPU. It returns
+a writable `DeviceRelation` independent of the evaluated snapshot and any
+forked sessions. For example, the same session above can export a vector
+and its valid prefix to PyTorch.
+
+```python
+import torch
+
+rows = session.undefined_buffer("cyc")
+values = torch.from_dlpack(rows.columns[0])
+count = torch.from_dlpack(rows.row_count)
+valid = torch.arange(rows.capacity, device=values.device) < count.long()
+```
+
+Only entries selected by `valid` represent rows. For a predicate with no
+columns, the count alone distinguishes an empty set from one empty tuple.
+Two-valued predicates return a typed empty relation. Computing the difference
+can read scalar counts and upload kernel metadata. Exporting columns and the
+count through DLPack performs no host read. Use `take_device_bounds` to take
+ownership of both existing bounds instead of computing a difference.
+
 A changed WFS batch recomputes both bounds before commit. A rejected
 batch preserves the base inputs and the previous WFS snapshot. Use
 `apply_relation_delta_debug(updates, check_equivalence=True)` to compare
