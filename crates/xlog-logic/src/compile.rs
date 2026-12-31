@@ -1681,6 +1681,118 @@ fn acquire_frontend_variables(
     Ok(())
 }
 
+/// Maximum number of distinct free variables projected as witness columns for a
+/// single integrity constraint relation (`__xlog_constraint_{i}`). Kept below the
+/// resident-graph intermediate arity ceiling (`17`) so constraint rules stay
+/// eligible for resident GPU execution.
+pub const MAX_CONSTRAINT_WITNESS_COLUMNS: usize = 16;
+
+/// Visit the distinct bound free variables of a constraint body in deterministic
+/// source order, skipping anonymous wildcards (`_`) and capping at
+/// [`MAX_CONSTRAINT_WITNESS_COLUMNS`].
+fn visit_constraint_witness_variables<'a>(
+    body: &'a [BodyLiteral],
+    visitor: &mut dyn FnMut(&'a str),
+) {
+    for literal in body {
+        match literal {
+            BodyLiteral::Positive(atom) => atom.visit_variables(visitor),
+            BodyLiteral::Epistemic(epi) if !epi.negated => epi.atom.visit_variables(visitor),
+            BodyLiteral::IsExpr(is_expr) => visitor(is_expr.target.as_str()),
+            _ => {}
+        }
+    }
+}
+
+/// Return the projected witness variable names for a constraint body in
+/// deterministic source order (capped at [`MAX_CONSTRAINT_WITNESS_COLUMNS`]).
+///
+/// Returns an empty vector for ground / wildcard-only constraints, whose
+/// compiled relation falls back to a single constant marker column.
+pub fn constraint_witness_variables(body: &[BodyLiteral]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut vars = Vec::new();
+    visit_constraint_witness_variables(body, &mut |name| {
+        if vars.len() < MAX_CONSTRAINT_WITNESS_COLUMNS && seen.insert(name) {
+            vars.push(name.to_string());
+        }
+    });
+    vars
+}
+
+fn collect_constraint_head_terms_with_owner(
+    body: &[BodyLiteral],
+    payload: &mut Option<crate::program_custody::PayloadCustody>,
+    scope: &mut Option<&mut CompilationAllocationScope<'_>>,
+) -> Result<Vec<Term>> {
+    let mut head_terms_owner = None;
+    let mut head_terms = Vec::new();
+    let mut raw_vars: [Option<&str>; MAX_CONSTRAINT_WITNESS_COLUMNS] =
+        [None; MAX_CONSTRAINT_WITNESS_COLUMNS];
+    let mut raw_count = 0usize;
+    visit_constraint_witness_variables(body, &mut |name| {
+        if raw_count < MAX_CONSTRAINT_WITNESS_COLUMNS
+            && !raw_vars[..raw_count].contains(&Some(name))
+        {
+            raw_vars[raw_count] = Some(name);
+            raw_count += 1;
+        }
+    });
+    for name in raw_vars[..raw_count].iter().flatten().copied() {
+        let next_head_terms_owner = if head_terms.len() == head_terms.capacity() {
+            if payload.is_some() {
+                Some(
+                    scope
+                        .as_deref_mut()
+                        .expect("original Program custody scope")
+                        .reserve_allocation(xlog_core::push_vector_storage_bytes::<Term>(
+                            head_terms.len() + 1,
+                        )?)?,
+                )
+            } else {
+                acquire_frontend_vector::<Term>(scope, head_terms.len() + 1)?;
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(payload) = payload.as_mut() {
+            payload.reserve_unit(
+                name.len() as u64,
+                scope
+                    .as_deref_mut()
+                    .expect("original Program custody scope"),
+            )?;
+        } else {
+            acquire_frontend(scope, name.len() as u64)?;
+        }
+        head_terms.push(Term::Variable(name.to_string()));
+        if let Some(owner) = next_head_terms_owner {
+            head_terms_owner = Some(owner);
+        }
+    }
+    if head_terms.is_empty() {
+        if payload.is_some() {
+            head_terms_owner = Some(
+                scope
+                    .as_deref_mut()
+                    .expect("original Program custody scope")
+                    .reserve_allocation(xlog_core::push_vector_storage_bytes::<Term>(1)?)?,
+            );
+        } else {
+            acquire_frontend_vector::<Term>(scope, 1)?;
+        }
+        head_terms.push(Term::Integer(1));
+    }
+    if let (Some(payload), Some(owner)) = (payload.as_mut(), head_terms_owner.as_ref()) {
+        let scope = scope
+            .as_deref_mut()
+            .expect("original Program custody scope");
+        payload.retain_original(owner, scope)?;
+    }
+    Ok(head_terms)
+}
+
 fn desugar_queries_and_constraints_with_owner(
     program: Program,
     scope: &mut Option<&mut CompilationAllocationScope<'_>>,
@@ -1732,15 +1844,19 @@ fn desugar_queries_and_constraints_with_owner(
                 ))?,
                 scope,
             )?;
-            payload.reserve_unit(std::mem::size_of::<Term>() as u64, scope)?;
+        } else {
+            acquire_frontend_format(scope, format_args!("__xlog_constraint_{authored_index}"))?;
+        }
+        let head_terms =
+            collect_constraint_head_terms_with_owner(&constraint.body, &mut payload, scope)?;
+        if let Some(payload) = payload.as_mut() {
+            let scope = scope
+                .as_deref_mut()
+                .expect("original Program custody scope");
             let mut body =
                 crate::program_custody::PayloadCustody::for_body_clone(&constraint.body, scope)?;
             payload.append_from(&mut body, scope)?;
-        } else {
-            acquire_frontend_format(scope, format_args!("__xlog_constraint_{authored_index}"))?;
-            acquire_frontend_vector::<Term>(scope, 1)?;
-        }
-        if payload.is_none() && scope.is_some() {
+        } else if scope.is_some() {
             acquire_frontend_vector::<BodyLiteral>(scope, constraint.body.len())?;
             for literal in &constraint.body {
                 acquire_frontend(scope, literal.owned_allocation_bytes()?)?;
@@ -1750,7 +1866,7 @@ fn desugar_queries_and_constraints_with_owner(
         out.rules.push(AstRule {
             head: crate::ast::Atom {
                 predicate: pred,
-                terms: vec![Term::Integer(1)],
+                terms: head_terms,
             },
             body: constraint.body.clone(),
         });
