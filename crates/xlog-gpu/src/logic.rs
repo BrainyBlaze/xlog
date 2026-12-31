@@ -789,6 +789,34 @@ impl LogicMaterializedStore {
         })
     }
 
+    /// Return `true` when `name` is present in either bound store (`L` or `U`)
+    /// and its underlying GPU storage is currently shared with another view
+    /// (for example a sibling [`Self::fork_cow`] snapshot or external DLPack
+    /// buffer).
+    ///
+    /// Callers transferring ownership via [`Self::into_bounds`] can inspect
+    /// this before consuming the snapshot so a fail-closed refusal leaves the
+    /// materialized state intact.
+    pub fn has_shared_relation(&self, name: &str) -> bool {
+        self.store.is_cow_shared(name)
+            || self
+                .upper_store
+                .as_ref()
+                .is_some_and(|upper| upper.is_cow_shared(name))
+    }
+
+    /// Consume this materialized snapshot and return owned `(lower, upper)`
+    /// relation stores without copying GPU buffers or performing device-to-host
+    /// transfers.
+    ///
+    /// Consuming `self` retires the reusable program-state identity so the
+    /// caller cannot accidentally reuse buffers handed off to external mutable
+    /// consumers (such as zero-copy DLPack exports). For two-valued plans,
+    /// `upper` is `None`.
+    pub fn into_bounds(self) -> (RelationStore, Option<RelationStore>) {
+        (self.store, self.upper_store)
+    }
+
     /// Compute the GPU-resident undefined extension `U \ L` for `predicate`.
     ///
     /// Returns `Ok(None)` if `predicate` is absent from the store, an empty GPU buffer
@@ -14531,6 +14559,41 @@ mod tests {
                 vec![LogicScalarValue::U32(1)],
                 vec![LogicScalarValue::U32(2)],
             ]
+        );
+
+        // Verify has_shared_relation and zero-copy consuming ownership handoff via into_bounds.
+        let parent_clone_for_handoff = parent_mat_after.fork_cow()?;
+        assert!(parent_clone_for_handoff.has_shared_relation("cyc"));
+        assert!(parent_mat_after.has_shared_relation("cyc"));
+        drop(base_cache);
+        assert!(!parent_clone_for_handoff.has_shared_relation("cyc"));
+        let expected_upper_ptr = *parent_clone_for_handoff
+            .upper_relation_store()
+            .get("cyc")
+            .expect("upper cyc")
+            .column(0)
+            .expect("col 0")
+            .device_ptr();
+        let bytes_before_handoff = provider.memory().allocated_bytes();
+        let (owned_lower, owned_upper) = parent_clone_for_handoff.into_bounds();
+        assert_eq!(provider.memory().allocated_bytes(), bytes_before_handoff);
+        let owned_upper = owned_upper.expect("WFS snapshot must yield owned upper store");
+        assert_eq!(
+            *owned_upper
+                .get("cyc")
+                .expect("owned upper cyc")
+                .column(0)
+                .expect("col 0")
+                .device_ptr(),
+            expected_upper_ptr
+        );
+        assert_eq!(
+            provider.validated_logical_row_count(owned_lower.get("cyc").expect("owned lower"))?,
+            0
+        );
+        assert_eq!(
+            provider.validated_logical_row_count(owned_upper.get("cyc").expect("owned upper"))?,
+            2
         );
 
         // Verify ordinary (2-valued) plan CoW fork isolation as well.
