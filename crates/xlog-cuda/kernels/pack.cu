@@ -549,3 +549,47 @@ extern "C" __global__ void compare_packed_keys(
     }
     results[row] = 0;
 }
+
+/**
+ * Build CSR row_offsets[0..=num_rows] from ascending-sorted u32 row indices
+ * using the device-resident logical edge count num_rows_device[0].
+ *
+ * Zero D2H transfers, zero host synchronization, zero atomics, zero shared
+ * memory. Each thread computes lower_bound(sorted_rows[0..actual], r) where
+ * actual = min(num_rows_device[0], row_cap).
+ *
+ * Thread r == num_rows also writes a fail-closed out-of-bounds indicator:
+ *   out_of_bounds_flag[0] = (actual > 0 && sorted_rows[actual - 1] >= num_rows) ? 1 : 0.
+ */
+extern "C" __global__ void pack_csr_row_offsets_u32(
+    const uint32_t* __restrict__ sorted_rows,
+    const uint32_t* __restrict__ num_rows_device,
+    uint32_t row_cap,
+    uint32_t num_rows,
+    uint32_t* __restrict__ row_offsets,
+    uint32_t* __restrict__ out_of_bounds_flag
+) {
+    uint32_t r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r > num_rows) return;
+
+    uint32_t actual = num_rows_device[0];
+    if (actual > row_cap) {
+        actual = row_cap;
+    }
+
+    if (r == num_rows && out_of_bounds_flag != nullptr) {
+        out_of_bounds_flag[0] = (actual > 0u && sorted_rows[actual - 1u] >= num_rows) ? 1u : 0u;
+    }
+
+    uint32_t lo = 0u;
+    uint32_t hi = actual;
+    while (lo < hi) {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        if (sorted_rows[mid] < r) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    row_offsets[r] = lo;
+}

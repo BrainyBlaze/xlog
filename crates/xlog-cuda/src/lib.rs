@@ -69,11 +69,11 @@ pub use multi_gpu_memory::MultiGpuMemoryManager;
 pub use provider::{
     circuit_kernels, dedup_kernels, filter_kernels, groupby_kernels, ilp_exact_kernels,
     ilp_kernels, join_kernels, pack_kernels, pir_kernels, scan_kernels, set_ops_kernels,
-    sort_kernels, CompareOp, CudaKernelProvider, CudaProviderBuilder, FjDeltaCols, FjNode, FjPlan,
-    FjSubAtom, IlpExactNaryPatterns, IlpExactNaryRequest, IlpExactTopkCandidate, IlpSoftScores,
-    IlpSoftSemantics, JoinIndexV2, JoinType, CIRCUIT_MODULE, DEDUP_MODULE, GROUPBY_MODULE,
-    ILP_EXACT_MODULE, ILP_MODULE, JOIN_MODULE, PACK_MODULE, PIR_MODULE, SCAN_MODULE,
-    SET_OPS_MODULE, SORT_MODULE,
+    sort_kernels, CompareOp, CudaKernelProvider, CudaProviderBuilder, DeviceCsrMatrix, FjDeltaCols,
+    FjNode, FjPlan, FjSubAtom, IlpExactNaryPatterns, IlpExactNaryRequest, IlpExactTopkCandidate,
+    IlpSoftScores, IlpSoftSemantics, JoinIndexV2, JoinType, CIRCUIT_MODULE, DEDUP_MODULE,
+    GROUPBY_MODULE, ILP_EXACT_MODULE, ILP_MODULE, JOIN_MODULE, PACK_MODULE, PIR_MODULE,
+    SCAN_MODULE, SET_OPS_MODULE, SORT_MODULE,
 };
 pub use semantic_hypergraph::{
     SemanticAdmission, SemanticAdmissionLimits, SemanticAdmissionRecords, SemanticArgument,
