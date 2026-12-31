@@ -3883,7 +3883,8 @@ impl LogicProgram {
             }
         }
 
-        let cached_store = executor.into_store();
+        let mut cached_store = executor.into_store();
+        detach_shared_store_aliases(provider.as_ref(), &mut cached_store)?;
         let result = self.logic_result_from_store(provider.as_ref(), &cached_store, stats)?;
         Ok((result, self.bind_materialized_store(cached_store)))
     }
@@ -6788,7 +6789,12 @@ impl LogicProgram {
                 eval_started_at,
             )?;
             collect_iterative_execution_stats(stats, &lower_executor);
-            let next_lower = lower_executor.into_store();
+            let mut next_lower = lower_executor.into_store();
+            // Drop internal fixed-input aliases referencing prior `upper_store` so
+            // stale iteration buffers are released immediately.
+            for fixed in wfs.upper_fixed_names.values() {
+                next_lower.remove(fixed);
+            }
 
             let lower_fixed: Vec<_> = wfs
                 .lower_fixed_names
@@ -6808,7 +6814,7 @@ impl LogicProgram {
             let mut next_upper = next_upper_executor.into_store();
             // Drop internal fixed-input aliases referencing `next_lower` so converged
             // lower bounds keep exclusive storage ownership for zero-copy device handoff.
-            for (_, fixed) in &wfs.lower_fixed_names {
+            for fixed in wfs.lower_fixed_names.values() {
                 next_upper.remove(fixed);
             }
 
@@ -6819,6 +6825,8 @@ impl LogicProgram {
             lower_store = next_lower;
             upper_store = next_upper;
             if lower_converged && upper_converged {
+                detach_shared_store_aliases(provider.as_ref(), &mut lower_store)?;
+                detach_shared_store_aliases(provider.as_ref(), &mut upper_store)?;
                 return Ok((lower_store, upper_store));
             }
         }
@@ -9554,6 +9562,55 @@ fn epistemic_result_to_query_results(
 
 fn is_user_visible_relation(name: &str) -> bool {
     !name.starts_with("__")
+}
+
+/// Detach intra-store shallow aliases (such as `__xlog_query_*` scan outputs or
+/// executor-cached empty templates) before exposing a freshly materialized store.
+///
+/// Internal (`__*`) relations are detached first so the user predicates they
+/// reference drop back to exclusive ownership without copying user tables.
+fn detach_shared_store_aliases(
+    provider: &CudaKernelProvider,
+    store: &mut RelationStore,
+) -> Result<()> {
+    let mut internal_names: Vec<String> = store
+        .names()
+        .filter(|name| !is_user_visible_relation(name) && store.is_cow_shared(name))
+        .map(ToOwned::to_owned)
+        .collect();
+    internal_names.sort_unstable();
+    for name in internal_names {
+        if !store.is_cow_shared(&name) {
+            continue;
+        }
+        let buffer = store.get(&name).ok_or_else(|| {
+            XlogError::Execution(format!(
+                "Internal relation {name} disappeared while detaching shared alias"
+            ))
+        })?;
+        let cloned = provider.clone_buffer(buffer)?;
+        store.put_owned(name, cloned);
+    }
+
+    let mut user_names: Vec<String> = store
+        .names()
+        .filter(|name| is_user_visible_relation(name) && store.is_cow_shared(name))
+        .map(ToOwned::to_owned)
+        .collect();
+    user_names.sort_unstable();
+    for name in user_names {
+        if !store.is_cow_shared(&name) {
+            continue;
+        }
+        let buffer = store.get(&name).ok_or_else(|| {
+            XlogError::Execution(format!(
+                "Relation {name} disappeared while detaching shared alias"
+            ))
+        })?;
+        let cloned = provider.clone_buffer(buffer)?;
+        store.put_owned(name, cloned);
+    }
+    Ok(())
 }
 
 fn is_list_helper_relation(name: &str) -> bool {
@@ -14773,6 +14830,16 @@ mod tests {
             )],
         )?;
         assert!(!ord_cold_report.planner_telemetry.cache_reused);
+        let (_, ord_eval_mat) = ordinary_program.evaluate_with_relation_store_and_cache(
+            provider.clone(),
+            &ord_base,
+            false,
+        )?;
+        assert!(
+            !ord_eval_mat.has_shared_relation("reach") && !ord_eval_mat.has_shared_relation("edge"),
+            "unforked ordinary materialized store must keep exclusive ownership on queried predicates"
+        );
+        drop(ord_eval_mat);
         let ord_parent_mat = ord_cache.as_ref().expect("ordinary parent cache");
         let ord_bytes_before = provider.memory().allocated_bytes();
         let mut ord_fork_base = ord_base.fork_cow()?;
