@@ -65,6 +65,7 @@ from pyxlog._native import (
     WhyProvenanceDag as WhyProvenanceDag,
     DEFAULT_MAX_DERIVATIONS_PER_ATOM as DEFAULT_MAX_DERIVATIONS_PER_ATOM,
     DeviceColumn as DeviceColumn,
+    DeviceBounds as DeviceBounds,
     DeviceRelation as DeviceRelation,
     ConstraintKeys as ConstraintKeys,
     ConstraintViolation as ConstraintViolation,

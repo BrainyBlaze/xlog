@@ -1380,6 +1380,123 @@ def _reject_witness_batch(session, **options):
     return caught.value
 
 
+def _checked_fork(parent):
+    parent.reset_host_transfer_stats()
+    parent.reset_deterministic_d2h_violations()
+    parent.set_strict_deterministic_d2h(True)
+    try:
+        allocated = parent.memory_stats()["allocated_bytes"]
+        reads = parent.untracked_metadata_dtoh_count()
+        child = parent.fork_cow()
+        assert child.strict_deterministic_d2h_enabled()
+        assert parent.memory_stats()["allocated_bytes"] == allocated
+        assert parent.untracked_metadata_dtoh_count() == reads
+        assert parent.host_transfer_stats()["dtoh_calls"] == 0
+        assert parent.deterministic_d2h_violation_count() == 0
+    finally:
+        parent.set_strict_deterministic_d2h(False)
+    assert not child.strict_deterministic_d2h_enabled()
+    assert child.delta_stats()["status"] == "unavailable"
+    return child
+
+
+def test_fork_cow_keeps_evidence_and_generations_but_detaches_callbacks_and_exports():
+    original = (1, 2, 3, 4)
+    common = (2, 3, 4, 5)
+    extra = (3, 4, 5, 6)
+    parent = _session()
+    parent.put_relation_with_provenance(
+        "transfer",
+        _transfer_columns(rows=(original,)),
+        roles=TRANSFER_ROLES,
+        facts=[_fact(original)],
+    )
+    parent_events, child_events = [], []
+    parent.register_relation_callback(parent_events.append)
+    parent.insert_relation(
+        "transfer", _transfer_columns(rows=(common,)), facts=[_fact(common)]
+    )
+    before = parent.evidence("transfer")
+    child = _checked_fork(parent)
+    assert child.evidence("transfer") == before
+    child.register_relation_callback(child_events.append)
+    payload = child.export_relation_with_provenance("transfer")
+    parent_columns = parent.export_relation("transfer")
+    tensors = [torch.from_dlpack(c) for c in payload["columns"] + parent_columns]
+    for tensor in tensors:
+        tensor.view(torch.int32).fill_(77)
+    torch.cuda.synchronize()
+    for branch in (parent, child):
+        assert _exported_rows(branch, "transfer") == [original, common]
+        assert branch.evidence("transfer") == before
+    assert not child_events
+    child.insert_relation(
+        "transfer", _transfer_columns(rows=(extra,)), facts=[_fact(extra)]
+    )
+    assert child.delta_stats()["planner_telemetry"]["cache_reused"]
+    assert _exported_rows(child, "transfer") == [original, common, extra]
+    assert _fact_sources(child.relation("transfer").provenance(), extra) == ["extractor-output"]
+    assert parent.evidence("transfer") == before
+    assert [event["generation"] for event in parent_events] == [1]
+    parent.delete_relation("transfer", _transfer_columns(rows=(original,)))
+    assert _exported_rows(parent, "transfer") == [common]
+    assert _exported_rows(child, "transfer") == [original, common, extra]
+    assert [event["generation"] for event in child_events] == [2]
+    assert [event["generation"] for event in parent_events] == [1, 2]
+    assert child.remove_relation("transfer")
+    assert _exported_rows(parent, "transfer") == [common]
+
+
+def test_fork_cow_keeps_recursive_snapshots_and_isolates_failed_retries():
+    parent = _session(
+        """
+        pred edge(u32, u32).
+        pred reach(u32, u32).
+        pred forbidden(u32).
+        reach(X, Y) :- edge(X, Y).
+        reach(X, Z) :- reach(X, Y), edge(Y, Z).
+        :- forbidden(K).
+        ?- reach(X, Y).
+        """
+    )
+    parent.put_relation_rows("edge", [["1", "2"], ["2", "3"]])
+    cold = _checked_fork(parent)
+    with pytest.raises(RuntimeError, match="evaluate"):
+        cold.explain("reach", (1, 3))
+    parent.evaluate()
+    proof = parent.explain("reach", (1, 3)).to_dict()
+    child = _checked_fork(parent)
+    assert child.explain("reach", (1, 3)).to_dict() == proof
+    grandchild = _checked_fork(child)
+
+    def cut(x, y):
+        return {"name": "edge", "delete_columns": [_witness_column([x]), _witness_column([y])]}
+
+    stats = child.apply_relation_delta_batch([cut(2, 3)])
+    assert stats["planner_telemetry"]["cache_reused"]
+    assert child.export_relation_rows("reach") == [["1", "2"]]
+    assert child.explain("reach", (1, 3)).target.truth == "false"
+    with pytest.raises(pyxlog.ConstraintViolationError) as caught:
+        grandchild.apply_relation_delta_batch(
+            [cut(1, 2), {"name": "forbidden", "insert_columns": [_witness_column([42])]}],
+            constraint_key="K",
+        )
+    assert caught.value.constraint_keys.values == (42,)
+    assert _exported_rows(grandchild, "edge") == [(1, 2), (2, 3)]
+    assert parent.explain("reach", (1, 3)).to_dict() == proof
+    grandchild.evaluate()
+    assert grandchild.explain("reach", (1, 3)).to_dict() == proof
+    grandchild.apply_relation_delta_batch([cut(1, 2)])
+    assert grandchild.export_relation_rows("reach") == [["2", "3"]]
+    parent.clear_relations()
+    del parent
+    gc.collect()
+    cold.evaluate()
+    assert cold.explain("reach", (1, 3)).to_dict() == proof
+    assert child.export_relation_rows("reach") == [["1", "2"]]
+    assert grandchild.export_relation_rows("reach") == [["2", "3"]]
+
+
 def test_rejection_reports_every_constraint_and_complete_distinct_keys():
     session = _witness_session()
     events = []
@@ -1479,6 +1596,104 @@ def _read_device_table(result):
     n = count.item()
     assert all(n <= len(column) for column in columns)
     return sorted(zip(*(column[:n].cpu().tolist() for column in columns)))
+
+
+def test_take_device_bounds_separates_scenarios_streams_and_lifetimes():
+    session = _session(
+        """
+        #pragma epistemic_mode = faeel
+        pred edge(u32, u32, u32).
+        pred cyc(u32, u32).
+        cyc(K, X) :- edge(K, X, Y), not know cyc(K, Y).
+        ?- cyc(K, X).
+        """
+    )
+    wide = 2**32 - 1
+    edges = [(7, 1, 2), (7, 2, 1), (19, 2, 1), (wide, 1, 2), (wide, 2, 3)]
+    session.put_relation_rows("edge", [list(map(str, row)) for row in edges])
+    with pytest.raises(RuntimeError, match="evaluate"):
+        session.take_device_bounds(["cyc"])
+    session.evaluate()
+    for names, error in [
+        ([], ValueError),
+        (["edge", "edge"], ValueError),
+        (["edge", "absent"], KeyError),
+        (["__xlog_query_0"], KeyError),
+    ]:
+        with pytest.raises(error):
+            session.take_device_bounds(names)
+        assert session.undefined_tuples("cyc") == [(7, 1), (7, 2)]
+
+    session.reset_host_transfer_stats()
+    session.reset_deterministic_d2h_violations()
+    session.set_strict_deterministic_d2h(True)
+    try:
+        meta = session.untracked_metadata_dtoh_count()
+        allocated = session.memory_stats()["allocated_bytes"]
+        result = session.take_device_bounds(["cyc", "edge"])
+        assert list(result) == ["cyc", "edge"]
+        assert isinstance(result["cyc"], pyxlog.DeviceBounds)
+        assert result["cyc"].lower is not result["cyc"].upper
+        stream = torch.cuda.Stream(device="cuda:0")
+        with torch.cuda.stream(stream):
+            lower = _import_device_table(result["cyc"].lower)
+            upper = _import_device_table(result["cyc"].upper)
+            inputs = _import_device_table(result["edge"].lower)
+        assert session.memory_stats()["allocated_bytes"] <= allocated
+        assert session.untracked_metadata_dtoh_count() == meta
+        assert session.host_transfer_stats()["dtoh_calls"] == 0
+        assert session.deterministic_d2h_violation_count() == 0
+    finally:
+        session.set_strict_deterministic_d2h(False)
+    stream.synchronize()
+    with pytest.raises(RuntimeError, match="evaluate"):
+        session.explain("cyc", (7, 1))
+    del result
+    session.delete_relation(
+        "edge", [_witness_column([value]) for value in (7, 2, 1)]
+    )
+    assert session.undefined_tuples("cyc") == []
+    assert session.explain("cyc", (7, 1)).target.truth == "true"
+    del session
+    gc.collect()
+    assert _read_device_table(lower) == [(19, 2), (wide, 2)]
+    assert _read_device_table(upper) == [(7, 1), (7, 2), (19, 2), (wide, 2)]
+    assert _read_device_table(inputs) == edges
+
+
+def test_take_device_bounds_requires_explicit_copy_for_shared_snapshots():
+    parent = _session(
+        """
+        pred edge(u32, u32).
+        pred reach(u32, u32).
+        reach(X, Y) :- edge(X, Y).
+        reach(X, Z) :- reach(X, Y), edge(Y, Z).
+        ?- reach(X, Y).
+        """
+    )
+    parent.put_relation_rows("edge", [["1", "2"], ["2", "3"]])
+    parent.evaluate()
+    proof = parent.explain("reach", (1, 3)).to_dict()
+    child = parent.fork_cow()
+    with pytest.raises(BufferError, match="copy_shared"):
+        child.take_device_bounds(["edge", "reach"])
+    assert child.explain("reach", (1, 3)).to_dict() == proof
+    exported = child.take_device_bounds(["edge", "reach"], copy_shared=True)
+    for name in ("edge", "reach"):
+        pair = exported[name]
+        assert pair.lower is pair.upper
+        columns, count = _import_device_table(pair.lower)
+        columns[0].view(torch.int32).fill_(77)
+        count.view(torch.int32).zero_()
+    torch.cuda.synchronize()
+    assert parent.explain("reach", (1, 3)).to_dict() == proof
+    assert _exported_rows(child, "edge") == [(1, 2), (2, 3)]
+    child.evaluate()
+    assert child.explain("reach", (1, 3)).to_dict() == proof
+    pair = parent.take_device_bounds(["reach"])["reach"]
+    assert _read_device_table(_import_device_table(pair.lower)) == [
+        (1, 2), (1, 3), (2, 3)
+    ]
 
 
 def test_device_projections_do_not_download_rows_and_survive_retry():

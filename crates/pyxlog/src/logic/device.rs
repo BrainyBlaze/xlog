@@ -1,14 +1,18 @@
 //! Stream-ordered DLPack views of GPU results owned by the recipient.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use pyo3::exceptions::{PyBufferError, PyValueError};
+use pyo3::exceptions::{PyBufferError, PyKeyError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyTuple;
+use pyo3::types::{PyDict, PyTuple};
 use xlog_core::ScalarType;
 use xlog_cuda::{dlpack::K_DLCUDA, CudaBuffer, CudaKernelProvider, DlpackTable};
+use xlog_runtime::RelationStore;
 
-use crate::{dlpack_capsule_from_tensor, types, DLPACK_CUDA_LEGACY_DEFAULT_STREAM};
+use crate::{
+    dlpack_capsule_from_tensor, types, LogicRelationSession, DLPACK_CUDA_LEGACY_DEFAULT_STREAM,
+};
 
 /// One CUDA column, or the logical row count of its table.
 #[pyclass(frozen, module = "pyxlog._native")]
@@ -88,6 +92,14 @@ impl DeviceRelation {
         } else {
             buffer
         };
+        Self::wrap_buffer(py, provider, buffer)
+    }
+
+    fn wrap_buffer(
+        py: Python<'_>,
+        provider: &CudaKernelProvider,
+        buffer: CudaBuffer,
+    ) -> PyResult<Py<Self>> {
         let ordinal = provider.device().ordinal();
         let capacity = buffer.num_rows();
         let schema = buffer.schema().clone();
@@ -118,6 +130,84 @@ impl DeviceRelation {
                 row_count: column(None, &ScalarType::U32, 1)?,
             },
         )
+    }
+}
+
+/// Device-resident lower (true) and upper (possible) relation bounds.
+/// The same table represents both bounds for a two-valued plan.
+#[pyclass(frozen, get_all, module = "pyxlog._native")]
+pub(super) struct DeviceBounds {
+    lower: Py<DeviceRelation>,
+    upper: Py<DeviceRelation>,
+}
+
+#[pymethods]
+impl LogicRelationSession {
+    /// Transfer selected bounds out of the evaluated snapshot. The base is retained.
+    /// A shared allocation requires explicit permission to copy on this GPU.
+    #[pyo3(signature = (predicates, *, copy_shared=false))]
+    fn take_device_bounds(
+        &mut self,
+        py: Python<'_>,
+        predicates: Vec<String>,
+        copy_shared: bool,
+    ) -> PyResult<Py<PyDict>> {
+        let snapshot = self.evaluated_snapshot()?;
+        if predicates.is_empty() {
+            return Err(PyValueError::new_err("Specify at least one predicate"));
+        }
+        let mut seen = HashSet::with_capacity(predicates.len());
+        for name in &predicates {
+            if name.starts_with("__") || self.program.schema(name).is_none() {
+                return Err(PyKeyError::new_err(format!("Unknown predicate '{name}'")));
+            }
+            if !seen.insert(name) {
+                return Err(PyValueError::new_err(format!(
+                    "Repeated predicate '{name}'"
+                )));
+            }
+            if !copy_shared && snapshot.has_shared_relation(name) {
+                return Err(PyBufferError::new_err(format!(
+                    "Predicate '{name}' shares device storage. Pass copy_shared=True to copy shared buffers"
+                )));
+            }
+        }
+
+        // Retain selected allocations until the complete Python result exists.
+        // On error the temporary handles drop and the original snapshot stays live.
+        let result = PyDict::new(py);
+        for name in &predicates {
+            let lower = self.prepare_device_bound(py, snapshot.as_relation_store(), name)?;
+            let upper = if snapshot.is_three_valued() {
+                self.prepare_device_bound(py, snapshot.upper_relation_store(), name)?
+            } else {
+                lower.clone_ref(py)
+            };
+            result.set_item(name, Py::new(py, DeviceBounds { lower, upper })?)?;
+        }
+        // No writable view escapes while the snapshot is still reusable.
+        self.evaluation_store = None;
+        Ok(result.unbind())
+    }
+}
+
+impl LogicRelationSession {
+    fn prepare_device_bound(
+        &self,
+        py: Python<'_>,
+        store: &RelationStore,
+        name: &str,
+    ) -> PyResult<Py<DeviceRelation>> {
+        let source = store.get(name).ok_or_else(|| {
+            PyKeyError::new_err(format!("No materialized bound for predicate '{name}'"))
+        })?;
+        let buffer = if source.has_shared_storage() {
+            self.provider.clone_buffer(source)
+        } else {
+            self.provider.retain_buffer_shallow(source)
+        }
+        .map_err(types::xlog_err)?;
+        DeviceRelation::wrap_buffer(py, &self.provider, buffer)
     }
 }
 
