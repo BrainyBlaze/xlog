@@ -3320,8 +3320,46 @@ def resolve_symbols(symbol_ids: list[int]) -> list[str]:
     ...
 
 # ---------------------------------------------------------------------------
-# Standalone GPU MaxSAT solver
+# GPU SAT and MaxSAT solvers
 # ---------------------------------------------------------------------------
+
+class _AssumptionResult(TypedDict):
+    status: Literal["sat", "unsat", "budget_exhausted", "minimal", "trimmed_within_budget"]
+    assignment: Optional[list[bool]]
+    core: Optional[list[int]]
+    conflicts: int
+
+class GpuSatSession:
+    """Upload a CNF once and reuse its GPU workspace for successive assumption sets.
+
+    Literals are signed, one-based DIMACS integers without zero terminators.
+    Variables absent from the clauses must be declared through num_vars.
+    Each call replaces the previous assumptions. A zero conflict limit is unlimited.
+    """
+
+    def __init__(
+        self,
+        clauses: Sequence[Sequence[int]],
+        *,
+        num_vars: Optional[int] = None,
+        device: int = 0,
+        memory_mb: int = 1024,
+    ) -> None: ...
+    def solve_assumptions(
+        self, assumptions: Sequence[int], *, max_conflicts: int = 0
+    ) -> _AssumptionResult:
+        """Return sat with an assignment, unsat with a core, or budget_exhausted."""
+        ...
+    def extract_mus(
+        self, assumptions: Sequence[int], *, max_conflicts: int = 0
+    ) -> _AssumptionResult:
+        """Return sat, minimal, trimmed_within_budget, or budget_exhausted.
+
+        A minimal core is minimal by inclusion. A trimmed core is unsatisfiable
+        with minimality undecided. An empty core proves an unsatisfiable base.
+        The conflict count includes the initial solve and all deletion checks.
+        """
+        ...
 
 def solve_wcnf(
     source: str,
