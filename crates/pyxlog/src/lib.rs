@@ -1379,9 +1379,7 @@ fn pyxlog(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(dlpack_is_cuda, m)?)?;
     m.add_function(wrap_pyfunction!(intern_symbols, m)?)?;
     m.add_function(wrap_pyfunction!(resolve_symbols, m)?)?;
-    m.add_class::<solve::GpuSatSession>()?;
-    m.add_function(wrap_pyfunction!(solve::solve_wcnf, m)?)?;
-    m.add_function(wrap_pyfunction!(solve::solve_maxsat, m)?)?;
+    solve::register(m)?;
     m.add_function(wrap_pyfunction!(
         semantic_transition::learning_phase::register_process_resource_observer,
         m

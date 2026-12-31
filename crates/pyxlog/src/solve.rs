@@ -1,16 +1,29 @@
 use std::sync::Arc;
 
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PySequence};
+use xlog_core::{ScalarType, Schema};
+use xlog_cuda::{CudaBuffer, CudaKernelProvider};
 use xlog_prob::exact::GpuConfig;
 use xlog_solve::{
-    GpuCdclAssumptionOutcome, GpuCdclConfig, GpuCdclSolver, GpuCdclWorkspace, GpuCnf,
+    GpuCdclAssumptionOutcome, GpuCdclConfig, GpuCdclSolver, GpuCdclWorkspace, GpuCnf, GpuDeviceMus,
     GpuMaxSatConfig, GpuMaxSatResult, GpuMaxSatSolver, GpuMusOutcome, Literal, SolveInstance,
     WcnfInstance,
 };
 
-use super::{provider_from_config, types};
+use super::{
+    dlpack_from_py,
+    logic::{device_columns, DeviceColumn},
+    provider_from_config, types,
+};
+
+pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<GpuSatSession>()?;
+    m.add_class::<DeviceMusResult>()?;
+    m.add_function(wrap_pyfunction!(solve_wcnf, m)?)?;
+    m.add_function(wrap_pyfunction!(solve_maxsat, m)?)
+}
 
 fn solver_gpu_config(device: usize, memory_mb: u64) -> PyResult<GpuConfig> {
     if memory_mb == 0 {
@@ -31,7 +44,8 @@ fn solver_gpu_config(device: usize, memory_mb: u64) -> PyResult<GpuConfig> {
 /// num_vars when variables occur only in assumptions. Each method replaces
 /// the entire assumption list and leaves the original clauses unchanged.
 #[pyclass(module = "pyxlog._native")]
-pub(crate) struct GpuSatSession {
+struct GpuSatSession {
+    provider: Arc<CudaKernelProvider>,
     solver: GpuCdclSolver,
     cnf: GpuCnf,
     workspace: GpuCdclWorkspace,
@@ -62,9 +76,10 @@ impl GpuSatSession {
         py.detach(move || -> xlog_core::Result<Self> {
             let provider = Arc::new(provider_from_config(config)?);
             let cnf = GpuCnf::from_host(&instance, &provider)?;
-            let solver = GpuCdclSolver::new(provider, GpuCdclConfig::default());
+            let solver = GpuCdclSolver::new(provider.clone(), GpuCdclConfig::default());
             let workspace = solver.new_workspace(cnf.var_cap, cnf.clause_cap)?;
             Ok(Self {
+                provider,
                 solver,
                 cnf,
                 workspace,
@@ -147,6 +162,134 @@ impl GpuSatSession {
             }
         };
         pack_assumption_result(py, status, assignment, core, conflicts)
+    }
+
+    /// Minimize one contiguous int32 CUDA vector of signed DIMACS assumptions.
+    /// The input and result stay on device. Read DeviceMusResult.status for the
+    /// search outcome. A zero conflict limit means unlimited search.
+    #[pyo3(signature = (assumptions, *, max_conflicts=0))]
+    fn extract_mus_device(
+        &mut self,
+        py: Python<'_>,
+        assumptions: &Bound<'_, PyAny>,
+        max_conflicts: u32,
+    ) -> PyResult<DeviceMusResult> {
+        let tensor = dlpack_from_py(assumptions)?;
+        let result = py
+            .detach(|| {
+                let buffer = self.provider.from_dlpack_tensors(vec![tensor])?;
+                self.solver.extract_mus_device_ws(
+                    &mut self.workspace,
+                    &self.cnf,
+                    &buffer,
+                    max_conflicts,
+                )
+            })
+            .map_err(types::xlog_err)?;
+        DeviceMusResult::wrap(py, &self.provider, result)
+    }
+
+    /// Cumulative provider counters for this session, including CNF upload.
+    fn host_transfer_stats(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        let stats = self.provider.host_transfer_stats();
+        let launch = self.provider.host_launch_metadata_transfer_stats();
+        let receipts = self.provider.final_observation_transfer_stats();
+        let dict = PyDict::new(py);
+        dict.set_item("dtoh_calls", stats.dtoh_calls)?;
+        dict.set_item("dtoh_bytes", stats.dtoh_bytes)?;
+        dict.set_item("htod_calls", stats.htod_calls)?;
+        dict.set_item("htod_bytes", stats.htod_bytes)?;
+        dict.set_item(
+            "metadata_dtoh_calls",
+            self.provider.untracked_metadata_dtoh_count(),
+        )?;
+        dict.set_item("launch_htod_calls", launch.htod_calls)?;
+        dict.set_item("launch_htod_bytes", launch.htod_bytes)?;
+        dict.set_item("observation_dtoh_calls", receipts.dtoh_calls)?;
+        dict.set_item("observation_dtoh_bytes", receipts.dtoh_bytes)?;
+        Ok(dict.unbind())
+    }
+}
+
+/// CUDA tensors from one query. A later call never reuses their storage.
+/// Inspect status before using the valid prefix of core selected by core_len.
+#[pyclass(frozen, get_all, module = "pyxlog._native")]
+struct DeviceMusResult {
+    status: Py<DeviceColumn>,
+    error: Py<DeviceColumn>,
+    conflicts: Py<DeviceColumn>,
+    core: Py<DeviceColumn>,
+    core_len: Py<DeviceColumn>,
+}
+
+#[pymethods]
+impl DeviceMusResult {
+    #[classattr]
+    const ERROR: i32 = GpuDeviceMus::ERROR;
+    #[classattr]
+    const MINIMAL: i32 = GpuDeviceMus::MINIMAL;
+    #[classattr]
+    const SAT: i32 = GpuDeviceMus::SAT;
+    #[classattr]
+    const BUDGET_EXHAUSTED: i32 = GpuDeviceMus::BUDGET_EXHAUSTED;
+    #[classattr]
+    const TRIMMED_WITHIN_BUDGET: i32 = GpuDeviceMus::TRIMMED_WITHIN_BUDGET;
+    #[classattr]
+    const INVALID_INPUT: i32 = GpuDeviceMus::INVALID_INPUT;
+    #[classattr]
+    const LEARNED_CLAUSES_OVERFLOW: i32 = GpuDeviceMus::LEARNED_CLAUSES_OVERFLOW;
+    #[classattr]
+    const LEARNED_LITS_OVERFLOW: i32 = GpuDeviceMus::LEARNED_LITS_OVERFLOW;
+    #[classattr]
+    const WATCH_OVERFLOW: i32 = GpuDeviceMus::WATCH_OVERFLOW;
+}
+
+impl DeviceMusResult {
+    fn wrap(py: Python<'_>, provider: &CudaKernelProvider, result: GpuDeviceMus) -> PyResult<Self> {
+        let capacity = result.core.len() as u64;
+        let core = CudaBuffer::from_columns(
+            vec![result.core.into_bytes().into()],
+            capacity,
+            result.core_len,
+            Schema::new(vec![("literal".into(), ScalarType::I32)]),
+        );
+        let (literals, core_len) = device_columns(py, provider, core)?;
+        let [core]: [_; 1] = literals
+            .try_into()
+            .map_err(|_| PyRuntimeError::new_err("Expected a single device core column"))?;
+
+        // All three scalars have a fixed shape, independent of the core length.
+        let mut rows = provider.memory().alloc::<u32>(1).map_err(types::xlog_err)?;
+        provider
+            .device()
+            .inner()
+            .memset_u32_async(&mut rows, 1)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let report = CudaBuffer::from_columns(
+            vec![
+                result.status.into_bytes().into(),
+                result.error.into_bytes().into(),
+                result.conflicts.into_bytes().into(),
+            ],
+            1,
+            rows,
+            Schema::new(vec![
+                ("status".into(), ScalarType::I32),
+                ("error".into(), ScalarType::I32),
+                ("conflicts".into(), ScalarType::U64),
+            ]),
+        );
+        let (scalars, _) = device_columns(py, provider, report)?;
+        let [status, error, conflicts]: [_; 3] = scalars
+            .try_into()
+            .map_err(|_| PyRuntimeError::new_err("Expected three device solver report columns"))?;
+        Ok(Self {
+            status,
+            error,
+            conflicts,
+            core,
+            core_len,
+        })
     }
 }
 
@@ -313,7 +456,7 @@ fn execute_gpu_maxsat(
     max_proof_u32=2097152,
 ))]
 #[allow(clippy::too_many_arguments)]
-pub fn solve_wcnf(
+fn solve_wcnf(
     py: Python<'_>,
     source: &str,
     device: usize,
@@ -353,7 +496,7 @@ pub fn solve_wcnf(
     max_proof_u32=2097152,
 ))]
 #[allow(clippy::too_many_arguments)]
-pub fn solve_maxsat(
+fn solve_maxsat(
     py: Python<'_>,
     instance: &Bound<'_, PyDict>,
     device: usize,

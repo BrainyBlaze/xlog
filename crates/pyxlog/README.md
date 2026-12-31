@@ -345,6 +345,57 @@ reported conflict count include the initial solve and all deletion checks.
 Malformed literals raise `ValueError`. Device and capacity failures raise
 `RuntimeError`.
 
+### Use a core on CUDA
+
+`GpuSatSession.extract_mus_device` accepts a contiguous, one-dimensional CUDA
+DLPack vector of signed `int32` literals on the session's device. The solver
+checks all literals and runs the initial solve and deletion checks in one
+launch. A device result owns its storage independently of the session and of
+other queries. It has no host verdict or model. Use `extract_mus` when you need
+a satisfying assignment on the host.
+
+```python
+import torch
+import pyxlog
+
+session = pyxlog.GpuSatSession([[1], [-2, -3]], num_vars=4)
+assumptions = torch.tensor([4, 2, 3, 2], dtype=torch.int32, device="cuda")
+result = session.extract_mus_device(assumptions)
+core = torch.from_dlpack(result.core)
+length = torch.from_dlpack(result.core_len)
+status = torch.from_dlpack(result.status)
+proven = (status == result.MINIMAL) | (status == result.TRIMMED_WITHIN_BUDGET)
+valid = proven & (torch.arange(core.numel(), device=core.device) < length.long())
+```
+
+`core` holds signed literals in a buffer of capacity
+`max(1, assumptions.numel())`. Its unused suffix is zero. `core_len` is a
+one-element `uint32` tensor. The mask above keeps the shape fixed without
+reading the count on the host. A zero length proves the base unsatisfiable
+only for `MINIMAL`.
+
+| Device status (one `int32`) | Meaning |
+| --- | --- |
+| `MINIMAL` | Removing any one member of the returned core restores satisfiability. |
+| `TRIMMED_WITHIN_BUDGET` | The core is unsatisfiable. Some deletion checks remain undecided. |
+| `SAT` | A model satisfies the entire input. |
+| `BUDGET_EXHAUSTED` | The initial solve stopped without a verdict. |
+| `ERROR` | The query failed. Inspect `error` before using any other result. |
+
+`conflicts` contains one `uint64` total across trials. `error` contains one
+`int32` code, zero for all search outcomes. `INVALID_INPUT` covers an invalid
+literal. `LEARNED_CLAUSES_OVERFLOW`, `LEARNED_LITS_OVERFLOW` and
+`WATCH_OVERFLOW` identify storage limits. DLPack layout, allocation and launch
+failures raise exceptions during submission.
+
+Pass a DLPack producer so it can order writes onto the solver's default CUDA
+stream. Consumers can request a different stream through DLPack. Keep external
+writes to the input ordered after the solve. Each export of the same column
+shares its storage, so writes through one view are visible through the others.
+Compare `session.host_transfer_stats()` snapshots around submission and
+export to check provider counters for payloads, launch metadata, metadata
+reads and final observations. These counters exclude external framework work.
+
 ## Direct semantic transitions (`semantic-policy` feature)
 
 When built with `--features semantic-policy`, `pyxlog` exposes
