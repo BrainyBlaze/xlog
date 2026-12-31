@@ -9,24 +9,14 @@ use serde::Serialize;
 use xlog_core::{RelId, Result, ScalarType, Schema, XlogError};
 use xlog_ir::{CompiledRule, JoinType, ProjectExpr, RirNode};
 
+use xlog_provenance::expr::{eval_aggregate, eval_predicate, eval_project};
+use xlog_provenance::{extract_join_key, CpuRelation, JoinKey, ScalarValue, TruthValue, Tuple};
+
 use crate::compiler::{
     lower_rel_name, upper_rel_name, CompiledOrdinaryPass, CompiledStratum, CompiledStratumKind,
     CompiledWfsPass, CpuProgram,
 };
 use crate::config::{CpuConfig, QuotaTracker};
-use crate::expr::{eval_aggregate, eval_predicate, eval_project};
-use crate::value::{extract_join_key, CpuRelation, JoinKey, ScalarValue, Tuple};
-
-/// Three-valued truth status of a ground atom under Well-Founded / Founded FAEEL semantics.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
-pub enum TruthValue {
-    /// Definitely true (present in the lower / founded extension `L`).
-    True,
-    /// Undefined / contested (absent from `L`, present in the upper / possible extension `U`).
-    Undefined,
-    /// Definitely false / unfounded (absent from `U`).
-    False,
-}
 
 /// Typed EDB delta submitted to [`CpuSession::apply_delta`].
 ///
@@ -774,7 +764,7 @@ fn check_constraints_in_store(program: &CpuProgram, store: &RelationStore) -> Re
         if let Some(rel) = store.get(&c.relation_name) {
             if !rel.is_empty() {
                 let mut rows: Vec<&Tuple> = rel.iter().collect();
-                rows.sort();
+                rows.sort_by(|a, b| a.cmp_canonical(b));
                 let truncated = rows.len() > CPU_CONSTRAINT_WITNESS_SAMPLE_LIMIT;
                 let sample_rows = rows
                     .into_iter()
