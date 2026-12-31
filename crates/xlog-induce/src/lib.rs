@@ -34,7 +34,10 @@ pub use differentiable::{
     SoftScoringResult, WeightedPairFact, WeightedPairRelation, SOFT_BCE_EPS,
 };
 #[cfg(feature = "cuda")]
-pub use differentiable::{induce_soft_gpu, InduceSoftGpuRequest};
+pub use differentiable::{
+    evaluate_ensemble_vjp_device_gpu, evaluate_ensemble_vjp_gpu, induce_soft_gpu,
+    EvaluateEnsembleVjpGpuRequest, InduceSoftGpuRequest,
+};
 
 pub use nary::{
     canonical_binary_pattern, enumerate_patterns, BodyAtomPattern, NaryEnumerationConfig,

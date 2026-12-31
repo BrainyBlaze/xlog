@@ -624,6 +624,10 @@ pub const KERNEL_MODULES: &[KernelModuleSpec] = &[
             "ilp_exact_score_chain_smem_u32",
             "ilp_exact_select_topk",
             "ilp_soft_score_f64",
+            "ilp_soft_ensemble_forward_activations_f64",
+            "ilp_soft_ensemble_combine_vjp_f64",
+            "ilp_soft_ensemble_backprop_facts_f64",
+            "ilp_soft_ensemble_finalize_rule_grads_f64",
         ],
     },
     KernelModuleSpec {
