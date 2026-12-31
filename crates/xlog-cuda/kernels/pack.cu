@@ -549,3 +549,63 @@ extern "C" __global__ void compare_packed_keys(
     }
     results[row] = 0;
 }
+
+/**
+ * Build CSR row_offsets[0..=num_rows] from ascending-sorted u32 row indices
+ * using the device-resident logical edge count num_rows_device[0].
+ *
+ * Zero D2H transfers, zero host synchronization, zero atomics, zero shared
+ * memory. Each thread computes lower_bound(sorted_rows[0..actual], r) where
+ * actual = min(num_rows_device[0], row_cap).
+ *
+ * Thread r == num_rows writes:
+ *   - out_num_edges[0] = actual (always <= row_cap; input count is never mutated)
+ *   - out_of_bounds_flag[0] bitmask:
+ *       0 = valid (raw_count <= row_cap and all logical rows < num_rows)
+ *       bit 0 (1u) = at least one logical row index >= num_rows
+ *       bit 1 (2u) = raw device count num_rows_device[0] > row_cap
+ */
+extern "C" __global__ void pack_csr_row_offsets_u32(
+    const uint32_t* __restrict__ sorted_rows,
+    const uint32_t* __restrict__ num_rows_device,
+    uint32_t row_cap,
+    uint32_t num_rows,
+    uint32_t* __restrict__ row_offsets,
+    uint32_t* __restrict__ out_num_edges,
+    uint32_t* __restrict__ out_of_bounds_flag
+) {
+    uint32_t r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r > num_rows) return;
+
+    uint32_t raw_count = num_rows_device[0];
+    bool count_overflow = (raw_count > row_cap);
+    uint32_t actual = count_overflow ? row_cap : raw_count;
+
+    if (r == num_rows) {
+        if (out_num_edges != nullptr) {
+            out_num_edges[0] = actual;
+        }
+        if (out_of_bounds_flag != nullptr) {
+            uint32_t flags = 0u;
+            if (actual > 0u && sorted_rows[actual - 1u] >= num_rows) {
+                flags |= 1u;
+            }
+            if (count_overflow) {
+                flags |= 2u;
+            }
+            out_of_bounds_flag[0] = flags;
+        }
+    }
+
+    uint32_t lo = 0u;
+    uint32_t hi = actual;
+    while (lo < hi) {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        if (sorted_rows[mid] < r) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    row_offsets[r] = lo;
+}
