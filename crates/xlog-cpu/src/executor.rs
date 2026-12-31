@@ -709,11 +709,6 @@ impl CpuSession {
             })
             .collect()
     }
-
-    /// Look up any internal or user relation in the materialized store (used by Why-Provenance).
-    pub(crate) fn store_get(&self, name: &str) -> Option<&CpuRelation> {
-        self.store.get(name).map(Arc::as_ref)
-    }
 }
 
 fn validate_edb_delta(edb_store: &RelationStore, delta: &EdbDelta) -> Result<()> {
