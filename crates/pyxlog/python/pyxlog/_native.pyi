@@ -1718,6 +1718,35 @@ class RelationMetadataError(ValueError):
     """A relation role or fact provenance value violates the compiled schema."""
     ...
 
+_LogicRow = tuple[Union[bool, int, float, str], ...]
+
+class ConstraintViolation:
+    """Immutable snapshot of the first violated constraint before rollback.
+
+    The count and sample describe projected rows of this constraint only.
+    A truncated sample can be empty under strict device transfer controls.
+    """
+
+    @property
+    def index(self) -> int: ...
+    @property
+    def relation_name(self) -> str: ...
+    @property
+    def body(self) -> Optional[str]: ...
+    @property
+    def witness_columns(self) -> tuple[str, ...]: ...
+    @property
+    def witnesses(self) -> tuple[_LogicRow, ...]: ...
+    @property
+    def witness_count(self) -> int: ...
+    @property
+    def truncated(self) -> bool: ...
+
+class ConstraintViolationError(RuntimeError):
+    """The staged change was rejected or the evaluated store violated a constraint."""
+
+    violation: ConstraintViolation
+
 class JointConstraintCarrier:
     def __init__(
         self,
@@ -1892,12 +1921,11 @@ class CompiledConditionedProgram:
         ...
 
 class LogicRelationSession:
-    """Persistent relation session for incremental Datalog evaluation.
+    """Persistent relation session for Datalog and well-founded semantics (WFS).
 
-    If a delta operation fails before commit but after preparation takes ownership
-    of cached derived state, the authoritative relation rows and evidence remain
-    unchanged, but XLOG discards the derived cache and retained runtime. The next
-    `evaluate()` rebuilds them.
+    Failed delta preparation leaves base rows and evidence unchanged. Ordinary
+    plans can discard a consumed cache and rebuild it on the next evaluate().
+    WFS deltas recompute both bounds before replacing the previous snapshot.
     """
 
     def put_relation(self, name: str, dlpack_columns: Any) -> None:
@@ -1947,6 +1975,13 @@ class LogicRelationSession:
         """Evaluate the program against all currently stored relations,
         optionally enforcing per-call memory, fixpoint iteration, tuple
         cardinality, and host-boundary wall-clock timeout quotas."""
+        ...
+
+    def undefined_tuples(self, predicate: str) -> list[_LogicRow]:
+        """Download the current upper bound minus the lower bound in sorted order.
+
+        An evaluated snapshot is required. Two-valued predicates return an empty list.
+        """
         ...
 
     def insert_relation(

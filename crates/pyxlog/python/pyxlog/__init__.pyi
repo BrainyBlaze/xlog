@@ -58,6 +58,8 @@ from pyxlog._native import (
     CompiledLogicProgram as CompiledLogicProgram,
     CompiledConditionedProgram as CompiledConditionedProgram,
     LogicRelationSession as LogicRelationSession,
+    ConstraintViolation as ConstraintViolation,
+    ConstraintViolationError as ConstraintViolationError,
     LogicQueryResult as LogicQueryResult,
     LogicEvalResult as LogicEvalResult,
     RelationEvidence as RelationEvidence,
