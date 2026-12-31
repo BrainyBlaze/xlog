@@ -4662,7 +4662,8 @@ impl LogicProgram {
 
         let mut report = logic_delta_report(delta_stats, insert_rows, delete_rows);
         report.changed_relation_names = changed_relation_names;
-        report.planner_telemetry = DeltaPlannerTelemetry::from_delta_report(&report, false, None);
+        report.planner_telemetry =
+            DeltaPlannerTelemetry::from_delta_report(&report, cache_reused, None);
         report.debug_trace = delta_debug_trace(&report);
         if let Some(seed) = report_seed {
             report.input_delta_count = seed.input_delta_count;
@@ -4671,7 +4672,7 @@ impl LogicProgram {
             report.coalesced_delete_rows = seed.coalesced_delete_rows;
             report.canceled_rows = seed.canceled_rows;
             report.planner_telemetry =
-                DeltaPlannerTelemetry::from_delta_report(&report, false, None);
+                DeltaPlannerTelemetry::from_delta_report(&report, cache_reused, None);
             report.debug_trace = delta_debug_trace(&report);
         }
 
@@ -14277,6 +14278,22 @@ mod tests {
     #[test]
     fn staged_wfs_delta_violation_exposes_all_constraints_and_preserves_prior_bounds() -> Result<()>
     {
+        let program = LogicProgram::compile(
+            r#"
+                pred edge(u32, u32).
+                pred bad_a(symbol, u32).
+                pred bad_b(u32, symbol).
+                pred cyc(u32).
+
+                cyc(X) :- edge(X, Y), not know cyc(Y).
+                :- bad_a(S, X).
+                :- bad_b(X, S).
+
+                ?- cyc(X).
+            "#,
+        )?;
+        assert!(program.is_wfs_plan());
+
         let Some(provider) = ground_term_encoding_test_provider() else {
             return Ok(());
         };
@@ -14286,20 +14303,6 @@ mod tests {
         let sym_a = symbol::intern("staged_wfs_slot_a");
         assert!(sym_z < sym_a);
 
-        let program = LogicProgram::compile(
-            r#"
-                pred edge(u32, u32).
-                pred bad_a(symbol, u32).
-                pred bad_b(u32, symbol).
-                pred cyc(u32).
-
-                cyc(X) :- edge(X, Y), not cyc(Y).
-                :- bad_a(S, X).
-                :- bad_b(X, S).
-
-                ?- cyc(X).
-            "#,
-        )?;
         let edge_schema = program.schema("edge").expect("edge schema").clone();
         let bad_a_schema = program.schema("bad_a").expect("bad_a schema").clone();
         let bad_b_schema = program.schema("bad_b").expect("bad_b schema").clone();
@@ -14400,19 +14403,34 @@ mod tests {
 
     #[test]
     fn cow_fork_isolates_wfs_and_ordinary_gpu_hypothesis_deltas_with_zero_copy() -> Result<()> {
-        let Some(provider) = ground_term_encoding_test_provider() else {
-            return Ok(());
-        };
         let program = LogicProgram::compile(
             r#"
                 pred edge(u32, u32).
                 pred cyc(u32).
 
-                cyc(X) :- edge(X, Y), not cyc(Y).
+                cyc(X) :- edge(X, Y), not know cyc(Y).
 
                 ?- cyc(X).
             "#,
         )?;
+        assert!(program.is_wfs_plan());
+
+        let ordinary_program = LogicProgram::compile(
+            r#"
+                pred edge(u32, u32).
+                pred reach(u32, u32).
+
+                reach(X, Y) :- edge(X, Y).
+                reach(X, Z) :- reach(X, Y), edge(Y, Z).
+
+                ?- reach(X, Y).
+            "#,
+        )?;
+        assert!(!ordinary_program.is_wfs_plan());
+
+        let Some(provider) = ground_term_encoding_test_provider() else {
+            return Ok(());
+        };
         let edge_schema = program.schema("edge").expect("edge schema").clone();
 
         let mut base_store = program.create_relation_store(provider.clone())?;
@@ -14513,6 +14531,80 @@ mod tests {
                 vec![LogicScalarValue::U32(1)],
                 vec![LogicScalarValue::U32(2)],
             ]
+        );
+
+        // Verify ordinary (2-valued) plan CoW fork isolation as well.
+        let ord_edge_schema = ordinary_program
+            .schema("edge")
+            .expect("ordinary edge schema")
+            .clone();
+        let mut ord_base = ordinary_program.create_relation_store(provider.clone())?;
+        let mut ord_cache = None;
+        let mut ord_runtime = None;
+        let ord_init = upload_u32_rows(&provider, ord_edge_schema.clone(), &[[1, 2]])?;
+        let ord_cold_report = ordinary_program.apply_relation_delta_batch_with_session_runtime(
+            provider.clone(),
+            &mut ord_base,
+            &mut ord_cache,
+            &mut ord_runtime,
+            vec![(
+                "edge".to_string(),
+                RelationDelta {
+                    insert: Some(ord_init),
+                    delete: None,
+                },
+            )],
+        )?;
+        assert!(!ord_cold_report.planner_telemetry.cache_reused);
+        let ord_parent_mat = ord_cache.as_ref().expect("ordinary parent cache");
+        let ord_bytes_before = provider.memory().allocated_bytes();
+        let mut ord_fork_base = ord_base.fork_cow()?;
+        let mut ord_fork_cache = Some(ord_parent_mat.fork_cow()?);
+        assert_eq!(provider.memory().allocated_bytes(), ord_bytes_before);
+
+        let ord_hyp = upload_u32_rows(&provider, ord_edge_schema, &[[2, 3]])?;
+        let mut ord_fork_runtime = None;
+        let ord_fork_report = ordinary_program.apply_relation_delta_batch_with_session_runtime(
+            provider.clone(),
+            &mut ord_fork_base,
+            &mut ord_fork_cache,
+            &mut ord_fork_runtime,
+            vec![(
+                "edge".to_string(),
+                RelationDelta {
+                    insert: Some(ord_hyp),
+                    delete: None,
+                },
+            )],
+        )?;
+        assert!(ord_fork_report.planner_telemetry.cache_reused);
+        assert_eq!(
+            download_logic_rows(
+                &provider,
+                ord_fork_cache
+                    .as_ref()
+                    .expect("ordinary fork cache")
+                    .as_relation_store()
+                    .get("reach")
+                    .expect("fork reach"),
+            )?,
+            vec![
+                vec![LogicScalarValue::U32(1), LogicScalarValue::U32(2)],
+                vec![LogicScalarValue::U32(1), LogicScalarValue::U32(3)],
+                vec![LogicScalarValue::U32(2), LogicScalarValue::U32(3)],
+            ]
+        );
+        assert_eq!(
+            download_logic_rows(
+                &provider,
+                ord_cache
+                    .as_ref()
+                    .expect("ordinary parent cache intact")
+                    .as_relation_store()
+                    .get("reach")
+                    .expect("parent reach"),
+            )?,
+            vec![vec![LogicScalarValue::U32(1), LogicScalarValue::U32(2)]]
         );
         Ok(())
     }
