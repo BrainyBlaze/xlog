@@ -1654,6 +1654,10 @@ pub struct LogicProgram {
     source_program: Program,
     /// Normalized or reduced program used by compilation and execution.
     program: Program,
+    /// Normalized program retained before modal-stripping epistemic reductions
+    /// so Why-Provenance preserves authored modal premise kinds (`know`,
+    /// `not know`, `possible`, `not possible`).
+    provenance_source_program: Option<Program>,
     /// Integrity constraints as authored before normalization, retained only when
     /// their order matches the source-order constraint provenance used by the plan.
     authored_constraints: Option<Vec<Constraint>>,
@@ -3069,6 +3073,7 @@ impl LogicProgram {
                 reusable_state_identity,
                 source_program,
                 program: normalized,
+                provenance_source_program: None,
                 authored_constraints,
                 plan: LogicExecutionPlan::Ordinary(Box::new(plan)),
                 schemas,
@@ -3171,8 +3176,10 @@ impl LogicProgram {
         )
     }
 
-    pub(crate) fn normalized_program(&self) -> &Program {
-        &self.program
+    pub(crate) fn provenance_ast(&self) -> &Program {
+        self.provenance_source_program
+            .as_ref()
+            .unwrap_or(&self.program)
     }
 
     pub(crate) fn user_schemas(&self) -> HashMap<String, Schema> {
@@ -3253,6 +3260,7 @@ impl LogicProgram {
                 reusable_state_identity,
                 source_program,
                 program: reduction.refinement_program().clone(),
+                provenance_source_program: Some(normalized),
                 authored_constraints,
                 plan: LogicExecutionPlan::EpistemicG91Compatibility(Box::new(plan)),
                 schemas,
@@ -3359,6 +3367,7 @@ impl LogicProgram {
                 reusable_state_identity,
                 source_program,
                 program: normalized,
+                provenance_source_program: None,
                 authored_constraints,
                 plan,
                 schemas,
@@ -3402,6 +3411,7 @@ impl LogicProgram {
                     reusable_state_identity,
                     source_program,
                     program: recursive_reduced,
+                    provenance_source_program: Some(normalized),
                     authored_constraints,
                     plan: LogicExecutionPlan::EpistemicWfsGpu(Box::new(wfs_plan)),
                     schemas,
@@ -3421,6 +3431,7 @@ impl LogicProgram {
                 reusable_state_identity,
                 source_program,
                 program: recursive_reduced,
+                provenance_source_program: Some(normalized),
                 authored_constraints,
                 plan: LogicExecutionPlan::Ordinary(Box::new(plan)),
                 schemas: clone_compilation_schemas(compiler.schemas(), scope)?,
@@ -3492,6 +3503,7 @@ impl LogicProgram {
             reusable_state_identity,
             source_program,
             program: normalized,
+            provenance_source_program: None,
             authored_constraints,
             plan,
             schemas,
