@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use xlog_cuda::CudaKernelProvider;
 
 use xlog_solve::{
-    Clause, GpuCdclAssumptionOutcome, GpuCdclConfig, GpuCdclSolver, GpuCnf, GpuMusOutcome,
-    GpuSolverProductionAdapter, Literal, SolveInstance,
+    Clause, GpuCdclAssumptionOutcome, GpuCdclConfig, GpuCdclOutcome, GpuCdclSolver, GpuCnf,
+    GpuMusOutcome, GpuSolverProductionAdapter, Literal, SolveInstance,
 };
 
 /// Serializes the tests in this binary. Concurrent CDCL solves from
@@ -20,6 +20,36 @@ fn solver_test_lock() -> MutexGuard<'static, ()> {
     LOCK.get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[test]
+fn watch_propagation_crosses_chunk_boundaries() -> xlog_core::Result<()> {
+    let _guard = solver_test_lock();
+    let Some(provider) = try_provider() else {
+        return Ok(());
+    };
+    let solver = GpuCdclSolver::new(provider.clone(), GpuCdclConfig::default());
+    let mut ws = solver.new_workspace(514, 514)?;
+    let root = Literal::positive(0);
+    for width in [1, 255, 256, 257, 513] {
+        // A root unit activates one watch list. Its last chunk must enqueue
+        // every remaining implication, even if it contains just one node.
+        let mut clauses = vec![Clause::new(vec![root])];
+        clauses.extend((1..=width).map(|v| Clause::new(vec![root.negate(), Literal::positive(v)])));
+        let vars = width + 1;
+        let instance = SolveInstance::new(vars, clauses);
+        let cnf = GpuCnf::from_host(&instance, &provider)?;
+        let result = solver.solve_cnf_ws(&mut ws, &cnf, vars, vars, 0)?;
+        let GpuCdclOutcome::Sat { assignment, .. } = result else {
+            panic!("expected SAT with {width} watchers, got {result:?}");
+        };
+        assert!(instance.is_satisfied(&assignment));
+
+        let denied = Literal::negative(1);
+        let result = solver.solve_assumptions_ws(&mut ws, &cnf, vars, &[denied], 0)?;
+        assert!(matches!(result, GpuCdclAssumptionOutcome::Unsat { core, .. } if core == [denied]));
+    }
+    Ok(())
 }
 
 #[test]

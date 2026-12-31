@@ -519,7 +519,6 @@ __device__ __forceinline__ int32_t sat_propagate(
     __shared__ int32_t sh_result;
     __shared__ uint32_t sh_has_p;
     __shared__ int32_t sh_p;
-    __shared__ int32_t sh_list_cursor;
     __shared__ uint32_t sh_chunk_n;
     __shared__ int32_t sh_nodes[SAT_PROP_CHUNK];
     __shared__ uint8_t sh_act[SAT_PROP_CHUNK];
@@ -552,18 +551,14 @@ __device__ __forceinline__ int32_t sat_propagate(
         int32_t p = sh_p;
         uint32_t fals_idx = sat_lit_index(-p);
 
-        // Walk the watch list for fals_idx in fixed-size chunks.
+        // Only thread zero advances the list. Broadcasting a cursor and changing
+        // it in the same iteration could let different warps see different ends.
+        int32_t cursor = -1;
         if (threadIdx.x == 0) {
-            sh_list_cursor = watch_head[fals_idx];
+            cursor = watch_head[fals_idx];
         }
-        __syncthreads();
 
         for (;;) {
-            if (sh_list_cursor < 0 || sh_result >= 0) {
-                break;
-            }
-
-            // Stage up to chunk_cap nodes from the watch list without modifying it.
             if (threadIdx.x == 0) {
                 uint32_t chunk_cap = static_cast<uint32_t>(blockDim.x);
                 if (chunk_cap > SAT_PROP_CHUNK) {
@@ -571,17 +566,20 @@ __device__ __forceinline__ int32_t sat_propagate(
                 }
 
                 uint32_t n = 0;
-                int32_t node = sh_list_cursor;
-                while (node >= 0 && n < chunk_cap) {
-                    sh_nodes[n++] = node;
-                    node = watch_next[node];
+                while (cursor >= 0 && n < chunk_cap) {
+                    sh_nodes[n++] = cursor;
+                    cursor = watch_next[cursor];
                 }
                 sh_chunk_n = n;
-                sh_list_cursor = node;
             }
             __syncthreads();
 
+            // The action barrier below, or the barrier after the loop for an
+            // empty chunk, protects this read before the next publication.
             uint32_t n = sh_chunk_n;
+            if (n == 0u) {
+                break;
+            }
             uint32_t t = static_cast<uint32_t>(threadIdx.x);
             if (t < n) {
                 int32_t node = sh_nodes[t];
@@ -729,8 +727,9 @@ __device__ __forceinline__ int32_t sat_propagate(
         }
     }
 
+    int32_t result = sh_result;
     __syncthreads();
-    return sh_result;
+    return result;
 }
 
 // Compute LBD (Literal Block Distance) for learned clause: number of distinct decision levels.
