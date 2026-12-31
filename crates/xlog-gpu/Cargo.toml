@@ -12,10 +12,10 @@ readme = "../../README.md"
 
 [dependencies]
 xlog-core.workspace = true
-xlog-cpu.workspace = true
 xlog-cuda.workspace = true
 xlog-ir.workspace = true
 xlog-logic.workspace = true
+xlog-provenance.workspace = true
 xlog-runtime.workspace = true
 
 [dev-dependencies]

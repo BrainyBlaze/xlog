@@ -2424,6 +2424,7 @@ dependencies = [
  "xlog-core",
  "xlog-ir",
  "xlog-logic",
+ "xlog-provenance",
 ]
 
 [[package]]
@@ -2468,10 +2469,10 @@ dependencies = [
  "criterion",
  "serial_test",
  "xlog-core",
- "xlog-cpu",
  "xlog-cuda",
  "xlog-ir",
  "xlog-logic",
+ "xlog-provenance",
  "xlog-runtime",
 ]
 
@@ -2555,6 +2556,16 @@ dependencies = [
  "xlog-logic",
  "xlog-runtime",
  "xlog-solve",
+]
+
+[[package]]
+name = "xlog-provenance"
+version = "0.13.0"
+dependencies = [
+ "serde",
+ "xlog-core",
+ "xlog-ir",
+ "xlog-logic",
 ]
 
 [[package]]

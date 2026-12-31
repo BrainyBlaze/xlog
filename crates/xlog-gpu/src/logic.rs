@@ -13318,17 +13318,17 @@ mod tests {
         let prov_program = program.provenance_program();
         let mut source =
             crate::provenance::GpuProvenanceSource::new(&provider, &edb_store, &materialized);
-        let dag = xlog_cpu::explain_with_source(
+        let dag = xlog_provenance::explain_with_source(
             &prov_program,
             &mut source,
             "ok_node",
-            &[xlog_cpu::ScalarValue::U32(10)],
+            &[xlog_provenance::ScalarValue::U32(10)],
             4,
         )?;
         assert!(dag.is_explained());
         assert!(!source.downloaded_predicates().contains("unused_heavy"));
         assert!(dag.root().derivations[0].premises.iter().any(|p| {
-            p.kind == xlog_cpu::PremiseKind::Negated
+            p.kind == xlog_provenance::PremiseKind::Negated
                 && p.text == "not edge(10, _)"
                 && p.atom.is_none()
         }));

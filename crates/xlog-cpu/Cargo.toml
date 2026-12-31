@@ -15,6 +15,7 @@ serde = { version = "1", features = ["derive"] }
 xlog-core = { workspace = true, default-features = false }
 xlog-ir.workspace = true
 xlog-logic.workspace = true
+xlog-provenance.workspace = true
 
 [lints]
 workspace = true

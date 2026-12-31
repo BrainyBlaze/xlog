@@ -9,7 +9,7 @@ use xlog_ir::{CompareOp, Expr, ProjectExpr};
 use crate::value::ScalarValue;
 
 /// Evaluate a boolean filter [`Expr`] against a tuple row.
-pub(crate) fn eval_predicate(expr: &Expr, row: &[ScalarValue]) -> Result<bool> {
+pub fn eval_predicate(expr: &Expr, row: &[ScalarValue]) -> Result<bool> {
     match eval_expr(expr, row)? {
         ScalarValue::Bool(b) => Ok(b),
         other => Err(XlogError::Type(format!(
@@ -20,7 +20,7 @@ pub(crate) fn eval_predicate(expr: &Expr, row: &[ScalarValue]) -> Result<bool> {
 }
 
 /// Evaluate a [`ProjectExpr`] against a tuple row.
-pub(crate) fn eval_project(proj: &ProjectExpr, row: &[ScalarValue]) -> Result<ScalarValue> {
+pub fn eval_project(proj: &ProjectExpr, row: &[ScalarValue]) -> Result<ScalarValue> {
     match proj {
         ProjectExpr::Column(idx) => row.get(*idx).copied().ok_or_else(|| {
             XlogError::Execution(format!(
@@ -33,7 +33,7 @@ pub(crate) fn eval_project(proj: &ProjectExpr, row: &[ScalarValue]) -> Result<Sc
 }
 
 /// Evaluate a general scalar [`Expr`] against a tuple row.
-pub(crate) fn eval_expr(expr: &Expr, row: &[ScalarValue]) -> Result<ScalarValue> {
+pub fn eval_expr(expr: &Expr, row: &[ScalarValue]) -> Result<ScalarValue> {
     match expr {
         Expr::Column(idx) => row.get(*idx).copied().ok_or_else(|| {
             XlogError::Execution(format!(
@@ -112,7 +112,8 @@ pub(crate) fn eval_expr(expr: &Expr, row: &[ScalarValue]) -> Result<ScalarValue>
 }
 
 /// Compare two [`ScalarValue`] operands with numeric widening and canonical IEEE-754 float order.
-pub(crate) fn compare_values(left: ScalarValue, right: ScalarValue, op: CompareOp) -> Result<bool> {
+/// Compare two typed scalar values with `op`, aligning compatible numeric types.
+pub fn compare_values(left: ScalarValue, right: ScalarValue, op: CompareOp) -> Result<bool> {
     let ord = match (left, right) {
         (ScalarValue::Bool(a), ScalarValue::Bool(b)) => a.cmp(&b),
         (ScalarValue::Symbol(a), ScalarValue::Symbol(b)) => a.cmp(&b),
@@ -150,7 +151,8 @@ pub(crate) fn compare_values(left: ScalarValue, right: ScalarValue, op: CompareO
 }
 
 /// Evaluate an aggregation operator over a non-empty slice of values.
-pub(crate) fn eval_aggregate(
+/// Evaluate a relational aggregate over a group of rows.
+pub fn eval_aggregate(
     op: AggOp,
     values: &[ScalarValue],
     expected_out_type: Option<ScalarType>,
