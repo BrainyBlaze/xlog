@@ -112,6 +112,34 @@ same Python interpreter your downstream project uses:
 python scripts/install_pyxlog_for_python.py --python /usr/local/bin/python --user
 ```
 
+## Reuse a CUDA provider
+
+Create one `GpuContext` to share a device memory budget and stream pool across
+logic programs and SAT formulas. Use `compile_logic_file` for programs with
+module imports. Each logic session has its own relation data, and each SAT
+session has its own clauses and solver workspace.
+
+```python
+import pyxlog
+
+gpu = pyxlog.GpuContext(device=0, memory_mb=1024)
+program = gpu.compile_logic("pred p(i64). p(2). ?- p(X).")
+session = program.session()
+solver = gpu.sat_session([[1], [-2, -3]], num_vars=4)
+print(gpu.memory_stats()["allocated_bytes"])
+```
+
+All clients created from `gpu` contribute to the same live and peak allocation
+totals. A per-call memory limit includes memory held by other clients of that
+context. Resetting transfer counters or changing strict transfer checks in a
+logic session affects every client of the same provider. Use separate contexts
+for independent budgets or settings. The standalone `LogicProgram` and
+`GpuSatSession` constructors still create separate providers.
+
+Programs and sessions retain the provider after the Python context object is
+released. Reuse avoids repeated provider construction. Tensor imports and
+exports still follow the stream rules for each operation.
+
 ## Three-valued relation sessions
 
 A `LogicRelationSession` evaluates a well-founded program on the GPU. Its

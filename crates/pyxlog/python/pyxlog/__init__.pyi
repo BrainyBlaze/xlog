@@ -54,6 +54,7 @@ from pyxlog._native import (
     RelationMetadataError as RelationMetadataError,
     JointConstraintCarrier as JointConstraintCarrier,
     # Logic (pure Datalog)
+    GpuContext as GpuContext,
     LogicProgram as LogicProgram,
     CompiledLogicProgram as CompiledLogicProgram,
     CompiledConditionedProgram as CompiledConditionedProgram,

@@ -47,6 +47,7 @@ def test_runtime_methods_are_native_descriptors() -> None:
         "DeviceColumn",
         "DeviceRelation",
         "DeviceMusResult",
+        "GpuContext",
         "GpuSatSession",
         "DeviceBounds",
         "ProvenanceAtom",
@@ -56,6 +57,10 @@ def test_runtime_methods_are_native_descriptors() -> None:
         "WhyProvenanceDag",
     ):
         assert getattr(pyxlog, name) is getattr(native, name)
+    for name in ("compile_logic", "compile_logic_file", "sat_session", "memory_stats"):
+        method = vars(native.GpuContext)[name]
+        assert inspect.ismethoddescriptor(method)
+        assert method.__objclass__ is native.GpuContext
     assert pyxlog.DEFAULT_MAX_DERIVATIONS_PER_ATOM == native.DEFAULT_MAX_DERIVATIONS_PER_ATOM
     for name in (
         "explain",
@@ -84,6 +89,18 @@ def test_runtime_methods_are_native_descriptors() -> None:
 
 
 def test_runtime_api_signatures_keep_public_controls() -> None:
+    context = inspect.signature(pyxlog.GpuContext)
+    assert list(context.parameters) == ["device", "memory_mb"]
+    assert context.parameters["device"].default == 0
+    assert context.parameters["memory_mb"].default == 32768
+    compiler = inspect.signature(pyxlog.GpuContext.compile_logic_file)
+    assert list(compiler.parameters) == ["self", "entrypoint", "module_paths"]
+    assert compiler.parameters["module_paths"].default == ()
+    session = inspect.signature(pyxlog.GpuContext.sat_session)
+    assert list(session.parameters) == ["self", "clauses", "num_vars"]
+    assert session.parameters["num_vars"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert session.parameters["num_vars"].default is None
+
     device_mus = inspect.signature(pyxlog.GpuSatSession.extract_mus_device)
     assert list(device_mus.parameters) == ["self", "assumptions", "max_conflicts"]
     assert device_mus.parameters["max_conflicts"].kind is inspect.Parameter.KEYWORD_ONLY
@@ -131,6 +148,88 @@ def test_runtime_api_signatures_keep_public_controls() -> None:
     for name in ("arity", "arg_sorts", "artifact_hash"):
         assert registration[name].kind is inspect.Parameter.KEYWORD_ONLY
         assert registration[name].default is None
+
+
+@pytest.mark.parametrize(
+    ("memory_mb", "reason"),
+    [(0, "memory_mb must be > 0"), (1 << 44, "memory_mb overflows byte count")],
+)
+def test_gpu_budgets_are_validated_before_device_initialization(memory_mb, reason) -> None:
+    with pytest.raises(ValueError, match=reason):
+        pyxlog.GpuContext(memory_mb=memory_mb)
+    with pytest.raises(ValueError, match=reason):
+        pyxlog.LogicProgram.compile("", memory_mb=memory_mb)
+    with pytest.raises(ValueError, match=reason):
+        pyxlog.LogicProgram.compile_file("unused.xlog", memory_mb=memory_mb)
+    with pytest.raises(ValueError, match=reason):
+        pyxlog.GpuSatSession([], memory_mb=memory_mb)
+    with pytest.raises(ValueError, match=reason):
+        pyxlog.Program.compile("", memory_mb=memory_mb)
+
+
+def test_context_shares_provider_settings_within_one_owner(tmp_path) -> None:
+    from conftest import skip_unless_pyxlog_cuda
+
+    skip_unless_pyxlog_cuda()
+    source = """
+    pred edge(i64, i64).
+    pred reach(i64, i64).
+    reach(X, Y) :- edge(X, Y).
+    ?- reach(X, Y).
+    """
+    entrypoint = tmp_path / "reach.xlog"
+    entrypoint.write_text(source)
+    context = pyxlog.GpuContext(memory_mb=512)
+    other = pyxlog.GpuContext(memory_mb=512)
+    a = context.compile_logic(source).session()
+    b = context.compile_logic_file(entrypoint, module_paths=[tmp_path]).session()
+    independent = other.compile_logic(source).session()
+    standalone = pyxlog.LogicProgram.compile(source, memory_mb=512).session()
+    a.set_strict_deterministic_d2h(True)
+    try:
+        assert b.strict_deterministic_d2h_enabled()
+        assert not independent.strict_deterministic_d2h_enabled()
+        assert not standalone.strict_deterministic_d2h_enabled()
+    finally:
+        a.set_strict_deterministic_d2h(False)
+    assert not b.strict_deterministic_d2h_enabled()
+
+    a.put_relation_rows("edge", [["2", "3"]])
+    b.put_relation_rows("edge", [["5", "6"]])
+    a.evaluate()
+    b.evaluate()
+    assert a.export_relation_rows("reach") == [["2", "3"]]
+    assert b.export_relation_rows("reach") == [["5", "6"]]
+    assert context.memory_stats()["memory_limit_bytes"] == 512 * 1024 * 1024
+    assert a.memory_stats() == b.memory_stats() == context.memory_stats()
+    independent.reset_host_transfer_stats()
+    a.reset_host_transfer_stats()
+    a.export_relation_rows("reach")
+    assert b.host_transfer_stats()["dtoh_bytes"] > 0
+    assert independent.host_transfer_stats()["dtoh_bytes"] == 0
+
+
+def test_context_sat_uses_the_same_budget_and_owns_results_beyond_context() -> None:
+    import torch
+    from conftest import skip_unless_pyxlog_cuda
+
+    skip_unless_pyxlog_cuda()
+    context = pyxlog.GpuContext(memory_mb=512)
+    program = context.compile_logic("pred p(i64). p(2). ?- p(X).")
+    before = program.memory_stats()["allocated_bytes"]
+    sat = context.sat_session([[1], [-2, -3]], num_vars=4)
+    assert program.memory_stats()["allocated_bytes"] > before
+    assert program.memory_stats() == context.memory_stats()
+    with pytest.raises(MemoryError, match="per-call memory limit exceeded"):
+        program.evaluate(memory_mb=1)
+    del context
+    literals = torch.tensor([2, 4, 3], device="cuda", dtype=torch.int32)
+    result = sat.extract_mus_device(literals)
+    assert program.evaluate().queries[0].num_rows == 1
+    del sat, program, literals
+    assert torch.from_dlpack(result.status).item() == pyxlog.DeviceMusResult.MINIMAL
+    assert torch.from_dlpack(result.core_len).item() == 2
+    assert sorted(torch.from_dlpack(result.core)[:2].tolist()) == [2, 3]
 
 
 def test_logic_evaluation_rejects_a_limit_below_live_allocations() -> None:

@@ -1914,6 +1914,19 @@ class JointConstraintCarrier:
 # Logic (pure Datalog, no probabilities)
 # ---------------------------------------------------------------------------
 
+class GpuContext:
+    """One CUDA provider with a shared allocation budget and transfer settings."""
+
+    def __init__(self, device: int = 0, memory_mb: int = 32768) -> None: ...
+    def compile_logic(self, source: str) -> CompiledLogicProgram: ...
+    def compile_logic_file(
+        self, entrypoint: _Path, module_paths: Sequence[_Path] = ()
+    ) -> CompiledLogicProgram: ...
+    def sat_session(
+        self, clauses: Sequence[Sequence[int]], *, num_vars: Optional[int] = None
+    ) -> GpuSatSession: ...
+    def memory_stats(self) -> dict[str, Any]: ...
+
 class LogicProgram:
     """Factory for compiling pure Datalog programs (no probabilistic facts)."""
 
