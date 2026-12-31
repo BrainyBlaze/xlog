@@ -2237,7 +2237,8 @@ def test_late_full_recompute_budget_failure_rolls_back_all_session_state():
         session.apply_relation_delta_debug(update(), check_equivalence=True)
 
     pressure = re.fullmatch(
-        r"Resource exhausted: GPU memory pressure: layer=manager_alloc "
+        r"Resource exhausted: cloning prospective relation snapshot 'stable': "
+        r"GPU memory pressure: layer=manager_alloc "
         r"current_bytes=(?P<current>\d+) requested_bytes=(?P<requested>\d+) "
         r"required_bytes=(?P<required>\d+) "
         r"required_u64_overflow=(?P<overflow>true|false) "
