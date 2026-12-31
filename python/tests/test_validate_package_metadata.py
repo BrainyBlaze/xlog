@@ -96,3 +96,23 @@ def test_load_metadata_generates_fresh_cargo_metadata_when_file_is_missing(
     monkeypatch.setattr(validator.subprocess, "run", fake_run)
 
     assert validator.load_metadata(metadata_path, cargo_path) == expected
+
+
+def test_publishable_listing_ignores_stale_metadata(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    cached = tmp_path / "cargo-metadata.json"
+    cached.write_text(json.dumps({"packages": []}), encoding="utf-8")
+    names = subprocess.check_output(
+        [
+            sys.executable,
+            str(repo_root / "scripts/validate_package_metadata.py"),
+            "--cargo",
+            str(repo_root / "Cargo.toml"),
+            "--list-publishable",
+        ],
+        cwd=tmp_path,
+        text=True,
+    ).splitlines()
+    assert "xlog-cpu" in names and "xlog-provenance" in names
+    assert "pyxlog" not in names
+    assert json.loads(cached.read_text(encoding="utf-8")) == {"packages": []}
