@@ -3,6 +3,8 @@
 //! Reuses the canonical [`xlog_cpu::explain_with_source_and_limits`] backward-chaining
 //! engine through a lazy [`xlog_cpu::ProvenanceRelationSource`] adapter so predicates
 //! outside the queried target atom's proof cone are never downloaded from GPU memory.
+//!
+//! Use [`LogicProgram::provenance_session`] for multiple targets on one snapshot.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -145,10 +147,39 @@ pub fn download_buffer_to_cpu_relation(
     Ok(relation)
 }
 
+#[derive(Default)]
+struct RelationDownloads {
+    predicates: BTreeSet<String>,
+    count: usize,
+}
+
+impl RelationDownloads {
+    fn get<'a>(
+        &mut self,
+        provider: &CudaKernelProvider,
+        store: &RelationStore,
+        cache: &'a mut HashMap<String, Option<CpuRelation>>,
+        predicate: &str,
+    ) -> Result<Option<&'a CpuRelation>> {
+        if !cache.contains_key(predicate) {
+            let relation = store
+                .get(predicate)
+                .map(|buffer| download_buffer_to_cpu_relation(provider, buffer))
+                .transpose()?;
+            if relation.is_some() {
+                self.predicates.insert(predicate.to_owned());
+                self.count += 1;
+            }
+            cache.insert(predicate.to_owned(), relation);
+        }
+        Ok(cache.get(predicate).and_then(Option::as_ref))
+    }
+}
+
 /// Lazy demand-driven [`ProvenanceRelationSource`] backed by GPU [`RelationStore`]s.
 ///
 /// Downloads each EDB, lower (`L`), or upper (`U`) relation on first access and caches
-/// it for the remainder of the explanation call. Predicates outside the queried target's
+/// it for the lifetime of the source. Predicates outside the queried target's
 /// backward-chaining cone are never transferred from GPU memory.
 pub struct GpuProvenanceSource<'a> {
     provider: &'a CudaKernelProvider,
@@ -158,7 +189,7 @@ pub struct GpuProvenanceSource<'a> {
     edb_cache: HashMap<String, Option<CpuRelation>>,
     lower_cache: HashMap<String, Option<CpuRelation>>,
     upper_cache: HashMap<String, Option<CpuRelation>>,
-    downloaded_predicates: BTreeSet<String>,
+    downloads: RelationDownloads,
 }
 
 impl<'a> GpuProvenanceSource<'a> {
@@ -182,77 +213,95 @@ impl<'a> GpuProvenanceSource<'a> {
             edb_cache: HashMap::new(),
             lower_cache: HashMap::new(),
             upper_cache: HashMap::new(),
-            downloaded_predicates: BTreeSet::new(),
+            downloads: RelationDownloads::default(),
         }
     }
 
-    /// Return the set of predicate names whose GPU buffers were actually downloaded
-    /// during explanation (useful for demand-driven D2H verification).
+    /// Predicate names whose buffers were successfully downloaded.
     pub fn downloaded_predicates(&self) -> &BTreeSet<String> {
-        &self.downloaded_predicates
+        &self.downloads.predicates
     }
 
-    fn ensure_cached(
-        provider: &CudaKernelProvider,
-        store: &RelationStore,
-        cache: &mut HashMap<String, Option<CpuRelation>>,
-        downloaded: &mut BTreeSet<String>,
-        predicate: &str,
-    ) -> Result<()> {
-        if cache.contains_key(predicate) {
-            return Ok(());
-        }
-        let relation = match store.get(predicate) {
-            Some(buffer) => {
-                downloaded.insert(predicate.to_string());
-                Some(download_buffer_to_cpu_relation(provider, buffer)?)
-            }
-            None => None,
-        };
-        cache.insert(predicate.to_string(), relation);
-        Ok(())
+    /// Successful relation loads, counting EDB, lower and distinct upper buffers separately.
+    pub fn download_count(&self) -> usize {
+        self.downloads.count
     }
 }
 
 impl ProvenanceRelationSource for GpuProvenanceSource<'_> {
     fn edb_contains(&mut self, predicate: &str, tuple: &Tuple) -> Result<bool> {
-        Self::ensure_cached(
-            self.provider,
-            self.edb_store,
-            &mut self.edb_cache,
-            &mut self.downloaded_predicates,
-            predicate,
-        )?;
         Ok(self
-            .edb_cache
-            .get(predicate)
-            .and_then(Option::as_ref)
+            .downloads
+            .get(
+                self.provider,
+                self.edb_store,
+                &mut self.edb_cache,
+                predicate,
+            )?
             .is_some_and(|rel| rel.contains_tuple(tuple)))
     }
 
     fn lower_relation(&mut self, predicate: &str) -> Result<Option<&CpuRelation>> {
-        Self::ensure_cached(
+        self.downloads.get(
             self.provider,
             self.lower_store,
             &mut self.lower_cache,
-            &mut self.downloaded_predicates,
             predicate,
-        )?;
-        Ok(self.lower_cache.get(predicate).and_then(Option::as_ref))
+        )
     }
 
     fn upper_relation(&mut self, predicate: &str) -> Result<Option<&CpuRelation>> {
         let Some(upper_store) = self.upper_store else {
             return self.lower_relation(predicate);
         };
-        Self::ensure_cached(
-            self.provider,
-            upper_store,
-            &mut self.upper_cache,
-            &mut self.downloaded_predicates,
-            predicate,
-        )?;
-        Ok(self.upper_cache.get(predicate).and_then(Option::as_ref))
+        self.downloads
+            .get(self.provider, upper_store, &mut self.upper_cache, predicate)
+    }
+}
+
+/// Reusable Why-Provenance for one immutable GPU snapshot.
+///
+/// Construct with [`LogicProgram::provenance_session`]. The rule index and
+/// downloaded relations are shared across targets. Each call builds its own DAG
+/// with its own limits. Dropping the session releases the host cache.
+pub struct GpuProvenanceSession<'a> {
+    program: ProvenanceProgram,
+    source: GpuProvenanceSource<'a>,
+}
+
+impl GpuProvenanceSession<'_> {
+    /// Explain one ground atom using the default derivation and node limits.
+    pub fn explain(
+        &mut self,
+        predicate: &str,
+        tuple: &[ScalarValue],
+        max_depth: usize,
+    ) -> Result<WhyProvenanceDag> {
+        self.explain_with_limits(predicate, tuple, ExplainLimits::with_max_depth(max_depth))
+    }
+
+    /// Explain one ground atom with explicit expansion limits for this call.
+    pub fn explain_with_limits(
+        &mut self,
+        predicate: &str,
+        tuple: &[ScalarValue],
+        limits: ExplainLimits,
+    ) -> Result<WhyProvenanceDag> {
+        explain_with_source_and_limits(&self.program, &mut self.source, predicate, tuple, limits)
+    }
+
+    /// Predicate names downloaded across all targets in this session.
+    pub fn downloaded_predicates(&self) -> &BTreeSet<String> {
+        self.source.downloaded_predicates()
+    }
+
+    /// Number of successful relation downloads across all targets.
+    ///
+    /// EDB, lower and distinct upper buffers for one predicate count separately.
+    /// This measures relation loads, which may involve multiple column transfers
+    /// or only a logical count for an empty or zero-column relation.
+    pub fn download_count(&self) -> usize {
+        self.source.download_count()
     }
 }
 
@@ -265,6 +314,24 @@ impl LogicProgram {
             self.user_schemas(),
             self.wfs_predicates(),
         )
+    }
+
+    /// Index the rules once and cache downloaded relations across explanations.
+    ///
+    /// The materialized store must belong to this compiled program. Pass the
+    /// same provider and unchanged EDB store used to produce it. The raw EDB
+    /// store carries no identity tying it to a particular evaluation.
+    pub fn provenance_session<'a>(
+        &self,
+        provider: &'a CudaKernelProvider,
+        edb_store: &'a RelationStore,
+        materialized: &'a LogicMaterializedStore,
+    ) -> Result<GpuProvenanceSession<'a>> {
+        self.validate_materialized_store_identity(materialized)?;
+        Ok(GpuProvenanceSession {
+            program: self.provenance_program(),
+            source: GpuProvenanceSource::new(provider, edb_store, materialized),
+        })
     }
 
     /// Compute an on-demand targeted [`WhyProvenanceDag`] for `predicate(tuple)` over
@@ -299,10 +366,8 @@ impl LogicProgram {
         tuple: &[ScalarValue],
         limits: ExplainLimits,
     ) -> Result<WhyProvenanceDag> {
-        self.validate_materialized_store_identity(materialized)?;
-        let prov_program = self.provenance_program();
-        let mut source = GpuProvenanceSource::new(provider, edb_store, materialized);
-        explain_with_source_and_limits(&prov_program, &mut source, predicate, tuple, limits)
+        self.provenance_session(provider, edb_store, materialized)?
+            .explain_with_limits(predicate, tuple, limits)
     }
 }
 
@@ -335,6 +400,84 @@ mod tests {
             converted[7].as_symbol_str().as_deref(),
             Some("provenance_probe_sym")
         );
+    }
+
+    const SNAPSHOT_PROGRAM: &str = r#"
+        #pragma epistemic_mode = faeel
+        pred edge(u32, u32).
+        pred blocked(u32).
+        pred active(u32).
+        pred unused(u32).
+        pred observed(u32).
+        edge(1, 2).
+        edge(2, 1).
+        unused(99).
+        active(X) :- edge(X, Y), not active(Y).
+        blocked(X) :- edge(X, Y).
+        observed(X) :- edge(X, Y), possible active(X).
+        ?- active(X).
+    "#;
+
+    #[test]
+    fn snapshot_explanations_share_downloads_but_keep_per_target_limits() -> Result<()> {
+        use std::sync::Arc;
+        use xlog_core::MemoryBudget;
+
+        let program = LogicProgram::compile(SNAPSHOT_PROGRAM)?;
+        let provider = match xlog_cuda::CudaProviderBuilder::new(
+            0,
+            MemoryBudget::with_limit(256 * 1024 * 1024),
+        )
+        .build()
+        {
+            Ok(provider) => Arc::new(provider),
+            Err(error) if std::env::var("XLOG_REQUIRE_CUDA").as_deref() != Ok("1") => {
+                eprintln!("Skipping GPU provenance session test: {error}");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let edb = program.create_relation_store(provider.clone())?;
+        let (_, snapshot) =
+            program.evaluate_with_relation_store_and_cache(provider.clone(), &edb, false)?;
+        let other = LogicProgram::compile(SNAPSHOT_PROGRAM)?;
+        assert!(other
+            .provenance_session(&provider, &edb, &snapshot)
+            .is_err());
+
+        let mut session = program.provenance_session(&provider, &edb, &snapshot)?;
+        assert!(session.explain("missing", &[], 2).is_err());
+        assert!(session.explain("active", &[], 2).is_err());
+        assert_eq!(session.download_count(), 0);
+
+        for id in [1, 2, 1] {
+            let dag = session.explain("active", &[ScalarValue::U32(id)], 0)?;
+            assert_eq!(dag.target.truth, xlog_cpu::TruthValue::Undefined);
+            assert!(dag.root().truncated_by_depth);
+            // Both bounds plus the EDB relation, even though the name is shared.
+            assert_eq!(session.download_count(), 3);
+            assert_eq!(session.downloaded_predicates().len(), 1);
+        }
+
+        let target = [ScalarValue::U32(1)];
+        let shallow = session.explain("blocked", &target, 0)?;
+        assert!(shallow.root().truncated_by_depth);
+        let full =
+            session.explain_with_limits("blocked", &target, ExplainLimits::with_max_depth(4))?;
+        assert!(full.is_explained());
+        assert!(!full.root().derivations.is_empty());
+        assert_eq!(
+            full,
+            program.explain_materialized(&provider, &edb, &snapshot, "blocked", &target, 4)?
+        );
+        let downloads = session.download_count();
+        assert!(session.downloaded_predicates().contains("edge"));
+        assert!(!session.downloaded_predicates().contains("unused"));
+        assert!(session
+            .explain("blocked", &[ScalarValue::U32(2)], 4)?
+            .is_explained());
+        assert_eq!(session.download_count(), downloads);
+        Ok(())
     }
 
     #[test]
@@ -372,6 +515,12 @@ mod tests {
         assert!(wfs_prov.schema("cyc").is_some());
         assert!(wfs_prov.has_rules("cyc"));
         assert!(wfs_prov.is_three_valued("cyc"));
+
+        let snapshot = LogicProgram::compile(SNAPSHOT_PROGRAM)?;
+        assert!(snapshot.is_wfs_plan());
+        let index = snapshot.provenance_program();
+        assert!(index.is_three_valued("active"));
+        assert!(index.has_rules("blocked"));
         Ok(())
     }
 }
