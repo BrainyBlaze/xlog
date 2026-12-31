@@ -304,6 +304,36 @@ class TestPyxlogCpu(unittest.TestCase):
         # Base session remains untouched
         self.assertEqual(session.relation("reach"), [("a", "b"), ("a", "c"), ("b", "c")])
 
+    def test_explain_uses_the_same_comparison_types_as_evaluation(self) -> None:
+        high = 2**63 + 1
+        maximum = 2**64 - 1
+        for scalar, value, condition in [
+            ("u64", high, f"N >= {2**63}"),
+            ("u64", high, f"{2**63} <= N"),
+            ("u64", high, "N >= 1"),
+            ("u64", maximum, f"N = {maximum}"),
+            ("u64", maximum, f"{maximum} >= {high}"),
+            ("u64", high, "N = N"),
+            ("bool", 1, "N = 1"),
+            ("bool", 1, "true = N"),
+            ("f32", 0.1, "N = 0.1"),
+        ]:
+            with self.subTest(scalar=scalar, condition=condition):
+                source = f"""
+                pred sample(n: {scalar}).
+                pred selected(n: {scalar}).
+                sample({value}).
+                selected(N) :- sample(N), {condition}.
+                """
+                session = pyxlog_cpu.CpuSession(pyxlog_cpu.CpuProgram.compile(source))
+                session.evaluate()
+                (target,) = session.relation("selected")
+                dag = session.explain("selected", target)
+                self.assertEqual(dag.target.tuple, target)
+                self.assertTrue(dag.is_explained())
+                (derivation,) = dag.root().derivations
+                self.assertIn("comparison", [p.kind for p in derivation.premises])
+
     def test_explain_anonymous_wildcards_under_negation(self) -> None:
         source = """
         pred base(x: i64).

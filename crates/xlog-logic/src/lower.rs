@@ -5172,7 +5172,8 @@ fn term_to_const_value_with_owner(
 
 /// A comparison coerces a constant only when its peer is a typed bound variable.
 /// Otherwise its expression retains the native literal type.
-pub(crate) fn comparison_constant_value(
+/// Returns `None` for terms that are not scalar constants.
+pub fn comparison_constant_value(
     term: &Term,
     peer_type: Option<ScalarType>,
 ) -> Result<Option<ConstValue>> {
