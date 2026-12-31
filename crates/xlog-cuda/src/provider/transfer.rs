@@ -42,6 +42,28 @@ impl super::CudaKernelProvider {
         self.download_column_inner_with_rows::<T>(buffer, col_idx, num_rows)
     }
 
+    /// Download at most `max_rows` leading elements of a single column from GPU to host.
+    ///
+    /// Uses the same strict deterministic-D2H guard and transfer accounting as
+    /// [`Self::download_column`], while avoiding full-buffer PCIe transfers when only a
+    /// bounded prefix sample is needed (for example, constraint violation witnesses).
+    pub fn download_column_prefix<T: GpuScalar>(
+        &self,
+        buffer: &CudaBuffer,
+        col_idx: usize,
+        max_rows: usize,
+    ) -> Result<Vec<T>> {
+        let num_rows = self.device_row_count(buffer)?.min(max_rows);
+        if num_rows > 0 {
+            self.gate_column_download::<T>("download_column_prefix", num_rows)?;
+            self.d2h_transfer_count.fetch_add(1, Ordering::Relaxed);
+            super::record_resident_transfer(self.provider_identity, |stats| {
+                stats.provider_dtoh_calls += 1;
+            });
+        }
+        self.download_column_inner_with_rows::<T>(buffer, col_idx, num_rows)
+    }
+
     /// Download multiple same-typed columns in a single host-synchronized D2H
     /// transfer by packing them contiguously on GPU via `dtod_copy_async`.
     pub fn download_columns<T: GpuScalar>(

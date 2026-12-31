@@ -772,23 +772,26 @@ fn rewrite_wfs_rule(
                 }
             },
             BodyLiteral::Epistemic(epi) if scc_set.contains(epi.atom.predicate.as_str()) => {
-                match mode {
-                    WfsPassMode::Overapprox => {
-                        if !epi.negated {
-                            body.push(BodyLiteral::Positive(epi.atom.clone()));
-                        }
-                    }
-                    WfsPassMode::Lower | WfsPassMode::Upper => {
-                        let target_snap = match epi.op {
-                            EpistemicOp::Know => lower_map[epi.atom.predicate.as_str()],
-                            EpistemicOp::Possible => upper_map[epi.atom.predicate.as_str()],
-                        };
-                        let mut renamed = epi.atom.clone();
-                        renamed.predicate = target_snap.to_string();
-                        if epi.negated {
+                // Inside a single WFS SCC, Van Gelder's alternating fixpoint requires
+                // `Lower` to be monotone in `L` and antitone in `U`, and `Upper` to be
+                // monotone in `U` and antitone in `L`. Positive intra-SCC modals stay
+                // positive in the active pass (founded least fixpoint), while negated
+                // intra-SCC modals read the opposite frozen bound — matching GPU WFS
+                // lowering and guaranteeing `L_0 <= L_1 <= ... <= U_1 <= U_0`.
+                if !epi.negated {
+                    body.push(BodyLiteral::Positive(epi.atom.clone()));
+                } else {
+                    match mode {
+                        WfsPassMode::Overapprox => {}
+                        WfsPassMode::Lower => {
+                            let mut renamed = epi.atom.clone();
+                            renamed.predicate = upper_map[epi.atom.predicate.as_str()].to_string();
                             body.push(BodyLiteral::Negated(renamed));
-                        } else {
-                            body.push(BodyLiteral::Positive(renamed));
+                        }
+                        WfsPassMode::Upper => {
+                            let mut renamed = epi.atom.clone();
+                            renamed.predicate = lower_map[epi.atom.predicate.as_str()].to_string();
+                            body.push(BodyLiteral::Negated(renamed));
                         }
                     }
                 }
