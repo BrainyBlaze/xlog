@@ -3898,6 +3898,7 @@ fn authored_constraint_identity_typed_violation_uses_authored_index() {
             constraint_index,
             relation_name,
             witness_rows,
+            ..
         } => {
             assert_eq!(constraint_index, 3);
             assert_eq!(relation_name, "__xlog_constraint_3");

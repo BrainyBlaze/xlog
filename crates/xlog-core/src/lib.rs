@@ -15,7 +15,7 @@ pub use compilation_allocation::{
 };
 pub use config::{CostModelKind, MemoryBudget, RuntimeConfig};
 pub use config_value::{parse_bool_value, read_bool_env, resolve_bool};
-pub use error::{Result, XlogError};
+pub use error::{ConstraintViolationDetails, ConstraintWitnessValue, Result, XlogError};
 pub use float_order::{
     f32_total_order_key, f32_total_order_key_from_bits, f64_total_order_key,
     f64_total_order_key_from_bits,

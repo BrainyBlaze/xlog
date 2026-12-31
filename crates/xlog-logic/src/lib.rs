@@ -66,7 +66,9 @@ pub use ast::{
     EpistemicMode, EpistemicOp, Evidence, MagicSetsMode, ProbCache, ProbEngine, ProbFact,
     ProbMethod, ProbQuery, Program, Query, Rule, Term, Univ,
 };
-pub use compile::{compile, Compiler};
+pub use compile::{
+    compile, constraint_witness_variables, Compiler, MAX_CONSTRAINT_WITNESS_COLUMNS,
+};
 pub use diagnostics::{
     build_query_proof_traces, build_rule_provenance, format_atom, format_constraint_body,
     format_term, generated_function_variable_sources, query_proof_traces, rule_provenance,

@@ -9,12 +9,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use xlog_core::{
-    resolve_bool, symbol, RelId, Result, RuntimeConfig, ScalarType, Schema, XlogError,
+    resolve_bool, symbol, ConstraintViolationDetails, ConstraintWitnessValue, RelId, Result,
+    RuntimeConfig, ScalarType, Schema, XlogError,
 };
 use xlog_cuda::{CudaBuffer, CudaColumn, CudaKernelProvider};
 use xlog_ir::{EpistemicExecutablePlan, ExecutionPlan};
 use xlog_logic::ast::{PredColumn, PredDecl, TypeRef};
-use xlog_logic::compile::CompilationAllocationScope;
+use xlog_logic::compile::{constraint_witness_variables, CompilationAllocationScope};
 use xlog_logic::epistemic::{
     compile_epistemic_gpu_execution, compile_epistemic_gpu_split_execution,
     epistemic_extensional_multi_arity_predicates, prepare_epistemic_program,
@@ -364,16 +365,96 @@ impl DownloadedLogicColumn {
     }
 }
 
-/// Download a completed GPU relation into deterministic typed rows.
+/// Default upper bound on witness tuples captured into
+/// [`XlogError::ConstraintViolation`] for the first violated constraint before
+/// rolling back a staged delta batch. When `witness_rows` exceeds this limit,
+/// only the leading prefix of rows is transferred from GPU before host sorting.
+pub const DEFAULT_CONSTRAINT_WITNESS_SAMPLE_LIMIT: usize = 256;
+
+impl From<LogicScalarValue> for ConstraintWitnessValue {
+    fn from(value: LogicScalarValue) -> Self {
+        match value {
+            LogicScalarValue::U32(v) => Self::U32(v),
+            LogicScalarValue::U64(v) => Self::U64(v),
+            LogicScalarValue::I32(v) => Self::I32(v),
+            LogicScalarValue::I64(v) => Self::I64(v),
+            LogicScalarValue::F32(v) => Self::F32(v),
+            LogicScalarValue::F64(v) => Self::F64(v),
+            LogicScalarValue::Bool(v) => Self::Bool(v),
+            LogicScalarValue::Symbol(v) => Self::Symbol(v),
+        }
+    }
+}
+
+/// Download all logical rows from a GPU relation buffer in deterministic sorted order.
 ///
-/// The GPU remains the source of truth for evaluation. This function performs
-/// an explicit post-run D2H export for external evidence consumers; it is not
+/// This is an explicit post-run D2H export for external evidence consumers; it is not
 /// part of the resident evaluation hot loop.
 pub fn download_logic_rows(
     provider: &CudaKernelProvider,
     buffer: &CudaBuffer,
 ) -> Result<Vec<Vec<LogicScalarValue>>> {
-    let row_count = provider.validated_logical_row_count(buffer)?;
+    download_logic_rows_limited(provider, buffer, None)
+}
+
+/// Download at most `max_rows` logical rows from a GPU relation buffer.
+pub fn download_logic_rows_prefix(
+    provider: &CudaKernelProvider,
+    buffer: &CudaBuffer,
+    max_rows: usize,
+) -> Result<Vec<Vec<LogicScalarValue>>> {
+    download_logic_rows_limited(provider, buffer, Some(max_rows))
+}
+
+fn download_logic_column_limited(
+    provider: &CudaKernelProvider,
+    buffer: &CudaBuffer,
+    column_index: usize,
+    scalar_type: ScalarType,
+    max_rows: Option<usize>,
+) -> Result<DownloadedLogicColumn> {
+    macro_rules! dl {
+        ($ty:ty) => {
+            match max_rows {
+                Some(limit) => {
+                    provider.download_column_prefix::<$ty>(buffer, column_index, limit)?
+                }
+                None => provider.download_column::<$ty>(buffer, column_index)?,
+            }
+        };
+    }
+    Ok(match scalar_type {
+        ScalarType::U32 => DownloadedLogicColumn::U32(dl!(u32)),
+        ScalarType::U64 => DownloadedLogicColumn::U64(dl!(u64)),
+        ScalarType::I32 => DownloadedLogicColumn::I32(dl!(i32)),
+        ScalarType::I64 => DownloadedLogicColumn::I64(dl!(i64)),
+        ScalarType::F32 => DownloadedLogicColumn::F32(dl!(f32)),
+        ScalarType::F64 => DownloadedLogicColumn::F64(dl!(f64)),
+        ScalarType::Bool => DownloadedLogicColumn::Bool(dl!(bool)),
+        ScalarType::Symbol => {
+            let ids = dl!(u32);
+            let values = ids
+                .into_iter()
+                .map(|id| {
+                    symbol::resolve_checked(id).ok_or_else(|| {
+                        XlogError::Execution(format!(
+                            "relation column {column_index} contains unknown symbol ID {id}"
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            DownloadedLogicColumn::Symbol(values)
+        }
+    })
+}
+
+fn download_logic_rows_limited(
+    provider: &CudaKernelProvider,
+    buffer: &CudaBuffer,
+    max_rows: Option<usize>,
+) -> Result<Vec<Vec<LogicScalarValue>>> {
+    let logical_rows = provider.validated_logical_row_count(buffer)?;
+    let row_count = max_rows.map_or(logical_rows, |limit| logical_rows.min(limit));
     let schema = buffer.schema();
     if schema.arity() == 0 {
         return Ok(vec![Vec::new(); row_count]);
@@ -386,44 +467,13 @@ pub fn download_logic_rows(
                 "relation schema is missing scalar type for column {column_index}"
             ))
         })?;
-        let column = match scalar_type {
-            ScalarType::U32 => {
-                DownloadedLogicColumn::U32(provider.download_column(buffer, column_index)?)
-            }
-            ScalarType::U64 => {
-                DownloadedLogicColumn::U64(provider.download_column(buffer, column_index)?)
-            }
-            ScalarType::I32 => {
-                DownloadedLogicColumn::I32(provider.download_column(buffer, column_index)?)
-            }
-            ScalarType::I64 => {
-                DownloadedLogicColumn::I64(provider.download_column(buffer, column_index)?)
-            }
-            ScalarType::F32 => {
-                DownloadedLogicColumn::F32(provider.download_column(buffer, column_index)?)
-            }
-            ScalarType::F64 => {
-                DownloadedLogicColumn::F64(provider.download_column(buffer, column_index)?)
-            }
-            ScalarType::Bool => {
-                DownloadedLogicColumn::Bool(provider.download_column(buffer, column_index)?)
-            }
-            ScalarType::Symbol => {
-                let ids: Vec<u32> = provider.download_column(buffer, column_index)?;
-                let values = ids
-                    .into_iter()
-                    .map(|id| {
-                        symbol::resolve_checked(id).ok_or_else(|| {
-                            XlogError::Execution(format!(
-                                "relation column {column_index} contains unknown symbol ID {id}"
-                            ))
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                DownloadedLogicColumn::Symbol(values)
-            }
-        };
-        columns.push(column);
+        columns.push(download_logic_column_limited(
+            provider,
+            buffer,
+            column_index,
+            scalar_type,
+            max_rows,
+        )?);
     }
 
     let mut rows = (0..row_count)
@@ -3839,21 +3889,46 @@ impl LogicProgram {
         if runtime_config.max_tuples_per_relation.is_some()
             || runtime_config.max_total_tuples.is_some()
         {
-            let mut total_rows = 0u64;
-            for name in relation_store.store.names() {
-                if name.starts_with("__delta_") || name.starts_with("__dred_") {
-                    continue;
-                }
-                if let Some(buffer) = relation_store.store.get(name) {
-                    let rows =
-                        u64::try_from(provider.device_row_count(buffer)?).unwrap_or(u64::MAX);
-                    runtime_config.check_per_relation_tuples(name, rows)?;
-                    total_rows = total_rows.saturating_add(rows);
-                }
+            Self::check_cached_store_tuple_quotas(
+                provider.as_ref(),
+                &relation_store.store,
+                runtime_config,
+                "cached relation store",
+            )?;
+            if let Some(upper_store) = relation_store.upper_store.as_ref() {
+                Self::check_cached_store_tuple_quotas(
+                    provider.as_ref(),
+                    upper_store,
+                    runtime_config,
+                    "cached WFS upper relation store",
+                )?;
             }
-            runtime_config.check_total_tuples(total_rows, "cached relation store")?;
         }
         self.logic_result_from_store(provider.as_ref(), &relation_store.store, None)
+    }
+
+    fn check_cached_store_tuple_quotas(
+        provider: &CudaKernelProvider,
+        store: &RelationStore,
+        runtime_config: &RuntimeConfig,
+        context: &str,
+    ) -> Result<()> {
+        let mut total_rows = 0u64;
+        for name in store.names() {
+            if name.starts_with("__delta_")
+                || name.starts_with("__dred_")
+                || name.starts_with("__wfs_lower_")
+                || name.starts_with("__wfs_upper_")
+            {
+                continue;
+            }
+            if let Some(buffer) = store.get(name) {
+                let rows = u64::try_from(provider.device_row_count(buffer)?).unwrap_or(u64::MAX);
+                runtime_config.check_per_relation_tuples(name, rows)?;
+                total_rows = total_rows.saturating_add(rows);
+            }
+        }
+        runtime_config.check_total_tuples(total_rows, context)
     }
 
     /// Apply relation deltas to a persistent session store through the runtime delta path.
@@ -6784,17 +6859,15 @@ impl LogicProgram {
         Ok(())
     }
 
-    fn enforce_constraints(
-        &self,
-        provider: &CudaKernelProvider,
-        executor: &Executor,
-    ) -> Result<()> {
-        self.enforce_constraints_in_store(provider, executor.store())
+    /// Return the projected witness variable names for the authored constraint
+    /// at `constraint_index` (empty for 0-variable ground/wildcard constraints).
+    pub fn constraint_witness_columns(&self, constraint_index: usize) -> Option<Vec<String>> {
+        self.presentation_constraint(constraint_index)
+            .map(|constraint| constraint_witness_variables(&constraint.body))
     }
 
-    fn constraint_violation_error(&self, constraint_index: usize) -> XlogError {
-        let presentation_constraint = self
-            .authored_constraints
+    fn presentation_constraint(&self, constraint_index: usize) -> Option<&Constraint> {
+        self.authored_constraints
             .as_ref()
             .and_then(|constraints| {
                 constraints
@@ -6812,22 +6885,60 @@ impl LogicProgram {
                     .constraints
                     .iter()
                     .find(|constraint| constraint.authored_index == Some(constraint_index))
-            });
-        let Some(presentation_constraint) = presentation_constraint else {
-            return XlogError::Execution(format!("Constraint {constraint_index} violated"));
+            })
+    }
+
+    fn enforce_constraints(
+        &self,
+        provider: &CudaKernelProvider,
+        executor: &Executor,
+    ) -> Result<()> {
+        self.enforce_constraints_in_store(provider, executor.store())
+    }
+
+    fn constraint_violation_error(
+        &self,
+        constraint_index: usize,
+        relation_name: String,
+        witness_rows: usize,
+        sample_rows: Vec<Vec<ConstraintWitnessValue>>,
+        truncated: bool,
+    ) -> XlogError {
+        let presentation_constraint = self.presentation_constraint(constraint_index);
+        let (body, witness_columns) = match presentation_constraint {
+            Some(constraint) => (
+                Some(format_constraint_body(&constraint.body)),
+                constraint_witness_variables(&constraint.body),
+            ),
+            None => (None, Vec::new()),
         };
-        XlogError::Execution(format!(
-            "Constraint {} violated: {}",
+        XlogError::ConstraintViolation {
             constraint_index,
-            format_constraint_body(&presentation_constraint.body)
-        ))
+            relation_name,
+            witness_rows,
+            details: Some(Box::new(ConstraintViolationDetails {
+                body,
+                witness_columns,
+                sample_rows,
+                truncated,
+            })),
+        }
     }
 
     fn present_epistemic_constraint_violation(&self, error: XlogError) -> XlogError {
         match error {
             XlogError::ConstraintViolation {
-                constraint_index, ..
-            } => self.constraint_violation_error(constraint_index),
+                constraint_index,
+                relation_name,
+                witness_rows,
+                details: None,
+            } => self.constraint_violation_error(
+                constraint_index,
+                relation_name,
+                witness_rows,
+                Vec::new(),
+                witness_rows > 0,
+            ),
             other => other,
         }
     }
@@ -6859,8 +6970,32 @@ impl LogicProgram {
                 ))
             })?;
 
-            if provider.validated_logical_row_count(buf)? > 0 {
-                return Err(self.constraint_violation_error(i));
+            let witness_rows = provider.validated_logical_row_count(buf)?;
+            if witness_rows > 0 {
+                let witness_columns = self.constraint_witness_columns(i).unwrap_or_default();
+                let (sample_rows, truncated) = if witness_columns.is_empty() {
+                    (vec![Vec::new()], false)
+                } else if provider.strict_deterministic_d2h_enabled() {
+                    (Vec::new(), true)
+                } else {
+                    let rows = download_logic_rows_prefix(
+                        provider,
+                        buf,
+                        DEFAULT_CONSTRAINT_WITNESS_SAMPLE_LIMIT,
+                    )?
+                    .into_iter()
+                    .map(|row| row.into_iter().map(ConstraintWitnessValue::from).collect())
+                    .collect::<Vec<Vec<ConstraintWitnessValue>>>();
+                    let truncated = witness_rows > rows.len();
+                    (rows, truncated)
+                };
+                return Err(self.constraint_violation_error(
+                    i,
+                    name,
+                    witness_rows,
+                    sample_rows,
+                    truncated,
+                ));
             }
         }
 
@@ -13020,9 +13155,35 @@ mod tests {
         provider.disable_strict_deterministic_d2h();
         assert!(matches!(
             violation,
-            Err(XlogError::Execution(message)) if message.contains("Constraint 1 violated")
+            Err(XlogError::ConstraintViolation {
+                constraint_index: 1,
+                witness_rows: 1,
+                ..
+            })
         ));
+        let strict_details = violation
+            .as_ref()
+            .expect_err("expected constraint violation")
+            .constraint_violation_details()
+            .expect("constraint violation details");
+        assert_eq!(strict_details.witness_columns, vec!["X"]);
+        assert!(strict_details.sample_rows.is_empty());
+        assert!(strict_details.truncated);
         assert_eq!(provider.deterministic_d2h_violation_count(), 0);
+
+        // Without strict D2H guard, bounded witness tuples are captured directly.
+        let captured = program
+            .enforce_constraints(&provider, &executor)
+            .expect_err("expected constraint violation with witness sample");
+        let captured_details = captured
+            .constraint_violation_details()
+            .expect("captured details");
+        assert_eq!(captured_details.witness_columns, vec!["X"]);
+        assert_eq!(
+            captured_details.sample_rows,
+            vec![vec![ConstraintWitnessValue::U32(9)]]
+        );
+        assert!(!captured_details.truncated);
 
         // Keep the device count intact but make the reported capacity inconsistent.
         executor
@@ -13211,6 +13372,57 @@ mod tests {
             "#,
         )?;
         assert_eq!(slot_dag_program.plan_kind_label(), "ordinary");
+        assert_eq!(
+            slot_dag_program.constraint_witness_columns(0),
+            Some(vec!["S".to_string(), "X".to_string()])
+        );
+        let witness_schema = slot_dag_program
+            .schema("__xlog_constraint_0")
+            .expect("projected constraint schema");
+        assert_eq!(witness_schema.arity(), 2);
+        assert_eq!(witness_schema.column_type(0), Some(ScalarType::U32));
+        assert_eq!(witness_schema.column_type(1), Some(ScalarType::U32));
+
+        // Ground / anonymous-wildcard constraints retain empty witness_columns and 1-col marker.
+        let ground_and_wildcard = LogicProgram::compile(
+            r#"
+                pred p(u32, u32).
+                pred q(u32, u32).
+                p(1, 2).
+                :- p(1, 2).
+                :- p(X, _), not q(X, _).
+                ?- p(X, Y).
+            "#,
+        )?;
+        assert_eq!(
+            ground_and_wildcard.constraint_witness_columns(0),
+            Some(vec![])
+        );
+        assert_eq!(
+            ground_and_wildcard
+                .schema("__xlog_constraint_0")
+                .unwrap()
+                .arity(),
+            1
+        );
+        assert_eq!(
+            ground_and_wildcard.constraint_witness_columns(1),
+            Some(vec!["X".to_string()])
+        );
+        assert_eq!(
+            ground_and_wildcard
+                .schema("__xlog_constraint_1")
+                .unwrap()
+                .arity(),
+            1
+        );
+        assert_eq!(
+            ground_and_wildcard
+                .schema("__xlog_constraint_1")
+                .unwrap()
+                .column_type(0),
+            Some(ScalarType::U32)
+        );
         Ok(())
     }
 
@@ -13291,6 +13503,15 @@ mod tests {
             panic!("constraint violation must reject WFS delta batch");
         };
         assert!(err.to_string().contains("Constraint 0 violated"), "{err}");
+        let wfs_details = err
+            .constraint_violation_details()
+            .expect("WFS constraint violation details captured before rollback");
+        assert_eq!(wfs_details.witness_columns, vec!["X"]);
+        assert_eq!(
+            wfs_details.sample_rows,
+            vec![vec![ConstraintWitnessValue::U32(99)]]
+        );
+        assert!(!wfs_details.truncated);
         assert_eq!(
             provider.validated_logical_row_count(
                 base_store.get("forbidden").expect("base forbidden"),
@@ -13396,6 +13617,18 @@ mod tests {
                 panic!("single conflicting slot must reject batch");
             };
             assert!(err.to_string().contains("Constraint 0 violated"), "{err}");
+            let slot_details = err
+                .constraint_violation_details()
+                .expect("slot conflict witness captured before rollback");
+            assert_eq!(slot_details.witness_columns, vec!["S", "X"]);
+            assert_eq!(
+                slot_details.sample_rows,
+                vec![vec![
+                    ConstraintWitnessValue::U32(batch_size / 2),
+                    ConstraintWitnessValue::U32(42),
+                ]]
+            );
+            assert!(!slot_details.truncated);
             assert_eq!(
                 provider
                     .validated_logical_row_count(base_store.get("prop_a").expect("base prop_a"),)?,
