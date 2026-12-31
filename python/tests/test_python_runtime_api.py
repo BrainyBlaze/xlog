@@ -39,7 +39,12 @@ def test_runtime_methods_are_native_descriptors() -> None:
     ):
         assert callable(getattr(pyxlog.CompiledProgram, method_name))
 
+    assert pyxlog.ConstraintViolation is native.ConstraintViolation
+    assert pyxlog.ConstraintViolationError is native.ConstraintViolationError
+    assert issubclass(pyxlog.ConstraintViolationError, RuntimeError)
+
     for method_name in (
+        "undefined_tuples",
         "insert_relation",
         "delete_relation",
         "apply_relation_delta",

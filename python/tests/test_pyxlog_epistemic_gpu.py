@@ -11,12 +11,12 @@ import math
 
 import pytest
 
-torch = pytest.importorskip("torch")
-pyxlog = pytest.importorskip("pyxlog")
-
 from conftest import skip_unless_pyxlog_cuda
 
 skip_unless_pyxlog_cuda()
+
+torch = pytest.importorskip("torch")
+pyxlog = pytest.importorskip("pyxlog")
 
 KNOWN_FACT = """
 pred fact().
@@ -37,6 +37,100 @@ def _first_prob(result) -> float:
     from torch.utils.dlpack import from_dlpack
 
     return float(from_dlpack(result.prob).cpu().reshape(-1)[0])
+
+
+def test_session_uses_both_wfs_bounds_and_keeps_them_on_delta_rejection() -> None:
+    program = pyxlog.LogicProgram.compile(
+        """
+        #pragma epistemic_mode = faeel
+        pred edge(u32, u32).
+        pred forbidden(u32).
+        pred cyc(u32).
+        edge(1, 2).
+        edge(2, 1).
+        cyc(X) :- edge(X, Y), not know cyc(Y).
+        :- forbidden(X).
+        ?- cyc(X).
+        """,
+        memory_mb=256,
+    )
+    session = program.session()
+
+    def column(value: int):
+        return torch.tensor([value], device="cuda", dtype=torch.int32)
+
+    with pytest.raises(RuntimeError, match="evaluate"):
+        session.undefined_tuples("cyc")
+    session.evaluate()
+    assert session.undefined_tuples("cyc") == [(1,), (2,)]
+    assert session.undefined_tuples("edge") == []
+    with pytest.raises(KeyError):
+        session.undefined_tuples("missing")
+    events = []
+    session.register_relation_callback(events.append)
+    updates = [
+        {"name": "edge", "delete_columns": [column(2), column(1)]},
+        {"name": "forbidden", "insert_columns": [column(99)]},
+    ]
+    with pytest.raises(pyxlog.ConstraintViolationError) as rejected:
+        session.apply_relation_delta_batch(updates)
+    violation = rejected.value.violation
+    assert isinstance(violation, pyxlog.ConstraintViolation)
+    assert violation.index == 0
+    assert violation.witness_columns == ("X",)
+    assert violation.witnesses == ((99,),)
+    assert violation.witness_count == 1
+    assert violation.truncated is False
+    with pytest.raises(AttributeError):
+        violation.truncated = True
+    with pytest.raises(TypeError):
+        violation.witnesses[0][0] = 0
+    assert events == []
+    assert session.undefined_tuples("cyc") == [(1,), (2,)]
+    assert sorted(session.export_relation_rows("edge")) == [["1", "2"], ["2", "1"]]
+    assert session.export_relation_rows("forbidden") == []
+
+    stats = session.apply_relation_delta_debug(
+        [{"name": "edge", "delete_columns": [column(2), column(1)]}],
+        check_equivalence=True,
+    )
+    assert stats["equivalent_to_full_recompute"] is True
+    assert session.undefined_tuples("cyc") == []
+    assert session.export_relation_rows("cyc") == [["1"]]
+    session.apply_relation_delta("edge", insert_columns=[column(2), column(1)])
+    session.evaluate()
+    assert session.undefined_tuples("cyc") == [(1,), (2,)]
+    assert violation.witnesses == ((99,),)
+    session.clear_relations()
+    with pytest.raises(RuntimeError, match="evaluate"):
+        session.undefined_tuples("cyc")
+
+
+def test_cached_wfs_quota_checks_rows_only_in_the_upper_bound() -> None:
+    session = pyxlog.LogicProgram.compile(
+        """
+        #pragma epistemic_mode = faeel
+        pred domain(u32).
+        pred open_item(u32).
+        pred pair(u32, u32).
+        pred seen(u32).
+        domain(1).
+        domain(2).
+        open_item(X) :- domain(X), not open_item(X).
+        pair(X, Y) :- open_item(X), open_item(Y).
+        seen(X) :- domain(X), possible open_item(X).
+        ?- pair(X, Y).
+        """,
+        memory_mb=256,
+    ).session()
+    session.evaluate()
+    expected = [(1, 1), (1, 2), (2, 1), (2, 2)]
+    assert session.export_relation_rows("pair") == []
+    assert session.undefined_tuples("pair") == expected
+    with pytest.raises(RuntimeError, match="max_tuples_per_relation"):
+        session.evaluate(max_tuples_per_relation=2)
+    assert session.undefined_tuples("pair") == expected
+    session.evaluate(max_tuples_per_relation=4)
 
 
 def test_epistemic_evidence_reports_an_accepted_world_view() -> None:
