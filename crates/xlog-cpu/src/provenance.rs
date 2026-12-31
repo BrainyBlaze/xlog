@@ -11,9 +11,12 @@ use std::collections::{HashMap, HashSet};
 use serde::Serialize;
 use xlog_core::{Result, ScalarType, Schema, XlogError};
 use xlog_ir::{CompareOp, ConstValue, Expr};
-use xlog_logic::ast::{ArithExpr, Atom, BodyLiteral, CompOp, EpistemicOp, Program, Term};
+use xlog_logic::ast::{
+    ArithExpr, Atom, BodyLiteral, CompOp, EpistemicLiteral, EpistemicOp, Program, Term,
+};
+use xlog_logic::stratify::{build_dependency_graph, find_sccs_for_lowering};
 
-use crate::compiler::{format_rule_text, CpuProgram, ProvenanceRule};
+use crate::compiler::{index_provenance_rules, CpuProgram, ProvenanceHead, ProvenanceRule};
 use crate::executor::{CpuSession, TruthValue};
 use crate::expr::{compare_values, eval_expr};
 use crate::value::{extract_join_key, CpuRelation, JoinKey, ScalarValue, Tuple};
@@ -165,7 +168,7 @@ impl WhyProvenanceDag {
 pub struct ProvenanceProgram {
     schemas: HashMap<String, Schema>,
     wfs_predicates: HashSet<String>,
-    rules_by_head: HashMap<String, Vec<ProvenanceRule>>,
+    rules_by_head: HashMap<String, ProvenanceHead>,
 }
 
 impl ProvenanceProgram {
@@ -176,26 +179,16 @@ impl ProvenanceProgram {
         schemas: HashMap<String, Schema>,
         wfs_predicates: HashSet<String>,
     ) -> Self {
-        let mut rules_by_head: HashMap<String, Vec<ProvenanceRule>> = HashMap::new();
-        let mut rule_index = 0usize;
-        for rule in &program.rules {
-            if rule.body.is_empty() {
-                continue;
-            }
-            if !schemas.contains_key(&rule.head.predicate) {
-                continue;
-            }
-            let rule_text = format_rule_text(rule);
-            rules_by_head
-                .entry(rule.head.predicate.clone())
-                .or_default()
-                .push(ProvenanceRule {
-                    index: rule_index,
-                    rule: rule.clone(),
-                    rule_text,
-                });
-            rule_index += 1;
-        }
+        let components = if wfs_predicates.is_empty() {
+            Vec::new()
+        } else {
+            find_sccs_for_lowering(&build_dependency_graph(program))
+        };
+        let rules = program
+            .rules
+            .iter()
+            .filter(|rule| !rule.body.is_empty() && schemas.contains_key(&rule.head.predicate));
+        let rules_by_head = index_provenance_rules(rules, &components);
         Self {
             schemas,
             wfs_predicates,
@@ -304,7 +297,7 @@ pub fn explain_with_source_and_limits<S: ProvenanceRelationSource + ?Sized>(
 struct ProvenanceIndexRef<'a> {
     schemas: &'a HashMap<String, Schema>,
     wfs_predicates: &'a HashSet<String>,
-    rules_by_head: &'a HashMap<String, Vec<ProvenanceRule>>,
+    rules_by_head: &'a HashMap<String, ProvenanceHead>,
 }
 
 impl<'a> ProvenanceIndexRef<'a> {
@@ -325,7 +318,14 @@ impl<'a> ProvenanceIndexRef<'a> {
     }
 
     fn rules(&self, predicate: &str) -> Option<&'a [ProvenanceRule]> {
-        self.rules_by_head.get(predicate).map(Vec::as_slice)
+        self.rules_by_head
+            .get(predicate)
+            .map(|head| head.rules.as_slice())
+    }
+
+    fn same_component(&self, head: &str, body: &str) -> bool {
+        let component = |name| self.rules_by_head.get(name).and_then(|h| h.component);
+        component(head).is_some_and(|id| component(body) == Some(id))
     }
 }
 
@@ -704,7 +704,7 @@ impl<'a, S: ProvenanceRelationSource + ?Sized> DagBuilder<'a, '_, S> {
         self.search_body(
             &ordered_body,
             0,
-            target.truth,
+            target,
             &init_env,
             &mut current_premises,
             &mut results,
@@ -914,7 +914,7 @@ impl<'a, S: ProvenanceRelationSource + ?Sized> DagBuilder<'a, '_, S> {
         &mut self,
         body: &[&BodyLiteral],
         idx: usize,
-        target_truth: TruthValue,
+        target: &ProvenanceAtom,
         env: &HashMap<String, ScalarValue>,
         premises: &mut Vec<RawPremise>,
         out: &mut Vec<RawDerivation>,
@@ -936,7 +936,7 @@ impl<'a, S: ProvenanceRelationSource + ?Sized> DagBuilder<'a, '_, S> {
                 let Some(schema) = self.index.schema(&atom.predicate) else {
                     return Ok(());
                 };
-                let bound = self.bound_for_positive(&atom.predicate, target_truth);
+                let bound = self.bound_for_positive(&atom.predicate, target.truth);
                 let candidates =
                     self.candidate_rows_for_atom(&atom.predicate, bound, atom, schema, env)?;
                 for row in candidates {
@@ -956,15 +956,7 @@ impl<'a, S: ProvenanceRelationSource + ?Sized> DagBuilder<'a, '_, S> {
                             text,
                             atom: Some(p_atom),
                         });
-                        self.search_body(
-                            body,
-                            idx + 1,
-                            target_truth,
-                            &next_env,
-                            premises,
-                            out,
-                            limit,
-                        )?;
+                        self.search_body(body, idx + 1, target, &next_env, premises, out, limit)?;
                         premises.pop();
                     }
                 }
@@ -973,7 +965,7 @@ impl<'a, S: ProvenanceRelationSource + ?Sized> DagBuilder<'a, '_, S> {
                 let Some(schema) = self.index.schema(&epi.atom.predicate) else {
                     return Ok(());
                 };
-                let bound = self.bound_for_modal(&epi.atom.predicate, epi.op);
+                let bound = self.bound_for_modal(epi, target);
                 let (kind, prefix) = match epi.op {
                     EpistemicOp::Know => (PremiseKind::Know, "know"),
                     EpistemicOp::Possible => (PremiseKind::Possible, "possible"),
@@ -1002,15 +994,7 @@ impl<'a, S: ProvenanceRelationSource + ?Sized> DagBuilder<'a, '_, S> {
                             text,
                             atom: Some(p_atom),
                         });
-                        self.search_body(
-                            body,
-                            idx + 1,
-                            target_truth,
-                            &next_env,
-                            premises,
-                            out,
-                            limit,
-                        )?;
+                        self.search_body(body, idx + 1, target, &next_env, premises, out, limit)?;
                         premises.pop();
                     }
                 }
@@ -1030,7 +1014,7 @@ impl<'a, S: ProvenanceRelationSource + ?Sized> DagBuilder<'a, '_, S> {
                     text: format!("{} is {val}", is_expr.target),
                     atom: None,
                 });
-                self.search_body(body, idx + 1, target_truth, &next_env, premises, out, limit)?;
+                self.search_body(body, idx + 1, target, &next_env, premises, out, limit)?;
                 premises.pop();
             }
             BodyLiteral::Comparison(comp) => {
@@ -1043,7 +1027,7 @@ impl<'a, S: ProvenanceRelationSource + ?Sized> DagBuilder<'a, '_, S> {
                         text: format!("{lv} {} {rv}", comp_op_str(comp.op)),
                         atom: None,
                     });
-                    self.search_body(body, idx + 1, target_truth, env, premises, out, limit)?;
+                    self.search_body(body, idx + 1, target, env, premises, out, limit)?;
                     premises.pop();
                 }
             }
@@ -1051,35 +1035,32 @@ impl<'a, S: ProvenanceRelationSource + ?Sized> DagBuilder<'a, '_, S> {
                 // Under 3-valued WFS:
                 // - For a `True` head, `not q(...)` requires no matching row in `U_q` (definitely false).
                 // - For an `Undefined` head, `not q(...)` requires no matching row in `L_q` (not definitely true).
-                let bound = self.bound_for_negated(&atom.predicate, target_truth);
+                let bound = self.bound_for_negated(&atom.predicate, target.truth);
                 if let Some(premise) =
                     self.evaluate_negated_premise(atom, bound, PremiseKind::Negated, "not", env)?
                 {
                     premises.push(premise);
-                    self.search_body(body, idx + 1, target_truth, env, premises, out, limit)?;
+                    self.search_body(body, idx + 1, target, env, premises, out, limit)?;
                     premises.pop();
                 }
             }
             BodyLiteral::Epistemic(epi) if epi.negated => {
-                let (bound, kind, prefix) = match epi.op {
-                    EpistemicOp::Know => (RelationBound::Lower, PremiseKind::NotKnow, "not know"),
-                    EpistemicOp::Possible => (
-                        self.bound_for_modal(&epi.atom.predicate, EpistemicOp::Possible),
-                        PremiseKind::NotPossible,
-                        "not possible",
-                    ),
+                let bound = self.bound_for_modal(epi, target);
+                let (kind, prefix) = match epi.op {
+                    EpistemicOp::Know => (PremiseKind::NotKnow, "not know"),
+                    EpistemicOp::Possible => (PremiseKind::NotPossible, "not possible"),
                 };
                 if let Some(premise) =
                     self.evaluate_negated_premise(&epi.atom, bound, kind, prefix, env)?
                 {
                     premises.push(premise);
-                    self.search_body(body, idx + 1, target_truth, env, premises, out, limit)?;
+                    self.search_body(body, idx + 1, target, env, premises, out, limit)?;
                     premises.pop();
                 }
             }
             BodyLiteral::Epistemic(_) | BodyLiteral::Univ(_) => {
                 // Skip non-relational univ clauses after checking reachability.
-                self.search_body(body, idx + 1, target_truth, env, premises, out, limit)?;
+                self.search_body(body, idx + 1, target, env, premises, out, limit)?;
             }
         }
         Ok(())
@@ -1096,16 +1077,20 @@ impl<'a, S: ProvenanceRelationSource + ?Sized> DagBuilder<'a, '_, S> {
         }
     }
 
-    fn bound_for_modal(&self, predicate: &str, op: EpistemicOp) -> RelationBound {
-        match op {
-            EpistemicOp::Know => RelationBound::Lower,
-            EpistemicOp::Possible => {
-                if self.index.is_three_valued(predicate) {
-                    RelationBound::Upper
-                } else {
-                    RelationBound::Lower
-                }
-            }
+    fn bound_for_modal(&self, epi: &EpistemicLiteral, target: &ProvenanceAtom) -> RelationBound {
+        let predicate = &epi.atom.predicate;
+        // A recursive modal follows the active WFS pass. Negation reads the
+        // opposite frozen bound. Completed components keep exact modal semantics.
+        if self.index.same_component(&target.predicate, predicate) {
+            return if epi.negated {
+                self.bound_for_negated(predicate, target.truth)
+            } else {
+                self.bound_for_positive(predicate, target.truth)
+            };
+        }
+        match epi.op {
+            EpistemicOp::Possible if self.index.is_three_valued(predicate) => RelationBound::Upper,
+            _ => RelationBound::Lower,
         }
     }
 
@@ -1551,5 +1536,52 @@ const fn comp_op_str(op: CompOp) -> &'static str {
         CompOp::Le => "<=",
         CompOp::Gt => ">",
         CompOp::Ge => ">=",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recursive_modal_proofs_match_between_session_and_external_source() -> Result<()> {
+        let parsed = xlog_logic::parse_program(
+            r#"
+            #pragma epistemic_mode = faeel
+            pred seed(u32).
+            pred p(u32).
+            pred q(u32).
+            seed(1).
+            p(X) :- seed(X), not possible q(X).
+            q(X) :- seed(X), know p(X).
+        "#,
+        )?;
+        let program = CpuProgram::from_program(parsed.clone())?;
+        let index = ProvenanceProgram::from_normalized_program(
+            &xlog_logic::normalize_program_for_execution(parsed)?,
+            program.schemas().clone(),
+            program.wfs_predicates.clone(),
+        );
+        let mut session = CpuSession::new(program)?;
+        session.evaluate()?;
+        let tuple = [ScalarValue::U32(1)];
+        for (predicate, kind) in [("q", PremiseKind::Know), ("p", PremiseKind::NotPossible)] {
+            let dag = session.explain(predicate, &tuple, 4)?;
+            assert_eq!(dag.target.truth, TruthValue::Undefined);
+            assert!(dag.is_explained(), "missing proof for {predicate}");
+            assert!(dag.root().derivations[0]
+                .premises
+                .iter()
+                .any(|p| p.kind == kind));
+            let external = explain_with_source(
+                &index,
+                &mut CpuSessionSource(&session),
+                predicate,
+                &tuple,
+                4,
+            )?;
+            assert_eq!(external, dag);
+        }
+        Ok(())
     }
 }
