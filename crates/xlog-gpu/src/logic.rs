@@ -3884,7 +3884,7 @@ impl LogicProgram {
         }
 
         let mut cached_store = executor.into_store();
-        detach_shared_store_aliases(provider.as_ref(), &mut cached_store)?;
+        detach_shared_store_aliases(&mut cached_store)?;
         let result = self.logic_result_from_store(provider.as_ref(), &cached_store, stats)?;
         Ok((result, self.bind_materialized_store(cached_store)))
     }
@@ -6825,8 +6825,8 @@ impl LogicProgram {
             lower_store = next_lower;
             upper_store = next_upper;
             if lower_converged && upper_converged {
-                detach_shared_store_aliases(provider.as_ref(), &mut lower_store)?;
-                detach_shared_store_aliases(provider.as_ref(), &mut upper_store)?;
+                detach_shared_store_aliases(&mut lower_store)?;
+                detach_shared_store_aliases(&mut upper_store)?;
                 return Ok((lower_store, upper_store));
             }
         }
@@ -9567,48 +9567,20 @@ fn is_user_visible_relation(name: &str) -> bool {
 /// Detach intra-store shallow aliases (such as `__xlog_query_*` scan outputs or
 /// executor-cached empty templates) before exposing a freshly materialized store.
 ///
-/// Internal (`__*`) relations are detached first so the user predicates they
-/// reference drop back to exclusive ownership without copying user tables.
-fn detach_shared_store_aliases(
-    provider: &CudaKernelProvider,
-    store: &mut RelationStore,
-) -> Result<()> {
-    let mut internal_names: Vec<String> = store
+/// Internal (`__*`) relations sort first (`false < true`) and are privatized via
+/// [`RelationStore::try_get_mut`] so the user predicates they reference drop back
+/// to exclusive ownership without copying user tables or bumping their versions.
+fn detach_shared_store_aliases(store: &mut RelationStore) -> Result<()> {
+    let mut shared_names: Vec<(bool, String)> = store
         .names()
-        .filter(|name| !is_user_visible_relation(name) && store.is_cow_shared(name))
-        .map(ToOwned::to_owned)
+        .filter(|name| store.is_cow_shared(name))
+        .map(|name| (is_user_visible_relation(name), name.to_owned()))
         .collect();
-    internal_names.sort_unstable();
-    for name in internal_names {
-        if !store.is_cow_shared(&name) {
-            continue;
+    shared_names.sort_unstable();
+    for (_, name) in shared_names {
+        if store.is_cow_shared(&name) {
+            let _ = store.try_get_mut(&name)?;
         }
-        let buffer = store.get(&name).ok_or_else(|| {
-            XlogError::Execution(format!(
-                "Internal relation {name} disappeared while detaching shared alias"
-            ))
-        })?;
-        let cloned = provider.clone_buffer(buffer)?;
-        store.put_owned(name, cloned);
-    }
-
-    let mut user_names: Vec<String> = store
-        .names()
-        .filter(|name| is_user_visible_relation(name) && store.is_cow_shared(name))
-        .map(ToOwned::to_owned)
-        .collect();
-    user_names.sort_unstable();
-    for name in user_names {
-        if !store.is_cow_shared(&name) {
-            continue;
-        }
-        let buffer = store.get(&name).ok_or_else(|| {
-            XlogError::Execution(format!(
-                "Relation {name} disappeared while detaching shared alias"
-            ))
-        })?;
-        let cloned = provider.clone_buffer(buffer)?;
-        store.put_owned(name, cloned);
     }
     Ok(())
 }
