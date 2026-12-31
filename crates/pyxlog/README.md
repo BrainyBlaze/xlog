@@ -402,6 +402,22 @@ one-element `uint32` tensor. The mask above keeps the shape fixed without
 reading the count on the host. A zero length proves the base unsatisfiable
 only for `MINIMAL`.
 
+Pass an XLOG `DeviceColumn` directly to reuse its current logical length on
+the GPU. The producing program or solver must share the receiving solver's
+provider. Use the same solver or create both sessions with one `GpuContext`.
+For example, the following repeats the search over just the returned prefix.
+
+```python
+again = session.extract_mus_device(result.core)
+```
+
+The same rule applies to signed `int32` literal columns from
+`take_device_bounds`. A column carries values and the current device count.
+Check the original status before treating a result as a proven core. A plain DLPack
+tensor such as `torch.from_dlpack(result.core)` covers the full capacity, so zero padding
+is invalid input. Order any external writes to either the data or count
+onto the default CUDA stream before reusing a native column.
+
 | Device status (one `int32`) | Meaning |
 | --- | --- |
 | `MINIMAL` | Removing any one member of the returned core restores satisfiability. |

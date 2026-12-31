@@ -37,6 +37,18 @@ fn consumer_stream(stream: Option<i64>) -> PyResult<u64> {
     }
 }
 
+impl DeviceColumn {
+    /// Preserve the live count when another XLOG operation takes this column.
+    pub(crate) fn retain_buffer(&self) -> PyResult<CudaBuffer> {
+        let index = self
+            .index
+            .ok_or_else(|| PyValueError::new_err("Expected a data column, received a row count"))?;
+        self.table
+            .retain_owned_column(index)
+            .map_err(types::xlog_err)
+    }
+}
+
 #[pymethods]
 impl DeviceColumn {
     fn __dlpack_device__(&self) -> (i32, usize) {

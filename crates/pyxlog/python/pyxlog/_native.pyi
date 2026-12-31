@@ -3633,7 +3633,7 @@ class GpuSatSession:
     def extract_mus_device(
         self, assumptions: Any, *, max_conflicts: int = 0
     ) -> DeviceMusResult:
-        """Consume a 1D int32 CUDA DLPack vector. Search outcomes stay on device."""
+        """Use a same-provider int32 DeviceColumn prefix or a full 1D int32 CUDA DLPack vector."""
         ...
     def host_transfer_stats(self) -> dict[str, int]:
         """Cumulative provider counts including launch metadata and final observations."""

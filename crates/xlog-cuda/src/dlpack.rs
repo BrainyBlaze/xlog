@@ -412,6 +412,49 @@ pub struct DlpackTable {
 }
 
 impl DlpackTable {
+    /// Retain the selected XLOG-owned column and its live device count.
+    ///
+    /// The new buffer aliases both tracked allocations, including for an empty
+    /// column. It inherits neither a host count nor an ordering certificate,
+    /// since a DLPack consumer may have changed the data. Order any external
+    /// writes before using the view and keep it read-only while shared.
+    pub fn retain_owned_column(&self, col_idx: usize) -> Result<CudaBuffer> {
+        let source = self.buffer.schema();
+        let (column, label) = source
+            .columns
+            .get(col_idx)
+            .zip(source.column_sort_label(col_idx))
+            .ok_or_else(|| XlogError::Kernel(format!("Missing column {col_idx} or sort label")))?;
+        let Some(CudaColumn::Owned(data)) = self.buffer.column(col_idx) else {
+            return Err(XlogError::Kernel(format!(
+                "Column {col_idx} requires XLOG-owned storage"
+            )));
+        };
+        let count = self.buffer.num_rows_device();
+        if count.len() != 1 || data.memory_manager_ptr_value() != count.memory_manager_ptr_value() {
+            return Err(XlogError::Kernel(
+                "Expected a single row count owned by the column's provider".into(),
+            ));
+        }
+        let width = column.1.size_bytes();
+        let capacity = self.buffer.num_rows();
+        if capacity > (data.len() / width) as u64 || !data.device_ptr().is_multiple_of(width as u64)
+        {
+            return Err(XlogError::Kernel(format!(
+                "Invalid storage for column {col_idx} with capacity {capacity}"
+            )));
+        }
+        let schema = Schema::new(vec![column.clone()])
+            .with_sort_labels(vec![label.to_owned()])
+            .map_err(XlogError::Kernel)?;
+        Ok(CudaBuffer::from_columns(
+            vec![CudaColumn::Owned(data.retain())],
+            capacity,
+            count.retain(),
+            schema,
+        ))
+    }
+
     /// Export a column after waiting for its recorded producer uses. This legacy
     /// managed-tensor interface has no consumer-stream argument or sync event.
     pub fn column(&self, col_idx: usize) -> Result<DlpackManagedTensor> {

@@ -4,7 +4,7 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PySequence};
 use xlog_core::{ScalarType, Schema};
-use xlog_cuda::{CudaBuffer, CudaKernelProvider};
+use xlog_cuda::{CudaBuffer, CudaKernelProvider, DlpackManagedTensor};
 use xlog_prob::exact::GpuConfig;
 use xlog_solve::{
     GpuCdclAssumptionOutcome, GpuCdclConfig, GpuCdclSolver, GpuCdclWorkspace, GpuCnf, GpuDeviceMus,
@@ -162,9 +162,10 @@ impl GpuSatSession {
         pack_assumption_result(py, status, assignment, core, conflicts)
     }
 
-    /// Minimize one contiguous int32 CUDA vector of signed DIMACS assumptions.
-    /// The input and result stay on device. Read DeviceMusResult.status for the
-    /// search outcome. A zero conflict limit means unlimited search.
+    /// Minimize a signed int32 CUDA vector of DIMACS assumptions.
+    /// A native column from this provider uses its current device count.
+    /// Other DLPack inputs use the whole vector. Read DeviceMusResult.status
+    /// for the outcome. A zero conflict limit means unlimited search.
     #[pyo3(signature = (assumptions, *, max_conflicts=0))]
     fn extract_mus_device(
         &mut self,
@@ -172,10 +173,22 @@ impl GpuSatSession {
         assumptions: &Bound<'_, PyAny>,
         max_conflicts: u32,
     ) -> PyResult<DeviceMusResult> {
-        let tensor = dlpack_from_py(assumptions)?;
+        enum Assumptions {
+            Column(CudaBuffer),
+            Tensor(DlpackManagedTensor),
+        }
+        let input = match assumptions.cast::<DeviceColumn>() {
+            Ok(column) => Assumptions::Column(column.get().retain_buffer()?),
+            Err(_) => Assumptions::Tensor(dlpack_from_py(assumptions)?),
+        };
         let result = py
             .detach(|| {
-                let buffer = self.provider.from_dlpack_tensors(vec![tensor])?;
+                let buffer = match input {
+                    Assumptions::Column(buffer) => buffer,
+                    Assumptions::Tensor(tensor) => {
+                        self.provider.from_dlpack_tensors(vec![tensor])?
+                    }
+                };
                 self.solver.extract_mus_device_ws(
                     &mut self.workspace,
                     &self.cnf,

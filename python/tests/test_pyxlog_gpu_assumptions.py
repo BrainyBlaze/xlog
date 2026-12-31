@@ -122,6 +122,97 @@ def test_device_core_is_owned_and_stream_ordered_without_provider_transfers():
         assert other.tolist() == [-1, 0]
 
 
+def test_device_core_reuse_preserves_the_logical_prefix_across_sat_sessions():
+    import torch
+
+    context = pyxlog.GpuContext(memory_mb=512)
+    origin = context.sat_session([[1], [-2, -3]], num_vars=4)
+    target = context.sat_session([[-2, -3]], num_vars=4)
+    other = pyxlog.GpuContext(memory_mb=512).sat_session([[-2, -3]], num_vars=4)
+    source = torch.tensor([4, 2, 2, 3], device="cuda", dtype=torch.int32)
+    before = target.host_transfer_stats()
+    first = origin.extract_mus_device(source)
+    repeated = origin.extract_mus_device(first.core)
+    transferred = target.extract_mus_device(repeated.core)
+    # A plain DLPack vector describes all four entries, including the zero padding.
+    padded = target.extract_mus_device(torch.from_dlpack(first.core))
+    assert target.host_transfer_stats() == before
+
+    with pytest.raises(RuntimeError, match="different provider"):
+        other.extract_mus_device(first.core)
+    with pytest.raises(ValueError, match="data column"):
+        target.extract_mus_device(first.core_len)
+    with pytest.raises(RuntimeError, match="i32"):
+        target.extract_mus_device(first.conflicts)
+    del context, origin, source, first, repeated
+    assert torch.from_dlpack(transferred.status).item() == pyxlog.DeviceMusResult.MINIMAL
+    assert torch.from_dlpack(transferred.core_len).item() == 2
+    core = torch.from_dlpack(transferred.core)
+    assert sorted(core[:2].tolist()) == [2, 3] and core[2:].tolist() == [0, 0]
+    assert torch.from_dlpack(padded.status).item() == pyxlog.DeviceMusResult.ERROR
+    assert torch.from_dlpack(padded.error).item() == pyxlog.DeviceMusResult.INVALID_INPUT
+
+
+def test_native_column_reuse_reads_the_current_device_count_and_rejects_overflow():
+    import torch
+
+    session = pyxlog.GpuSatSession([[-2, -3]], num_vars=4)
+    with torch.cuda.stream(torch.cuda.default_stream()):
+        source = torch.tensor([2, 3, 4], device="cuda", dtype=torch.int32)
+        result = session.extract_mus_device(source)
+        count = torch.from_dlpack(result.core_len).view(torch.int32)
+        before = session.host_transfer_stats()
+        count.zero_()
+        empty = session.extract_mus_device(result.core)
+        count.fill_(4)
+        bad = session.extract_mus_device(result.core)
+        count.fill_(2)
+        restored = session.extract_mus_device(result.core)
+        assert session.host_transfer_stats() == before
+        assert torch.from_dlpack(empty.status).item() == pyxlog.DeviceMusResult.SAT
+        assert torch.from_dlpack(bad.status).item() == pyxlog.DeviceMusResult.ERROR
+        assert torch.from_dlpack(bad.error).item() == pyxlog.DeviceMusResult.INVALID_INPUT
+        assert torch.from_dlpack(bad.core_len).item() == 0
+        assert torch.from_dlpack(restored.status).item() == pyxlog.DeviceMusResult.MINIMAL
+        assert torch.from_dlpack(restored.core_len).item() == 2
+
+
+def test_gpu_logic_bounds_feed_independent_sat_queries_with_their_own_counts():
+    import torch
+
+    context = pyxlog.GpuContext(memory_mb=512)
+    logic = context.compile_logic(
+        """
+        #pragma epistemic_mode = faeel
+        pred edge(i32, i32).
+        pred literal(i32).
+        edge(2, 3).
+        edge(3, 2).
+        literal(X) :- edge(X, Y), not know literal(Y).
+        ?- literal(X).
+        """
+    ).session()
+    solver = context.sat_session([[1], [-2, -3]], num_vars=4)
+    logic.evaluate()
+    bounds = logic.take_device_bounds(["literal"], copy_shared=True)["literal"]
+    lower, upper = bounds.lower.columns[0], bounds.upper.columns[0]
+    del bounds
+    before = solver.host_transfer_stats()
+    logic.set_strict_deterministic_d2h(True)
+    try:
+        certain = solver.extract_mus_device(lower)
+        possible = solver.extract_mus_device(upper)
+    finally:
+        logic.set_strict_deterministic_d2h(False)
+    assert solver.host_transfer_stats() == before
+    del context, logic, solver, lower, upper
+    assert torch.from_dlpack(certain.status).item() == pyxlog.DeviceMusResult.SAT
+    assert torch.from_dlpack(certain.core_len).item() == 0
+    assert torch.from_dlpack(possible.status).item() == pyxlog.DeviceMusResult.MINIMAL
+    assert torch.from_dlpack(possible.core_len).item() == 2
+    assert sorted(torch.from_dlpack(possible.core)[:2].tolist()) == [2, 3]
+
+
 def test_device_core_distinguishes_empty_proof_unknown_and_trimmed():
     import torch
 
