@@ -17,6 +17,7 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- *(pyxlog)* fork a GPU logic session with `fork_cow()`, retaining evaluated bounds and fact evidence while isolating delta changes and writable exports.
 - *(pyxlog)* report every violated ordinary constraint on staged batch rejection, project distinct keys across constraints and export full witnesses or keys as CUDA DLPack columns.
 - *(pyxlog)* explain typed targets from a session snapshot with `explain` or `explain_many`. A batch shares relation downloads. Provider metadata reads are visible separately from payload statistics.
 - *(pyxlog)* evaluate persistent WFS sessions, export undefined tuples, compare both query bounds in delta diagnostics and expose immutable constraint samples on rejection.

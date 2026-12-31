@@ -54,7 +54,7 @@ def test_runtime_methods_are_native_descriptors() -> None:
     ):
         assert getattr(pyxlog, name) is getattr(native, name)
     assert pyxlog.DEFAULT_MAX_DERIVATIONS_PER_ATOM == native.DEFAULT_MAX_DERIVATIONS_PER_ATOM
-    for name in ("explain", "explain_many", "untracked_metadata_dtoh_count"):
+    for name in ("explain", "explain_many", "fork_cow", "untracked_metadata_dtoh_count"):
         method = vars(native.LogicRelationSession)[name]
         assert inspect.ismethoddescriptor(method)
         assert method.__objclass__ is native.LogicRelationSession
@@ -75,6 +75,7 @@ def test_runtime_methods_are_native_descriptors() -> None:
 
 
 def test_runtime_api_signatures_keep_public_controls() -> None:
+    assert list(inspect.signature(pyxlog.LogicRelationSession.fork_cow).parameters) == ["self"]
     batch = inspect.signature(pyxlog.LogicRelationSession.apply_relation_delta_batch)
     for name in ("constraint_key", "constraint_tensors"):
         assert batch.parameters[name].kind is inspect.Parameter.KEYWORD_ONLY

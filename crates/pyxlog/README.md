@@ -238,6 +238,40 @@ Sessions of one compiled program share a provider. Its counters exclude
 copies issued directly through CUDA. Use a device trace for end-to-end
 transfer claims.
 
+## Forking a session
+
+Use `session.fork_cow()` to explore an alternative while keeping the parent
+available. For example, from the evaluated two-cycle above, deleting one
+edge resolves the cycle in the child.
+
+```python
+import torch
+
+child = session.fork_cow()
+child.apply_relation_delta(
+    "edge",
+    delete_columns=[
+        torch.tensor([2], device="cuda:0", dtype=torch.int32),
+        torch.tensor([1], device="cuda:0", dtype=torch.int32),
+    ],
+)
+assert child.undefined_tuples("cyc") == []
+assert child.export_relation_rows("cyc") == [["1"]]
+assert session.undefined_tuples("cyc") == [(1,), (2,)]
+```
+
+A fork retains the inputs, fact evidence, relation generations and any
+evaluated snapshot, including both WFS bounds. It starts with no callbacks,
+delta report or mutable executor. If the parent has no evaluated snapshot,
+call `evaluate()` on the child before asking for derived results.
+
+The branches share a compiled program, provider, memory budget, transfer
+counters and strict transfer setting. Owned buffers share device allocations
+at fork time. External storage is copied for isolation. A later update can
+copy data on the GPU when building an executor and staging a new snapshot.
+`export_relation()` and `export_relation_with_provenance()` return writable
+device copies. Mutating an exported tensor cannot change either branch.
+
 ## Repeated SAT queries and minimal conflicts
 
 `GpuSatSession` uploads a formula in conjunctive normal form (CNF) once and

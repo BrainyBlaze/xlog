@@ -39,7 +39,7 @@ def _first_prob(result) -> float:
     return float(from_dlpack(result.prob).cpu().reshape(-1)[0])
 
 
-def test_session_uses_both_wfs_bounds_and_keeps_them_on_delta_rejection() -> None:
+def _wfs_cycle_session():
     program = pyxlog.LogicProgram.compile(
         """
         #pragma epistemic_mode = faeel
@@ -54,7 +54,55 @@ def test_session_uses_both_wfs_bounds_and_keeps_them_on_delta_rejection() -> Non
         """,
         memory_mb=256,
     )
-    session = program.session()
+    return program.session()
+
+
+def test_fork_cow_keeps_both_wfs_bounds_and_separate_hypotheses() -> None:
+    parent = _wfs_cycle_session()
+    parent.evaluate()
+    before = parent.explain("cyc", (1,)).to_dict()
+    parent.reset_deterministic_d2h_violations()
+    parent.set_strict_deterministic_d2h(True)
+    try:
+        reads = parent.untracked_metadata_dtoh_count()
+        allocated = parent.memory_stats()["allocated_bytes"]
+        left, right = parent.fork_cow(), parent.fork_cow()
+        assert parent.untracked_metadata_dtoh_count() == reads
+        assert parent.deterministic_d2h_violation_count() == 0
+        assert parent.memory_stats()["allocated_bytes"] == allocated
+    finally:
+        parent.set_strict_deterministic_d2h(False)
+    for branch in (left, right):
+        assert branch.undefined_tuples("cyc") == [(1,), (2,)]
+        assert branch.explain("cyc", (1,)).to_dict() == before
+
+    def column(value):
+        return torch.tensor([value], device="cuda", dtype=torch.int32)
+
+    def cut(x, y):
+        return {"name": "edge", "delete_columns": [column(x), column(y)]}
+
+    with pytest.raises(pyxlog.ConstraintViolationError) as rejected:
+        left.apply_relation_delta_batch(
+            [cut(2, 1), {"name": "forbidden", "insert_columns": [column(99)]}],
+            constraint_key="X",
+        )
+    assert rejected.value.constraint_keys.values == (99,)
+    assert left.undefined_tuples("cyc") == [(1,), (2,)]
+    left.apply_relation_delta_batch([cut(2, 1)])
+    assert right.undefined_tuples("cyc") == [(1,), (2,)]
+    right.apply_relation_delta_batch([cut(1, 2)])
+    assert parent.undefined_tuples("cyc") == [(1,), (2,)]
+    assert parent.explain("cyc", (1,)).to_dict() == before
+    for branch, true_value in ((left, 1), (right, 2)):
+        assert branch.undefined_tuples("cyc") == []
+        assert branch.export_relation_rows("cyc") == [[str(true_value)]]
+        assert branch.explain("cyc", (true_value,)).target.truth == "true"
+        assert branch.explain("cyc", (3 - true_value,)).target.truth == "false"
+
+
+def test_session_uses_both_wfs_bounds_and_keeps_them_on_delta_rejection() -> None:
+    session = _wfs_cycle_session()
 
     def column(value: int):
         return torch.tensor([value], device="cuda", dtype=torch.int32)

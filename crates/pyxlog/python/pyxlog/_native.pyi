@@ -2054,6 +2054,14 @@ class LogicRelationSession:
     WFS deltas recompute both bounds before replacing the previous snapshot.
     """
 
+    def fork_cow(self) -> LogicRelationSession:
+        """Fork inputs, evidence, generations and any evaluated snapshot.
+
+        The program, provider, memory budget and transfer controls are shared.
+        Callbacks, the last delta report and the mutable executor stay local.
+        """
+        ...
+
     def put_relation(self, name: str, dlpack_columns: Any) -> None:
         """Snapshot DLPack columns into a persistent session relation."""
         ...
@@ -2269,7 +2277,7 @@ class LogicRelationSession:
         ...
 
     def export_relation(self, name: str) -> list[Any]:
-        """Export the named relation as a list of DLPack column capsules."""
+        """Export a writable copy of the input as DLPack column capsules."""
         ...
 
     def export_relation_rows(self, name: str) -> list[list[str]]:
@@ -2279,7 +2287,7 @@ class LogicRelationSession:
     def export_relation_with_provenance(
         self, name: str
     ) -> _RelationProvenanceExport:
-        """Export DLPack columns with their exact version-1 provenance manifest."""
+        """Export writable column copies and the exact version-1 provenance manifest."""
         ...
 
     def remove_relation(self, name: str) -> bool:

@@ -1380,6 +1380,123 @@ def _reject_witness_batch(session, **options):
     return caught.value
 
 
+def _checked_fork(parent):
+    parent.reset_host_transfer_stats()
+    parent.reset_deterministic_d2h_violations()
+    parent.set_strict_deterministic_d2h(True)
+    try:
+        allocated = parent.memory_stats()["allocated_bytes"]
+        reads = parent.untracked_metadata_dtoh_count()
+        child = parent.fork_cow()
+        assert child.strict_deterministic_d2h_enabled()
+        assert parent.memory_stats()["allocated_bytes"] == allocated
+        assert parent.untracked_metadata_dtoh_count() == reads
+        assert parent.host_transfer_stats()["dtoh_calls"] == 0
+        assert parent.deterministic_d2h_violation_count() == 0
+    finally:
+        parent.set_strict_deterministic_d2h(False)
+    assert not child.strict_deterministic_d2h_enabled()
+    assert child.delta_stats()["status"] == "unavailable"
+    return child
+
+
+def test_fork_cow_keeps_evidence_and_generations_but_detaches_callbacks_and_exports():
+    original = (1, 2, 3, 4)
+    common = (2, 3, 4, 5)
+    extra = (3, 4, 5, 6)
+    parent = _session()
+    parent.put_relation_with_provenance(
+        "transfer",
+        _transfer_columns(rows=(original,)),
+        roles=TRANSFER_ROLES,
+        facts=[_fact(original)],
+    )
+    parent_events, child_events = [], []
+    parent.register_relation_callback(parent_events.append)
+    parent.insert_relation(
+        "transfer", _transfer_columns(rows=(common,)), facts=[_fact(common)]
+    )
+    before = parent.evidence("transfer")
+    child = _checked_fork(parent)
+    assert child.evidence("transfer") == before
+    child.register_relation_callback(child_events.append)
+    payload = child.export_relation_with_provenance("transfer")
+    parent_columns = parent.export_relation("transfer")
+    tensors = [torch.from_dlpack(c) for c in payload["columns"] + parent_columns]
+    for tensor in tensors:
+        tensor.view(torch.int32).fill_(77)
+    torch.cuda.synchronize()
+    for branch in (parent, child):
+        assert _exported_rows(branch, "transfer") == [original, common]
+        assert branch.evidence("transfer") == before
+    assert not child_events
+    child.insert_relation(
+        "transfer", _transfer_columns(rows=(extra,)), facts=[_fact(extra)]
+    )
+    assert child.delta_stats()["planner_telemetry"]["cache_reused"]
+    assert _exported_rows(child, "transfer") == [original, common, extra]
+    assert _fact_sources(child.relation("transfer").provenance(), extra) == ["extractor-output"]
+    assert parent.evidence("transfer") == before
+    assert [event["generation"] for event in parent_events] == [1]
+    parent.delete_relation("transfer", _transfer_columns(rows=(original,)))
+    assert _exported_rows(parent, "transfer") == [common]
+    assert _exported_rows(child, "transfer") == [original, common, extra]
+    assert [event["generation"] for event in child_events] == [2]
+    assert [event["generation"] for event in parent_events] == [1, 2]
+    assert child.remove_relation("transfer")
+    assert _exported_rows(parent, "transfer") == [common]
+
+
+def test_fork_cow_keeps_recursive_snapshots_and_isolates_failed_retries():
+    parent = _session(
+        """
+        pred edge(u32, u32).
+        pred reach(u32, u32).
+        pred forbidden(u32).
+        reach(X, Y) :- edge(X, Y).
+        reach(X, Z) :- reach(X, Y), edge(Y, Z).
+        :- forbidden(K).
+        ?- reach(X, Y).
+        """
+    )
+    parent.put_relation_rows("edge", [["1", "2"], ["2", "3"]])
+    cold = _checked_fork(parent)
+    with pytest.raises(RuntimeError, match="evaluate"):
+        cold.explain("reach", (1, 3))
+    parent.evaluate()
+    proof = parent.explain("reach", (1, 3)).to_dict()
+    child = _checked_fork(parent)
+    assert child.explain("reach", (1, 3)).to_dict() == proof
+    grandchild = _checked_fork(child)
+
+    def cut(x, y):
+        return {"name": "edge", "delete_columns": [_witness_column([x]), _witness_column([y])]}
+
+    stats = child.apply_relation_delta_batch([cut(2, 3)])
+    assert stats["planner_telemetry"]["cache_reused"]
+    assert child.export_relation_rows("reach") == [["1", "2"]]
+    assert child.explain("reach", (1, 3)).target.truth == "false"
+    with pytest.raises(pyxlog.ConstraintViolationError) as caught:
+        grandchild.apply_relation_delta_batch(
+            [cut(1, 2), {"name": "forbidden", "insert_columns": [_witness_column([42])]}],
+            constraint_key="K",
+        )
+    assert caught.value.constraint_keys.values == (42,)
+    assert _exported_rows(grandchild, "edge") == [(1, 2), (2, 3)]
+    assert parent.explain("reach", (1, 3)).to_dict() == proof
+    grandchild.evaluate()
+    assert grandchild.explain("reach", (1, 3)).to_dict() == proof
+    grandchild.apply_relation_delta_batch([cut(1, 2)])
+    assert grandchild.export_relation_rows("reach") == [["2", "3"]]
+    parent.clear_relations()
+    del parent
+    gc.collect()
+    cold.evaluate()
+    assert cold.explain("reach", (1, 3)).to_dict() == proof
+    assert child.export_relation_rows("reach") == [["1", "2"]]
+    assert grandchild.export_relation_rows("reach") == [["2", "3"]]
+
+
 def test_rejection_reports_every_constraint_and_complete_distinct_keys():
     session = _witness_session()
     events = []
