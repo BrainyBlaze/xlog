@@ -1828,54 +1828,44 @@ impl super::CudaKernelProvider {
         d_prefix_sum: &impl DeviceRead<u32>,
         d_out_count: TrackedCudaSlice<u32>,
     ) -> Result<CudaBuffer> {
-        self.compact_buffer_by_device_mask_device_count_known(
-            input,
-            d_mask,
-            d_prefix_sum,
-            d_out_count,
-            None,
-        )
+        let rows = if d_mask.device_view().is_empty() {
+            0
+        } else {
+            self.dtoh_scalar_untracked(&d_out_count, 0)?
+        };
+        self.compact_masked_prefix(input, d_mask, d_prefix_sum, d_out_count, Some(rows))
     }
 
-    pub(crate) fn compact_buffer_by_device_mask_device_count_known(
+    fn compact_mask_span(input: &CudaBuffer, mask_len: usize, prefix_len: usize) -> Result<u32> {
+        let span = u32::try_from(mask_len).map_err(|_| {
+            XlogError::Kernel(format!("Compaction mask length {mask_len} exceeds u32"))
+        })?;
+        if prefix_len < mask_len || u64::from(span) > input.num_rows() {
+            return Err(XlogError::Kernel(format!(
+                "Compaction mask length {mask_len} exceeds prefix length {prefix_len} or input capacity {}",
+                input.num_rows()
+            )));
+        }
+        Ok(span)
+    }
+
+    /// Compact the masked prefix while keeping the device count authoritative.
+    /// Pass a count only if it was already observed. A device-only result has
+    /// the mask's capacity and initialized padding for fixed-size CUDA views.
+    pub(super) fn compact_masked_prefix(
         &self,
         input: &CudaBuffer,
         d_mask: &impl DeviceRead<u8>,
         d_prefix_sum: &impl DeviceRead<u32>,
         d_out_count: TrackedCudaSlice<u32>,
-        known_output_rows: Option<u64>,
+        known_output_rows: Option<u32>,
     ) -> Result<CudaBuffer> {
         let d_mask = &d_mask.device_view();
         let d_prefix_sum = &d_prefix_sum.device_view();
-        let mask_len = u32::try_from(d_mask.len()).map_err(|_| {
-            XlogError::Kernel(format!(
-                "compact_buffer_by_device_mask_device_count: mask len {} exceeds u32::MAX",
-                d_mask.len()
-            ))
-        })?;
-        let prefix_len = u32::try_from(d_prefix_sum.len()).map_err(|_| {
-            XlogError::Kernel(format!(
-                "compact_buffer_by_device_mask_device_count: prefix sum len {} exceeds u32::MAX",
-                d_prefix_sum.len()
-            ))
-        })?;
-        if prefix_len < mask_len {
-            return Err(XlogError::Kernel(format!(
-                "compact_buffer_by_device_mask_device_count: prefix sum len {} < mask len {}",
-                prefix_len, mask_len
-            )));
-        }
-        if mask_len as u64 > input.num_rows() {
-            return Err(XlogError::Kernel(format!(
-                "compact_buffer_by_device_mask_device_count: mask len {} > row cap {}",
-                mask_len,
-                input.num_rows()
-            )));
-        }
-        if mask_len == 0 {
+        let n = Self::compact_mask_span(input, d_mask.len(), d_prefix_sum.len())?;
+        if n == 0 {
             return self.create_empty_buffer(input.schema.clone());
         }
-        let n = mask_len;
         let device = self.device.inner();
 
         let compact_fn = device
@@ -1892,69 +1882,47 @@ impl super::CudaKernelProvider {
             shared_mem_bytes: 0,
         };
 
-        // The compact kernel only writes `output_rows` elements, but downstream
-        // metadata must still remember the logical span covered by the mask.
-        // This keeps host-visible `row_cap` aligned with the masked prefix while
-        // the device-side row count tracks the actual compacted cardinality.
-        let output_rows = match known_output_rows {
-            Some(rows) => rows,
-            None => self.dtoh_scalar_untracked(&d_out_count, 0)? as u64,
-        };
         let row_cap = u64::from(n);
-
-        if output_rows == 0 {
-            let mut new_columns = Vec::with_capacity(input.columns.len());
-            for col_idx in 0..input.columns.len() {
-                let elem_size = input
-                    .schema
-                    .column_type(col_idx)
-                    .map(|t| t.size_bytes())
-                    .unwrap_or(4);
-                let output_bytes = (row_cap as usize) * elem_size;
-                new_columns.push(self.memory.alloc::<u8>(output_bytes)?.into());
-            }
-            return Ok(CudaBuffer::from_columns_with_host_count(
-                new_columns,
-                row_cap,
-                d_out_count,
-                input.schema.clone(),
-                0,
-            ));
-        }
-
-        if output_rows == row_cap
+        if known_output_rows == Some(n)
             && input.cached_row_count() == Some(n)
             && input.num_rows() == row_cap
         {
             return self.retain_buffer_shallow(input);
         }
 
-        let mut new_columns = Vec::with_capacity(input.columns.len());
-        for col_idx in 0..input.columns.len() {
-            let src_col = input
-                .column(col_idx)
-                .ok_or_else(|| XlogError::Kernel(format!("Column {} not found", col_idx)))?;
-
+        let mut new_columns = Vec::with_capacity(input.arity());
+        for (index, src_col) in input.columns().iter().enumerate() {
             let elem_size = input
                 .schema
-                .column_type(col_idx)
-                .map(|t| t.size_bytes())
-                .unwrap_or(4) as u32;
-
-            let output_bytes = (row_cap as usize) * (elem_size as usize);
-            let dst_col = self.memory.alloc::<u8>(output_bytes)?;
-
-            // SAFETY: Kernel signature matches:
-            // compact_bytes_by_mask(input, mask, prefix_sum, num_rows, elem_size, output)
-            // SAFETY: kernel arguments match the PTX signature; device buffers were allocated with sufficient size
-            unsafe {
-                compact_fn.clone().launch(
-                    config,
-                    (src_col, d_mask, d_prefix_sum, n, elem_size, &dst_col),
-                )
+                .column_type(index)
+                .ok_or_else(|| XlogError::Kernel(format!("Missing column type at {index}")))?
+                .size_bytes();
+            let mut dst_col = self.memory.alloc::<u8>(n as usize * elem_size)?;
+            if known_output_rows.is_none() {
+                // A fixed-capacity consumer can observe the entire allocation.
+                // The gather only writes the prefix of surviving rows.
+                device
+                    .memset_zeros_async(&mut dst_col)
+                    .map_err(|e| XlogError::Kernel(format!("Zero compacted column: {e}")))?;
             }
-            .map_err(|e| XlogError::Kernel(format!("compact_bytes_by_mask failed: {}", e)))?;
-
+            if known_output_rows != Some(0) {
+                // SAFETY: mask and prefix cover n rows. The compacted rank
+                // of every selected row is below the allocated n elements.
+                unsafe {
+                    compact_fn.clone().launch(
+                        config,
+                        (
+                            src_col,
+                            d_mask,
+                            d_prefix_sum,
+                            n,
+                            elem_size as u32,
+                            &mut dst_col,
+                        ),
+                    )
+                }
+                .map_err(|e| XlogError::Kernel(format!("compact_bytes_by_mask failed: {e}")))?;
+            }
             new_columns.push(dst_col.into());
         }
 
@@ -1962,13 +1930,12 @@ impl super::CudaKernelProvider {
             self.device.synchronize()?;
         }
 
-        Ok(CudaBuffer::from_columns_with_host_count(
-            new_columns,
-            row_cap,
-            d_out_count,
-            input.schema.clone(),
-            output_rows as u32,
-        ))
+        let result =
+            CudaBuffer::from_columns(new_columns, row_cap, d_out_count, input.schema.clone());
+        if let Some(rows) = known_output_rows {
+            result.set_cached_row_count_if_unset(rows);
+        }
+        Ok(result)
     }
 
     fn compact_buffer_by_device_mask(
