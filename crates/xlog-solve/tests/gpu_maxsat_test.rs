@@ -1,21 +1,11 @@
-use std::sync::Arc;
+mod common;
 
-use xlog_core::MemoryBudget;
-use xlog_cuda::{CudaKernelProvider, CudaProviderBuilder};
+use common::try_provider;
 use xlog_solve::{GpuMaxSatConfig, GpuMaxSatSolver, MaxSatStatus, WcnfInstance};
-
-fn create_gpu_provider() -> Option<Arc<CudaKernelProvider>> {
-    let budget = MemoryBudget::with_limit(1024 * 1024 * 1024);
-    CudaProviderBuilder::new(0, budget)
-        .build()
-        .ok()
-        .map(Arc::new)
-}
 
 #[test]
 fn gpu_maxsat_solves_weighted_partial_wcnf_to_exact_optimum() {
-    let Some(provider) = create_gpu_provider() else {
-        eprintln!("Skipping test: no CUDA device available");
+    let Some(provider) = try_provider() else {
         return;
     };
 
@@ -48,8 +38,7 @@ p wcnf 4 7 1000
 
 #[test]
 fn gpu_maxsat_reports_unsat_for_inconsistent_hard_clauses() {
-    let Some(provider) = create_gpu_provider() else {
-        eprintln!("Skipping test: no CUDA device available");
+    let Some(provider) = try_provider() else {
         return;
     };
 
@@ -70,8 +59,7 @@ h -1 0
 
 #[test]
 fn gpu_maxsat_solves_plain_cnf_with_zero_cost() {
-    let Some(provider) = create_gpu_provider() else {
-        eprintln!("Skipping test: no CUDA device available");
+    let Some(provider) = try_provider() else {
         return;
     };
 
@@ -93,8 +81,7 @@ p cnf 3 3
 
 #[test]
 fn gpu_maxsat_oll_proves_optimal_on_200_var_one_hot_dag_hubo_cluster() {
-    let Some(provider) = create_gpu_provider() else {
-        eprintln!("Skipping test: no CUDA device available");
+    let Some(provider) = try_provider() else {
         return;
     };
 

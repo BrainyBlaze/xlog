@@ -1,6 +1,8 @@
+mod common;
+
+use common::try_provider;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
-use xlog_core::MemoryBudget;
 use xlog_cuda::CudaKernelProvider;
 
 use xlog_solve::{
@@ -18,24 +20,6 @@ fn solver_test_lock() -> MutexGuard<'static, ()> {
     LOCK.get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn try_provider() -> Option<Arc<CudaKernelProvider>> {
-    match xlog_cuda::CudaProviderBuilder::new(0, MemoryBudget::with_limit(1024 * 1024 * 1024))
-        .build()
-    {
-        Ok(p) => Some(Arc::new(p)),
-        Err(e) if std::env::var("XLOG_REQUIRE_CUDA").as_deref() == Ok("1") => {
-            panic!("XLOG_REQUIRE_CUDA=1 but CUDA kernel provider initialization failed: {e}")
-        }
-        Err(e) => {
-            eprintln!(
-                "Skipping test: failed to create CUDA kernel provider: {}",
-                e
-            );
-            None
-        }
-    }
 }
 
 #[test]
