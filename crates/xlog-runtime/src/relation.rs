@@ -5,7 +5,6 @@
 //! execution.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use xlog_core::{Schema, XlogError};
@@ -58,7 +57,6 @@ pub struct RelationStore {
 struct VersionedCudaBuffer {
     buffer: CudaBuffer,
     version: u64,
-    cow_shared: AtomicBool,
 }
 
 impl RelationStore {
@@ -108,30 +106,29 @@ impl RelationStore {
 
         for (name, entry) in &self.relations {
             let buffer = self.provider.retain_buffer_shallow(&entry.buffer)?;
-            entry.cow_shared.store(true, Ordering::Release);
             forked.relations.insert(
                 name.clone(),
                 VersionedCudaBuffer {
                     buffer,
                     version: entry.version,
-                    cow_shared: AtomicBool::new(true),
                 },
             );
         }
         Ok(forked)
     }
 
-    /// Return `true` when `name` exists and its GPU buffers are currently
-    /// copy-on-write shared with another [`RelationStore`] created via
-    /// [`Self::fork_cow`].
+    /// Return `true` when `name` exists and any of its GPU buffers are shared
+    /// with another view (such as a sibling [`RelationStore`] created via
+    /// [`Self::fork_cow`], a moved buffer from `remove` → `put_owned`, or an
+    /// external DLPack/Arrow allocation).
     pub fn is_cow_shared(&self, name: &str) -> bool {
         self.relations
             .get(name)
-            .is_some_and(|entry| entry.cow_shared.load(Ordering::Acquire))
+            .is_some_and(|entry| entry.buffer.has_shared_storage())
     }
 
     /// Get a mutable reference to a relation by name, materializing a private
-    /// GPU copy first if this entry is copy-on-write shared with a forked store.
+    /// GPU copy first if any of this buffer's device allocations are shared.
     ///
     /// If copy-on-write cloning fails (for example under GPU memory pressure),
     /// the store's mutation epoch and relation version remain unchanged.
@@ -139,10 +136,9 @@ impl RelationStore {
         let Some(entry) = self.relations.get_mut(name) else {
             return Ok(None);
         };
-        if entry.cow_shared.load(Ordering::Acquire) {
+        if entry.buffer.has_shared_storage() {
             let private = self.provider.clone_buffer(&entry.buffer)?;
             entry.buffer = private;
-            entry.cow_shared.store(false, Ordering::Release);
         }
         entry.version = entry.version.saturating_add(1);
         self.advance_mutation_epoch();
@@ -199,14 +195,8 @@ impl RelationStore {
             .get(name.as_str())
             .map(|e| e.version.saturating_add(1))
             .unwrap_or(1);
-        self.relations.insert(
-            name,
-            VersionedCudaBuffer {
-                buffer,
-                version,
-                cow_shared: AtomicBool::new(false),
-            },
-        );
+        self.relations
+            .insert(name, VersionedCudaBuffer { buffer, version });
     }
 
     /// Reserve map capacity for `additional` new relation names.
@@ -241,14 +231,8 @@ impl RelationStore {
     ) -> xlog_core::Result<&CudaBuffer> {
         if !self.relations.contains_key(name) {
             let buffer = self.provider.create_empty_buffer(schema.clone())?;
-            self.relations.insert(
-                name.to_string(),
-                VersionedCudaBuffer {
-                    buffer,
-                    version: 1,
-                    cow_shared: AtomicBool::new(false),
-                },
-            );
+            self.relations
+                .insert(name.to_string(), VersionedCudaBuffer { buffer, version: 1 });
             self.advance_mutation_epoch();
         }
         Ok(&self
@@ -277,14 +261,8 @@ impl RelationStore {
     ) -> xlog_core::Result<&mut CudaBuffer> {
         if !self.relations.contains_key(name) {
             let buffer = self.provider.create_empty_buffer(schema.clone())?;
-            self.relations.insert(
-                name.to_string(),
-                VersionedCudaBuffer {
-                    buffer,
-                    version: 1,
-                    cow_shared: AtomicBool::new(false),
-                },
-            );
+            self.relations
+                .insert(name.to_string(), VersionedCudaBuffer { buffer, version: 1 });
             self.advance_mutation_epoch();
             let entry = self
                 .relations
@@ -841,6 +819,8 @@ mod tests {
             .expect("b exists");
         let ptr_b_child_after = *child_b_mut.column(0).unwrap().device_ptr();
         assert_ne!(ptr_b_child_after, ptr_b_before);
+        assert!(!child.is_cow_shared("b"));
+        assert!(!parent.is_cow_shared("b"));
         assert_eq!(
             *parent.get("b").unwrap().column(0).unwrap().device_ptr(),
             ptr_b_before
@@ -857,5 +837,41 @@ mod tests {
                 .unwrap(),
             vec![10, 20]
         );
+
+        // Moving a shared buffer across stores via remove -> put_owned while parent is live
+        // must preserve copy-on-write detection via underlying storage refcounts.
+        let mut sibling = parent.fork_cow().expect("second fork_cow");
+        let moved_buf = sibling.remove("a").expect("moved a");
+        let mut third_store = RelationStore::new(provider.clone());
+        third_store.put_owned("a".to_string(), moved_buf);
+        assert!(third_store.is_cow_shared("a"));
+        assert!(parent.is_cow_shared("a"));
+
+        let third_a_mut = third_store
+            .try_get_mut("a")
+            .expect("moved try_get_mut")
+            .expect("moved a exists");
+        let ptr_a_third = *third_a_mut.column(0).unwrap().device_ptr();
+        assert_ne!(ptr_a_third, ptr_a_before);
+        assert!(!third_store.is_cow_shared("a"));
+        assert!(!parent.is_cow_shared("a"));
+        assert_eq!(
+            *parent.get("a").unwrap().column(0).unwrap().device_ptr(),
+            ptr_a_before
+        );
+
+        // Dropping parent releases its view so a sole remaining fork does not clone on try_get_mut.
+        let mut sole_fork = parent.fork_cow().expect("third fork_cow");
+        assert!(sole_fork.is_cow_shared("b"));
+        drop(parent);
+        assert!(!sole_fork.is_cow_shared("b"));
+        let sole_b_ptr = *sole_fork
+            .try_get_mut("b")
+            .expect("sole try_get_mut")
+            .expect("sole b exists")
+            .column(0)
+            .unwrap()
+            .device_ptr();
+        assert_eq!(sole_b_ptr, ptr_b_before);
     }
 }

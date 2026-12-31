@@ -4247,6 +4247,17 @@ impl CudaBuffer {
         &self.d_num_rows
     }
 
+    /// Return `true` when any device allocation in this buffer (the row-count
+    /// slice or any column) is shared with another view or backed by an external
+    /// DLPack/Arrow allocation.
+    pub fn has_shared_storage(&self) -> bool {
+        !self.d_num_rows.is_sole_storage_view()
+            || self.columns.iter().any(|col| match col {
+                CudaColumn::Owned(slice) => !slice.is_sole_storage_view(),
+                CudaColumn::Dlpack(_) | CudaColumn::ArrowDevice(_) => true,
+            })
+    }
+
     /// Check if the buffer has zero row capacity
     pub fn is_empty(&self) -> bool {
         self.row_cap == 0
