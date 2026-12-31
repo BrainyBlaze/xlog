@@ -1315,9 +1315,10 @@ fn provenance_hash_indexed_truncation_flags_and_node_limit() {
 #[test]
 fn scalar_value_lookup_symbol_never_interns_unknown_strings() {
     let unique = "xlog_cpu_never_interned_probe_9e3779b97f4a7c15";
-    let before = xlog_core::symbol::count();
+    // Other tests intern unrelated names in this process while this lookup runs.
+    assert_eq!(xlog_core::symbol::lookup(unique), None);
     assert_eq!(ScalarValue::lookup_symbol(unique), None);
-    assert_eq!(xlog_core::symbol::count(), before);
+    assert_eq!(xlog_core::symbol::lookup(unique), None);
 
     let interned = ScalarValue::symbol("xlog_cpu_known_probe_sym");
     assert_eq!(

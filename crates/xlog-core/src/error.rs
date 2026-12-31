@@ -6,6 +6,61 @@ mod diagnostic_owner;
 
 pub use diagnostic_owner::OwnedDiagnostic;
 
+/// Typed scalar value captured inside a constraint violation witness tuple.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConstraintWitnessValue {
+    /// Boolean scalar.
+    Bool(bool),
+    /// Unsigned 32-bit integer.
+    U32(u32),
+    /// Unsigned 64-bit integer.
+    U64(u64),
+    /// Signed 32-bit integer.
+    I32(i32),
+    /// Signed 64-bit integer.
+    I64(i64),
+    /// 32-bit IEEE 754 float.
+    F32(f32),
+    /// 64-bit IEEE 754 float.
+    F64(f64),
+    /// Resolved symbol text.
+    Symbol(String),
+}
+
+impl std::fmt::Display for ConstraintWitnessValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Bool(v) => write!(f, "{v}"),
+            Self::U32(v) => write!(f, "{v}"),
+            Self::U64(v) => write!(f, "{v}"),
+            Self::I32(v) => write!(f, "{v}"),
+            Self::I64(v) => write!(f, "{v}"),
+            Self::F32(v) => write!(f, "{v}"),
+            Self::F64(v) => write!(f, "{v}"),
+            Self::Symbol(v) => write!(f, "{v:?}"),
+        }
+    }
+}
+
+/// Structured witness sample captured from the first violated integrity
+/// constraint before rollback.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConstraintViolationDetails {
+    /// Human-readable constraint body when available.
+    pub body: Option<String>,
+    /// Projected variable names corresponding to each witness column (empty for
+    /// 0-variable ground constraints; capped at the compiler projection limit).
+    pub witness_columns: Vec<String>,
+    /// Bounded sample of violating witness tuples captured from this constraint
+    /// before rollback. When `truncated` is `true`, only a leading prefix of the
+    /// relation was downloaded (or payload download was suppressed under strict
+    /// deterministic D2H), and later constraints may also have been violated.
+    pub sample_rows: Vec<Vec<ConstraintWitnessValue>>,
+    /// `true` when additional violating rows exist for this constraint beyond
+    /// `sample_rows` (or when payload download was suppressed).
+    pub truncated: bool,
+}
+
 /// A capacity-owner refusal whose representation allocates no diagnostic text.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub enum AllocationRefusal {
@@ -217,6 +272,8 @@ pub enum XlogError {
         relation_name: String,
         /// Number of materialized violation witnesses.
         witness_rows: usize,
+        /// Optional structured witness columns and bounded sample captured before rollback.
+        details: Option<Box<ConstraintViolationDetails>>,
     },
 
     /// Runtime execution error.
@@ -238,6 +295,15 @@ impl XlogError {
         match self {
             Self::OwnedDiagnostic(diagnostic) => diagnostic.error().unowned(),
             error => error,
+        }
+    }
+
+    /// Return structured constraint witness details when this error is a
+    /// [`Self::ConstraintViolation`] carrying a captured witness sample.
+    pub fn constraint_violation_details(&self) -> Option<&ConstraintViolationDetails> {
+        match self.unowned() {
+            Self::ConstraintViolation { details, .. } => details.as_deref(),
+            _ => None,
         }
     }
 
@@ -350,11 +416,13 @@ mod tests {
             constraint_index: 3,
             relation_name: "__xlog_constraint_3".to_string(),
             witness_rows: 2,
+            details: None,
         };
         assert_eq!(
             err.to_string(),
             "Constraint 3 violated: __xlog_constraint_3 produced 2 witness row(s)"
         );
+        assert!(err.constraint_violation_details().is_none());
     }
 
     #[test]

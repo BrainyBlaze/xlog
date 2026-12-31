@@ -14,6 +14,7 @@ use xlog_ir::{CompareOp, ConstValue, Expr};
 use xlog_logic::ast::{
     ArithExpr, Atom, BodyLiteral, CompOp, EpistemicLiteral, EpistemicOp, Program, Term,
 };
+use xlog_logic::lower::comparison_constant_value;
 use xlog_logic::stratify::{build_dependency_graph, find_sccs_for_lowering};
 
 use crate::compiler::{index_provenance_rules, CpuProgram, ProvenanceHead, ProvenanceRule};
@@ -1018,8 +1019,8 @@ impl<'a, S: ProvenanceRelationSource + ?Sized> DagBuilder<'a, '_, S> {
                 premises.pop();
             }
             BodyLiteral::Comparison(comp) => {
-                let lv = resolve_term_value(&comp.left, None, env)?;
-                let rv = resolve_term_value(&comp.right, None, env)?;
+                let lv = comparison_operand(&comp.left, &comp.right, env)?;
+                let rv = comparison_operand(&comp.right, &comp.left, env)?;
                 let ir_op = map_comp_op(comp.op);
                 if compare_values(lv, rv, ir_op)? {
                     premises.push(RawPremise {
@@ -1392,9 +1393,9 @@ fn ground_atom_tuple(
     Ok(Some(Tuple::new(values)))
 }
 
-fn resolve_term_value(
+fn comparison_operand(
     term: &Term,
-    expected_ty: Option<ScalarType>,
+    peer: &Term,
     env: &HashMap<String, ScalarValue>,
 ) -> Result<ScalarValue> {
     match term {
@@ -1404,13 +1405,14 @@ fn resolve_term_value(
             ))
         }),
         other => {
-            let ty = expected_ty.unwrap_or(match other {
-                Term::Integer(_) => ScalarType::I64,
-                Term::Float(_) => ScalarType::F64,
-                Term::Symbol(_) | Term::String(_) => ScalarType::Symbol,
-                _ => ScalarType::I64,
-            });
-            ScalarValue::from_ground_term(other, ty)
+            let peer_type = peer
+                .variable_name()
+                .and_then(|name| env.get(name))
+                .copied()
+                .map(ScalarValue::scalar_type);
+            let value = comparison_constant_value(other, peer_type)?
+                .ok_or_else(|| XlogError::Type(format!("Invalid comparison operand {other:?}")))?;
+            Ok(ScalarValue::from_const(&value))
         }
     }
 }

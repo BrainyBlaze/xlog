@@ -15660,6 +15660,7 @@ fn accepted_gpu_execution_rejects_reduced_constraint_violation() {
             constraint_index,
             relation_name,
             witness_rows,
+            ..
         } => {
             assert_eq!(constraint_index, 0);
             assert_eq!(relation_name, "__xlog_constraint_0");
