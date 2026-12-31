@@ -15,6 +15,7 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- *(pyxlog)* add `GpuSatSession` to solve repeated assumption sets and extract minimal cores without uploading the base clauses again.
 - *(solve)* add `GpuCdclSolver::extract_mus_ws` for inclusion-minimal unsatisfiable assumptions on a resident CNF. Conflict limits apply across deletion checks and distinguish an unminimized core from an undecided solve.
 - *(pyxlog,pyxlog-cpu)* expose the source revision, enabled Cargo features and compiled CUDA targets through `__git_sha__`, `__features__` and `__cuda_arch__` on both Python packages
 - *(ci,release)* add `cargo clippy` (`-D warnings` on clean pure-CPU crates plus `xlog-logic` lint pass) and `pytest` (pure-CPU `pyxlog-cpu` and `pyxlog.autograd` suites) to `.github/workflows/ci.yml`, and register `xlog-cpu` and `pyxlog-cpu` in `release-plz.toml`

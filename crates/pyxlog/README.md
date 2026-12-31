@@ -18,6 +18,8 @@ logic programming runtime:
   `SemiringAnnealingSchedule`), plus seeded Monte Carlo sampling with confidence
   intervals and conditioned epistemic evaluation with `dlpack_inputs` and
   `return_grads`.
+- **Assumption-based GPU SAT** uses `GpuSatSession` to reuse one formula and
+  extract conflicting assumptions or an inclusion-minimal core.
 - **Standalone GPU MaxSAT**: `solve_wcnf` and `solve_maxsat` backed by
   stratified core-guided OLL/RC2, GPU assumption UNSAT-core extraction, and
   Wallace binary-adder PB-to-CNF encoding.
@@ -109,6 +111,45 @@ same Python interpreter your downstream project uses:
 ```bash
 python scripts/install_pyxlog_for_python.py --python /usr/local/bin/python --user
 ```
+
+## Repeated SAT queries and minimal conflicts
+
+`GpuSatSession` uploads a formula in conjunctive normal form (CNF) once and
+keeps it and the solver workspace on the GPU. Each call supplies a fresh
+assumption list. Use signed, one-based DIMACS integers without zero
+terminators. Set `num_vars` if an assumption can refer to a variable absent
+from the clauses.
+
+```python
+import pyxlog
+
+session = pyxlog.GpuSatSession([[1], [-2, -3]], num_vars=4)
+answer = session.solve_assumptions([2, -4])
+assert answer["status"] == "sat"
+assert answer["assignment"] == [True, True, False, False]
+
+conflict = session.extract_mus([4, 2, 3])
+assert conflict["status"] == "minimal"
+assert sorted(conflict["core"]) == [2, 3]
+```
+
+Both methods return a dictionary with `status`, `assignment`, `core` and
+`conflicts`. The assignment for variable `i` is at index `i - 1`. An empty
+core proves that the base formula is unsatisfiable. Fields without a result
+contain `None`. Assumptions and results cross the host boundary.
+
+| Status | Meaning |
+| --- | --- |
+| `sat` | The assignment satisfies the base and every assumption. |
+| `unsat` | `solve_assumptions` found a conflicting subset. It may contain redundant assumptions. |
+| `minimal` | `extract_mus` found a minimal unsatisfiable subset (MUS). Removing any one member restores satisfiability. Other cores may be smaller. |
+| `trimmed_within_budget` | The returned core is unsatisfiable. The conflict budget stopped minimization early. |
+| `budget_exhausted` | The initial solve stopped without a verdict. |
+
+`max_conflicts=0` means unlimited search. For `extract_mus`, the budget and
+reported conflict count include the initial solve and all deletion checks.
+Malformed literals raise `ValueError`. Device and capacity failures raise
+`RuntimeError`.
 
 ## Direct semantic transitions (`semantic-policy` feature)
 

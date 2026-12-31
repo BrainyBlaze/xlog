@@ -87,7 +87,8 @@ from pyxlog._native import (
     dlpack_is_cuda as dlpack_is_cuda,
     intern_symbols as intern_symbols,
     resolve_symbols as resolve_symbols,
-    # Standalone GPU MaxSAT
+    # GPU SAT and MaxSAT
+    GpuSatSession as GpuSatSession,
     solve_wcnf as solve_wcnf,
     solve_maxsat as solve_maxsat,
 )
