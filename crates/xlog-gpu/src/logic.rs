@@ -4662,7 +4662,8 @@ impl LogicProgram {
 
         let mut report = logic_delta_report(delta_stats, insert_rows, delete_rows);
         report.changed_relation_names = changed_relation_names;
-        report.planner_telemetry = DeltaPlannerTelemetry::from_delta_report(&report, false, None);
+        report.planner_telemetry =
+            DeltaPlannerTelemetry::from_delta_report(&report, cache_reused, None);
         report.debug_trace = delta_debug_trace(&report);
         if let Some(seed) = report_seed {
             report.input_delta_count = seed.input_delta_count;
@@ -4671,7 +4672,7 @@ impl LogicProgram {
             report.coalesced_delete_rows = seed.coalesced_delete_rows;
             report.canceled_rows = seed.canceled_rows;
             report.planner_telemetry =
-                DeltaPlannerTelemetry::from_delta_report(&report, false, None);
+                DeltaPlannerTelemetry::from_delta_report(&report, cache_reused, None);
             report.debug_trace = delta_debug_trace(&report);
         }
 
@@ -14541,7 +14542,7 @@ mod tests {
         let mut ord_cache = None;
         let mut ord_runtime = None;
         let ord_init = upload_u32_rows(&provider, ord_edge_schema.clone(), &[[1, 2]])?;
-        ordinary_program.apply_relation_delta_batch_with_session_runtime(
+        let ord_cold_report = ordinary_program.apply_relation_delta_batch_with_session_runtime(
             provider.clone(),
             &mut ord_base,
             &mut ord_cache,
@@ -14554,6 +14555,7 @@ mod tests {
                 },
             )],
         )?;
+        assert!(!ord_cold_report.planner_telemetry.cache_reused);
         let ord_parent_mat = ord_cache.as_ref().expect("ordinary parent cache");
         let ord_bytes_before = provider.memory().allocated_bytes();
         let mut ord_fork_base = ord_base.fork_cow()?;
@@ -14562,7 +14564,7 @@ mod tests {
 
         let ord_hyp = upload_u32_rows(&provider, ord_edge_schema, &[[2, 3]])?;
         let mut ord_fork_runtime = None;
-        ordinary_program.apply_relation_delta_batch_with_session_runtime(
+        let ord_fork_report = ordinary_program.apply_relation_delta_batch_with_session_runtime(
             provider.clone(),
             &mut ord_fork_base,
             &mut ord_fork_cache,
@@ -14575,6 +14577,7 @@ mod tests {
                 },
             )],
         )?;
+        assert!(ord_fork_report.planner_telemetry.cache_reused);
         assert_eq!(
             download_logic_rows(
                 &provider,
