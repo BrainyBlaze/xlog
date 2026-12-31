@@ -112,6 +112,45 @@ same Python interpreter your downstream project uses:
 python scripts/install_pyxlog_for_python.py --python /usr/local/bin/python --user
 ```
 
+## Three-valued relation sessions
+
+A `LogicRelationSession` evaluates a well-founded program on the GPU. Its
+snapshot contains definitely true rows (the lower bound) and possible rows
+(the upper bound). Call `undefined_tuples(predicate)` for a sorted host list
+of the rows in the upper bound only. This explicit read downloads the result.
+Replacing or clearing input relations invalidates the snapshot.
+
+```python
+import pyxlog
+
+program = pyxlog.LogicProgram.compile("""
+#pragma epistemic_mode = faeel
+pred edge(u32, u32).
+pred cyc(u32).
+edge(1, 2).
+edge(2, 1).
+cyc(X) :- edge(X, Y), not know cyc(Y).
+?- cyc(X).
+""")
+session = program.session()
+session.evaluate()
+assert session.undefined_tuples("cyc") == [(1,), (2,)]
+```
+
+A changed WFS batch recomputes both bounds before commit. A rejected
+batch preserves the base inputs and the previous WFS snapshot. Use
+`apply_relation_delta_debug(updates, check_equivalence=True)` to compare
+both query bounds with an independent evaluation.
+
+Catch `pyxlog.ConstraintViolationError` (a `RuntimeError`) to inspect
+`exc.violation`. The immutable snapshot describes the first failed
+constraint. Its `witness_columns` tuple names up to 16 projected variables in
+source order. `witness_count` counts projected rows. `witnesses` is a tuple
+containing up to 256 sampled tuples. A ground constraint has one empty
+tuple. If `truncated` is true the sample is incomplete and can be empty under
+strict transfer controls. Other constraints can still fail after those rows
+are addressed. Retry a corrected batch as a whole.
+
 ## Repeated SAT queries and minimal conflicts
 
 `GpuSatSession` uploads a formula in conjunctive normal form (CNF) once and

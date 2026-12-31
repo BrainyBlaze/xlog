@@ -1147,6 +1147,12 @@ impl PreparedRelationDeltaCommit<'_> {
         &*self.authoritative_relation_store
     }
 
+    /// Borrow the staged upper bound for a three-valued query comparison.
+    /// Two-valued plans and batches without a materialized snapshot return `None`.
+    pub fn prospective_upper_derived_store(&self) -> Option<&RelationStore> {
+        self.prospective_cached_store.as_ref()?.upper_store.as_ref()
+    }
+
     /// Clone the authoritative base snapshot with every staged base update overlaid.
     ///
     /// This fallible, on-demand snapshot is the correct seed for an independent

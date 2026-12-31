@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PySequence};
+use pyo3::types::{PyDict, PySequence, PyTuple};
 
 use xlog_core::{symbol, RuntimeConfig, ScalarType};
 use xlog_cuda::DlpackManagedTensor;
@@ -31,6 +31,9 @@ use super::{
     LogicEvalResult, LogicProgram, LogicQueryResult, LogicRelationSession, Program,
     RelationChangeCallback,
 };
+
+pub(crate) mod rows;
+use rows::{logic_error, typed_row};
 
 struct ParsedRelationDeltaUpdate {
     name: String,
@@ -275,7 +278,7 @@ impl CompiledLogicProgram {
         let provider = self.provider.clone();
         let result = py
             .detach(move || program.evaluate_with_config(provider, inputs, runtime_config))
-            .map_err(types::xlog_err)?;
+            .map_err(|error| logic_error(py, error))?;
         pack_logic_result_with_provider(py, &self.provider, result)
     }
 
@@ -481,50 +484,29 @@ impl LogicRelationSession {
             py.detach(move || {
                 program.evaluate_cached_relation_store_with_config(provider, store, &runtime_config)
             })
-            .map_err(types::xlog_err)?
+            .map_err(|error| logic_error(py, error))?
         } else {
-            if self.session_runtime.is_none() {
-                let program = self.program.clone();
-                let provider = self.provider.clone();
-                let relation_store = &self.relation_store;
-                let init_config = runtime_config.clone();
-                self.session_runtime = Some(
-                    py.detach(move || {
-                        program.create_session_runtime_with_config(
-                            provider,
-                            relation_store,
-                            init_config,
-                        )
-                    })
-                    .map_err(types::xlog_err)?,
-                );
-            }
-            let runtime = self.session_runtime.as_mut().ok_or_else(|| {
-                PyRuntimeError::new_err("session runtime unavailable during evaluation")
-            })?;
-            let previous_config = runtime.runtime_config().clone();
-            runtime.set_runtime_config(runtime_config);
-            let program = self.program.clone();
-            let provider = self.provider.clone();
-            let eval_outcome =
-                py.detach(move || program.evaluate_with_session_runtime(provider, runtime));
-            match eval_outcome {
-                Ok((result, store)) => {
-                    if let Some(runtime) = self.session_runtime.as_mut() {
-                        runtime.set_runtime_config(previous_config);
-                    }
-                    self.evaluation_store = Some(store);
-                    result
-                }
-                Err(error) => {
-                    // Discard partially evaluated runtime state so a subsequent
-                    // call rebuilds cleanly from the authoritative relation store.
-                    self.session_runtime = None;
-                    return Err(types::xlog_err(error));
-                }
-            }
+            let (result, snapshot) = self.evaluate_new_snapshot(py, runtime_config)?;
+            self.evaluation_store = Some(snapshot);
+            result
         };
         pack_logic_result_with_provider(py, &self.provider, result)
+    }
+
+    /// Download the undefined rows (upper minus lower) from the current evaluation.
+    /// Two-valued relations have no undefined rows. Call evaluate after a replacement.
+    pub fn undefined_tuples(&self, py: Python<'_>, predicate: &str) -> PyResult<Vec<Py<PyTuple>>> {
+        let snapshot = self.evaluated_snapshot()?;
+        if self.program.schema(predicate).is_none() {
+            return Err(PyKeyError::new_err(format!(
+                "Unknown predicate '{predicate}'"
+            )));
+        }
+        let provider = self.provider.clone();
+        let rows = py
+            .detach(move || snapshot.undefined_tuples(&provider, predicate))
+            .map_err(types::xlog_err)?;
+        rows.into_iter().map(|row| typed_row(py, row)).collect()
     }
 
     #[pyo3(signature = (name, dlpack_columns, *, facts=None))]
@@ -615,7 +597,7 @@ impl LogicRelationSession {
                 &mut self.session_runtime,
                 prepared_batch,
             )
-            .map_err(types::xlog_err)?;
+            .map_err(|error| logic_error(py, error))?;
         let report = data_commit.commit();
         metadata_transition.commit(&mut self.relation_metadata);
         let stats = logic_delta_stats_from_report(report);
@@ -654,33 +636,7 @@ impl LogicRelationSession {
         let delta_prepare_micros = delta_start.elapsed().as_micros() as u64;
         let full_recompute = if check_equivalence {
             let full_start = Instant::now();
-            let full_store = match (|| {
-                let prospective_base = self
-                    .program
-                    .clone_prospective_base_for_prepared_delta_batch(
-                        &self.provider,
-                        &self.relation_store,
-                        &prepared_batch,
-                    )?;
-                let (_, full_store) = self.program.evaluate_with_relation_store_and_cache(
-                    self.provider.clone(),
-                    &prospective_base,
-                    false,
-                )?;
-                Ok::<_, xlog_core::XlogError>(full_store)
-            })() {
-                Ok(full_store) => full_store,
-                Err(error) => {
-                    if let Err(reap_error) = self.provider.memory().reap_pending_deallocations() {
-                        return Err(types::xlog_err(xlog_core::XlogError::Execution(
-                            format!(
-                                "full-recompute diagnostic failed: {error}; releasing its temporary GPU buffers also failed: {reap_error}"
-                            ),
-                        )));
-                    }
-                    return Err(types::xlog_err(error));
-                }
-            };
+            let full_store = self.evaluate_prospective_batch(py, &prepared_batch)?;
             Some((full_store, full_start.elapsed().as_micros() as u64))
         } else {
             None
@@ -695,7 +651,7 @@ impl LogicRelationSession {
                 &mut self.session_runtime,
                 prepared_batch,
             )
-            .map_err(types::xlog_err)?;
+            .map_err(|error| logic_error(py, error))?;
         let delta_micros = delta_prepare_micros
             .saturating_add(delta_commit_start.elapsed().as_micros() as u64)
             .max(1);
@@ -705,12 +661,7 @@ impl LogicRelationSession {
             let equivalent = if coalesced_no_op && !had_derived_state {
                 true
             } else {
-                self.program
-                    .relation_stores_query_equivalent(
-                        self.provider.as_ref(),
-                        full_store.as_relation_store(),
-                        data_commit.prospective_derived_store(),
-                    )
+                staged_queries_match(&self.program, &self.provider, &full_store, &data_commit)
                     .map_err(types::xlog_err)?
             };
             equivalent_to_full_recompute = Some(equivalent);
@@ -978,7 +929,128 @@ impl LogicRelationSession {
     }
 }
 
+fn staged_queries_match(
+    program: &gpu_logic::LogicProgram,
+    provider: &xlog_cuda::CudaKernelProvider,
+    expected: &gpu_logic::LogicMaterializedStore,
+    staged: &gpu_logic::PreparedRelationDeltaCommit<'_>,
+) -> xlog_core::Result<bool> {
+    if !program.relation_stores_query_equivalent(
+        provider,
+        expected.as_relation_store(),
+        staged.prospective_derived_store(),
+    )? {
+        return Ok(false);
+    }
+    match (
+        expected.is_three_valued(),
+        staged.prospective_upper_derived_store(),
+    ) {
+        (false, None) => Ok(true),
+        (true, Some(upper)) => program.relation_stores_query_equivalent(
+            provider,
+            expected.upper_relation_store(),
+            upper,
+        ),
+        _ => Ok(false),
+    }
+}
+
 impl LogicRelationSession {
+    fn evaluate_new_snapshot(
+        &mut self,
+        py: Python<'_>,
+        config: RuntimeConfig,
+    ) -> PyResult<(
+        gpu_logic::LogicEvalResult,
+        gpu_logic::LogicMaterializedStore,
+    )> {
+        let program = &self.program;
+        let provider = &self.provider;
+        let base = &self.relation_store;
+        if program.is_wfs_plan() {
+            return py
+                .detach(|| {
+                    program.evaluate_with_relation_store_and_cache_config(
+                        provider.clone(),
+                        base,
+                        config,
+                    )
+                })
+                .map_err(|error| logic_error(py, error));
+        }
+        if self.session_runtime.is_none() {
+            self.session_runtime = Some(
+                py.detach(|| {
+                    program.create_session_runtime_with_config(
+                        provider.clone(),
+                        base,
+                        config.clone(),
+                    )
+                })
+                .map_err(|error| logic_error(py, error))?,
+            );
+        }
+        let runtime = self.session_runtime.as_mut().ok_or_else(|| {
+            PyRuntimeError::new_err("session runtime unavailable during evaluation")
+        })?;
+        let previous_config = runtime.runtime_config().clone();
+        runtime.set_runtime_config(config);
+        match py.detach(|| program.evaluate_with_session_runtime(provider.clone(), runtime)) {
+            Ok(snapshot) => {
+                runtime.set_runtime_config(previous_config);
+                Ok(snapshot)
+            }
+            Err(error) => {
+                // A failed pass may have changed the runtime. Rebuild from the base on retry.
+                self.session_runtime = None;
+                Err(logic_error(py, error))
+            }
+        }
+    }
+
+    fn evaluate_prospective_batch(
+        &self,
+        py: Python<'_>,
+        batch: &gpu_logic::PreparedRelationDeltaBatch,
+    ) -> PyResult<gpu_logic::LogicMaterializedStore> {
+        let outcome = self
+            .program
+            .clone_prospective_base_for_prepared_delta_batch(
+                &self.provider,
+                &self.relation_store,
+                batch,
+            )
+            .and_then(|base| {
+                self.program.evaluate_with_relation_store_and_cache(
+                    self.provider.clone(),
+                    &base,
+                    false,
+                )
+            });
+        match outcome {
+            Ok((_, store)) => Ok(store),
+            Err(error) => {
+                if let Err(reap_error) = self.provider.memory().reap_pending_deallocations() {
+                    let failure = PyRuntimeError::new_err(format!(
+                        "full-recompute diagnostic failed: {error}. Releasing its temporary GPU buffers also failed: {reap_error}"
+                    ));
+                    failure.set_cause(py, Some(logic_error(py, error)));
+                    return Err(failure);
+                }
+                Err(logic_error(py, error))
+            }
+        }
+    }
+
+    fn evaluated_snapshot(&self) -> PyResult<&gpu_logic::LogicMaterializedStore> {
+        self.evaluation_store.as_ref().ok_or_else(|| {
+            PyRuntimeError::new_err(
+                "No evaluated snapshot. Call evaluate() before reading derived rows.",
+            )
+        })
+    }
+
     fn commit_relation_replacement(
         &mut self,
         name: String,
@@ -1278,7 +1350,7 @@ impl LogicRelationSession {
                 &mut self.session_runtime,
                 deltas,
             )
-            .map_err(types::xlog_err)?;
+            .map_err(|error| logic_error(py, error))?;
         let report = data_commit.commit();
         metadata_transition.commit(&mut self.relation_metadata);
         let stats = logic_delta_stats_from_report(report);

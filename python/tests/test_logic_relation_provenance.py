@@ -1227,6 +1227,77 @@ def test_delete_and_raw_combined_delta_use_complete_tuple_delete_then_insert_sem
     assert _exported_rows(session, "transfer") == [earlier]
 
 
+@pytest.mark.parametrize("row_count", [256, 257])
+def test_witness_count_is_independent_of_sample_limit_and_distinct_scenarios(row_count):
+    session = _session(
+        """
+        pred entry(u32, u32).
+        :- entry(S, K).
+        ?- entry(S, K).
+        """
+    )
+    session.evaluate()
+    row = torch.arange(row_count, dtype=torch.int32, device="cuda")
+    with pytest.raises(pyxlog.ConstraintViolationError) as caught:
+        session.apply_relation_delta("entry", insert_columns=[row % 256, row // 256])
+
+    violation = caught.value.violation
+    assert violation.witness_columns == ("S", "K")
+    assert violation.witness_count == row_count
+    assert violation.truncated is (row_count > 256)
+    assert len(violation.witnesses) == len(set(violation.witnesses)) == 256
+    assert set(violation.witnesses) <= {(i % 256, i // 256) for i in range(row_count)}
+    assert session.export_relation_rows("entry") == []
+
+
+@pytest.mark.parametrize("size", [1, 16, 64, 256])
+def test_conflicting_scenario_rejects_the_whole_batch_before_a_filtered_retry(size):
+    session = _session(
+        """
+        pred anchor(u32, u32).
+        pred entry(u32, u32, u32).
+        pred selected(u32, u32).
+        anchor(7, 42).
+        :- entry(S, K, 1), entry(S, K, 2).
+        selected(S, V) :- entry(S, K, 1), anchor(K, V).
+        ?- selected(S, V).
+        """
+    )
+
+    def update(slots, value):
+        return {
+            "name": "entry",
+            "insert_columns": [slots, torch.full_like(slots, 7), torch.full_like(slots, value)],
+        }
+
+    slots = torch.arange(size, device="cuda", dtype=torch.int32)
+    session.put_relation("entry", [torch.empty_like(slots[:0]) for _ in range(3)])
+    session.evaluate()
+    assert session.undefined_tuples("selected") == []
+    before = session.evidence("entry")
+    rejected = size // 2
+    with pytest.raises(pyxlog.ConstraintViolationError) as caught:
+        session.apply_relation_delta_batch(
+            [update(slots, 1), update(slots[rejected : rejected + 1].clone(), 2)]
+        )
+    violation = caught.value.violation
+    assert violation.witness_columns == ("S", "K")
+    assert violation.witnesses == ((rejected, 7),)
+    assert not violation.truncated
+    assert session.evidence("entry") == before
+    assert _exported_rows(session, "entry") == []
+    assert _exported_rows(session, "anchor") == [(7, 42)]
+
+    retained = slots[slots != rejected]
+    if size > 1:
+        session.apply_relation_delta_batch([update(retained, 1)])
+    session.evaluate()
+    expected = {(slot, 42) for slot in range(size) if slot != rejected}
+    assert {tuple(map(int, row)) for row in session.export_relation_rows("selected")} == expected
+    assert session.undefined_tuples("selected") == []
+    assert _exported_rows(session, "anchor") == [(7, 42)]
+
+
 def test_batch_complete_cancellation_is_a_data_metadata_generation_noop():
     session = _session()
     row = (1, 2, 3, 4)
