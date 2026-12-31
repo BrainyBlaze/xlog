@@ -296,7 +296,7 @@ fn parse_py_tuple(
         )));
     }
 
-    let mut values: Vec<Option<ScalarValue>> = Vec::with_capacity(got_len);
+    let mut values = Vec::with_capacity(got_len);
     let mut missing = false;
     for (idx, (_, col_ty)) in schema.columns.iter().enumerate() {
         let item = seq.get_item(idx)?;
@@ -304,7 +304,8 @@ fn parse_py_tuple(
         if parsed.is_none() {
             missing = true;
         }
-        values.push(parsed);
+        // A Python sequence may yield a different symbol on a second read.
+        values.push(parsed.ok_or(item));
     }
 
     if !missing {
@@ -324,14 +325,13 @@ fn parse_py_tuple(
 
     let mut py_values = Vec::with_capacity(got_len);
     let mut formatted_args = Vec::with_capacity(got_len);
-    for (idx, maybe_val) in values.into_iter().enumerate() {
-        match maybe_val {
-            Some(val) => {
+    for cell in values {
+        match cell {
+            Ok(val) => {
                 py_values.push(scalar_to_py(py, val)?);
                 formatted_args.push(format_scalar_for_missing_atom(val));
             }
-            None => {
-                let item = seq.get_item(idx)?;
+            Err(item) => {
                 let text = item.extract::<String>()?;
                 py_values.push(text.clone().into_pyobject(py)?.into_any().unbind());
                 formatted_args.push(text);
