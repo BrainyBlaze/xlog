@@ -28,7 +28,10 @@ use std::time::{Duration, Instant};
 use xlog_core::{Result, XlogError};
 use xlog_cuda::CudaKernelProvider;
 
-use crate::gpu_cdcl::{GpuCdclAssumptionOutcome, GpuCdclConfig, GpuCdclSolver, GpuCdclWorkspace};
+use crate::gpu_cdcl::{
+    remaining_conflict_budget, GpuCdclAssumptionOutcome, GpuCdclConfig, GpuCdclSolver,
+    GpuCdclWorkspace,
+};
 use crate::gpu_cnf::GpuCnf;
 use crate::instance::{Clause, Literal, SolveInstance};
 
@@ -879,18 +882,6 @@ fn elapsed_ms_since(started: Instant) -> u64 {
 
 fn timeout_reached(started: Instant, timeout_ms: Option<u64>) -> bool {
     timeout_ms.is_some_and(|limit| started.elapsed() >= Duration::from_millis(limit))
-}
-
-fn remaining_conflict_budget(max_conflicts: u32, used_conflicts: u64) -> Option<u32> {
-    if max_conflicts == 0 {
-        return Some(0);
-    }
-    let limit = u64::from(max_conflicts);
-    if used_conflicts >= limit {
-        None
-    } else {
-        Some((limit - used_conflicts) as u32)
-    }
 }
 
 /// Compute a per-call conflict budget respecting both `config.max_conflicts`,

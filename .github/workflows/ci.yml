@@ -100,7 +100,7 @@ jobs:
           cargo check --locked -p pyxlog --lib --no-default-features --features host-io,extension-module
           cargo check --locked -p pyxlog-cpu --lib --features extension-module
           cargo check --locked -p xlog-runtime --lib --tests
-          cargo check --locked -p xlog-gpu --lib --tests
+          cargo check --locked -p xlog-gpu -p xlog-solve --lib --tests
 
       - name: Run pure-CPU crate tests
         env:
@@ -112,6 +112,8 @@ jobs:
           cargo test --locked -p xlog-world-model --lib
           cargo test --locked -p xlog-induce --lib
           cargo test --locked -p xlog-gpu --test test_compile_cache
+          cargo test --locked -p xlog-solve --lib -- \
+            gpu_cdcl::assumptions::tests:: gpu_cdcl::mus::tests:: maxsat::tests::
 
       - name: Run Clippy on pure-CPU crates
         run: |

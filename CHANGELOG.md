@@ -10,10 +10,13 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- *(solve)* validate the entire assumption list and the logical variable count before returning a contradictory pair. Reject malformed or repeated literals in GPU cores.
 - *(logic,gpu)* guard shared-variable epistemic constraint desugaring (`xlog_logic::non_crisp_epistemic_predicates` in `execution_normalize.rs` and `xlog-gpu/src/logic.rs`) against predicates in non-monotone WFS negation/aggregation cycles (`L != U`) and their transitive dependents, preventing constraints such as `:- possible cyc(X), active(X).` from silently collapsing onto `L` while skipping SCC analysis when no shared-variable epistemic constraint is present
 
 ### Added
 
+- *(pyxlog)* add `GpuSatSession` to solve repeated assumption sets and extract minimal cores without uploading the base clauses again.
+- *(solve)* add `GpuCdclSolver::extract_mus_ws` for inclusion-minimal unsatisfiable assumptions on a resident CNF. Conflict limits apply across deletion checks and distinguish an unminimized core from an undecided solve.
 - *(pyxlog,pyxlog-cpu)* expose the source revision, enabled Cargo features and compiled CUDA targets through `__git_sha__`, `__features__` and `__cuda_arch__` on both Python packages
 - *(ci,release)* add `cargo clippy` (`-D warnings` on clean pure-CPU crates plus `xlog-logic` lint pass) and `pytest` (pure-CPU `pyxlog-cpu` and `pyxlog.autograd` suites) to `.github/workflows/ci.yml`, and register `xlog-cpu` and `pyxlog-cpu` in `release-plz.toml`
 - *(pyxlog-cpu,cpu)* add standalone opt-in pure-CPU PyO3 crate `crates/pyxlog-cpu` (Python package `pyxlog_cpu`, zero CUDA and zero Arrow dependencies, with `.pyi` type stubs and `pyproject.toml` maturin build config) exposing `CpuConfig`, `CpuProgram`, `CpuSession` (sharing `Arc<CpuProgram>` via `CpuSession::from_shared` and releasing the GIL during compile/evaluate/apply_delta/explain), `EvalStats`, `RelationDelta`, `ConstraintViolation`, `WhyProvenanceDag` (including `max_nodes` and exact truncation flags), typed exceptions (`XlogError`, `CompilationError`, `ConstraintViolationError`, `QuotaExceededError`), and read-only symbol lookup on read/query/delete paths (`lookup_symbol`, `intern_symbol`, `resolve_symbol`)
