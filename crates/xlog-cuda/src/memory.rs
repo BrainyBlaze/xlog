@@ -2970,6 +2970,41 @@ impl<T: cudarc::driver::DeviceRepr> TrackedCudaSlice<T> {
     }
 }
 
+impl TrackedCudaSlice<u8> {
+    /// Zero-copy checked inverse of [`TrackedCudaSlice::into_bytes`].
+    ///
+    /// Reinterprets a raw byte allocation as a typed slice of `U` without copying
+    /// device memory, verifying non-zero element size, byte-length divisibility,
+    /// and device pointer alignment.
+    pub fn try_into_typed<U: cudarc::driver::DeviceRepr>(self) -> Result<TrackedCudaSlice<U>> {
+        let elem_size = std::mem::size_of::<U>();
+        let elem_align = std::mem::align_of::<U>();
+        if elem_size == 0 {
+            return Err(XlogError::Kernel(
+                "try_into_typed does not support zero-sized types".into(),
+            ));
+        }
+        if self.len % elem_size != 0 {
+            return Err(XlogError::Kernel(format!(
+                "try_into_typed byte length {} is not divisible by element size {}",
+                self.len, elem_size
+            )));
+        }
+        if self.len > 0 && (self.ptr as usize) % elem_align != 0 {
+            return Err(XlogError::Kernel(format!(
+                "try_into_typed device pointer {:#x} is not aligned to {} bytes",
+                self.ptr, elem_align
+            )));
+        }
+        Ok(TrackedCudaSlice {
+            storage: self.storage,
+            ptr: self.ptr,
+            len: self.len / elem_size,
+            element: std::marker::PhantomData,
+        })
+    }
+}
+
 impl<T: cudarc::driver::DeviceRepr> AsKernelParam for &TrackedCudaSlice<T> {
     fn as_kernel_param(&self) -> *mut std::ffi::c_void {
         ((*self).device_ptr() as *const cudarc::driver::sys::CUdeviceptr)

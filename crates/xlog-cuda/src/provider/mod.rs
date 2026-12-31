@@ -23,6 +23,7 @@ static NEXT_PROVIDER_IDENTITY: AtomicU64 = AtomicU64::new(1);
 
 mod arithmetic;
 mod builder;
+mod csr;
 mod filter;
 mod fj;
 mod fj_delta;
@@ -47,6 +48,7 @@ mod wcoj;
 mod wcoj_metadata;
 mod wcoj_project;
 
+pub use csr::DeviceCsrMatrix;
 pub use fj::{FjNode, FjPlan, FjSubAtom};
 pub use fj_delta::{FjDeltaCols, FJ_DELTA_MAX_DOMAIN};
 pub use ilp_exact::{IlpExactTopkCandidate, IlpSoftScores, IlpSoftSemantics};
@@ -874,6 +876,8 @@ pub mod pack_kernels {
     pub const SCATTER_PACKED_ROWS: &str = "scatter_packed_rows";
     /// Compare packed keys for equality
     pub const COMPARE_PACKED_KEYS: &str = "compare_packed_keys";
+    /// Pack CSR row offsets from ascending-sorted u32 row indices with device logical count
+    pub const PACK_CSR_ROW_OFFSETS_U32: &str = "pack_csr_row_offsets_u32";
     /// Pack u8 bools into Arrow bitmap bytes
     pub const PACK_BOOLS_TO_BITMAP: &str = "pack_bools_to_bitmap";
 }
