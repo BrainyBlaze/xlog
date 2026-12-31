@@ -270,6 +270,11 @@ pub struct GpuProvenanceSession<'a> {
 }
 
 impl GpuProvenanceSession<'_> {
+    /// Look up the schema of a user-visible explanation target without reading device data.
+    pub fn schema(&self, predicate: &str) -> Option<&xlog_core::Schema> {
+        self.program.schema(predicate)
+    }
+
     /// Explain one ground atom using the default derivation and node limits.
     pub fn explain(
         &mut self,
@@ -446,6 +451,8 @@ mod tests {
             .is_err());
 
         let mut session = program.provenance_session(&provider, &edb, &snapshot)?;
+        assert!(session.schema("missing").is_none());
+        assert_eq!(session.schema("active"), program.schema("active"));
         assert!(session.explain("missing", &[], 2).is_err());
         assert!(session.explain("active", &[], 2).is_err());
         assert_eq!(session.download_count(), 0);
