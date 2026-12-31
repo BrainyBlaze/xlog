@@ -860,10 +860,13 @@ mod tests {
             ptr_a_before
         );
 
-        // Dropping parent releases its view so a sole remaining fork does not clone on try_get_mut.
+        // Dropping parent while sibling still holds "b" keeps "b" shared; dropping sibling too
+        // leaves sole_fork as the sole owner so try_get_mut reuses the buffer without cloning.
         let mut sole_fork = parent.fork_cow().expect("third fork_cow");
         assert!(sole_fork.is_cow_shared("b"));
         drop(parent);
+        assert!(sole_fork.is_cow_shared("b"));
+        drop(sibling);
         assert!(!sole_fork.is_cow_shared("b"));
         let sole_b_ptr = *sole_fork
             .try_get_mut("b")
