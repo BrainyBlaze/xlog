@@ -3827,12 +3827,13 @@ impl LogicProgram {
             }
             let eval_started_at = std::time::Instant::now();
             runtime_config.check_eval_timeout(eval_started_at, "epistemic WFS evaluation")?;
-            let base_executor = self.executor_from_materialized_store_with_config(
-                provider.clone(),
-                relation_store,
-                runtime_config.clone(),
-            )?;
-            let base_store = self.clone_relation_store(&provider, base_executor.store())?;
+            let base_store = self
+                .executor_from_materialized_store_shallow_with_config(
+                    provider.clone(),
+                    relation_store,
+                    runtime_config.clone(),
+                )?
+                .into_store();
             let mut stats = profiling.then(ExecutionStats::default);
             let (lower_store, upper_store) = self.run_wfs_gpu_fixpoint(
                 &provider,
@@ -3882,7 +3883,7 @@ impl LogicProgram {
             }
         }
 
-        let cached_store = self.clone_relation_store(&provider, executor.store())?;
+        let cached_store = executor.into_store();
         let result = self.logic_result_from_store(provider.as_ref(), &cached_store, stats)?;
         Ok((result, self.bind_materialized_store(cached_store)))
     }
@@ -4131,7 +4132,7 @@ impl LogicProgram {
         self.ordinary_plan("materialized relation session")?;
         Ok(LogicSessionRuntime {
             reusable_state_identity: self.reusable_state_identity.clone(),
-            executor: self.executor_from_materialized_store(
+            executor: self.executor_from_materialized_store_shallow(
                 provider,
                 &relation_store.store,
                 profiling,
@@ -4420,11 +4421,11 @@ impl LogicProgram {
                     "Authoritative relation {name} disappeared while cloning prospective base state"
                 ))
             })?;
-            let context = format!("cloning prospective base relation '{name}'");
-            let cloned = provider
-                .clone_buffer(buffer)
+            let context = format!("retaining prospective base relation '{name}'");
+            let retained = provider
+                .retain_buffer_shallow(buffer)
                 .map_err(|error| relation_clone_error(context, error))?;
-            prospective.put(name, cloned);
+            prospective.put(name, retained);
         }
 
         for name in changed_names {
@@ -4443,8 +4444,11 @@ impl LogicProgram {
                         "Delta update for {name} has no existing relation and no schema"
                     ))
                 })?;
-            let context = format!("cloning prospective base relation '{name}'");
+            let context = format!("staging prospective base relation '{name}'");
             let mut updated = match existing {
+                Some(buffer) if delta.delete.is_some() || delta.insert.is_some() => provider
+                    .retain_buffer_shallow(buffer)
+                    .map_err(|error| relation_clone_error(context, error))?,
                 Some(buffer) => provider
                     .clone_buffer(buffer)
                     .map_err(|error| relation_clone_error(context, error))?,
@@ -4751,14 +4755,15 @@ impl LogicProgram {
         let eval_started_at = std::time::Instant::now();
         runtime_config.check_eval_timeout(eval_started_at, "epistemic WFS delta evaluation")?;
 
-        let prospective_base =
+        let mut prospective_base =
             self.clone_prospective_base_store_with_deltas(&provider, relation_store, deltas)?;
-        let base_executor = self.executor_from_materialized_store_with_config(
-            provider.clone(),
-            &prospective_base,
-            runtime_config.clone(),
-        )?;
-        let base_store = self.clone_relation_store(&provider, base_executor.store())?;
+        let base_store = self
+            .executor_from_materialized_store_shallow_with_config(
+                provider.clone(),
+                &prospective_base,
+                runtime_config.clone(),
+            )?
+            .into_store();
         let (lower_store, upper_store) = self.run_wfs_gpu_fixpoint(
             &provider,
             &base_store,
@@ -4768,6 +4773,7 @@ impl LogicProgram {
             eval_started_at,
             &mut None,
         )?;
+        drop(base_store);
         let violations =
             self.collect_violated_constraints_in_store(provider.as_ref(), &lower_store)?;
         if !violations.is_empty() {
@@ -4782,19 +4788,13 @@ impl LogicProgram {
 
         let mut staged_base_updates = Vec::with_capacity(changed_relation_names.len());
         for name in &changed_relation_names {
-            let updated = prospective_base.get(name).ok_or_else(|| {
+            let updated = prospective_base.remove(name).ok_or_else(|| {
                 XlogError::Execution(format!(
                     "Delta relation {} missing after WFS base staging",
                     name
                 ))
             })?;
-            let context = format!("cloning staged WFS base relation '{name}'");
-            staged_base_updates.push((
-                name.clone(),
-                provider
-                    .clone_buffer(updated)
-                    .map_err(|error| relation_clone_error(context, error))?,
-            ));
+            staged_base_updates.push((name.clone(), updated));
         }
         let prospective_cached_store =
             Some(self.bind_wfs_materialized_store(lower_store, upper_store));
@@ -5817,7 +5817,7 @@ impl LogicProgram {
         Ok(executor)
     }
 
-    fn executor_from_materialized_store(
+    fn executor_from_materialized_store_shallow(
         &self,
         provider: Arc<CudaKernelProvider>,
         relation_store: &RelationStore,
@@ -5825,7 +5825,21 @@ impl LogicProgram {
     ) -> Result<Executor> {
         let mut config = RuntimeConfig::default();
         config.profile = profiling;
-        self.executor_from_materialized_store_with_config(provider, relation_store, config)
+        self.executor_from_materialized_store_with_mode(provider, relation_store, config, true)
+    }
+
+    fn executor_from_materialized_store_shallow_with_config(
+        &self,
+        provider: Arc<CudaKernelProvider>,
+        relation_store: &RelationStore,
+        runtime_config: RuntimeConfig,
+    ) -> Result<Executor> {
+        self.executor_from_materialized_store_with_mode(
+            provider,
+            relation_store,
+            runtime_config,
+            true,
+        )
     }
 
     fn executor_from_materialized_store_with_config(
@@ -5833,6 +5847,21 @@ impl LogicProgram {
         provider: Arc<CudaKernelProvider>,
         relation_store: &RelationStore,
         runtime_config: RuntimeConfig,
+    ) -> Result<Executor> {
+        self.executor_from_materialized_store_with_mode(
+            provider,
+            relation_store,
+            runtime_config,
+            false,
+        )
+    }
+
+    fn executor_from_materialized_store_with_mode(
+        &self,
+        provider: Arc<CudaKernelProvider>,
+        relation_store: &RelationStore,
+        runtime_config: RuntimeConfig,
+        retain_shallow: bool,
     ) -> Result<Executor> {
         let profiling = runtime_config.profile;
         let mut executor = Executor::new_with_config(provider.clone(), runtime_config);
@@ -5866,9 +5895,12 @@ impl LogicProgram {
                     name, e
                 ))
             })?;
-            executor
-                .store_mut()
-                .put(name, provider.clone_buffer(buffer)?);
+            let prepared = if retain_shallow {
+                provider.retain_buffer_shallow(buffer)?
+            } else {
+                provider.clone_buffer(buffer)?
+            };
+            executor.store_mut().put(name, prepared);
         }
 
         Ok(executor)
@@ -6690,7 +6722,7 @@ impl LogicProgram {
         let runtime_config = base_executor.config().clone();
         let eval_started_at = std::time::Instant::now();
         runtime_config.check_eval_timeout(eval_started_at, "epistemic WFS evaluation")?;
-        let base_store = self.clone_relation_store(&provider, base_executor.store())?;
+        let base_store = base_executor.into_store();
         let mut stats = profiling.then(ExecutionStats::default);
         let (lower_store, _upper_store) = self.run_wfs_gpu_fixpoint(
             &provider,
@@ -6730,8 +6762,8 @@ impl LogicProgram {
             eval_started_at,
         )?;
         collect_iterative_execution_stats(stats, &upper_executor);
-        let mut upper_store = self.clone_relation_store(provider, upper_executor.store())?;
-        let mut lower_store = self.clone_relation_store(provider, base_store)?;
+        let mut upper_store = upper_executor.into_store();
+        let mut lower_store = base_store.fork_cow()?;
 
         let effective_max_iterations = wfs
             .max_iterations
@@ -6756,7 +6788,7 @@ impl LogicProgram {
                 eval_started_at,
             )?;
             collect_iterative_execution_stats(stats, &lower_executor);
-            let next_lower = self.clone_relation_store(provider, lower_executor.store())?;
+            let next_lower = lower_executor.into_store();
 
             let lower_fixed: Vec<_> = wfs
                 .lower_fixed_names
@@ -6773,7 +6805,7 @@ impl LogicProgram {
                 eval_started_at,
             )?;
             collect_iterative_execution_stats(stats, &next_upper_executor);
-            let next_upper = self.clone_relation_store(provider, next_upper_executor.store())?;
+            let next_upper = next_upper_executor.into_store();
 
             let lower_converged =
                 self.wfs_gpu_stores_equivalent(provider, wfs, &lower_store, &next_lower)?;
@@ -6804,7 +6836,7 @@ impl LogicProgram {
         let eval_started_at = std::time::Instant::now();
         runtime_config
             .check_eval_timeout(eval_started_at, "Gelfond-1991 compatibility evaluation")?;
-        let base_store = self.clone_relation_store(&provider, base_executor.store())?;
+        let base_store = base_executor.into_store();
         let mut stats = profiling.then(ExecutionStats::default);
         let mut current_store = self.run_gpu_evaluation_pass(
             &provider,
@@ -6938,11 +6970,11 @@ impl LogicProgram {
                     eval_started_at,
                 )?;
                 collect_iterative_execution_stats(stats, &executor);
-                self.clone_relation_store(provider, executor.store())
+                Ok(executor.into_store())
             }
             GpuEvaluationPass::Wfs(wfs) => {
                 let schemas = wfs_plan_combined_schemas(wfs);
-                let mut pass_base = self.clone_relation_store(provider, base_store)?;
+                let mut pass_base = base_store.fork_cow()?;
                 for &(source, fixed, source_store) in fixed_relations {
                     let buffer =
                         self.gpu_clone_or_empty(provider, &schemas, source, fixed, source_store)?;
@@ -6990,7 +7022,7 @@ impl LogicProgram {
                 return provider
                     .create_buffer_from_slices(&[marker.as_slice()], target_schema.clone());
             }
-            return provider.clone_buffer(buffer);
+            return provider.retain_buffer_shallow(buffer);
         }
         provider.create_empty_buffer(target_schema.clone())
     }
@@ -14447,8 +14479,10 @@ mod tests {
             r#"
                 pred edge(u32, u32).
                 pred cyc(u32).
+                pred blocked(u32).
 
                 cyc(X) :- edge(X, Y), not know cyc(Y).
+                :- blocked(X).
 
                 ?- cyc(X).
             "#,
@@ -14459,9 +14493,11 @@ mod tests {
             r#"
                 pred edge(u32, u32).
                 pred reach(u32, u32).
+                pred blocked(u32).
 
                 reach(X, Y) :- edge(X, Y).
                 reach(X, Z) :- reach(X, Y), edge(Y, Z).
+                :- blocked(X).
 
                 ?- reach(X, Y).
             "#,
@@ -14506,6 +14542,8 @@ mod tests {
         provider.enable_strict_deterministic_d2h();
         let mut fork_base = base_store.fork_cow()?;
         let mut fork_cache = Some(parent_mat.fork_cow()?);
+        let sibling_base = base_store.fork_cow()?;
+        let sibling_cache = parent_mat.fork_cow()?;
         provider.disable_strict_deterministic_d2h();
 
         assert_eq!(provider.memory().allocated_bytes(), bytes_before_fork);
@@ -14521,9 +14559,82 @@ mod tests {
             parent_edge_ptr
         );
 
+        // Rejected WFS delta on fork must preserve parent, sibling, and fork data + row counts.
+        let wfs_blocked_schema = program
+            .schema("blocked")
+            .expect("wfs blocked schema")
+            .clone();
+        let wfs_bad_edge = upload_u32_rows(&provider, edge_schema.clone(), &[[2, 1]])?;
+        let wfs_bad_block = upload_u32_rows(&provider, wfs_blocked_schema, &[[7]])?;
+        let mut fork_runtime = None;
+        let wfs_bad_batch = program.prepare_relation_delta_batch(
+            &provider,
+            vec![
+                (
+                    "edge".to_string(),
+                    RelationDelta {
+                        insert: None,
+                        delete: Some(wfs_bad_edge),
+                    },
+                ),
+                (
+                    "blocked".to_string(),
+                    RelationDelta {
+                        insert: Some(wfs_bad_block),
+                        delete: None,
+                    },
+                ),
+            ],
+            &BTreeSet::new(),
+        )?;
+        let wfs_rejected = program.stage_relation_delta_commit_with_session_runtime(
+            provider.clone(),
+            &mut fork_base,
+            &mut fork_cache,
+            &mut fork_runtime,
+            wfs_bad_batch,
+        )?;
+        assert!(matches!(
+            wfs_rejected,
+            StagedRelationDeltaOutcome::Violated(_)
+        ));
+        drop(wfs_rejected);
+        for (label, base, mat) in [
+            (
+                "parent",
+                &base_store,
+                base_cache.as_ref().expect("parent WFS cache"),
+            ),
+            ("sibling", &sibling_base, &sibling_cache),
+            (
+                "fork",
+                &fork_base,
+                fork_cache.as_ref().expect("fork WFS cache"),
+            ),
+        ] {
+            assert_eq!(
+                provider.validated_logical_row_count(base.get("edge").expect(label))?,
+                2,
+                "{label} base edge row count must survive WFS rejection"
+            );
+            assert_eq!(
+                provider.validated_logical_row_count(
+                    mat.as_relation_store().get("cyc").expect(label),
+                )?,
+                0,
+                "{label} lower cyc row count must survive WFS rejection"
+            );
+            assert_eq!(
+                provider.validated_logical_row_count(
+                    mat.upper_relation_store().get("cyc").expect(label),
+                )?,
+                2,
+                "{label} upper cyc row count must survive WFS rejection"
+            );
+        }
+
         // Hypothesis on fork deletes edge(2, 1) -> cyc(1) becomes true (L={1}, U={1}, undef={}).
         let del_edge = upload_u32_rows(&provider, edge_schema, &[[2, 1]])?;
-        let mut fork_runtime = None;
         program.apply_relation_delta_batch_with_session_runtime(
             provider.clone(),
             &mut fork_base,
@@ -14539,6 +14650,10 @@ mod tests {
         )?;
 
         let fork_mat = fork_cache.as_ref().expect("fork WFS materialized store");
+        assert!(
+            !fork_mat.has_shared_relation("cyc") && !fork_mat.has_shared_relation("edge"),
+            "fresh WFS snapshot after delta must retain exclusive ownership for device handoff"
+        );
         assert_eq!(
             download_logic_rows(
                 &provider,
@@ -14547,6 +14662,24 @@ mod tests {
             vec![vec![LogicScalarValue::U32(1)]]
         );
         assert!(fork_mat.undefined_tuples(&provider, "cyc")?.is_empty());
+
+        // Sibling and parent base_store and (L, U) snapshots remain completely unchanged.
+        assert_eq!(
+            download_logic_rows(&provider, sibling_base.get("edge").expect("sibling edge"))?,
+            vec![
+                vec![LogicScalarValue::U32(1), LogicScalarValue::U32(2)],
+                vec![LogicScalarValue::U32(2), LogicScalarValue::U32(1)],
+            ]
+        );
+        assert_eq!(
+            sibling_cache.undefined_tuples(&provider, "cyc")?,
+            vec![
+                vec![LogicScalarValue::U32(1)],
+                vec![LogicScalarValue::U32(2)],
+            ]
+        );
+        drop(sibling_cache);
+        drop(sibling_base);
 
         // Parent base_store and parent (L, U) materialized snapshot remain completely unchanged.
         assert_eq!(
@@ -14635,10 +14768,86 @@ mod tests {
         let ord_bytes_before = provider.memory().allocated_bytes();
         let mut ord_fork_base = ord_base.fork_cow()?;
         let mut ord_fork_cache = Some(ord_parent_mat.fork_cow()?);
+        let ord_sibling_base = ord_base.fork_cow()?;
+        let ord_sibling_cache = ord_parent_mat.fork_cow()?;
         assert_eq!(provider.memory().allocated_bytes(), ord_bytes_before);
 
-        let ord_hyp = upload_u32_rows(&provider, ord_edge_schema, &[[2, 3]])?;
+        // Rejected first ordinary delta on fork must preserve parent, sibling, and fork
+        // data + row counts, and leave a subsequent valid delta reusable.
+        let ord_blocked_schema = ordinary_program
+            .schema("blocked")
+            .expect("ordinary blocked schema")
+            .clone();
+        let ord_bad_edge = upload_u32_rows(&provider, ord_edge_schema.clone(), &[[2, 3]])?;
+        let ord_bad_block = upload_u32_rows(&provider, ord_blocked_schema, &[[42]])?;
         let mut ord_fork_runtime = None;
+        let ord_bad_batch = ordinary_program.prepare_relation_delta_batch(
+            &provider,
+            vec![
+                (
+                    "edge".to_string(),
+                    RelationDelta {
+                        insert: Some(ord_bad_edge),
+                        delete: None,
+                    },
+                ),
+                (
+                    "blocked".to_string(),
+                    RelationDelta {
+                        insert: Some(ord_bad_block),
+                        delete: None,
+                    },
+                ),
+            ],
+            &BTreeSet::new(),
+        )?;
+        let ord_rejected = ordinary_program.stage_relation_delta_commit_with_session_runtime(
+            provider.clone(),
+            &mut ord_fork_base,
+            &mut ord_fork_cache,
+            &mut ord_fork_runtime,
+            ord_bad_batch,
+        )?;
+        assert!(matches!(
+            ord_rejected,
+            StagedRelationDeltaOutcome::Violated(_)
+        ));
+        drop(ord_rejected);
+        for (label, base, mat) in [
+            (
+                "parent",
+                &ord_base,
+                ord_cache.as_ref().expect("ordinary parent cache"),
+            ),
+            ("sibling", &ord_sibling_base, &ord_sibling_cache),
+            (
+                "fork",
+                &ord_fork_base,
+                ord_fork_cache.as_ref().expect("ordinary fork cache"),
+            ),
+        ] {
+            assert_eq!(
+                provider.validated_logical_row_count(base.get("edge").expect(label))?,
+                1,
+                "{label} base edge row count must survive ordinary rejection"
+            );
+            assert_eq!(
+                provider.validated_logical_row_count(
+                    mat.as_relation_store().get("reach").expect(label),
+                )?,
+                1,
+                "{label} reach row count must survive ordinary rejection"
+            );
+            assert_eq!(
+                download_logic_rows(
+                    &provider,
+                    mat.as_relation_store().get("reach").expect(label),
+                )?,
+                vec![vec![LogicScalarValue::U32(1), LogicScalarValue::U32(2)]]
+            );
+        }
+
+        let ord_hyp = upload_u32_rows(&provider, ord_edge_schema, &[[2, 3]])?;
         let ord_fork_report = ordinary_program.apply_relation_delta_batch_with_session_runtime(
             provider.clone(),
             &mut ord_fork_base,
@@ -14653,12 +14862,15 @@ mod tests {
             )],
         )?;
         assert!(ord_fork_report.planner_telemetry.cache_reused);
+        let ord_fork_mat = ord_fork_cache.as_ref().expect("ordinary fork cache");
+        assert!(
+            !ord_fork_mat.has_shared_relation("reach") && !ord_fork_mat.has_shared_relation("edge"),
+            "fresh ordinary snapshot after delta must retain exclusive ownership for device handoff"
+        );
         assert_eq!(
             download_logic_rows(
                 &provider,
-                ord_fork_cache
-                    .as_ref()
-                    .expect("ordinary fork cache")
+                ord_fork_mat
                     .as_relation_store()
                     .get("reach")
                     .expect("fork reach"),
@@ -14669,18 +14881,27 @@ mod tests {
                 vec![LogicScalarValue::U32(2), LogicScalarValue::U32(3)],
             ]
         );
-        assert_eq!(
-            download_logic_rows(
-                &provider,
-                ord_cache
-                    .as_ref()
-                    .expect("ordinary parent cache intact")
-                    .as_relation_store()
-                    .get("reach")
-                    .expect("parent reach"),
-            )?,
-            vec![vec![LogicScalarValue::U32(1), LogicScalarValue::U32(2)]]
-        );
+        for (label, mat) in [
+            (
+                "parent",
+                ord_cache.as_ref().expect("ordinary parent cache intact"),
+            ),
+            ("sibling", &ord_sibling_cache),
+        ] {
+            assert_eq!(
+                provider.validated_logical_row_count(
+                    mat.as_relation_store().get("reach").expect(label),
+                )?,
+                1
+            );
+            assert_eq!(
+                download_logic_rows(
+                    &provider,
+                    mat.as_relation_store().get("reach").expect(label),
+                )?,
+                vec![vec![LogicScalarValue::U32(1), LogicScalarValue::U32(2)]]
+            );
+        }
         Ok(())
     }
 
