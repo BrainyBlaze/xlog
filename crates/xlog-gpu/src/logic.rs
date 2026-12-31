@@ -530,6 +530,9 @@ pub struct LogicEvalResult {
 pub struct LogicSessionRuntime {
     reusable_state_identity: Arc<LogicProgramIdentity>,
     executor: Executor,
+    /// Extensional base facts retained only for hybrid EDB+IDB predicates so
+    /// in-place delta updates preserve base seeds across DRed and recompute.
+    hybrid_base_facts: RelationStore,
     profiling: bool,
 }
 
@@ -3915,7 +3918,8 @@ impl LogicProgram {
             relation_store.names(),
             "persistent caller",
         )?;
-        self.ordinary_plan("persistent relation session")?;
+        let plan = self.ordinary_plan("persistent relation session")?;
+        let hybrid_base_facts = self.retain_hybrid_base_facts(&provider, relation_store, plan)?;
         let executor = self.executor_from_materialized_store_with_config(
             provider,
             relation_store,
@@ -3924,6 +3928,7 @@ impl LogicProgram {
         Ok(LogicSessionRuntime {
             reusable_state_identity: self.reusable_state_identity.clone(),
             executor,
+            hybrid_base_facts,
             profiling,
         })
     }
@@ -3955,7 +3960,7 @@ impl LogicProgram {
             edb_relations.keys().map(String::as_str),
             "persistent caller",
         )?;
-        self.ordinary_plan("persistent relation session")?;
+        let plan = self.ordinary_plan("persistent relation session")?;
         for (name, buffer) in &edb_relations {
             let schema = self.schemas.get(name).ok_or_else(|| {
                 XlogError::Execution(format!(
@@ -3993,9 +3998,11 @@ impl LogicProgram {
         for (name, buffer) in edb_relations {
             executor.store_mut().put(&name, buffer);
         }
+        let hybrid_base_facts = self.retain_hybrid_base_facts(&provider, executor.store(), plan)?;
         Ok(LogicSessionRuntime {
             reusable_state_identity: self.reusable_state_identity.clone(),
             executor,
+            hybrid_base_facts,
             profiling,
         })
     }
@@ -4020,7 +4027,7 @@ impl LogicProgram {
         &self,
         provider: &Arc<CudaKernelProvider>,
         runtime: &mut LogicSessionRuntime,
-        updated_edb: HashMap<String, CudaBuffer>,
+        mut updated_edb: HashMap<String, CudaBuffer>,
         preserve_edb: &[&str],
     ) -> Result<()> {
         self.validate_reusable_state_identity(&runtime.reusable_state_identity, "session runtime")?;
@@ -4061,7 +4068,16 @@ impl LogicProgram {
                 ))
             })?;
         }
-        let preserve_set: std::collections::HashSet<&str> = preserve_edb.iter().copied().collect();
+        let (reloaded_hybrid_base_facts, effective_preserve) = self
+            .prepare_reloaded_hybrid_base_facts(
+                provider,
+                plan,
+                &runtime.hybrid_base_facts,
+                &mut updated_edb,
+                preserve_edb,
+            )?;
+        let preserve_set: std::collections::HashSet<&str> =
+            effective_preserve.iter().copied().collect();
         let mut empty_relations: Vec<(&str, Schema)> = Vec::new();
         for (name, schema) in &self.schemas {
             if preserve_set.contains(name.as_str()) || updated_edb.contains_key(name) {
@@ -4070,10 +4086,11 @@ impl LogicProgram {
             empty_relations.push((name.as_str(), schema.clone()));
         }
         runtime.executor.reload_relations_preserving_caches(
-            preserve_edb,
+            &effective_preserve,
             &empty_relations,
             updated_edb,
         )?;
+        runtime.hybrid_base_facts = reloaded_hybrid_base_facts;
         runtime.executor.set_profiling(runtime.profiling);
         runtime.executor.execute_plan_preserving_caches(plan)?;
         self.enforce_constraints(provider, &runtime.executor)?;
@@ -4110,7 +4127,16 @@ impl LogicProgram {
         let mut changed_relation_names = deltas.keys().cloned().collect::<Vec<_>>();
         changed_relation_names.sort();
 
-        let delta_stats = runtime.executor.apply_deltas_and_recompute(plan, &deltas)?;
+        let (delta_stats, updated_hybrid_bases) = runtime
+            .executor
+            .apply_deltas_and_recompute_with_base_facts(
+                plan,
+                &deltas,
+                Some(&runtime.hybrid_base_facts),
+            )?;
+        for (name, buf) in updated_hybrid_bases {
+            runtime.hybrid_base_facts.put_owned(name, buf);
+        }
         self.enforce_constraints(provider, &runtime.executor)?;
 
         let mut report = logic_delta_report(delta_stats, insert_rows, delete_rows);
@@ -4124,13 +4150,15 @@ impl LogicProgram {
         &self,
         provider: Arc<CudaKernelProvider>,
         relation_store: &LogicMaterializedStore,
+        base_store: &RelationStore,
         profiling: bool,
     ) -> Result<LogicSessionRuntime> {
         self.validate_reusable_state_identity(
             &relation_store.reusable_state_identity,
             "materialized cache",
         )?;
-        self.ordinary_plan("materialized relation session")?;
+        let plan = self.ordinary_plan("materialized relation session")?;
+        let hybrid_base_facts = self.retain_hybrid_base_facts(&provider, base_store, plan)?;
         Ok(LogicSessionRuntime {
             reusable_state_identity: self.reusable_state_identity.clone(),
             executor: self.executor_from_materialized_store_shallow(
@@ -4138,6 +4166,7 @@ impl LogicProgram {
                 &relation_store.store,
                 profiling,
             )?,
+            hybrid_base_facts,
             profiling,
         })
     }
@@ -4655,6 +4684,7 @@ impl LogicProgram {
                     self.create_session_runtime_from_materialized_store(
                         provider.clone(),
                         materialized_store,
+                        relation_store,
                         false,
                     )?
                 } else {
@@ -4667,10 +4697,14 @@ impl LogicProgram {
             self.evaluate_with_session_runtime(provider.clone(), &mut working_runtime)?;
         }
 
-        let delta_stats = working_runtime.executor.apply_deltas_and_recompute(
-            self.ordinary_plan("session relation-delta recompute")?,
-            &deltas,
-        )?;
+        let ordinary_plan = self.ordinary_plan("session relation-delta recompute")?;
+        let (delta_stats, updated_hybrid_bases) = working_runtime
+            .executor
+            .apply_deltas_and_recompute_with_base_facts(
+                ordinary_plan,
+                &deltas,
+                Some(relation_store),
+            )?;
         let violations = self.collect_violated_constraints_in_store(
             provider.as_ref(),
             working_runtime.executor.store(),
@@ -4685,21 +4719,14 @@ impl LogicProgram {
             ));
         }
 
-        let mut staged_base_updates = Vec::with_capacity(changed_relation_names.len());
-        for name in &changed_relation_names {
-            let updated = working_runtime.executor.store().get(name).ok_or_else(|| {
-                XlogError::Execution(format!(
-                    "Delta relation {} missing after runtime recompute",
-                    name
-                ))
-            })?;
-            let context = format!("cloning staged base relation '{name}'");
-            staged_base_updates.push((
-                name.clone(),
-                provider
-                    .clone_buffer(updated)
-                    .map_err(|error| relation_clone_error(context, error))?,
-            ));
+        let staged_base_updates = self.stage_ordinary_base_updates(
+            provider.as_ref(),
+            working_runtime.executor.store(),
+            &updated_hybrid_bases,
+            &changed_relation_names,
+        )?;
+        for (name, buf) in updated_hybrid_bases {
+            working_runtime.hybrid_base_facts.put_owned(name, buf);
         }
         let prospective_cached_store = Some(self.bind_materialized_store(
             self.clone_prepared_relation_snapshot(&provider, working_runtime.executor.store())?,
@@ -4733,6 +4760,113 @@ impl LogicProgram {
                 report,
             },
         ))
+    }
+
+    fn non_identity_idb_heads<'a>(&self, plan: &'a ExecutionPlan) -> HashSet<&'a str> {
+        let rel_names: HashMap<RelId, &str> = self
+            .rel_ids
+            .iter()
+            .map(|(name, rel_id)| (*rel_id, name.as_str()))
+            .collect();
+        plan.rules_by_scc
+            .iter()
+            .flat_map(|rules| rules.iter())
+            .filter(|rule| {
+                !matches!(
+                    &rule.body,
+                    xlog_ir::RirNode::Scan { rel }
+                        if rel_names.get(rel).is_some_and(|name| *name == rule.head.as_str())
+                )
+            })
+            .map(|rule| rule.head.as_str())
+            .collect()
+    }
+
+    fn retain_hybrid_base_facts(
+        &self,
+        provider: &Arc<CudaKernelProvider>,
+        source: &RelationStore,
+        plan: &ExecutionPlan,
+    ) -> Result<RelationStore> {
+        let mut retained = RelationStore::new(provider.clone());
+        let idb_heads = self.non_identity_idb_heads(plan);
+        for head in idb_heads {
+            if let Some(buffer) = source.get(head) {
+                if !buffer.is_empty() {
+                    retained.put(head, provider.retain_buffer_shallow(buffer)?);
+                }
+            }
+        }
+        Ok(retained)
+    }
+
+    fn prepare_reloaded_hybrid_base_facts<'a>(
+        &self,
+        provider: &Arc<CudaKernelProvider>,
+        plan: &ExecutionPlan,
+        prior_hybrid_base: &RelationStore,
+        updated_edb: &mut HashMap<String, CudaBuffer>,
+        preserve_edb: &[&'a str],
+    ) -> Result<(RelationStore, Vec<&'a str>)> {
+        let idb_heads = self.non_identity_idb_heads(plan);
+        let preserve_set: HashSet<&str> = preserve_edb.iter().copied().collect();
+        let mut reloaded = RelationStore::new(provider.clone());
+        // Preserved hybrid EDB+IDB heads cannot stay in `preserve_edb` verbatim
+        // because the executor store contains prior derived rows alongside base
+        // facts. Move non-empty retained base facts into `updated_edb` (unless
+        // explicitly replaced by caller `updated_edb`), and let empty hybrid
+        // heads clear via `empty_relations` so dependent caches invalidate.
+        for head in &idb_heads {
+            if let Some(buffer) = updated_edb.get(*head) {
+                if !buffer.is_empty() {
+                    reloaded.put(head, provider.retain_buffer_shallow(buffer)?);
+                }
+            } else if preserve_set.contains(head) {
+                if let Some(buffer) = prior_hybrid_base.get(head) {
+                    if !buffer.is_empty() {
+                        let base_for_store = provider.retain_buffer_shallow(buffer)?;
+                        let base_for_retain = provider.retain_buffer_shallow(buffer)?;
+                        updated_edb.insert((*head).to_string(), base_for_store);
+                        reloaded.put(head, base_for_retain);
+                    }
+                }
+            }
+        }
+        let effective_preserve = preserve_edb
+            .iter()
+            .copied()
+            .filter(|name| !idb_heads.contains(name))
+            .collect();
+        Ok((reloaded, effective_preserve))
+    }
+
+    fn stage_ordinary_base_updates(
+        &self,
+        provider: &CudaKernelProvider,
+        working_store: &RelationStore,
+        updated_hybrid_bases: &HashMap<String, CudaBuffer>,
+        changed_relation_names: &[String],
+    ) -> Result<Vec<(String, CudaBuffer)>> {
+        let mut staged_base_updates = Vec::with_capacity(changed_relation_names.len());
+        for name in changed_relation_names {
+            let context = format!("cloning staged base relation '{name}'");
+            let source = match updated_hybrid_bases.get(name) {
+                Some(buf) => buf,
+                None => working_store.get(name).ok_or_else(|| {
+                    XlogError::Execution(format!(
+                        "Delta relation {} missing after runtime recompute",
+                        name
+                    ))
+                })?,
+            };
+            staged_base_updates.push((
+                name.clone(),
+                provider
+                    .clone_buffer(source)
+                    .map_err(|error| relation_clone_error(context, error))?,
+            ));
+        }
+        Ok(staged_base_updates)
     }
 
     fn stage_wfs_relation_delta_commit<'a>(
@@ -17553,6 +17687,382 @@ mod relation_delta_preparation_tests {
             ),
             stable_rows
         );
+        Ok(())
+    }
+
+    #[test]
+    fn hybrid_edb_idb_predicates_preserve_base_facts_across_dred_and_recompute() -> Result<()> {
+        let Some(provider) = test_provider() else {
+            return Ok(());
+        };
+
+        // 1) Recursive hybrid EDB+IDB cycle with surviving branch and fork isolation.
+        let rec_program = LogicProgram::compile(
+            r#"
+                #pragma epistemic_mode = faeel
+                pred edge(u32, u32).
+                pred cyc(u32).
+                edge(1, 2).
+                edge(2, 1).
+                edge(3, 1).
+                cyc(1).
+                cyc(X) :- edge(X, Y), know cyc(Y).
+                ?- cyc(X).
+            "#,
+        )?;
+        let edge_schema = rec_program.schema("edge").expect("edge schema").clone();
+        let cyc_schema = rec_program.schema("cyc").expect("cyc schema").clone();
+
+        let parent_base = rec_program.create_relation_store(provider.clone())?;
+        let (_, parent_mat) = rec_program.evaluate_with_relation_store_and_cache(
+            provider.clone(),
+            &parent_base,
+            false,
+        )?;
+        assert_eq!(
+            sorted_u32(
+                &provider,
+                parent_mat
+                    .as_relation_store()
+                    .get("cyc")
+                    .expect("parent cyc")
+            ),
+            vec![1, 2, 3]
+        );
+
+        let mut child_base = parent_base.fork_cow()?;
+        let mut child_cache = Some(parent_mat.fork_cow()?);
+        let mut child_runtime = None;
+
+        let del_edge =
+            provider.create_buffer_from_u32_columns(&[&[2], &[1]], edge_schema.clone())?;
+        rec_program.apply_relation_delta_batch_with_session_runtime(
+            provider.clone(),
+            &mut child_base,
+            &mut child_cache,
+            &mut child_runtime,
+            vec![(
+                "edge".to_string(),
+                RelationDelta {
+                    insert: None,
+                    delete: Some(del_edge),
+                },
+            )],
+        )?;
+        assert_eq!(
+            sorted_u32(
+                &provider,
+                child_cache
+                    .as_ref()
+                    .expect("child cache after delete")
+                    .as_relation_store()
+                    .get("cyc")
+                    .expect("child cyc")
+            ),
+            vec![1, 3],
+            "DRed must preserve inline base fact cyc(1) and rederive surviving branch cyc(3)"
+        );
+        assert_eq!(
+            sorted_u32(
+                &provider,
+                parent_mat
+                    .as_relation_store()
+                    .get("cyc")
+                    .expect("parent cyc")
+            ),
+            vec![1, 2, 3],
+            "parent CoW snapshot must remain unaffected by child retraction"
+        );
+
+        // Restoring edge(2, 1) must recover cyc(2).
+        let ins_edge = provider.create_buffer_from_u32_columns(&[&[2], &[1]], edge_schema)?;
+        rec_program.apply_relation_delta_batch_with_session_runtime(
+            provider.clone(),
+            &mut child_base,
+            &mut child_cache,
+            &mut child_runtime,
+            vec![(
+                "edge".to_string(),
+                RelationDelta {
+                    insert: Some(ins_edge),
+                    delete: None,
+                },
+            )],
+        )?;
+        assert_eq!(
+            sorted_u32(
+                &provider,
+                child_cache
+                    .as_ref()
+                    .expect("child cache after restore")
+                    .as_relation_store()
+                    .get("cyc")
+                    .expect("child cyc")
+            ),
+            vec![1, 2, 3]
+        );
+
+        // Direct deletion of hybrid base fact cyc(1) must clear cyc and its base store cleanly.
+        let del_cyc = provider.create_buffer_from_u32_columns(&[&[1]], cyc_schema)?;
+        rec_program.apply_relation_delta_batch_with_session_runtime(
+            provider.clone(),
+            &mut child_base,
+            &mut child_cache,
+            &mut child_runtime,
+            vec![(
+                "cyc".to_string(),
+                RelationDelta {
+                    insert: None,
+                    delete: Some(del_cyc),
+                },
+            )],
+        )?;
+        assert!(
+            sorted_u32(
+                &provider,
+                child_cache
+                    .as_ref()
+                    .expect("child cache after base delete")
+                    .as_relation_store()
+                    .get("cyc")
+                    .expect("child cyc")
+            )
+            .is_empty(),
+            "deleting sole base seed cyc(1) must remove self-supporting cycle tuples"
+        );
+        assert!(
+            sorted_u32(&provider, child_base.get("cyc").expect("child base cyc")).is_empty(),
+            "authoritative base store for hybrid predicate must not retain derived tuples"
+        );
+
+        // 2) Non-recursive hybrid EDB+IDB with full upstream deletion (DRed fast path 2).
+        let nonrec_program = LogicProgram::compile(
+            r#"
+                pred a(u32).
+                pred b(u32).
+                a(1).
+                b(10).
+                b(X) :- a(X).
+                ?- b(X).
+            "#,
+        )?;
+        let a_schema = nonrec_program.schema("a").expect("a schema").clone();
+        let mut nr_base = nonrec_program.create_relation_store(provider.clone())?;
+        let (_, nr_mat) = nonrec_program.evaluate_with_relation_store_and_cache(
+            provider.clone(),
+            &nr_base,
+            false,
+        )?;
+        let mut nr_cache = Some(nr_mat);
+        let mut nr_runtime = None;
+        let del_a = provider.create_buffer_from_u32_columns(&[&[1]], a_schema)?;
+        nonrec_program.apply_relation_delta_batch_with_session_runtime(
+            provider.clone(),
+            &mut nr_base,
+            &mut nr_cache,
+            &mut nr_runtime,
+            vec![(
+                "a".to_string(),
+                RelationDelta {
+                    insert: None,
+                    delete: Some(del_a),
+                },
+            )],
+        )?;
+        assert_eq!(
+            sorted_u32(
+                &provider,
+                nr_cache
+                    .as_ref()
+                    .expect("non-recursive cache")
+                    .as_relation_store()
+                    .get("b")
+                    .expect("b")
+            ),
+            vec![10]
+        );
+
+        // 3) Non-monotone (recompute) hybrid EDB+IDB predicate.
+        let nonmono_program = LogicProgram::compile(
+            r#"
+                pred a(u32).
+                pred block(u32).
+                pred b(u32).
+                a(1).
+                b(10).
+                b(X) :- a(X), not block(X).
+                ?- b(X).
+            "#,
+        )?;
+        let block_schema = nonmono_program
+            .schema("block")
+            .expect("block schema")
+            .clone();
+        let mut nm_base = nonmono_program.create_relation_store(provider.clone())?;
+        let (_, nm_mat) = nonmono_program.evaluate_with_relation_store_and_cache(
+            provider.clone(),
+            &nm_base,
+            false,
+        )?;
+        let mut nm_cache = Some(nm_mat);
+        let mut nm_runtime = None;
+        let ins_block = provider.create_buffer_from_u32_columns(&[&[1]], block_schema)?;
+        nonmono_program.apply_relation_delta_batch_with_session_runtime(
+            provider.clone(),
+            &mut nm_base,
+            &mut nm_cache,
+            &mut nm_runtime,
+            vec![(
+                "block".to_string(),
+                RelationDelta {
+                    insert: Some(ins_block),
+                    delete: None,
+                },
+            )],
+        )?;
+        assert_eq!(
+            sorted_u32(
+                &provider,
+                nm_cache
+                    .as_ref()
+                    .expect("non-monotone cache")
+                    .as_relation_store()
+                    .get("b")
+                    .expect("b")
+            ),
+            vec![10]
+        );
+
+        // 4) In-place session runtime path (`create_session_runtime_from_edb` +
+        //    `apply_relation_deltas_in_place_session_runtime`) must also retain
+        //    hybrid base facts across upstream retractions and direct base deletes.
+        let in_place_program = LogicProgram::compile(
+            r#"
+                pred edge(u32, u32).
+                pred cyc(u32).
+                cyc(X) :- edge(X, Y), cyc(Y).
+                ?- cyc(X).
+            "#,
+        )?;
+        let ip_edge_schema = in_place_program.schema("edge").expect("ip edge").clone();
+        let ip_cyc_schema = in_place_program.schema("cyc").expect("ip cyc").clone();
+        let mut ip_edb = HashMap::new();
+        ip_edb.insert(
+            "edge".to_string(),
+            provider.create_buffer_from_u32_columns(
+                &[&[1, 2, 3], &[2, 1, 1]],
+                ip_edge_schema.clone(),
+            )?,
+        );
+        ip_edb.insert(
+            "cyc".to_string(),
+            provider.create_buffer_from_u32_columns(&[&[1]], ip_cyc_schema.clone())?,
+        );
+        let mut ip_runtime =
+            in_place_program.create_session_runtime_from_edb(provider.clone(), ip_edb, false)?;
+        in_place_program.evaluate_in_place_session_runtime(&provider, &mut ip_runtime)?;
+        assert_eq!(
+            sorted_u32(
+                &provider,
+                ip_runtime.materialized_store().get("cyc").expect("ip cyc")
+            ),
+            vec![1, 2, 3]
+        );
+        // Reloading `edge` to `{(1, 2)}` while preserving hybrid head `cyc` must
+        // drop prior derived tuples (`2`, `3`) and re-seed strictly from base `{1}`.
+        let mut reload_edges = HashMap::new();
+        reload_edges.insert(
+            "edge".to_string(),
+            provider.create_buffer_from_u32_columns(&[&[1], &[2]], ip_edge_schema.clone())?,
+        );
+        in_place_program.reload_edb_and_evaluate_session_runtime(
+            &provider,
+            &mut ip_runtime,
+            reload_edges,
+            &["cyc"],
+        )?;
+        assert_eq!(
+            sorted_u32(
+                &provider,
+                ip_runtime
+                    .materialized_store()
+                    .get("cyc")
+                    .expect("ip cyc after reload")
+            ),
+            vec![1],
+            "reload_edb preserving hybrid head must discard stale derived rows and keep base seed"
+        );
+        // Restore full graph before testing in-place delta retraction and base delete.
+        let mut restore_edges = HashMap::new();
+        restore_edges.insert(
+            "edge".to_string(),
+            provider.create_buffer_from_u32_columns(
+                &[&[1, 2, 3], &[2, 1, 1]],
+                ip_edge_schema.clone(),
+            )?,
+        );
+        in_place_program.reload_edb_and_evaluate_session_runtime(
+            &provider,
+            &mut ip_runtime,
+            restore_edges,
+            &["cyc"],
+        )?;
+        assert_eq!(
+            sorted_u32(
+                &provider,
+                ip_runtime
+                    .materialized_store()
+                    .get("cyc")
+                    .expect("ip cyc after restore reload")
+            ),
+            vec![1, 2, 3]
+        );
+        let mut ip_del_edge = HashMap::new();
+        ip_del_edge.insert(
+            "edge".to_string(),
+            RelationDelta {
+                insert: None,
+                delete: Some(
+                    provider.create_buffer_from_u32_columns(&[&[2], &[1]], ip_edge_schema)?,
+                ),
+            },
+        );
+        in_place_program.apply_relation_deltas_in_place_session_runtime(
+            &provider,
+            &mut ip_runtime,
+            ip_del_edge,
+        )?;
+        assert_eq!(
+            sorted_u32(
+                &provider,
+                ip_runtime
+                    .materialized_store()
+                    .get("cyc")
+                    .expect("ip cyc after edge delete")
+            ),
+            vec![1, 3]
+        );
+        let mut ip_del_cyc = HashMap::new();
+        ip_del_cyc.insert(
+            "cyc".to_string(),
+            RelationDelta {
+                insert: None,
+                delete: Some(provider.create_buffer_from_u32_columns(&[&[1]], ip_cyc_schema)?),
+            },
+        );
+        in_place_program.apply_relation_deltas_in_place_session_runtime(
+            &provider,
+            &mut ip_runtime,
+            ip_del_cyc,
+        )?;
+        assert!(sorted_u32(
+            &provider,
+            ip_runtime
+                .materialized_store()
+                .get("cyc")
+                .expect("ip cyc after base delete")
+        )
+        .is_empty());
         Ok(())
     }
 }

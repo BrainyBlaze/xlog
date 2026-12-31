@@ -18,6 +18,8 @@ use xlog_core::{resolve_bool, RelId, Result, Schema, XlogError};
 use xlog_cuda::CudaBuffer;
 use xlog_ir::{CompiledRule, ExecutionPlan, JoinType, RirNode};
 
+use crate::RelationStore;
+
 use super::Executor;
 
 /// Kill switch disabling DRed incremental deletion maintenance and forcing full
@@ -243,8 +245,7 @@ pub(crate) fn classify_affected_sccs(
         for &scc_id in &affected {
             if let Some(rules) = plan.rules_by_scc.get(scc_id as usize) {
                 if rules.iter().any(|r| contains_non_monotonic_ops(&r.body))
-                    || (has_deletes
-                        && mixes_changed_base_with_idb_rules(rules, changed_preds, rel_names))
+                    || mixes_changed_base_with_idb_rules(rules, changed_preds, rel_names)
                 {
                     recompute.insert(scc_id);
                 }
@@ -398,9 +399,43 @@ impl Executor {
     /// On return, `self.store` holds exact `R_new[p]` for every `p` in this SCC, and
     /// `del_deltas`, `ins_deltas`, and `old_snapshots` are updated with this SCC's
     /// exact net changes for downstream strata.
+    /// Execute DRed on a monotone SCC.
+    fn seed_buffer_from_base_facts(
+        &self,
+        base_facts: Option<&RelationStore>,
+        pred: &str,
+        schema: Schema,
+    ) -> Result<CudaBuffer> {
+        match base_facts.and_then(|store| store.get(pred)) {
+            Some(base_buf) if self.buffer_row_count(base_buf)? > 0 => {
+                self.provider.retain_buffer_shallow(base_buf)
+            }
+            _ => self.create_empty_buffer(schema),
+        }
+    }
+
+    fn restore_base_facts_into_surviving(
+        &self,
+        surviving: CudaBuffer,
+        base_facts: Option<&RelationStore>,
+        pred: &str,
+    ) -> Result<CudaBuffer> {
+        let Some(base_buf) = base_facts.and_then(|store| store.get(pred)) else {
+            return Ok(surviving);
+        };
+        if self.buffer_row_count(base_buf)? == 0 {
+            return Ok(surviving);
+        }
+        if self.buffer_row_count(&surviving)? == 0 {
+            self.provider.retain_buffer_shallow(base_buf)
+        } else {
+            self.provider.union_gpu(&surviving, base_buf)
+        }
+    }
+
     #[expect(
         clippy::too_many_arguments,
-        reason = "DRed SCC execution threads the SCC rules, recursion flag, and cross-stratum delta/snapshot maps explicitly"
+        reason = "DRed SCC execution threads the SCC rules, recursion flag, cross-stratum delta/snapshot maps, and optional base facts explicitly"
     )]
     pub(crate) fn execute_dred_monotone_scc(
         &mut self,
@@ -409,6 +444,7 @@ impl Executor {
         del_deltas: &mut HashMap<String, CudaBuffer>,
         ins_deltas: &mut HashMap<String, CudaBuffer>,
         old_snapshots: &mut HashMap<String, CudaBuffer>,
+        base_facts: Option<&RelationStore>,
     ) -> Result<Vec<String>> {
         if rules.is_empty() {
             return Ok(Vec::new());
@@ -590,8 +626,8 @@ impl Executor {
                         let schema = schema_by_pred.get(pred).cloned().ok_or_else(|| {
                             XlogError::Execution(format!("Missing schema for {pred}"))
                         })?;
-                        let empty = self.create_empty_buffer(schema)?;
-                        self.store_put(pred, empty);
+                        let seed = self.seed_buffer_from_base_facts(base_facts, pred, schema)?;
+                        self.store_put(pred, seed);
                     }
                     self.execute_non_recursive_scc(rules)?;
                     return Ok(true);
@@ -743,7 +779,8 @@ impl Executor {
                     let surviving = if self.buffer_row_count(od)? == 0 {
                         self.provider.retain_buffer_shallow(old_buf)?
                     } else {
-                        self.provider.diff_gpu(old_buf, od)?
+                        let diff = self.provider.diff_gpu(old_buf, od)?;
+                        self.restore_base_facts_into_surviving(diff, base_facts, pred)?
                     };
                     self.store_put(pred, surviving);
                 }
@@ -962,6 +999,16 @@ mod tests {
             edb_del: &BTreeMap<String, BTreeSet<Vec<u32>>>,
             edb_ins: &BTreeMap<String, BTreeSet<Vec<u32>>>,
         ) -> BTreeMap<String, BTreeSet<Vec<u32>>> {
+            self.apply_dred_with_base_facts(r_old, edb_del, edb_ins, &BTreeMap::new())
+        }
+
+        fn apply_dred_with_base_facts(
+            &self,
+            r_old: &BTreeMap<String, BTreeSet<Vec<u32>>>,
+            edb_del: &BTreeMap<String, BTreeSet<Vec<u32>>>,
+            edb_ins: &BTreeMap<String, BTreeSet<Vec<u32>>>,
+            idb_base_facts: &BTreeMap<String, BTreeSet<Vec<u32>>>,
+        ) -> BTreeMap<String, BTreeSet<Vec<u32>>> {
             // Compute exact `R_new` on EDB and exact net `del_deltas`.
             let mut r_new_edb = r_old.clone();
             let mut net_del: BTreeMap<String, BTreeSet<Vec<u32>>> = BTreeMap::new();
@@ -1038,12 +1085,16 @@ mod tests {
                 }
             }
 
-            // Phase 2: Subtract over-deleted tuples from `R_old` on IDB relations.
+            // Phase 2: Subtract over-deleted tuples from `R_old` on IDB relations,
+            // restoring any surviving extensional base facts on hybrid EDB+IDB heads.
             let mut state = r_new_edb;
             for pred in &self.idb_preds {
                 let old_rel = r_old.get(pred).cloned().unwrap_or_default();
                 let od = &over_deleted[pred];
-                let surviving: BTreeSet<Vec<u32>> = old_rel.difference(od).cloned().collect();
+                let mut surviving: BTreeSet<Vec<u32>> = old_rel.difference(od).cloned().collect();
+                if let Some(base) = idb_base_facts.get(pred) {
+                    surviving.extend(base.iter().cloned());
+                }
                 state.insert(pred.clone(), surviving);
             }
 
@@ -1444,5 +1495,86 @@ mod tests {
         edb3.insert("gate".to_string(), BTreeSet::new());
         assert_eq!(s3, menu_prog.eval_from_scratch(&edb3));
         assert!(s3["aux"].is_empty() && s3["out"].is_empty());
+    }
+
+    #[test]
+    fn dred_preserves_hybrid_edb_idb_base_facts_and_rederives_surviving_branches() {
+        // Hybrid recursive predicate `cyc`: has extensional base fact `cyc(1)`
+        // plus recursive rule `cyc(X) :- edge(X, Y), cyc(Y)`.
+        let cyc_prog = RefDredProgram {
+            rules: vec![RefRule {
+                head: "cyc".into(),
+                head_vars: vec![0],
+                body: vec![
+                    RefAtom::Pred("edge".into(), vec![0, 1]),
+                    RefAtom::Pred("cyc".into(), vec![1]),
+                ],
+            }],
+            idb_preds: BTreeSet::from(["cyc".to_string()]),
+        };
+        let edb0 = BTreeMap::from([
+            (
+                "edge".to_string(),
+                BTreeSet::from([vec![1, 2], vec![2, 1], vec![3, 1], vec![4, 3]]),
+            ),
+            ("cyc".to_string(), BTreeSet::from([vec![1]])),
+        ]);
+        let s0 = cyc_prog.eval_from_scratch(&edb0);
+        assert_eq!(
+            s0["cyc"],
+            BTreeSet::from([vec![1], vec![2], vec![3], vec![4]])
+        );
+
+        let idb_base = BTreeMap::from([("cyc".to_string(), BTreeSet::from([vec![1]]))]);
+        let del = BTreeMap::from([("edge".to_string(), BTreeSet::from([vec![2, 1]]))]);
+        let s1 = cyc_prog.apply_dred_with_base_facts(&s0, &del, &BTreeMap::new(), &idb_base);
+
+        let mut edb1 = edb0.clone();
+        edb1.get_mut("edge").unwrap().remove(&vec![2, 1]);
+        let scratch1 = cyc_prog.eval_from_scratch(&edb1);
+        assert_eq!(s1, scratch1);
+        assert_eq!(s1["cyc"], BTreeSet::from([vec![1], vec![3], vec![4]]));
+
+        // Restoring `edge(2, 1)` must recover `cyc(2)`.
+        let s2 = cyc_prog.apply_dred_with_base_facts(&s1, &BTreeMap::new(), &del, &idb_base);
+        assert_eq!(s2, s0);
+    }
+
+    #[test]
+    fn classify_affected_sccs_routes_hybrid_base_insert_and_delete_to_recompute() {
+        let rel_names = HashMap::from([
+            (RelId(1), "edge".to_string()),
+            (RelId(2), "cyc".to_string()),
+        ]);
+        let plan = ExecutionPlan {
+            sccs: vec![Scc {
+                id: 0,
+                predicates: vec!["cyc".into()],
+                is_recursive: true,
+            }],
+            strata: vec![Stratum {
+                id: 0,
+                sccs: vec![0],
+            }],
+            rules_by_scc: vec![vec![CompiledRule {
+                head: "cyc".into(),
+                body: RirNode::Join {
+                    left: Box::new(RirNode::Scan { rel: RelId(1) }),
+                    right: Box::new(RirNode::Scan { rel: RelId(2) }),
+                    join_type: JoinType::Inner,
+                    left_keys: vec![1],
+                    right_keys: vec![0],
+                },
+                meta: RirMeta::default(),
+            }]],
+            generated_query_rules: Vec::new(),
+            est_memory_peak: 0,
+            rel_arities: HashMap::new(),
+        };
+        let changed = HashSet::from(["cyc"]);
+        let on_insert = classify_affected_sccs(&plan, &changed, &rel_names, false, true);
+        assert_eq!(on_insert.recompute, HashSet::from([0]));
+        let on_delete = classify_affected_sccs(&plan, &changed, &rel_names, true, true);
+        assert_eq!(on_delete.recompute, HashSet::from([0]));
     }
 }

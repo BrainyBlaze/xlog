@@ -9,6 +9,8 @@ use xlog_ir::rir::{LookupPerm, ProjectExpr, VariableOrder};
 use xlog_ir::JoinType;
 use xlog_ir::{ExecutionPlan, RirNode};
 
+use crate::RelationStore;
+
 use super::dred::{classify_affected_sccs, dred_ivm_enabled, is_pure_changed_edb_carry_scc};
 use super::RelationDelta;
 use super::{DeltaRecomputeStats, Executor};
@@ -246,25 +248,157 @@ impl Executor {
         plan: &ExecutionPlan,
         deltas: &HashMap<String, RelationDelta>,
     ) -> Result<DeltaRecomputeStats> {
+        let (stats, _) = self.apply_deltas_and_recompute_with_base_facts(plan, deltas, None)?;
+        Ok(stats)
+    }
+
+    /// Apply base-relation deltas and recompute affected SCCs while preserving
+    /// extensional base facts from `base_facts` for hybrid EDB+IDB predicates.
+    ///
+    /// Returns the recompute telemetry along with the updated extensional base
+    /// buffers for any directly-mutated hybrid EDB+IDB predicates so callers
+    /// can stage or retain authoritative base storage without duplicating
+    /// delta application.
+    pub fn apply_deltas_and_recompute_with_base_facts(
+        &mut self,
+        plan: &ExecutionPlan,
+        deltas: &HashMap<String, RelationDelta>,
+        base_facts: Option<&RelationStore>,
+    ) -> Result<(DeltaRecomputeStats, HashMap<String, CudaBuffer>)> {
         self.config.validate_execution_quotas()?;
         let owns_timer = self.eval_started_at.is_none();
         if owns_timer {
             self.eval_started_at = Some(std::time::Instant::now());
         }
-        let result = self.apply_deltas_and_recompute_body(plan, deltas);
+        let result = self.apply_deltas_and_recompute_body(plan, deltas, base_facts);
         if owns_timer {
             self.eval_started_at = None;
         }
         result
     }
 
+    fn non_identity_idb_heads<'a>(&self, plan: &'a ExecutionPlan) -> HashSet<&'a str> {
+        plan.rules_by_scc
+            .iter()
+            .flat_map(|rules| rules.iter())
+            .filter(|rule| {
+                !matches!(
+                    &rule.body,
+                    RirNode::Scan { rel }
+                        if self
+                            .rel_names
+                            .get(rel)
+                            .is_some_and(|name| name == rule.head.as_str())
+                )
+            })
+            .map(|rule| rule.head.as_str())
+            .collect()
+    }
+
+    fn record_hybrid_base_update(
+        &self,
+        name: &str,
+        old_buf: &CudaBuffer,
+        updated: CudaBuffer,
+        use_dred: bool,
+        actually_changed_preds: &mut HashSet<String>,
+        updated_hybrid_bases: &mut HashMap<String, CudaBuffer>,
+    ) -> Result<()> {
+        let base_changed = if !use_dred {
+            true
+        } else {
+            let old_rows = self.buffer_row_count(old_buf)?;
+            let new_rows = self.buffer_row_count(&updated)?;
+            if old_rows != new_rows {
+                true
+            } else if old_rows == 0 {
+                false
+            } else {
+                let removed = self.provider.diff_gpu(old_buf, &updated)?;
+                self.buffer_row_count(&removed)? > 0
+            }
+        };
+        if base_changed {
+            actually_changed_preds.insert(name.to_string());
+        }
+        updated_hybrid_bases.insert(name.to_string(), updated);
+        Ok(())
+    }
+
+    fn seed_recompute_head_buffer(
+        &self,
+        pred: &str,
+        schema: xlog_core::Schema,
+        updated_hybrid_bases: &HashMap<String, CudaBuffer>,
+        base_facts: Option<&RelationStore>,
+    ) -> Result<CudaBuffer> {
+        let base_buf = updated_hybrid_bases
+            .get(pred)
+            .or_else(|| base_facts.and_then(|store| store.get(pred)));
+        match base_buf {
+            Some(buf) if self.buffer_row_count(buf)? > 0 => {
+                self.provider.retain_buffer_shallow(buf)
+            }
+            _ => self.create_empty_buffer(schema),
+        }
+    }
+
+    fn apply_delta_to_relation_buffer(
+        &self,
+        existing: Option<&CudaBuffer>,
+        delta: &RelationDelta,
+        name: &str,
+    ) -> Result<(CudaBuffer, CudaBuffer)> {
+        let base_schema = existing
+            .map(|b| b.schema().clone())
+            .or_else(|| delta.insert.as_ref().map(|b| b.schema().clone()))
+            .or_else(|| delta.delete.as_ref().map(|b| b.schema().clone()))
+            .ok_or_else(|| {
+                XlogError::Execution(format!(
+                    "Delta update for {} has no existing relation and no schema",
+                    name
+                ))
+            })?;
+
+        let old_buf = if let Some(buf) = existing {
+            self.provider.retain_buffer_shallow(buf)?
+        } else {
+            self.create_empty_buffer(base_schema.clone())?
+        };
+        let mut updated = self.provider.retain_buffer_shallow(&old_buf)?;
+        if let Some(delete_buf) = &delta.delete {
+            if self.buffer_row_count(&updated)? > 0 && self.buffer_row_count(delete_buf)? > 0 {
+                if Self::buffers_share_identical_storage(&updated, delete_buf) {
+                    updated = self.create_empty_buffer(base_schema.clone())?;
+                } else {
+                    updated = self.provider.diff_gpu(&updated, delete_buf)?;
+                }
+            }
+        }
+        if let Some(insert_buf) = &delta.insert {
+            if self.buffer_row_count(insert_buf)? > 0 {
+                if self.buffer_row_count(&updated)? == 0 {
+                    updated = if insert_buf.canonical_full_row_set_certified() {
+                        self.provider.retain_buffer_shallow(insert_buf)?
+                    } else {
+                        self.provider.dedup_full_row(insert_buf)?
+                    };
+                } else {
+                    updated = self.provider.union_gpu(&updated, insert_buf)?;
+                }
+            }
+        }
+        Ok((old_buf, updated))
+    }
+
     fn apply_deltas_and_recompute_body(
         &mut self,
         plan: &ExecutionPlan,
         deltas: &HashMap<String, RelationDelta>,
-    ) -> Result<DeltaRecomputeStats> {
+        base_facts: Option<&RelationStore>,
+    ) -> Result<(DeltaRecomputeStats, HashMap<String, CudaBuffer>)> {
         if deltas.is_empty() {
-            return Ok(DeltaRecomputeStats::default());
+            return Ok((DeltaRecomputeStats::default(), HashMap::new()));
         }
         self.check_eval_timeout("delta recompute")?;
 
@@ -272,62 +406,41 @@ impl Executor {
             .values()
             .any(|d| d.delete.as_ref().map(|b| !b.is_empty()).unwrap_or(false));
         let use_dred = dred_ivm_enabled()?;
+        let non_identity_idb_heads = self.non_identity_idb_heads(plan);
 
         // 1) Apply EDB updates and retain exact net deletion/insertion deltas
         //    plus pre-update snapshots for DRed over-deletion.
         let mut del_deltas: HashMap<String, CudaBuffer> = HashMap::new();
         let mut ins_deltas: HashMap<String, CudaBuffer> = HashMap::new();
         let mut old_snapshots: HashMap<String, CudaBuffer> = HashMap::new();
+        let mut updated_hybrid_bases: HashMap<String, CudaBuffer> = HashMap::new();
         let mut actually_changed_preds: HashSet<String> = HashSet::new();
 
         for (name, delta) in deltas {
-            let existing = self.store.get(name);
-
-            let base_schema = existing
-                .map(|b| b.schema().clone())
-                .or_else(|| delta.insert.as_ref().map(|b| b.schema().clone()))
-                .or_else(|| delta.delete.as_ref().map(|b| b.schema().clone()))
-                .ok_or_else(|| {
-                    XlogError::Execution(format!(
-                        "Delta update for {} has no existing relation and no schema",
-                        name
-                    ))
-                })?;
-
-            let old_buf = if let Some(buf) = existing {
-                self.provider.retain_buffer_shallow(buf)?
+            let is_hybrid_idb_with_base =
+                base_facts.is_some() && non_identity_idb_heads.contains(name.as_str());
+            let existing = if is_hybrid_idb_with_base {
+                base_facts.and_then(|store| store.get(name))
             } else {
-                self.create_empty_buffer(base_schema.clone())?
+                self.store.get(name)
             };
+            let (old_buf, updated) = self.apply_delta_to_relation_buffer(existing, delta, name)?;
+            if is_hybrid_idb_with_base {
+                self.record_hybrid_base_update(
+                    name,
+                    &old_buf,
+                    updated,
+                    use_dred,
+                    &mut actually_changed_preds,
+                    &mut updated_hybrid_bases,
+                )?;
+                continue;
+            }
             let old_small_vals = if use_dred {
                 self.try_read_small_u64_set(Some(name), &old_buf)?
             } else {
                 None
             };
-
-            let mut updated = self.provider.retain_buffer_shallow(&old_buf)?;
-            if let Some(delete_buf) = &delta.delete {
-                if self.buffer_row_count(&updated)? > 0 && self.buffer_row_count(delete_buf)? > 0 {
-                    if Self::buffers_share_identical_storage(&updated, delete_buf) {
-                        updated = self.create_empty_buffer(base_schema.clone())?;
-                    } else {
-                        updated = self.provider.diff_gpu(&updated, delete_buf)?;
-                    }
-                }
-            }
-            if let Some(insert_buf) = &delta.insert {
-                if self.buffer_row_count(insert_buf)? > 0 {
-                    if self.buffer_row_count(&updated)? == 0 {
-                        updated = if insert_buf.canonical_full_row_set_certified() {
-                            self.provider.retain_buffer_shallow(insert_buf)?
-                        } else {
-                            self.provider.dedup_full_row(insert_buf)?
-                        };
-                    } else {
-                        updated = self.provider.union_gpu(&updated, insert_buf)?;
-                    }
-                }
-            }
 
             let new_small_vals = if use_dred && old_small_vals.is_some() {
                 self.try_read_small_u64_set(None, &updated)?
@@ -413,13 +526,16 @@ impl Executor {
         let recompute_sccs = classification.recompute;
 
         if affected.is_empty() {
-            return Ok(DeltaRecomputeStats {
-                changed_relations: deltas.len(),
-                has_deletes,
-                affected_sccs: 0,
-                recomputed_sccs: 0,
-                incremental_sccs: 0,
-            });
+            return Ok((
+                DeltaRecomputeStats {
+                    changed_relations: deltas.len(),
+                    has_deletes,
+                    affected_sccs: 0,
+                    recomputed_sccs: 0,
+                    incremental_sccs: 0,
+                },
+                updated_hybrid_bases,
+            ));
         }
 
         // 3) Execute affected SCCs in topological stratum order:
@@ -451,11 +567,14 @@ impl Executor {
                         continue;
                     }
 
-                    // Snapshot prior head row counts and clear non-base heads right before recompute.
+                    // Snapshot prior head row counts and reset heads to their surviving
+                    // extensional base facts (or empty for pure IDB predicates) before recompute.
                     let mut prior_rows: HashMap<&str, u32> =
                         HashMap::with_capacity(scc_preds.len());
                     for pred in scc_preds {
-                        if changed_preds.contains(pred.as_str()) {
+                        let is_hybrid_changed = changed_preds.contains(pred.as_str())
+                            && updated_hybrid_bases.contains_key(pred);
+                        if changed_preds.contains(pred.as_str()) && !is_hybrid_changed {
                             continue;
                         }
                         let existing_rows = match self.store.get(pred) {
@@ -488,8 +607,13 @@ impl Executor {
                                 ))
                             })?;
 
-                        let empty = self.create_empty_buffer(schema)?;
-                        self.store_put(pred, empty);
+                        let seed = self.seed_recompute_head_buffer(
+                            pred,
+                            schema,
+                            &updated_hybrid_bases,
+                            base_facts,
+                        )?;
+                        self.store_put(pred, seed);
                     }
 
                     if is_recursive {
@@ -522,6 +646,7 @@ impl Executor {
                         &mut del_deltas,
                         &mut ins_deltas,
                         &mut old_snapshots,
+                        base_facts,
                     )?;
                     actually_changed_preds.extend(changed_heads);
                 } else {
@@ -537,13 +662,16 @@ impl Executor {
             }
         }
 
-        Ok(DeltaRecomputeStats {
-            changed_relations: deltas.len(),
-            has_deletes,
-            affected_sccs: affected.len(),
-            recomputed_sccs: executed_recompute_sccs,
-            incremental_sccs: affected.len().saturating_sub(executed_recompute_sccs),
-        })
+        Ok((
+            DeltaRecomputeStats {
+                changed_relations: deltas.len(),
+                has_deletes,
+                affected_sccs: affected.len(),
+                recomputed_sccs: executed_recompute_sccs,
+                incremental_sccs: affected.len().saturating_sub(executed_recompute_sccs),
+            },
+            updated_hybrid_bases,
+        ))
     }
 
     pub(crate) fn collect_scan_rels(node: &RirNode, out: &mut Vec<RelId>) {
