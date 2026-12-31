@@ -558,8 +558,12 @@ extern "C" __global__ void compare_packed_keys(
  * memory. Each thread computes lower_bound(sorted_rows[0..actual], r) where
  * actual = min(num_rows_device[0], row_cap).
  *
- * Thread r == num_rows also writes a fail-closed out-of-bounds indicator:
- *   out_of_bounds_flag[0] = (actual > 0 && sorted_rows[actual - 1] >= num_rows) ? 1 : 0.
+ * Thread r == num_rows writes:
+ *   - out_num_edges[0] = actual (always <= row_cap; input count is never mutated)
+ *   - out_of_bounds_flag[0] bitmask:
+ *       0 = valid (raw_count <= row_cap and all logical rows < num_rows)
+ *       bit 0 (1u) = at least one logical row index >= num_rows
+ *       bit 1 (2u) = raw device count num_rows_device[0] > row_cap
  */
 extern "C" __global__ void pack_csr_row_offsets_u32(
     const uint32_t* __restrict__ sorted_rows,
@@ -567,18 +571,30 @@ extern "C" __global__ void pack_csr_row_offsets_u32(
     uint32_t row_cap,
     uint32_t num_rows,
     uint32_t* __restrict__ row_offsets,
+    uint32_t* __restrict__ out_num_edges,
     uint32_t* __restrict__ out_of_bounds_flag
 ) {
     uint32_t r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r > num_rows) return;
 
-    uint32_t actual = num_rows_device[0];
-    if (actual > row_cap) {
-        actual = row_cap;
-    }
+    uint32_t raw_count = num_rows_device[0];
+    bool count_overflow = (raw_count > row_cap);
+    uint32_t actual = count_overflow ? row_cap : raw_count;
 
-    if (r == num_rows && out_of_bounds_flag != nullptr) {
-        out_of_bounds_flag[0] = (actual > 0u && sorted_rows[actual - 1u] >= num_rows) ? 1u : 0u;
+    if (r == num_rows) {
+        if (out_num_edges != nullptr) {
+            out_num_edges[0] = actual;
+        }
+        if (out_of_bounds_flag != nullptr) {
+            uint32_t flags = 0u;
+            if (actual > 0u && sorted_rows[actual - 1u] >= num_rows) {
+                flags |= 1u;
+            }
+            if (count_overflow) {
+                flags |= 2u;
+            }
+            out_of_bounds_flag[0] = flags;
+        }
     }
 
     uint32_t lo = 0u;

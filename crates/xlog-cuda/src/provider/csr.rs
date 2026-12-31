@@ -2,7 +2,7 @@
 
 use xlog_core::{Result, ScalarType, XlogError};
 
-use crate::cuda_compat::{LaunchAsync, LaunchConfig};
+use crate::cuda_compat::{DeviceSlice, LaunchAsync, LaunchConfig};
 use crate::device_runtime::StreamId;
 use crate::launch::{LaunchEnqueueError, LaunchRecorder};
 use crate::memory::{CudaColumn, TrackedCudaSlice};
@@ -24,9 +24,19 @@ pub struct DeviceCsrMatrix {
     pub col_indices: TrackedCudaSlice<u32>,
     /// Optional device-resident FP32 edge weights aligned with `col_indices`.
     pub weights: Option<TrackedCudaSlice<f32>>,
-    /// Device-resident fail-closed out-of-bounds indicator (`[1] u32`):
-    /// `0` when all logical row indices are in `0..num_rows`, `1` otherwise.
+    /// Device-resident fail-closed status bitmask (`[1] u32`):
+    /// `0` when the device count fits within `edge_capacity` and all logical
+    /// row indices are in `0..num_rows`; non-zero when
+    /// [`Self::FLAG_ROW_OUT_OF_BOUNDS`] or [`Self::FLAG_COUNT_EXCEEDS_CAPACITY`]
+    /// is set.
     pub d_row_out_of_bounds: TrackedCudaSlice<u32>,
+}
+
+impl DeviceCsrMatrix {
+    /// Bit 0 of `d_row_out_of_bounds`: at least one logical row index is `>= num_rows`.
+    pub const FLAG_ROW_OUT_OF_BOUNDS: u32 = 1;
+    /// Bit 1 of `d_row_out_of_bounds`: input device row count exceeded `edge_capacity`.
+    pub const FLAG_COUNT_EXCEEDS_CAPACITY: u32 = 2;
 }
 
 impl CudaKernelProvider {
@@ -62,6 +72,12 @@ impl CudaKernelProvider {
                 input.num_rows()
             )));
         }
+        if input.num_rows_device().len() != 1 {
+            return Err(XlogError::Kernel(format!(
+                "pack_csr_on_stream: num_rows_device must have length 1, got {}",
+                input.num_rows_device().len()
+            )));
+        }
         validate_csr_index_column(input, row_col, "row_col")?;
         validate_csr_index_column(input, col_col, "col_col")?;
         if let Some(w_col) = weight_col {
@@ -85,6 +101,7 @@ impl CudaKernelProvider {
                 )));
             }
         }
+        validate_buffer_column_byte_lengths(input)?;
 
         let runtime = self.memory.runtime().ok_or_else(|| {
             XlogError::Kernel(
@@ -102,10 +119,12 @@ impl CudaKernelProvider {
             })?;
 
         let row_cap = input.num_rows() as u32;
+        let expected_u32_bytes = (row_cap as usize) * std::mem::size_of::<u32>();
         let can_zero_copy_fast_path = row_cap == 0
             || (is_already_sorted_for_csr(input, row_col, col_col)
-                && column_is_owned(input, col_col)
-                && weight_col.is_none_or(|w| column_is_owned(input, w)));
+                && owned_column_matches_byte_len(input, col_col, expected_u32_bytes)
+                && weight_col
+                    .is_none_or(|w| owned_column_matches_byte_len(input, w, expected_u32_bytes)));
 
         let sorted_owned: Option<CudaBuffer> = if can_zero_copy_fast_path {
             None
@@ -119,7 +138,7 @@ impl CudaKernelProvider {
         };
         let source = sorted_owned.as_ref().unwrap_or(input);
 
-        let d_num_edges = source.num_rows_device().retain();
+        let input_d_num_rows = source.num_rows_device();
         let col_indices = if row_cap == 0 {
             self.memory.alloc::<u32>(0)?
         } else {
@@ -133,10 +152,11 @@ impl CudaKernelProvider {
 
         let row_offsets_len = (num_rows as usize) + 1;
         let mut row_offsets = self.memory.alloc::<u32>(row_offsets_len)?;
+        let mut d_num_edges = self.memory.alloc::<u32>(1)?;
         let mut d_row_out_of_bounds = self.memory.alloc::<u32>(1)?;
 
         let mut rec = LaunchRecorder::new_strict(launch_stream);
-        rec.read(&d_num_edges);
+        rec.read(input_d_num_rows);
         if row_cap > 0 {
             let row_col_buf = source.column(row_col).ok_or_else(|| {
                 XlogError::Kernel(format!(
@@ -147,6 +167,7 @@ impl CudaKernelProvider {
             rec.read_column(row_col_buf);
         }
         rec.write(&row_offsets);
+        rec.write(&d_num_edges);
         rec.write(&d_row_out_of_bounds);
         rec.preflight(runtime).map_err(|e| {
             XlogError::Kernel(format!("pack_csr_on_stream: preflight failed: {}", e))
@@ -190,10 +211,11 @@ impl CudaKernelProvider {
                             launch_config,
                             (
                                 rows_view,
-                                &d_num_edges,
+                                input_d_num_rows,
                                 row_cap,
                                 num_rows,
                                 &mut row_offsets,
+                                &mut d_num_edges,
                                 &mut d_row_out_of_bounds,
                             ),
                         )
@@ -201,18 +223,19 @@ impl CudaKernelProvider {
                 }
                 None => {
                     // row_cap == 0 forces actual == 0 in kernel so sorted_rows is never read;
-                    // pass &d_num_edges as a valid non-null device pointer.
+                    // pass input_d_num_rows as a valid non-null device pointer.
                     // SAFETY: preflight retained every accessed slice for launch_stream.
                     unsafe {
                         csr_fn.clone().launch_in(
                             enqueue,
                             launch_config,
                             (
-                                &d_num_edges,
-                                &d_num_edges,
+                                input_d_num_rows,
+                                input_d_num_rows,
                                 0u32,
                                 num_rows,
                                 &mut row_offsets,
+                                &mut d_num_edges,
                                 &mut d_row_out_of_bounds,
                             ),
                         )
@@ -270,8 +293,47 @@ fn is_already_sorted_for_csr(input: &CudaBuffer, row_col: usize, col_col: usize)
             && input.canonical_full_row_set_certified())
 }
 
-fn column_is_owned(input: &CudaBuffer, col: usize) -> bool {
-    matches!(input.column(col), Some(CudaColumn::Owned(_)))
+fn validate_buffer_column_byte_lengths(input: &CudaBuffer) -> Result<()> {
+    let row_cap = usize::try_from(input.num_rows()).map_err(|_| {
+        XlogError::Kernel("pack_csr_on_stream: row_cap overflows usize".to_string())
+    })?;
+    for col_idx in 0..input.arity() {
+        let col = input.column(col_idx).ok_or_else(|| {
+            XlogError::Kernel(format!(
+                "pack_csr_on_stream: missing column {} for arity {}",
+                col_idx,
+                input.arity()
+            ))
+        })?;
+        let elem_size = input
+            .schema
+            .column_type(col_idx)
+            .ok_or_else(|| {
+                XlogError::Kernel(format!(
+                    "pack_csr_on_stream: column {} has no schema type",
+                    col_idx
+                ))
+            })?
+            .size_bytes();
+        let required_bytes = row_cap.checked_mul(elem_size).ok_or_else(|| {
+            XlogError::Kernel(format!(
+                "pack_csr_on_stream: byte length overflow for column {}",
+                col_idx
+            ))
+        })?;
+        let actual_bytes = DeviceSlice::len(col);
+        if actual_bytes < required_bytes {
+            return Err(XlogError::Kernel(format!(
+                "pack_csr_on_stream: column {} has {} bytes, fewer than row_cap({}) * elem_size({}) = {}",
+                col_idx, actual_bytes, row_cap, elem_size, required_bytes
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn owned_column_matches_byte_len(input: &CudaBuffer, col: usize, expected_bytes: usize) -> bool {
+    matches!(input.column(col), Some(CudaColumn::Owned(slice)) if slice.len() == expected_bytes)
 }
 
 fn owned_column_slice(input: &CudaBuffer, col: usize) -> Result<TrackedCudaSlice<u8>> {

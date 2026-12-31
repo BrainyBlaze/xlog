@@ -366,15 +366,111 @@ fn pack_csr_on_stream_covers_unsorted_canonical_padded_empty_and_oob_without_d2h
     assert_eq!(sync_and_read_u32(&csr_4.d_row_out_of_bounds), vec![0]);
     assert_eq!(sync_and_read_u32(&csr_4.row_offsets), vec![0, 0, 0, 0, 0]);
 
-    // 5. Out-of-range row sets fail-closed d_row_out_of_bounds = 1 while keeping valid prefix.
+    // 5. Out-of-range row sets fail-closed FLAG_ROW_OUT_OF_BOUNDS while keeping valid prefix.
     let oob_buf = provider
-        .create_buffer_from_u32_columns(&[&[1u32, 7, 2], &[10u32, 20, 30]], pair_schema)
+        .create_buffer_from_u32_columns(&[&[1u32, 7, 2], &[10u32, 20, 30]], pair_schema.clone())
         .expect("oob buffer");
     let csr_5 = run_zero_d2h(&oob_buf, 5, 0, 1, None);
     assert_eq!(sync_and_read_u32(&csr_5.d_num_edges), vec![3]);
-    assert_eq!(sync_and_read_u32(&csr_5.d_row_out_of_bounds), vec![1]);
+    assert_eq!(
+        sync_and_read_u32(&csr_5.d_row_out_of_bounds),
+        vec![DeviceCsrMatrix::FLAG_ROW_OUT_OF_BOUNDS]
+    );
     assert_eq!(
         sync_and_read_u32(&csr_5.row_offsets),
         vec![0, 0, 1, 2, 2, 2]
     );
+
+    // 6. Malformed zero-capacity buffer with nonzero device count (row_cap=0, d_num_rows=[1])
+    //    must clamp output d_num_edges to 0, set FLAG_COUNT_EXCEEDS_CAPACITY, and leave input untouched.
+    let mut bad_zero_cnt = provider.memory().alloc::<u32>(1).unwrap();
+    provider
+        .device()
+        .inner()
+        .htod_sync_copy_into(&[1u32], &mut bad_zero_cnt)
+        .unwrap();
+    let bad_zero_buf = CudaBuffer::from_columns(
+        vec![
+            provider.memory().alloc::<u8>(0).unwrap().into(),
+            provider.memory().alloc::<u8>(0).unwrap().into(),
+        ],
+        0,
+        bad_zero_cnt,
+        pair_schema.clone(),
+    );
+    let csr_6 = run_zero_d2h(&bad_zero_buf, 4, 0, 1, None);
+    assert_eq!(sync_and_read_u32(&csr_6.d_num_edges), vec![0]);
+    assert_eq!(
+        sync_and_read_u32(&csr_6.d_row_out_of_bounds),
+        vec![DeviceCsrMatrix::FLAG_COUNT_EXCEEDS_CAPACITY]
+    );
+    assert_eq!(sync_and_read_u32(&csr_6.row_offsets), vec![0, 0, 0, 0, 0]);
+    assert_eq!(sync_and_read_u32(bad_zero_buf.num_rows_device()), vec![1]);
+
+    // 7. Malformed positive-capacity overflow (row_cap=2, d_num_rows=[5]) must clamp output
+    //    d_num_edges to 2, set FLAG_COUNT_EXCEEDS_CAPACITY, and leave input count untouched.
+    let pos_rows: Vec<u8> = [2u32, 0].into_iter().flat_map(u32::to_le_bytes).collect();
+    let pos_cols: Vec<u8> = [9u32, 3].into_iter().flat_map(u32::to_le_bytes).collect();
+    let mut pos_c0 = provider.memory().alloc::<u8>(pos_rows.len()).unwrap();
+    let mut pos_c1 = provider.memory().alloc::<u8>(pos_cols.len()).unwrap();
+    let mut pos_cnt = provider.memory().alloc::<u32>(1).unwrap();
+    provider
+        .device()
+        .inner()
+        .htod_sync_copy_into(&pos_rows, &mut pos_c0)
+        .unwrap();
+    provider
+        .device()
+        .inner()
+        .htod_sync_copy_into(&pos_cols, &mut pos_c1)
+        .unwrap();
+    provider
+        .device()
+        .inner()
+        .htod_sync_copy_into(&[5u32], &mut pos_cnt)
+        .unwrap();
+    let bad_pos_buf = CudaBuffer::from_columns(
+        vec![pos_c0.into(), pos_c1.into()],
+        2,
+        pos_cnt,
+        pair_schema.clone(),
+    );
+    let csr_7 = run_zero_d2h(&bad_pos_buf, 4, 0, 1, None);
+    assert_eq!(sync_and_read_u32(&csr_7.d_num_edges), vec![2]);
+    assert_eq!(
+        sync_and_read_u32(&csr_7.d_row_out_of_bounds),
+        vec![DeviceCsrMatrix::FLAG_COUNT_EXCEEDS_CAPACITY]
+    );
+    assert_eq!(sync_and_read_u32(&csr_7.row_offsets), vec![0, 1, 1, 2, 2]);
+    assert_eq!(sync_and_read_u32(&csr_7.col_indices), vec![3, 9]);
+    assert_eq!(sync_and_read_u32(bad_pos_buf.num_rows_device()), vec![5]);
+
+    // 8. Host fail-closed validation rejects wrong num_rows_device len and short column bytes.
+    let bad_len_cnt = provider.memory().alloc::<u32>(2).unwrap();
+    let bad_len_buf = CudaBuffer::from_columns(
+        vec![
+            provider.memory().alloc::<u8>(0).unwrap().into(),
+            provider.memory().alloc::<u8>(0).unwrap().into(),
+        ],
+        0,
+        bad_len_cnt,
+        pair_schema.clone(),
+    );
+    assert!(provider
+        .pack_csr_on_stream(&bad_len_buf, 4, 0, 1, None, stream_id)
+        .is_err());
+
+    let short_col_cnt = provider.memory().alloc::<u32>(1).unwrap();
+    let short_col_buf = CudaBuffer::from_columns(
+        vec![
+            provider.memory().alloc::<u8>(4).unwrap().into(),
+            provider.memory().alloc::<u8>(8).unwrap().into(),
+        ],
+        2,
+        short_col_cnt,
+        pair_schema,
+    );
+    assert!(provider
+        .pack_csr_on_stream(&short_col_buf, 4, 0, 1, None, stream_id)
+        .is_err());
 }
