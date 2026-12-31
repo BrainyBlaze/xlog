@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
 use xlog_cuda::CudaKernelProvider;
 
 use super::solve::GpuSatSession;
@@ -62,6 +63,11 @@ impl GpuContext {
             num_vars,
             ProviderSource::Shared(self.provider.clone()),
         )
+    }
+
+    /// Provider counters shared across this context's logic programs and SAT sessions.
+    fn host_transfer_stats(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        super::provider_transfer_stats(py, &self.provider)
     }
 
     /// Return the shared memory budget, current usage and peak usage in bytes.
