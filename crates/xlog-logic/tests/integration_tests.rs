@@ -181,6 +181,41 @@ fn test_compile_desugars_constraint_to_rule() {
         has_constraint_rule,
         "Expected a compiled rule for __xlog_constraint_0"
     );
+    assert_eq!(compiler.schemas()["__xlog_constraint_0"].arity(), 1);
+}
+
+#[test]
+fn test_constraint_witness_projection_skips_wildcards_handles_ground_and_caps_arity() {
+    let input = r#"
+        pred pair(u32, u32).
+        pred wide(u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32).
+        pair(1, 2).
+        :- pair(1, 2).
+        :- pair(S, X), not pair(X, _).
+        :- wide(V0, V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17).
+    "#;
+    let parsed = xlog_logic::parse_program(input).expect("parse");
+    assert_eq!(
+        xlog_logic::constraint_witness_variables(&parsed.constraints[0].body),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        xlog_logic::constraint_witness_variables(&parsed.constraints[1].body),
+        vec!["S".to_string(), "X".to_string()]
+    );
+    assert_eq!(
+        xlog_logic::constraint_witness_variables(&parsed.constraints[2].body).len(),
+        xlog_logic::MAX_CONSTRAINT_WITNESS_COLUMNS
+    );
+
+    let mut compiler = Compiler::new();
+    compiler.compile(input).expect("compile");
+    assert_eq!(compiler.schemas()["__xlog_constraint_0"].arity(), 1);
+    assert_eq!(compiler.schemas()["__xlog_constraint_1"].arity(), 2);
+    assert_eq!(
+        compiler.schemas()["__xlog_constraint_2"].arity(),
+        xlog_logic::MAX_CONSTRAINT_WITNESS_COLUMNS
+    );
 }
 
 #[test]

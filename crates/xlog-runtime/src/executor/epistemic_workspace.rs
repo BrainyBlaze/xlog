@@ -6201,6 +6201,7 @@ impl Executor {
                 constraint_index,
                 relation_name,
                 witness_rows,
+                details: None,
             });
         }
 

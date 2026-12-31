@@ -752,14 +752,52 @@ fn validate_and_apply_edb_delta(edb_store: &mut RelationStore, delta: &EdbDelta)
     Ok(())
 }
 
+const CPU_CONSTRAINT_WITNESS_SAMPLE_LIMIT: usize = 256;
+
+fn scalar_value_to_constraint_witness(value: ScalarValue) -> xlog_core::ConstraintWitnessValue {
+    match value {
+        ScalarValue::Bool(v) => xlog_core::ConstraintWitnessValue::Bool(v),
+        ScalarValue::U32(v) => xlog_core::ConstraintWitnessValue::U32(v),
+        ScalarValue::I32(v) => xlog_core::ConstraintWitnessValue::I32(v),
+        ScalarValue::U64(v) => xlog_core::ConstraintWitnessValue::U64(v),
+        ScalarValue::I64(v) => xlog_core::ConstraintWitnessValue::I64(v),
+        ScalarValue::F32(v) => xlog_core::ConstraintWitnessValue::F32(v),
+        ScalarValue::F64(v) => xlog_core::ConstraintWitnessValue::F64(v),
+        ScalarValue::Symbol(id) => xlog_core::ConstraintWitnessValue::Symbol(
+            xlog_core::symbol::resolve_checked(id).unwrap_or_else(|| format!("<sym:{id}>")),
+        ),
+    }
+}
+
 fn check_constraints_in_store(program: &CpuProgram, store: &RelationStore) -> Result<()> {
     for c in &program.constraints {
         if let Some(rel) = store.get(&c.relation_name) {
             if !rel.is_empty() {
+                let mut rows: Vec<&Tuple> = rel.iter().collect();
+                rows.sort();
+                let truncated = rows.len() > CPU_CONSTRAINT_WITNESS_SAMPLE_LIMIT;
+                let sample_rows = rows
+                    .into_iter()
+                    .take(CPU_CONSTRAINT_WITNESS_SAMPLE_LIMIT)
+                    .map(|tuple| {
+                        tuple
+                            .as_slice()
+                            .iter()
+                            .copied()
+                            .map(scalar_value_to_constraint_witness)
+                            .collect()
+                    })
+                    .collect();
                 return Err(XlogError::ConstraintViolation {
                     constraint_index: c.index,
                     relation_name: c.relation_name.clone(),
                     witness_rows: rel.len(),
+                    details: Some(Box::new(xlog_core::ConstraintViolationDetails {
+                        body: None,
+                        witness_columns: c.witness_columns.clone(),
+                        sample_rows,
+                        truncated,
+                    })),
                 });
             }
         }
@@ -2597,4 +2635,56 @@ fn coerce_tuple_to_schema(tuple: &Tuple, schema: &Schema) -> Result<Tuple> {
         out.push(val.coerce_to(expected)?);
     }
     Ok(Tuple::new(out))
+}
+
+#[cfg(test)]
+mod constraint_witness_error_tests {
+    use super::*;
+    use xlog_core::ConstraintWitnessValue;
+
+    #[test]
+    fn delta_rollback_preserves_structured_witness_sample_in_error() {
+        let src = r#"
+            pred prop_a(u32, u32, u32).
+            :- prop_a(S, X, 1), prop_a(S, X, 2).
+        "#;
+        let program = CpuProgram::compile(src).expect("compile");
+        let mut session = CpuSession::new(program).expect("session");
+        session.evaluate().expect("initial eval");
+
+        let ok_delta = EdbDelta::new().insert(
+            "prop_a",
+            Tuple::new(vec![
+                ScalarValue::U32(3),
+                ScalarValue::U32(42),
+                ScalarValue::U32(1),
+            ]),
+        );
+        session.apply_delta(&ok_delta).expect("valid delta");
+
+        let bad_delta = EdbDelta::new().insert(
+            "prop_a",
+            Tuple::new(vec![
+                ScalarValue::U32(3),
+                ScalarValue::U32(42),
+                ScalarValue::U32(2),
+            ]),
+        );
+        let err = session
+            .apply_delta(&bad_delta)
+            .expect_err("conflicting slot must roll back");
+        let details = err
+            .constraint_violation_details()
+            .expect("constraint violation must carry structured witness details");
+        assert_eq!(details.witness_columns, vec!["S", "X"]);
+        assert_eq!(
+            details.sample_rows,
+            vec![vec![
+                ConstraintWitnessValue::U32(3),
+                ConstraintWitnessValue::U32(42),
+            ]]
+        );
+        assert!(!details.truncated);
+        assert_eq!(session.edb_relation("prop_a").unwrap().len(), 1);
+    }
 }
