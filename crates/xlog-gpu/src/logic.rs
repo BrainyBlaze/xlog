@@ -1215,6 +1215,282 @@ impl PreparedRelationDeltaCommit<'_> {
     }
 }
 
+/// Metadata describing one violated authored integrity constraint observed
+/// in a staged prospective GPU relation store before rollback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViolatedGpuConstraint {
+    /// Source-order constraint index encoded by the compiler-generated relation.
+    pub constraint_index: usize,
+    /// Compiler-generated witness relation name (`__xlog_constraint_{i}`).
+    pub relation_name: String,
+    /// Human-readable constraint body when available.
+    pub body: Option<String>,
+    /// Projected variable names corresponding to each witness column.
+    pub witness_columns: Vec<String>,
+    /// Number of materialized witness rows on GPU.
+    pub witness_rows: usize,
+}
+
+/// Exact distinct values projected from one witness column across every
+/// violated constraint in a staged GPU delta batch before rollback.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DistinctConstraintKeySummary {
+    /// Canonically sorted, deduplicated witness values for the requested column.
+    pub distinct_values: Vec<ConstraintWitnessValue>,
+    /// Source-order indices of violated constraints that did not project the
+    /// requested column (for example ground constraints or constraints without
+    /// that variable) and therefore apply unconditionally to the entire batch.
+    pub unmatched_constraint_indices: Vec<usize>,
+}
+
+enum ViolatedProspectiveState {
+    SessionRuntime(LogicSessionRuntime),
+    WfsStore(RelationStore),
+}
+
+impl ViolatedProspectiveState {
+    fn store(&self) -> &RelationStore {
+        match self {
+            Self::SessionRuntime(runtime) => runtime.executor.store(),
+            Self::WfsStore(store) => store,
+        }
+    }
+}
+
+/// Staged GPU relation-delta evaluation that violated one or more integrity
+/// constraints and cannot be committed.
+///
+/// While alive, callers can inspect every violated constraint in source order,
+/// borrow live GPU witness buffers with zero host payload transfer, build a
+/// GPU-deduplicated single-column key buffer across all violated constraints,
+/// or download the complete deduplicated key set without prefix truncation.
+/// Dropping this handle rolls back cleanly by discarding the failed prospective
+/// GPU state while keeping the authoritative base relation store unchanged.
+#[must_use = "inspect violations or convert to an error before dropping"]
+pub struct ViolatedRelationDelta {
+    provider: Arc<CudaKernelProvider>,
+    prospective: ViolatedProspectiveState,
+    violations: Vec<ViolatedGpuConstraint>,
+}
+
+impl ViolatedRelationDelta {
+    /// Return every violated ordinary integrity constraint in source order.
+    pub fn violations(&self) -> &[ViolatedGpuConstraint] {
+        &self.violations
+    }
+
+    /// Borrow the uncommitted prospective derived lower store before rollback.
+    pub fn prospective_derived_store(&self) -> &RelationStore {
+        self.prospective.store()
+    }
+
+    /// Borrow the GPU-resident witness buffer for one violated constraint
+    /// without transferring payload rows to the host.
+    pub fn constraint_buffer(&self, constraint_index: usize) -> Option<&CudaBuffer> {
+        let violation = self
+            .violations
+            .iter()
+            .find(|violation| violation.constraint_index == constraint_index)?;
+        self.prospective.store().get(&violation.relation_name)
+    }
+
+    /// Build a single deduplicated GPU buffer containing every distinct value
+    /// at `column_index` across all violated constraints that project that
+    /// column, with zero host payload transfer.
+    ///
+    /// Constraints with fewer witness columns than `column_index + 1` (such as
+    /// zero-variable ground constraints) are reported in the returned
+    /// `unmatched_constraint_indices` vector. Returns an error if matched
+    /// constraints disagree on the column's scalar type.
+    pub fn distinct_column_buffer_on_gpu(
+        &self,
+        column_index: usize,
+    ) -> Result<(Option<CudaBuffer>, Vec<usize>)> {
+        self.collect_distinct_column_buffer_on_gpu(|violation| {
+            (column_index < violation.witness_columns.len()).then_some(column_index)
+        })
+    }
+
+    /// Build a single deduplicated GPU buffer containing every distinct value
+    /// of witness variable `column_name` across all violated constraints that
+    /// project it, with zero host payload transfer.
+    ///
+    /// Constraints that do not project `column_name` are reported in the
+    /// returned `unmatched_constraint_indices` vector. Returns an error if
+    /// matched constraints disagree on the column's scalar type.
+    pub fn distinct_column_buffer_by_name_on_gpu(
+        &self,
+        column_name: &str,
+    ) -> Result<(Option<CudaBuffer>, Vec<usize>)> {
+        self.collect_distinct_column_buffer_on_gpu(|violation| {
+            violation
+                .witness_columns
+                .iter()
+                .position(|name| name == column_name)
+        })
+    }
+
+    /// Extract the complete, canonically sorted, deduplicated set of values at
+    /// `column_index` across all violated constraints by deduplicating on GPU
+    /// before downloading only the unique keys.
+    pub fn distinct_column_values(
+        &self,
+        column_index: usize,
+    ) -> Result<DistinctConstraintKeySummary> {
+        self.collect_distinct_column_values(|violation| {
+            (column_index < violation.witness_columns.len()).then_some(column_index)
+        })
+    }
+
+    /// Extract the complete, canonically sorted, deduplicated set of values
+    /// for witness variable `column_name` across all violated constraints by
+    /// deduplicating on GPU before downloading only the unique keys.
+    pub fn distinct_column_values_by_name(
+        &self,
+        column_name: &str,
+    ) -> Result<DistinctConstraintKeySummary> {
+        self.collect_distinct_column_values(|violation| {
+            violation
+                .witness_columns
+                .iter()
+                .position(|name| name == column_name)
+        })
+    }
+
+    /// Convert this staged violation handle into the standard
+    /// [`XlogError::ConstraintViolation`] error for the first violated
+    /// constraint, capturing its bounded witness sample before rollback.
+    pub fn into_error(self) -> Result<XlogError> {
+        let first = self.violations.first().ok_or_else(|| {
+            XlogError::Execution(
+                "ViolatedRelationDelta constructed without any violated constraints".to_string(),
+            )
+        })?;
+        build_constraint_violation_error_from_store(
+            self.provider.as_ref(),
+            self.prospective.store(),
+            first,
+        )
+    }
+
+    fn collect_distinct_column_buffer_on_gpu(
+        &self,
+        mut resolve_col: impl FnMut(&ViolatedGpuConstraint) -> Option<usize>,
+    ) -> Result<(Option<CudaBuffer>, Vec<usize>)> {
+        let store = self.prospective.store();
+        let mut matched: Vec<CudaBuffer> = Vec::new();
+        let mut expected_type: Option<ScalarType> = None;
+        let mut unmatched = Vec::new();
+
+        for violation in &self.violations {
+            let buf = store.get(&violation.relation_name).ok_or_else(|| {
+                XlogError::Execution(format!(
+                    "Missing constraint witness relation {} in prospective store",
+                    violation.relation_name
+                ))
+            })?;
+            let Some(col_idx) = resolve_col(violation) else {
+                unmatched.push(violation.constraint_index);
+                continue;
+            };
+            let Some(scalar_type) = buf.schema().column_type(col_idx) else {
+                unmatched.push(violation.constraint_index);
+                continue;
+            };
+            if let Some(prev_type) = expected_type {
+                if prev_type != scalar_type {
+                    return Err(XlogError::Execution(format!(
+                        "Cannot merge GPU constraint key buffers with mismatched scalar types ({prev_type:?} vs {scalar_type:?}); use distinct_column_values* for heterogeneous columns"
+                    )));
+                }
+            } else {
+                expected_type = Some(scalar_type);
+            }
+            matched.push(self.provider.extract_column(buf, col_idx)?);
+        }
+
+        if matched.is_empty() {
+            return Ok((None, unmatched));
+        }
+        let refs: Vec<&CudaBuffer> = matched.iter().collect();
+        let deduped = self.provider.union_many_gpu(&refs)?;
+        Ok((Some(deduped), unmatched))
+    }
+
+    fn collect_distinct_column_values(
+        &self,
+        mut resolve_col: impl FnMut(&ViolatedGpuConstraint) -> Option<usize>,
+    ) -> Result<DistinctConstraintKeySummary> {
+        let store = self.prospective.store();
+        let mut groups: Vec<(ScalarType, Vec<CudaBuffer>)> = Vec::new();
+        let mut unmatched = Vec::new();
+
+        for violation in &self.violations {
+            let buf = store.get(&violation.relation_name).ok_or_else(|| {
+                XlogError::Execution(format!(
+                    "Missing constraint witness relation {} in prospective store",
+                    violation.relation_name
+                ))
+            })?;
+            let Some(col_idx) = resolve_col(violation) else {
+                unmatched.push(violation.constraint_index);
+                continue;
+            };
+            let Some(scalar_type) = buf.schema().column_type(col_idx) else {
+                unmatched.push(violation.constraint_index);
+                continue;
+            };
+            let extracted = self.provider.extract_column(buf, col_idx)?;
+            if let Some((_, buffers)) = groups.iter_mut().find(|(ty, _)| *ty == scalar_type) {
+                buffers.push(extracted);
+            } else {
+                groups.push((scalar_type, vec![extracted]));
+            }
+        }
+
+        let mut logic_values = Vec::new();
+        for (scalar_type, buffers) in groups {
+            let refs: Vec<&CudaBuffer> = buffers.iter().collect();
+            let deduped = self.provider.union_many_gpu(&refs)?;
+            let row_count = self.provider.validated_logical_row_count(&deduped)?;
+            let column = download_logic_column_limited(
+                self.provider.as_ref(),
+                &deduped,
+                0,
+                scalar_type,
+                None,
+            )?;
+            for row in 0..row_count {
+                logic_values.push(column.value(row));
+            }
+        }
+
+        logic_values.sort_by(compare_logic_values);
+        logic_values
+            .dedup_by(|left, right| compare_logic_values(left, right) == CmpOrdering::Equal);
+        let distinct_values = logic_values
+            .into_iter()
+            .map(ConstraintWitnessValue::from)
+            .collect();
+
+        Ok(DistinctConstraintKeySummary {
+            distinct_values,
+            unmatched_constraint_indices: unmatched,
+        })
+    }
+}
+
+/// Outcome of staging a GPU relation-delta batch before commit.
+#[must_use = "commit a ready delta or inspect violations before dropping"]
+pub enum StagedRelationDeltaOutcome<'a> {
+    /// Every authored integrity constraint passed; the caller may commit
+    /// infallibly via [`PreparedRelationDeltaCommit::commit`].
+    Ready(PreparedRelationDeltaCommit<'a>),
+    /// One or more integrity constraints produced witness rows; the batch
+    /// cannot be committed and dropping the handle rolls back atomically.
+    Violated(ViolatedRelationDelta),
+}
+
 #[derive(Default)]
 struct PendingRelationDelta {
     insert: Option<CudaBuffer>,
@@ -4152,6 +4428,61 @@ impl LogicProgram {
         )
     }
 
+    /// Stage a prepared relation-delta batch, returning either an infallible
+    /// commit handle or a non-committable [`ViolatedRelationDelta`] handle
+    /// when one or more authored integrity constraints fire.
+    ///
+    /// Unlike [`Self::prepare_relation_delta_commit_with_session_runtime`],
+    /// this method preserves access to every violated constraint's prospective
+    /// GPU witness buffer until the caller drops the returned violation handle.
+    pub fn stage_relation_delta_commit_with_session_runtime<'a>(
+        &self,
+        provider: Arc<CudaKernelProvider>,
+        relation_store: &'a mut RelationStore,
+        cached_store: &'a mut Option<LogicMaterializedStore>,
+        session_runtime: &'a mut Option<LogicSessionRuntime>,
+        prepared_batch: PreparedRelationDeltaBatch,
+    ) -> Result<StagedRelationDeltaOutcome<'a>> {
+        self.validate_reusable_state_slots(cached_store.as_ref(), session_runtime.as_ref())?;
+        let (deltas, report_seed) = prepared_batch.into_application_parts();
+        self.stage_relation_delta_commit(
+            provider,
+            relation_store,
+            cached_store,
+            session_runtime,
+            deltas,
+            Some(report_seed),
+        )
+    }
+
+    /// Coalesce and stage an ordered batch of relation deltas while preserving
+    /// session runtime state, returning [`StagedRelationDeltaOutcome::Violated`]
+    /// for full multi-constraint inspection before rollback instead of
+    /// truncating to the first violated constraint.
+    pub fn stage_relation_delta_batch_with_session_runtime<'a>(
+        &self,
+        provider: Arc<CudaKernelProvider>,
+        relation_store: &'a mut RelationStore,
+        cached_store: &'a mut Option<LogicMaterializedStore>,
+        session_runtime: &'a mut Option<LogicSessionRuntime>,
+        delta_batch: Vec<(String, RelationDelta)>,
+    ) -> Result<StagedRelationDeltaOutcome<'a>> {
+        self.validate_reusable_state_slots(cached_store.as_ref(), session_runtime.as_ref())?;
+        self.reject_compiler_generated_query_relation_names(
+            relation_store.names(),
+            "persistent caller",
+        )?;
+        let prepared_batch =
+            self.prepare_relation_delta_batch(provider.as_ref(), delta_batch, &BTreeSet::new())?;
+        self.stage_relation_delta_commit_with_session_runtime(
+            provider,
+            relation_store,
+            cached_store,
+            session_runtime,
+            prepared_batch,
+        )
+    }
+
     fn prepare_relation_delta_commit<'a>(
         &self,
         provider: Arc<CudaKernelProvider>,
@@ -4161,6 +4492,28 @@ impl LogicProgram {
         deltas: HashMap<String, RelationDelta>,
         report_seed: Option<PreparedRelationDeltaReportSeed>,
     ) -> Result<PreparedRelationDeltaCommit<'a>> {
+        match self.stage_relation_delta_commit(
+            provider,
+            relation_store,
+            cached_store,
+            session_runtime,
+            deltas,
+            report_seed,
+        )? {
+            StagedRelationDeltaOutcome::Ready(commit) => Ok(commit),
+            StagedRelationDeltaOutcome::Violated(violated) => Err(violated.into_error()?),
+        }
+    }
+
+    fn stage_relation_delta_commit<'a>(
+        &self,
+        provider: Arc<CudaKernelProvider>,
+        relation_store: &'a mut RelationStore,
+        cached_store: &'a mut Option<LogicMaterializedStore>,
+        session_runtime: &'a mut Option<LogicSessionRuntime>,
+        deltas: HashMap<String, RelationDelta>,
+        report_seed: Option<PreparedRelationDeltaReportSeed>,
+    ) -> Result<StagedRelationDeltaOutcome<'a>> {
         self.validate_reusable_state_slots(cached_store.as_ref(), session_runtime.as_ref())?;
         self.reject_compiler_generated_query_relation_names(
             relation_store.names(),
@@ -4194,16 +4547,18 @@ impl LogicProgram {
             if let Some(seed) = report_seed {
                 let prior_cached_store = cached_store.take();
                 let prior_session_runtime = session_runtime.take();
-                return Ok(PreparedRelationDeltaCommit {
-                    provider,
-                    authoritative_relation_store: relation_store,
-                    cached_store_slot: cached_store,
-                    session_runtime_slot: session_runtime,
-                    staged_base_updates: Vec::new(),
-                    prospective_cached_store: prior_cached_store,
-                    prospective_session_runtime: prior_session_runtime,
-                    report: no_op_delta_report(seed),
-                });
+                return Ok(StagedRelationDeltaOutcome::Ready(
+                    PreparedRelationDeltaCommit {
+                        provider,
+                        authoritative_relation_store: relation_store,
+                        cached_store_slot: cached_store,
+                        session_runtime_slot: session_runtime,
+                        staged_base_updates: Vec::new(),
+                        prospective_cached_store: prior_cached_store,
+                        prospective_session_runtime: prior_session_runtime,
+                        report: no_op_delta_report(seed),
+                    },
+                ));
             }
         }
 
@@ -4215,7 +4570,7 @@ impl LogicProgram {
                 delete_rows,
                 report_seed,
             };
-            return self.prepare_wfs_relation_delta_commit(
+            return self.stage_wfs_relation_delta_commit(
                 provider,
                 relation_store,
                 cached_store,
@@ -4251,7 +4606,19 @@ impl LogicProgram {
             self.ordinary_plan("session relation-delta recompute")?,
             &deltas,
         )?;
-        self.enforce_constraints(&provider, &working_runtime.executor)?;
+        let violations = self.collect_violated_constraints_in_store(
+            provider.as_ref(),
+            working_runtime.executor.store(),
+        )?;
+        if !violations.is_empty() {
+            return Ok(StagedRelationDeltaOutcome::Violated(
+                ViolatedRelationDelta {
+                    provider,
+                    prospective: ViolatedProspectiveState::SessionRuntime(working_runtime),
+                    violations,
+                },
+            ));
+        }
 
         let mut staged_base_updates = Vec::with_capacity(changed_relation_names.len());
         for name in &changed_relation_names {
@@ -4288,19 +4655,21 @@ impl LogicProgram {
             report.debug_trace = delta_debug_trace(&report);
         }
 
-        Ok(PreparedRelationDeltaCommit {
-            provider,
-            authoritative_relation_store: relation_store,
-            cached_store_slot: cached_store,
-            session_runtime_slot: session_runtime,
-            staged_base_updates,
-            prospective_cached_store,
-            prospective_session_runtime: Some(working_runtime),
-            report,
-        })
+        Ok(StagedRelationDeltaOutcome::Ready(
+            PreparedRelationDeltaCommit {
+                provider,
+                authoritative_relation_store: relation_store,
+                cached_store_slot: cached_store,
+                session_runtime_slot: session_runtime,
+                staged_base_updates,
+                prospective_cached_store,
+                prospective_session_runtime: Some(working_runtime),
+                report,
+            },
+        ))
     }
 
-    fn prepare_wfs_relation_delta_commit<'a>(
+    fn stage_wfs_relation_delta_commit<'a>(
         &self,
         provider: Arc<CudaKernelProvider>,
         relation_store: &'a mut RelationStore,
@@ -4308,7 +4677,7 @@ impl LogicProgram {
         session_runtime: &'a mut Option<LogicSessionRuntime>,
         wfs: &EpistemicWfsGpuPlan,
         meta: WfsDeltaCommitMeta<'_>,
-    ) -> Result<PreparedRelationDeltaCommit<'a>> {
+    ) -> Result<StagedRelationDeltaOutcome<'a>> {
         let WfsDeltaCommitMeta {
             deltas,
             changed_relation_names,
@@ -4338,7 +4707,17 @@ impl LogicProgram {
             eval_started_at,
             &mut None,
         )?;
-        self.enforce_constraints_in_store(provider.as_ref(), &lower_store)?;
+        let violations =
+            self.collect_violated_constraints_in_store(provider.as_ref(), &lower_store)?;
+        if !violations.is_empty() {
+            return Ok(StagedRelationDeltaOutcome::Violated(
+                ViolatedRelationDelta {
+                    provider,
+                    prospective: ViolatedProspectiveState::WfsStore(lower_store),
+                    violations,
+                },
+            ));
+        }
 
         let mut staged_base_updates = Vec::with_capacity(changed_relation_names.len());
         for name in &changed_relation_names {
@@ -4382,16 +4761,18 @@ impl LogicProgram {
             report.debug_trace = delta_debug_trace(&report);
         }
 
-        Ok(PreparedRelationDeltaCommit {
-            provider,
-            authoritative_relation_store: relation_store,
-            cached_store_slot: cached_store,
-            session_runtime_slot: session_runtime,
-            staged_base_updates,
-            prospective_cached_store,
-            prospective_session_runtime: None,
-            report,
-        })
+        Ok(StagedRelationDeltaOutcome::Ready(
+            PreparedRelationDeltaCommit {
+                provider,
+                authoritative_relation_store: relation_store,
+                cached_store_slot: cached_store,
+                session_runtime_slot: session_runtime,
+                staged_base_updates,
+                prospective_cached_store,
+                prospective_session_runtime: None,
+                report,
+            },
+        ))
     }
 
     /// Apply an ordered batch of relation deltas after device-side coalescing.
@@ -6949,11 +7330,12 @@ impl LogicProgram {
         }
     }
 
-    fn enforce_constraints_in_store(
+    fn collect_violated_constraints_in_store(
         &self,
         provider: &CudaKernelProvider,
         store: &RelationStore,
-    ) -> Result<()> {
+    ) -> Result<Vec<ViolatedGpuConstraint>> {
+        let mut violations = Vec::new();
         for constraint in &self.program.constraints {
             if constraint
                 .body
@@ -6978,35 +7360,75 @@ impl LogicProgram {
 
             let witness_rows = provider.validated_logical_row_count(buf)?;
             if witness_rows > 0 {
-                let witness_columns = self.constraint_witness_columns(i).unwrap_or_default();
-                let (sample_rows, truncated) = if witness_columns.is_empty() {
-                    (vec![Vec::new()], false)
-                } else if provider.strict_deterministic_d2h_enabled() {
-                    (Vec::new(), true)
-                } else {
-                    let rows = download_logic_rows_prefix(
-                        provider,
-                        buf,
-                        DEFAULT_CONSTRAINT_WITNESS_SAMPLE_LIMIT,
-                    )?
-                    .into_iter()
-                    .map(|row| row.into_iter().map(ConstraintWitnessValue::from).collect())
-                    .collect::<Vec<Vec<ConstraintWitnessValue>>>();
-                    let truncated = witness_rows > rows.len();
-                    (rows, truncated)
+                let (body, witness_columns) = match self.presentation_constraint(i) {
+                    Some(presentation) => (
+                        Some(format_constraint_body(&presentation.body)),
+                        constraint_witness_variables(&presentation.body),
+                    ),
+                    None => (None, Vec::new()),
                 };
-                return Err(self.constraint_violation_error(
-                    i,
-                    name,
+                violations.push(ViolatedGpuConstraint {
+                    constraint_index: i,
+                    relation_name: name,
+                    body,
+                    witness_columns,
                     witness_rows,
-                    sample_rows,
-                    truncated,
-                ));
+                });
             }
         }
+        Ok(violations)
+    }
 
+    fn enforce_constraints_in_store(
+        &self,
+        provider: &CudaKernelProvider,
+        store: &RelationStore,
+    ) -> Result<()> {
+        let violations = self.collect_violated_constraints_in_store(provider, store)?;
+        if let Some(first) = violations.first() {
+            return Err(build_constraint_violation_error_from_store(
+                provider, store, first,
+            )?);
+        }
         Ok(())
     }
+}
+
+fn build_constraint_violation_error_from_store(
+    provider: &CudaKernelProvider,
+    store: &RelationStore,
+    violation: &ViolatedGpuConstraint,
+) -> Result<XlogError> {
+    let buf = store.get(&violation.relation_name).ok_or_else(|| {
+        XlogError::Execution(format!(
+            "Missing constraint result relation {} (compiler bug?)",
+            violation.relation_name
+        ))
+    })?;
+    let (sample_rows, truncated) = if violation.witness_columns.is_empty() {
+        (vec![Vec::new()], false)
+    } else if provider.strict_deterministic_d2h_enabled() {
+        (Vec::new(), true)
+    } else {
+        let rows =
+            download_logic_rows_prefix(provider, buf, DEFAULT_CONSTRAINT_WITNESS_SAMPLE_LIMIT)?
+                .into_iter()
+                .map(|row| row.into_iter().map(ConstraintWitnessValue::from).collect())
+                .collect::<Vec<Vec<ConstraintWitnessValue>>>();
+        let truncated = violation.witness_rows > rows.len();
+        (rows, truncated)
+    };
+    Ok(XlogError::ConstraintViolation {
+        constraint_index: violation.constraint_index,
+        relation_name: violation.relation_name.clone(),
+        witness_rows: violation.witness_rows,
+        details: Some(Box::new(ConstraintViolationDetails {
+            body: violation.body.clone(),
+            witness_columns: violation.witness_columns.clone(),
+            sample_rows,
+            truncated,
+        })),
+    })
 }
 
 fn collect_iterative_execution_stats(stats: &mut Option<ExecutionStats>, executor: &Executor) {
@@ -13641,6 +14063,318 @@ mod tests {
                 batch_size as usize
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn staged_delta_violation_collects_all_constraints_and_distinct_keys_beyond_sample_limit(
+    ) -> Result<()> {
+        let Some(provider) = ground_term_encoding_test_provider() else {
+            return Ok(());
+        };
+        let program = LogicProgram::compile(
+            r#"
+                pred c0_bad(u32, u32).
+                pred c1_bad(u32, u32).
+                pred global_bad(u32).
+                pred ok_fact(u32).
+
+                :- c0_bad(S, X).
+                :- c1_bad(X, S).
+                :- global_bad(1).
+
+                ?- ok_fact(X).
+            "#,
+        )?;
+        let c0_schema = program.schema("c0_bad").expect("c0_bad schema").clone();
+        let c1_schema = program.schema("c1_bad").expect("c1_bad schema").clone();
+        let global_schema = program
+            .schema("global_bad")
+            .expect("global_bad schema")
+            .clone();
+        let ok_schema = program.schema("ok_fact").expect("ok_fact schema").clone();
+
+        let mut base_store = program.create_relation_store(provider.clone())?;
+        let mut cached_store = None;
+        let mut session_runtime = None;
+
+        // Seed one clean committed row first.
+        let initial_ok = upload_u32_rows(&provider, ok_schema.clone(), &[[7]])?;
+        match program.stage_relation_delta_batch_with_session_runtime(
+            provider.clone(),
+            &mut base_store,
+            &mut cached_store,
+            &mut session_runtime,
+            vec![(
+                "ok_fact".to_string(),
+                RelationDelta {
+                    insert: Some(initial_ok),
+                    delete: None,
+                },
+            )],
+        )? {
+            StagedRelationDeltaOutcome::Ready(commit) => {
+                let _ = commit.commit();
+            }
+            StagedRelationDeltaOutcome::Violated(violated) => {
+                panic!(
+                    "clean batch must not violate constraints: {:?}",
+                    violated.violations()
+                );
+            }
+        }
+
+        // Build a batch that violates all three constraints at once:
+        // - Constraint 0: 300 rows across 30 distinct S keys (0..30), exceeding the 256-row sample limit.
+        // - Constraint 1: 10 rows where S is in column 1 (25..35: 5 overlapping, 5 new).
+        // - Constraint 2: 0-variable ground constraint (must report as unmatched for column S and col 0).
+        let mut c0_rows = Vec::with_capacity(300);
+        for s in 0..30_u32 {
+            for x in 0..10_u32 {
+                c0_rows.push([s, x]);
+            }
+        }
+        let c1_rows: Vec<[u32; 2]> = (25..35_u32).map(|s| [500 + s, s]).collect();
+        let bad_ok = upload_u32_rows(&provider, ok_schema, &[[8]])?;
+        let c0_buf = upload_u32_rows(&provider, c0_schema, &c0_rows)?;
+        let c1_buf = upload_u32_rows(&provider, c1_schema, &c1_rows)?;
+        let global_buf = upload_u32_rows(&provider, global_schema, &[[1]])?;
+
+        let violated = match program.stage_relation_delta_batch_with_session_runtime(
+            provider.clone(),
+            &mut base_store,
+            &mut cached_store,
+            &mut session_runtime,
+            vec![
+                (
+                    "ok_fact".to_string(),
+                    RelationDelta {
+                        insert: Some(bad_ok),
+                        delete: None,
+                    },
+                ),
+                (
+                    "c0_bad".to_string(),
+                    RelationDelta {
+                        insert: Some(c0_buf),
+                        delete: None,
+                    },
+                ),
+                (
+                    "c1_bad".to_string(),
+                    RelationDelta {
+                        insert: Some(c1_buf),
+                        delete: None,
+                    },
+                ),
+                (
+                    "global_bad".to_string(),
+                    RelationDelta {
+                        insert: Some(global_buf),
+                        delete: None,
+                    },
+                ),
+            ],
+        )? {
+            StagedRelationDeltaOutcome::Ready(_) => {
+                panic!("multi-constraint conflict batch must not be committable")
+            }
+            StagedRelationDeltaOutcome::Violated(violated) => violated,
+        };
+
+        assert_eq!(violated.violations().len(), 3);
+        assert_eq!(violated.violations()[0].constraint_index, 0);
+        assert_eq!(violated.violations()[0].witness_columns, vec!["S", "X"]);
+        assert_eq!(violated.violations()[0].witness_rows, 300);
+        assert_eq!(violated.violations()[1].constraint_index, 1);
+        assert_eq!(violated.violations()[1].witness_columns, vec!["X", "S"]);
+        assert_eq!(violated.violations()[1].witness_rows, 10);
+        assert_eq!(violated.violations()[2].constraint_index, 2);
+        assert!(violated.violations()[2].witness_columns.is_empty());
+        assert_eq!(violated.violations()[2].witness_rows, 1);
+
+        // GPU-only path must operate with zero D2H payload violations under strict guard.
+        provider.reset_deterministic_d2h_violations();
+        provider.enable_strict_deterministic_d2h();
+        let gpu_c0 = violated
+            .constraint_buffer(0)
+            .expect("constraint 0 GPU buffer");
+        assert_eq!(provider.validated_logical_row_count(gpu_c0)?, 300);
+        let (gpu_keys, gpu_unmatched) = violated.distinct_column_buffer_by_name_on_gpu("S")?;
+        provider.disable_strict_deterministic_d2h();
+        assert_eq!(provider.deterministic_d2h_violation_count(), 0);
+        assert_eq!(gpu_unmatched, vec![2]);
+        let gpu_keys = gpu_keys.expect("deduplicated GPU key buffer");
+        assert_eq!(provider.validated_logical_row_count(&gpu_keys)?, 35);
+
+        // Full distinct-key extraction by variable name recovers all 35 unique S values without truncation.
+        let by_name = violated.distinct_column_values_by_name("S")?;
+        let expected_s: Vec<ConstraintWitnessValue> =
+            (0..35_u32).map(ConstraintWitnessValue::U32).collect();
+        assert_eq!(by_name.distinct_values, expected_s);
+        assert_eq!(by_name.unmatched_constraint_indices, vec![2]);
+
+        // Ground constraint must also be classified unmatched for column index 0 (never leaking marker 0).
+        let by_col0 = violated.distinct_column_values(0)?;
+        assert_eq!(by_col0.unmatched_constraint_indices, vec![2]);
+        assert_eq!(by_col0.distinct_values.len(), 40);
+
+        // Standard error conversion keeps backwards-compatible bounded sample on the first violation.
+        let err = violated.into_error()?;
+        assert!(err.to_string().contains("Constraint 0 violated"), "{err}");
+        let details = err
+            .constraint_violation_details()
+            .expect("first constraint violation details");
+        assert_eq!(details.witness_columns, vec!["S", "X"]);
+        assert_eq!(
+            details.sample_rows.len(),
+            DEFAULT_CONSTRAINT_WITNESS_SAMPLE_LIMIT
+        );
+        assert!(details.truncated);
+
+        // Authoritative base_store must remain completely untouched after rollback.
+        assert_eq!(
+            download_logic_rows(&provider, base_store.get("ok_fact").expect("base ok_fact"))?,
+            vec![vec![LogicScalarValue::U32(7)]]
+        );
+        assert_eq!(
+            provider.validated_logical_row_count(base_store.get("c0_bad").expect("base c0_bad"))?,
+            0
+        );
+        assert_eq!(
+            provider.validated_logical_row_count(base_store.get("c1_bad").expect("base c1_bad"))?,
+            0
+        );
+        assert_eq!(
+            provider.validated_logical_row_count(
+                base_store.get("global_bad").expect("base global_bad"),
+            )?,
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn staged_wfs_delta_violation_exposes_all_constraints_and_preserves_prior_bounds() -> Result<()>
+    {
+        let Some(provider) = ground_term_encoding_test_provider() else {
+            return Ok(());
+        };
+        // Intern symbols in reverse lexicographic order to verify canonical sorting of distinct keys.
+        let sym_z = symbol::intern("staged_wfs_slot_z");
+        let sym_m = symbol::intern("staged_wfs_slot_m");
+        let sym_a = symbol::intern("staged_wfs_slot_a");
+        assert!(sym_z < sym_a);
+
+        let program = LogicProgram::compile(
+            r#"
+                pred edge(u32, u32).
+                pred bad_a(symbol, u32).
+                pred bad_b(u32, symbol).
+                pred cyc(u32).
+
+                cyc(X) :- edge(X, Y), not cyc(Y).
+                :- bad_a(S, X).
+                :- bad_b(X, S).
+
+                ?- cyc(X).
+            "#,
+        )?;
+        let edge_schema = program.schema("edge").expect("edge schema").clone();
+        let bad_a_schema = program.schema("bad_a").expect("bad_a schema").clone();
+        let bad_b_schema = program.schema("bad_b").expect("bad_b schema").clone();
+
+        let mut base_store = program.create_relation_store(provider.clone())?;
+        let mut cached_store = None;
+        let mut session_runtime = None;
+
+        // First commit a clean 2-cycle so cached_store holds a valid three-valued (L, U) snapshot.
+        let clean_edges = upload_u32_rows(&provider, edge_schema, &[[1, 2], [2, 1]])?;
+        match program.stage_relation_delta_batch_with_session_runtime(
+            provider.clone(),
+            &mut base_store,
+            &mut cached_store,
+            &mut session_runtime,
+            vec![(
+                "edge".to_string(),
+                RelationDelta {
+                    insert: Some(clean_edges),
+                    delete: None,
+                },
+            )],
+        )? {
+            StagedRelationDeltaOutcome::Ready(commit) => {
+                let _ = commit.commit();
+            }
+            StagedRelationDeltaOutcome::Violated(violated) => {
+                panic!("clean WFS batch must succeed: {:?}", violated.violations());
+            }
+        }
+
+        // Now violate both constraints simultaneously across three symbol keys.
+        let bad_a_buf = upload_u32_rows(&provider, bad_a_schema, &[[sym_z, 1], [sym_m, 2]])?;
+        let bad_b_buf = upload_u32_rows(&provider, bad_b_schema, &[[3, sym_m], [4, sym_a]])?;
+        let violated = match program.stage_relation_delta_batch_with_session_runtime(
+            provider.clone(),
+            &mut base_store,
+            &mut cached_store,
+            &mut session_runtime,
+            vec![
+                (
+                    "bad_a".to_string(),
+                    RelationDelta {
+                        insert: Some(bad_a_buf),
+                        delete: None,
+                    },
+                ),
+                (
+                    "bad_b".to_string(),
+                    RelationDelta {
+                        insert: Some(bad_b_buf),
+                        delete: None,
+                    },
+                ),
+            ],
+        )? {
+            StagedRelationDeltaOutcome::Ready(_) => {
+                panic!("violated WFS batch must not be committable")
+            }
+            StagedRelationDeltaOutcome::Violated(violated) => violated,
+        };
+
+        assert_eq!(violated.violations().len(), 2);
+        let summary = violated.distinct_column_values_by_name("S")?;
+        assert_eq!(
+            summary.distinct_values,
+            vec![
+                ConstraintWitnessValue::Symbol("staged_wfs_slot_a".to_string()),
+                ConstraintWitnessValue::Symbol("staged_wfs_slot_m".to_string()),
+                ConstraintWitnessValue::Symbol("staged_wfs_slot_z".to_string()),
+            ]
+        );
+        assert!(summary.unmatched_constraint_indices.is_empty());
+
+        // Dropping violated rolls back while preserving both base_store and prior (L, U) cache.
+        drop(violated);
+        assert_eq!(
+            provider.validated_logical_row_count(base_store.get("bad_a").expect("base bad_a"))?,
+            0
+        );
+        assert_eq!(
+            provider.validated_logical_row_count(base_store.get("bad_b").expect("base bad_b"))?,
+            0
+        );
+        let preserved = cached_store
+            .as_ref()
+            .expect("prior WFS materialized store must survive staged violation rollback");
+        assert!(preserved.is_three_valued());
+        assert_eq!(
+            preserved.undefined_tuples(&provider, "cyc")?,
+            vec![
+                vec![LogicScalarValue::U32(1)],
+                vec![LogicScalarValue::U32(2)],
+            ]
+        );
         Ok(())
     }
 

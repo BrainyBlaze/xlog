@@ -1114,7 +1114,7 @@ pub struct CudaKernelProvider {
     /// data-plane transfer contract, but the GPU-resident MC engine's no-host
     /// gate must prove they are *also* zero inside the measured region — hence an
     /// explicit, resettable counter.
-    untracked_metadata_dtoh_count: AtomicU64,
+    untracked_metadata_dtoh_count: Arc<AtomicU64>,
     /// Strict deterministic-Datalog D2H gate. When `true`, any data-plane D2H
     /// transfer (column downloads or `dtoh_sync_copy_into_tracked`) increments
     /// the violation counter and returns `XlogError::Execution` from the
@@ -1395,7 +1395,7 @@ impl CudaKernelProvider {
             final_observation_pinned_receipts: AtomicU64::new(0),
             ptx_load_profile,
             d2h_transfer_count: AtomicU64::new(0),
-            untracked_metadata_dtoh_count: AtomicU64::new(0),
+            untracked_metadata_dtoh_count: Arc::new(AtomicU64::new(0)),
             strict_deterministic_d2h: AtomicBool::new(false),
             deterministic_d2h_violations: AtomicU64::new(0),
             recorded_op_stream: OnceLock::new(),
@@ -1845,6 +1845,20 @@ impl CudaKernelProvider {
     /// Reset the column-level D2H transfer counter to zero.
     pub fn reset_d2h_transfer_count(&self) {
         self.d2h_transfer_count.store(0, Ordering::Relaxed);
+    }
+
+    pub(crate) fn metadata_dtoh_tracker(&self) -> (u64, Arc<AtomicU64>) {
+        (
+            self.provider_identity,
+            Arc::clone(&self.untracked_metadata_dtoh_count),
+        )
+    }
+
+    pub(crate) fn record_external_metadata_dtoh(provider_identity: u64, counter: &AtomicU64) {
+        counter.fetch_add(1, Ordering::Relaxed);
+        record_resident_transfer(provider_identity, |stats| {
+            stats.untracked_metadata_dtoh_calls += 1;
+        });
     }
 
     /// Count of untracked control-plane metadata D2H reads
