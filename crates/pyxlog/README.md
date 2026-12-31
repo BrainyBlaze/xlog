@@ -151,6 +151,37 @@ tuple. If `truncated` is true the sample is incomplete and can be empty under
 strict transfer controls. Other constraints can still fail after those rows
 are addressed. Retry a corrected batch as a whole.
 
+## Explaining a result
+
+After `session.evaluate()`, ask for a typed tuple or pass several targets
+to `explain_many`. For the cycle above, the first two graphs record why
+each target remains undefined. The third is a fact.
+
+```python
+queries = [("cyc", (1,)), ("cyc", (2,)), ("edge", (1, 2))]
+graphs = session.explain_many(queries, max_depth=4, max_nodes=64)
+assert [g.target.truth for g in graphs] == ["undefined", "undefined", "true"]
+assert graphs[0].to_dict() == session.explain("cyc", (1,), max_depth=4, max_nodes=64).to_dict()
+```
+
+The Python values must match the predicate's column types. A lookup of an
+unknown symbol yields a false target without interning the symbol. Each
+graph keeps its own depth, derivation and node limits. Check
+`is_truncated()` before drawing conclusions about completeness.
+
+Proof construction runs on the host. A batch validates all targets first,
+then shares a rule index and lazily downloads each needed relation once per
+bound or input layer. A touched relation can be large. Graphs preserve
+input order and remain valid across later updates. Each new call reads
+the current evaluated snapshot.
+
+For an isolated measurement, subtract two readings of
+`session.untracked_metadata_dtoh_count()` to count provider metadata reads.
+`host_transfer_stats()` reports tracked payload transfers separately.
+Sessions of one compiled program share a provider. Its counters exclude
+copies issued directly through CUDA. Use a device trace for end-to-end
+transfer claims.
+
 ## Repeated SAT queries and minimal conflicts
 
 `GpuSatSession` uploads a formula in conjunctive normal form (CNF) once and

@@ -1227,6 +1227,94 @@ def test_delete_and_raw_combined_delta_use_complete_tuple_delete_then_insert_sem
     assert _exported_rows(session, "transfer") == [earlier]
 
 
+def test_explanations_share_a_snapshot_and_keep_per_target_limits():
+    session = _session(
+        """
+        pred record(symbol, u64).
+        pred allowed(symbol).
+        pred blocked(symbol, u32).
+        record("a", 9223372036854775808).
+        record("a", 9223372036854775809).
+        record("b", 12).
+        allowed(K) :- record(K, W), W >= 9223372036854775808, not blocked(K, _).
+        ?- allowed(K).
+        """
+    )
+    with pytest.raises(RuntimeError, match="evaluate"):
+        session.explain("allowed", ("a",))
+    session.evaluate()
+    keys = [
+        ("allowed", ("a",)),
+        ("record", ["a", 1 << 63]),
+        ("allowed", ("b",)),
+        ("allowed", ("a",)),
+        ("allowed", ("absent_record",)),
+    ]
+    graphs = session.explain_many(iter(keys))
+    assert [g.target.truth for g in graphs] == ["true", "true", "false", "true", "false"]
+    assert [g.to_dict() for g in graphs] == [
+        session.explain(name, row).to_dict() for name, row in keys
+    ]
+    full, base, absent, repeat, unknown = graphs
+    assert isinstance(full, pyxlog.WhyProvenanceDag)
+    assert full.is_explained() and not full.is_truncated()
+    assert full.to_dict() == repeat.to_dict()
+    assert base.root().is_edb and base.target.tuple == ("a", 1 << 63)
+    assert not absent.is_explained() and not unknown.is_explained()
+    assert unknown.target.tuple == ("absent_record",)
+    assert len(full.root().derivations) == 2
+    assert {node.atom.tuple for node in full.nodes if node.is_edb} == {
+        ("a", 1 << 63),
+        ("a", (1 << 63) + 1),
+    }
+    assert session.explain_many([]) == []
+    limited = session.explain_many([keys[0], keys[1], keys[0]], max_nodes=1)
+    assert [g.truncated_by_node_limit for g in limited] == [True, False, True]
+    assert session.explain(*keys[0], max_depth=0).root().truncated_by_depth
+    first = session.explain(*keys[0], max_derivations_per_atom=1)
+    assert len(first.root().derivations) == 1 and first.root().truncated_by_derivations
+    with pytest.raises(AttributeError):
+        full.target.truth = "false"
+    full.nodes.clear()
+    assert len(full.nodes) == 3
+
+    session.put_relation_rows("blocked", [["a", "1"]])
+    with pytest.raises(RuntimeError, match="evaluate"):
+        session.explain_many(keys)
+    session.evaluate()
+    assert session.explain(*keys[0]).target.truth == "false"
+    assert full.target.truth == "true"
+
+
+def test_explanations_reject_malformed_targets_and_limits():
+    session = _session('pred item(symbol, u32). item("present", 7). ?- item(K, V).')
+    session.evaluate()
+    valid = ("item", ("present", 7))
+    session.reset_host_transfer_stats()
+    session.reset_deterministic_d2h_violations()
+    session.set_strict_deterministic_d2h(True)
+    try:
+        reads = session.untracked_metadata_dtoh_count()
+        with pytest.raises(KeyError, match="missing"):
+            session.explain_many([valid, ("missing", ())])
+        assert session.untracked_metadata_dtoh_count() == reads
+        assert session.host_transfer_stats()["dtoh_calls"] == 0
+        assert session.deterministic_d2h_violation_count() == 0
+    finally:
+        session.set_strict_deterministic_d2h(False)
+    with pytest.raises(ValueError, match="arity"):
+        session.explain("item", (7,))
+    with pytest.raises(ValueError, match="column 1 expects u32"):
+        session.explain_many([valid, ("item", ("unknown_symbol", True))])
+    with pytest.raises(TypeError):
+        session.explain("item", "ab")
+    with pytest.raises(ValueError, match="max_derivations_per_atom"):
+        session.explain(*valid, max_derivations_per_atom=0)
+    with pytest.raises(ValueError, match="max_nodes"):
+        session.explain_many([valid], max_nodes=0)
+    assert session.explain(*valid).target.truth == "true"
+
+
 @pytest.mark.parametrize("row_count", [256, 257])
 def test_witness_count_is_independent_of_sample_limit_and_distinct_scenarios(row_count):
     session = _session(

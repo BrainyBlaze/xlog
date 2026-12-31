@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import subprocess
 import unittest
@@ -151,6 +152,11 @@ class TestPyxlogCpu(unittest.TestCase):
         self.assertEqual(fork_b.relation("reach"), [("a", "b"), ("a", "d"), ("b", "d")])
 
     def test_why_provenance_dag_and_node_limit_flags(self) -> None:
+        params = inspect.signature(pyxlog_cpu.CpuSession.explain).parameters
+        self.assertEqual(
+            params["max_derivations_per_atom"].default,
+            pyxlog_cpu.DEFAULT_MAX_DERIVATIONS_PER_ATOM,
+        )
         source = """
         pred edge(u: symbol, v: symbol).
         pred reach(u: symbol, v: symbol).

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import sys
 from os import PathLike
-from typing import Any, Callable, Literal, NoReturn, Optional, Sequence, TypedDict, Union
+from typing import Any, Callable, Iterable, Literal, NoReturn, Optional, Sequence, TypedDict, Union
 
 if sys.version_info >= (3, 11):
     from typing import Unpack
@@ -1718,7 +1718,84 @@ class RelationMetadataError(ValueError):
     """A relation role or fact provenance value violates the compiled schema."""
     ...
 
-_LogicRow = tuple[Union[bool, int, float, str], ...]
+DEFAULT_MAX_DERIVATIONS_PER_ATOM: int
+_TruthLiteral = Literal["true", "undefined", "false"]
+_PremiseKindLiteral = Literal[
+    "positive",
+    "negated",
+    "know",
+    "not_know",
+    "possible",
+    "not_possible",
+    "comparison",
+    "assignment",
+]
+_LogicScalar = Union[bool, int, float, str]
+_LogicRow = tuple[_LogicScalar, ...]
+
+class ProvenanceAtom:
+    @property
+    def predicate(self) -> str: ...
+    @property
+    def tuple(self) -> _LogicRow: ...
+    @property
+    def truth(self) -> _TruthLiteral: ...
+    def format_atom(self) -> str: ...
+    def to_dict(self) -> dict[str, Any]: ...
+
+class PremiseRef:
+    @property
+    def kind(self) -> _PremiseKindLiteral: ...
+    @property
+    def text(self) -> str: ...
+    @property
+    def atom(self) -> Optional[ProvenanceAtom]: ...
+    @property
+    def node_id(self) -> Optional[int]: ...
+    def to_dict(self) -> dict[str, Any]: ...
+
+class DerivationStep:
+    @property
+    def rule_index(self) -> int: ...
+    @property
+    def rule_text(self) -> str: ...
+    @property
+    def premises(self) -> list[PremiseRef]: ...
+    def to_dict(self) -> dict[str, Any]: ...
+
+class ProvenanceNode:
+    @property
+    def id(self) -> int: ...
+    @property
+    def atom(self) -> ProvenanceAtom: ...
+    @property
+    def is_edb(self) -> bool: ...
+    @property
+    def truncated_by_depth(self) -> bool: ...
+    @property
+    def truncated_by_cycle(self) -> bool: ...
+    @property
+    def truncated_by_derivations(self) -> bool: ...
+    @property
+    def truncated_by_node_limit(self) -> bool: ...
+    @property
+    def derivations(self) -> list[DerivationStep]: ...
+    def to_dict(self) -> dict[str, Any]: ...
+
+class WhyProvenanceDag:
+    @property
+    def target(self) -> ProvenanceAtom: ...
+    @property
+    def root_id(self) -> int: ...
+    @property
+    def nodes(self) -> list[ProvenanceNode]: ...
+    @property
+    def truncated_by_node_limit(self) -> bool: ...
+    def root(self) -> ProvenanceNode: ...
+    def node(self, node_id: int) -> Optional[ProvenanceNode]: ...
+    def is_explained(self) -> bool: ...
+    def is_truncated(self) -> bool: ...
+    def to_dict(self) -> dict[str, Any]: ...
 
 class ConstraintViolation:
     """Immutable snapshot of the first violated constraint before rollback.
@@ -1984,6 +2061,27 @@ class LogicRelationSession:
         """
         ...
 
+    def explain(
+        self,
+        predicate: str,
+        tuple: Sequence[_LogicScalar],
+        max_depth: int = 16,
+        max_derivations_per_atom: int = DEFAULT_MAX_DERIVATIONS_PER_ATOM,
+        max_nodes: Optional[int] = None,
+    ) -> WhyProvenanceDag:
+        """Explain one typed target from the current evaluated snapshot."""
+        ...
+
+    def explain_many(
+        self,
+        targets: Iterable[tuple[str, Sequence[_LogicScalar]]],
+        max_depth: int = 16,
+        max_derivations_per_atom: int = DEFAULT_MAX_DERIVATIONS_PER_ATOM,
+        max_nodes: Optional[int] = None,
+    ) -> list[WhyProvenanceDag]:
+        """Share relation downloads across targets and return graphs in input order."""
+        ...
+
     def insert_relation(
         self,
         name: str,
@@ -2057,7 +2155,16 @@ class LogicRelationSession:
         ...
 
     def host_transfer_stats(self) -> dict[str, int]:
-        """Return ``{dtoh_bytes: int, ...}`` transfer statistics."""
+        """Return tracked transfers for the shared provider. Metadata reads are separate."""
+        ...
+
+    def untracked_metadata_dtoh_count(self) -> int:
+        """Count provider scalar and small metadata reads outside the payload counters.
+
+        This cumulative counter is shared across sessions of one compiled program.
+        Take the difference between two readings in an isolated run. It excludes
+        copies performed directly through CUDA and survives reset_host_transfer_stats().
+        """
         ...
 
     def join_index_cache_stats(self) -> dict[str, int]:
@@ -2076,7 +2183,7 @@ class LogicRelationSession:
         ...
 
     def reset_host_transfer_stats(self) -> None:
-        """Reset all host-transfer statistics."""
+        """Reset tracked payload statistics for this provider."""
         ...
 
     def set_strict_deterministic_d2h(self, enabled: bool) -> None:

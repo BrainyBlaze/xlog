@@ -1599,6 +1599,7 @@ dependencies = [
  "ed25519-dalek",
  "pyo3",
  "pyxlog-build",
+ "pyxlog-provenance",
  "rand 0.8.6",
  "serde",
  "serde_json",

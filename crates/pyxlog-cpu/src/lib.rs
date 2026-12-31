@@ -748,13 +748,16 @@ impl PyCpuSession {
         }
     }
 
-    #[pyo3(signature = (
-        predicate,
-        tuple,
-        max_depth = 16,
-        max_derivations_per_atom = DEFAULT_MAX_DERIVATIONS_PER_ATOM,
-        max_nodes = None,
-    ))]
+    #[pyo3(
+        signature = (
+            predicate,
+            tuple,
+            max_depth = 16,
+            max_derivations_per_atom = DEFAULT_MAX_DERIVATIONS_PER_ATOM,
+            max_nodes = None,
+        ),
+        text_signature = "($self, predicate, tuple, max_depth=16, max_derivations_per_atom=16, max_nodes=None)",
+    )]
     fn explain(
         &self,
         py: Python<'_>,

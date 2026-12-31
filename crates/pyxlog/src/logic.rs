@@ -32,6 +32,7 @@ use super::{
     RelationChangeCallback,
 };
 
+mod provenance;
 pub(crate) mod rows;
 use rows::{logic_error, typed_row};
 
@@ -763,6 +764,12 @@ impl LogicRelationSession {
         dict.set_item("dtoh_calls", stats.dtoh_calls)?;
         dict.set_item("htod_calls", stats.htod_calls)?;
         Ok(dict.into())
+    }
+
+    /// Number of provider metadata reads omitted from tracked host payload statistics.
+    /// Sessions created by the same compiled program share this counter.
+    pub fn untracked_metadata_dtoh_count(&self) -> u64 {
+        self.provider.untracked_metadata_dtoh_count()
     }
 
     pub fn join_index_cache_stats(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
