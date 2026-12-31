@@ -1,7 +1,10 @@
+mod common;
+
+use common::try_provider;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use xlog_core::{symbol, MemoryBudget, RelId, ScalarType, Schema};
+use xlog_core::{symbol, RelId, ScalarType, Schema};
 use xlog_cuda::{CudaBuffer, CudaKernelProvider};
 use xlog_ir::{
     CompiledRule, EirAtom, EirEpistemicLiteral, EirEpistemicMode, EirEpistemicOp, EirTerm,
@@ -22,21 +25,6 @@ use xlog_solve::{
     GpuSolverProductionPortfolioJob, GpuSolverProductionWeightedMaxSatSelection, Literal,
     SolveInstance,
 };
-
-fn try_provider() -> Option<Arc<CudaKernelProvider>> {
-    match xlog_cuda::CudaProviderBuilder::new(0, MemoryBudget::with_limit(1024 * 1024 * 1024))
-        .build()
-    {
-        Ok(p) => Some(Arc::new(p)),
-        Err(e) if std::env::var("XLOG_REQUIRE_CUDA").as_deref() == Ok("1") => {
-            panic!("XLOG_REQUIRE_CUDA=1 but CUDA kernel provider initialization failed: {e}")
-        }
-        Err(e) => {
-            eprintln!("Skipping test: failed to create CUDA kernel provider: {e}");
-            None
-        }
-    }
-}
 
 #[test]
 fn public_adapter_consumes_real_runtime_accepted_evidence_before_gpu_sat() {

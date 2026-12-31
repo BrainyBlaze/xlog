@@ -1,24 +1,7 @@
-use std::sync::Arc;
+mod common;
 
-use xlog_core::MemoryBudget;
-use xlog_cuda::CudaKernelProvider;
-
+use common::try_provider;
 use xlog_solve::{Clause, GpuCdclConfig, GpuCdclSolver, GpuCnf, Literal, SolveInstance};
-
-fn try_provider() -> Option<Arc<CudaKernelProvider>> {
-    match xlog_cuda::CudaProviderBuilder::new(0, MemoryBudget::with_limit(1024 * 1024 * 1024))
-        .build()
-    {
-        Ok(p) => Some(Arc::new(p)),
-        Err(e) => {
-            eprintln!(
-                "Skipping test: failed to create CUDA kernel provider: {}",
-                e
-            );
-            None
-        }
-    }
-}
 
 #[test]
 fn gpu_cdcl_sat_unit_clause() {
