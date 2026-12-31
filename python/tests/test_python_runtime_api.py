@@ -42,6 +42,29 @@ def test_runtime_methods_are_native_descriptors() -> None:
     assert pyxlog.ConstraintViolation is native.ConstraintViolation
     assert pyxlog.ConstraintViolationError is native.ConstraintViolationError
     assert issubclass(pyxlog.ConstraintViolationError, RuntimeError)
+    for name in (
+        "ConstraintKeys",
+        "DeviceColumn",
+        "DeviceRelation",
+        "DeviceBounds",
+        "ProvenanceAtom",
+        "PremiseRef",
+        "DerivationStep",
+        "ProvenanceNode",
+        "WhyProvenanceDag",
+    ):
+        assert getattr(pyxlog, name) is getattr(native, name)
+    assert pyxlog.DEFAULT_MAX_DERIVATIONS_PER_ATOM == native.DEFAULT_MAX_DERIVATIONS_PER_ATOM
+    for name in (
+        "explain",
+        "explain_many",
+        "fork_cow",
+        "take_device_bounds",
+        "untracked_metadata_dtoh_count",
+    ):
+        method = vars(native.LogicRelationSession)[name]
+        assert inspect.ismethoddescriptor(method)
+        assert method.__objclass__ is native.LogicRelationSession
 
     for method_name in (
         "undefined_tuples",
@@ -59,6 +82,27 @@ def test_runtime_methods_are_native_descriptors() -> None:
 
 
 def test_runtime_api_signatures_keep_public_controls() -> None:
+    assert list(inspect.signature(pyxlog.LogicRelationSession.fork_cow).parameters) == ["self"]
+    bounds = inspect.signature(pyxlog.LogicRelationSession.take_device_bounds)
+    assert list(bounds.parameters) == ["self", "predicates", "copy_shared"]
+    assert bounds.parameters["copy_shared"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert bounds.parameters["copy_shared"].default is False
+    batch = inspect.signature(pyxlog.LogicRelationSession.apply_relation_delta_batch)
+    for name in ("constraint_key", "constraint_tensors"):
+        assert batch.parameters[name].kind is inspect.Parameter.KEYWORD_ONLY
+    assert batch.parameters["constraint_key"].default is None
+    assert batch.parameters["constraint_tensors"].default is False
+    export = inspect.signature(pyxlog.DeviceColumn.__dlpack__)
+    for name in ("stream", "max_version", "dl_device", "copy"):
+        assert export.parameters[name].kind is inspect.Parameter.KEYWORD_ONLY
+        assert export.parameters[name].default is None
+
+    for method in (pyxlog.LogicRelationSession.explain, pyxlog.LogicRelationSession.explain_many):
+        params = inspect.signature(method).parameters
+        assert params["max_depth"].default == 16
+        assert params["max_derivations_per_atom"].default == pyxlog.DEFAULT_MAX_DERIVATIONS_PER_ATOM
+        assert params["max_nodes"].default is None
+
     for cls in (pyxlog.CompiledLogicProgram, pyxlog.LogicRelationSession):
         params = inspect.signature(cls.evaluate).parameters
         for name in (

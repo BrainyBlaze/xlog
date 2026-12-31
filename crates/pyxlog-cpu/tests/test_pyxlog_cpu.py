@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import subprocess
 import unittest
@@ -151,6 +152,11 @@ class TestPyxlogCpu(unittest.TestCase):
         self.assertEqual(fork_b.relation("reach"), [("a", "b"), ("a", "d"), ("b", "d")])
 
     def test_why_provenance_dag_and_node_limit_flags(self) -> None:
+        params = inspect.signature(pyxlog_cpu.CpuSession.explain).parameters
+        self.assertEqual(
+            params["max_derivations_per_atom"].default,
+            pyxlog_cpu.DEFAULT_MAX_DERIVATIONS_PER_ATOM,
+        )
         source = """
         pred edge(u: symbol, v: symbol).
         pred reach(u: symbol, v: symbol).
@@ -186,6 +192,31 @@ class TestPyxlogCpu(unittest.TestCase):
             session.explain("reach", ("a", "d"), max_nodes=0)
         with self.assertRaises(ValueError):
             session.explain("reach", ("a", "d"), max_derivations_per_atom=0)
+
+    def test_explain_keeps_the_validated_symbol_when_the_input_changes(self) -> None:
+        class ChangingRow(list):
+            def __getitem__(self, index):
+                value = super().__getitem__(index)
+                if index == 0:
+                    self[0] = "present"
+                return value
+
+        program = pyxlog_cpu.CpuProgram.compile(
+            'pred item(symbol, u32). item("present", 1). ?- item(Name, N).'
+        )
+        session = pyxlog_cpu.CpuSession(program)
+        session.evaluate()
+        probe = "unregistered_explanation_argument"
+        self.assertIsNone(pyxlog_cpu.lookup_symbol(probe))
+        self.assertEqual(session.truth_value("item", ("present", 1)), "true")
+        dag = session.explain("item", ChangingRow([probe, 1]))
+        self.assertEqual(dag.target.tuple, (probe, 1))
+        self.assertEqual(dag.root().atom.tuple, (probe, 1))
+        self.assertEqual(dag.target.truth, "false")
+        self.assertFalse(dag.is_explained())
+        with self.assertRaisesRegex(ValueError, "column 1 expects u32"):
+            session.explain("item", (probe, True))
+        self.assertIsNone(pyxlog_cpu.lookup_symbol(probe))
 
     def test_read_only_symbol_lookup_never_interns(self) -> None:
         source = """

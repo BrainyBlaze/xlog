@@ -122,6 +122,7 @@ jobs:
           cargo clippy --locked --no-deps -p xlog-ir -p xlog-stats --lib -- -D warnings
           cargo clippy --locked --no-deps -p xlog-provenance --all-targets -- -D warnings
           cargo clippy --locked --no-deps -p xlog-cpu --all-targets -- -D warnings
+          cargo clippy --locked --no-deps -p pyxlog-provenance --all-targets -- -D warnings
           cargo clippy --locked --no-deps -p pyxlog-cpu --lib --no-default-features --features extension-module -- -D warnings
           cargo clippy --locked --no-deps -p xlog-induce --no-default-features --lib -- -D warnings
           cargo clippy --locked --no-deps -p xlog-prob --no-default-features --lib -- -D warnings
@@ -130,14 +131,16 @@ jobs:
       - name: Verify pure-CPU no-CUDA no-Arrow profile
         run: |
           set -euo pipefail
-          for pkg in xlog-core xlog-ir xlog-stats xlog-logic xlog-provenance xlog-cpu pyxlog-cpu xlog-induce xlog-prob; do
-            if cargo tree --locked -p "$pkg" --no-default-features -e normal | grep -Eq 'arrow|cudarc|xlog-cuda|xlog-runtime|xlog-solve'; then
+          for pkg in xlog-core xlog-ir xlog-stats xlog-logic xlog-provenance xlog-cpu pyxlog-provenance pyxlog-cpu xlog-induce xlog-prob; do
+            tree=$(cargo tree --locked -p "$pkg" --no-default-features -e normal)
+            if grep -Eq 'arrow|cudarc|xlog-cuda|xlog-runtime|xlog-solve' <<< "$tree"; then
               printf 'Pure-CPU profile for %s unexpectedly pulls Arrow or CUDA dependencies\n' "$pkg" >&2
               exit 1
             fi
           done
-          if cargo tree --locked -p xlog-gpu -e normal | grep -Eq '\bxlog-cpu\b'; then
-            printf 'GPU crate xlog-gpu unexpectedly depends on pure-CPU executor xlog-cpu\n' >&2
+          tree=$(cargo tree --locked -p xlog-gpu -p pyxlog -e normal)
+          if grep -Eq '\bxlog-cpu\b' <<< "$tree"; then
+            printf 'GPU crates unexpectedly depend on pure-CPU executor xlog-cpu\n' >&2
             exit 1
           fi
           cargo check --locked -p pyxlog-cpu --lib --no-default-features --features extension-module

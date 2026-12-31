@@ -143,13 +143,168 @@ batch preserves the base inputs and the previous WFS snapshot. Use
 both query bounds with an independent evaluation.
 
 Catch `pyxlog.ConstraintViolationError` (a `RuntimeError`) to inspect
-`exc.violation`. The immutable snapshot describes the first failed
-constraint. Its `witness_columns` tuple names up to 16 projected variables in
-source order. `witness_count` counts projected rows. `witnesses` is a tuple
-containing up to 256 sampled tuples. A ground constraint has one empty
-tuple. If `truncated` is true the sample is incomplete and can be empty under
-strict transfer controls. Other constraints can still fail after those rows
-are addressed. Retry a corrected batch as a whole.
+`exc.violation`. The snapshot describes the first failed constraint.
+`witness_columns` names up to 16 projected variables in source order.
+`witness_count` counts projected rows. The sample in `witnesses` contains
+up to 256 tuples. `truncated` indicates an incomplete host sample, which
+can be empty under strict transfer controls. A ground violation has one
+empty tuple.
+
+For a staged batch rejection, `exc.violations` reports **all violated
+ordinary constraints** in source order. The first is `exc.violation`.
+Additional entries report counts and column names without downloading
+more samples. Outside staged batch inspection, `exc.violations` and
+`exc.constraint_keys` are `None`. Retry a corrected batch as a whole.
+An ordinary rejection discards the working runtime and cache. The base
+inputs and their metadata stay intact. Call `evaluate()` again before
+requesting derived results or explanations in that case.
+
+Select a variable by name or zero-based column to find all distinct keys
+across the matching constraints, including keys outside the host sample.
+
+```python
+try:
+    session.apply_relation_delta_batch(updates, constraint_key="K")
+except pyxlog.ConstraintViolationError as exc:
+    keys = exc.constraint_keys
+    if keys is None or keys.unmatched_constraint_indices:
+        raise  # Some violations cannot be assigned to individual keys.
+    affected = list(zip(keys.scalar_types, keys.values))
+```
+
+Names match an exact projected variable even if it occupies different
+columns. The parallel host tuples preserve the difference between e.g.
+`u32` and `u64` values. Requesting host keys downloads the projection.
+
+Set `constraint_tensors=True` to skip host samples. With a key, this
+exports one distinct CUDA column in `exc.constraint_keys.device`. If no
+constraint matches, the table is `None`. Incompatible key types raise a
+`RuntimeError` with the original rejection as its cause. Without a key,
+each non-ground violation exposes its full table in `violation.device`.
+
+```python
+try:
+    session.apply_relation_delta_batch(
+        updates, constraint_key="K", constraint_tensors=True
+    )
+except pyxlog.ConstraintViolationError as exc:
+    import torch
+
+    keys = exc.constraint_keys
+    if keys is None or keys.unmatched_constraint_indices or keys.device is None:
+        raise
+    table = keys.device
+    values = torch.from_dlpack(table.columns[0])
+    count = torch.from_dlpack(table.row_count)
+    valid = torch.arange(table.capacity, device=values.device) < count.to(torch.int64)
+```
+
+Only the prefix below the logical count is valid. Columns have a fixed
+capacity and the count is a one-element CUDA `u32` tensor. Symbols are
+device `u32` IDs. The DLPack producer orders writes onto the consumer
+stream. It can issue multiple capsules, which share the same writable
+result storage. Keep consumer tensors alive until their last device use.
+The handoff avoids reading the count on the host. Staging and projection
+can still read metadata and may allocate separate device storage.
+
+## Explaining a result
+
+After `session.evaluate()`, ask for a typed tuple or pass several targets
+to `explain_many`. For the cycle above, the first two graphs record why
+each target remains undefined. The third is a fact.
+
+```python
+queries = [("cyc", (1,)), ("cyc", (2,)), ("edge", (1, 2))]
+graphs = session.explain_many(queries, max_depth=4, max_nodes=64)
+assert [g.target.truth for g in graphs] == ["undefined", "undefined", "true"]
+assert graphs[0].to_dict() == session.explain("cyc", (1,), max_depth=4, max_nodes=64).to_dict()
+```
+
+The Python values must match the predicate's column types. A lookup of an
+unknown symbol yields a false target without interning the symbol. Each
+graph keeps its own depth, derivation and node limits. Check
+`is_truncated()` before drawing conclusions about completeness.
+
+Proof construction runs on the host. A batch validates all targets first,
+then shares a rule index and lazily downloads each needed relation once per
+bound or input layer. A touched relation can be large. Graphs preserve
+input order and remain valid across later updates. Each new call reads
+the current evaluated snapshot.
+
+For an isolated measurement, subtract two readings of
+`session.untracked_metadata_dtoh_count()` to count provider metadata reads.
+`host_transfer_stats()` reports tracked payload transfers separately.
+Sessions of one compiled program share a provider. Its counters exclude
+copies issued directly through CUDA. Use a device trace for end-to-end
+transfer claims.
+
+## Forking a session
+
+Use `session.fork_cow()` to explore an alternative while keeping the parent
+available. For example, from the evaluated two-cycle above, deleting one
+edge resolves the cycle in the child.
+
+```python
+import torch
+
+child = session.fork_cow()
+child.apply_relation_delta(
+    "edge",
+    delete_columns=[
+        torch.tensor([2], device="cuda:0", dtype=torch.int32),
+        torch.tensor([1], device="cuda:0", dtype=torch.int32),
+    ],
+)
+assert child.undefined_tuples("cyc") == []
+assert child.export_relation_rows("cyc") == [["1"]]
+assert session.undefined_tuples("cyc") == [(1,), (2,)]
+```
+
+A fork retains the inputs, fact evidence, relation generations and any
+evaluated snapshot, including both WFS bounds. It starts with no callbacks,
+delta report or mutable executor. If the parent has no evaluated snapshot,
+call `evaluate()` on the child before asking for derived results.
+
+The branches share a compiled program, provider, memory budget, transfer
+counters and strict transfer setting. Owned buffers share device allocations
+at fork time. External storage is copied for isolation. A later update can
+copy data on the GPU when building an executor and staging a new snapshot.
+`export_relation()` and `export_relation_with_provenance()` return writable
+device copies. Mutating an exported tensor cannot change either branch.
+
+## Taking evaluated bounds as CUDA tensors
+
+After evaluating the parent above, use `take_device_bounds` to transfer
+selected relations to the caller. The operation consumes the entire evaluated
+snapshot, including unselected bounds. It keeps the committed inputs, evidence
+and callbacks. Evaluate again or apply a new delta to obtain another snapshot.
+
+```python
+bounds = session.take_device_bounds(["cyc", "edge"])
+possible = bounds["cyc"].upper
+values = torch.from_dlpack(possible.columns[0])
+count = torch.from_dlpack(possible.row_count)
+valid = torch.arange(possible.capacity, device=values.device) < count.to(torch.int64)
+```
+
+Each `DeviceBounds` has a `lower` table of true tuples and an `upper`
+table of possible tuples. Their set difference gives the undefined tuples.
+In a two-valued plan both fields are the same table. In a well-founded plan,
+match tuples by value, including any scenario columns. The two tables can have
+different lengths and row orders.
+
+Only the prefix below each table's CUDA count is valid. The example creates
+a device mask without reading that count on the host. A relation with no
+columns still has a count. Keep the imported tensors alive through their last
+use on the consumer stream.
+
+The transfer retains exclusive allocations without copying their contents.
+If a selected buffer is shared with another fork or backed by external storage,
+the call raises `BufferError` and leaves the snapshot in place. Pass
+`copy_shared=True` to allow a private device copy of shared buffers. Copies
+may synchronize the device. Consumer writes to the returned columns or counts
+cannot change later evaluations or other branches. Keep the counts intact to
+preserve the prefix lengths. Evaluation itself may read GPU metadata.
 
 ## Repeated SAT queries and minimal conflicts
 

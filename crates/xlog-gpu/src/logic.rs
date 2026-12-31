@@ -769,6 +769,54 @@ impl LogicMaterializedStore {
         self.upper_store.is_some()
     }
 
+    /// Create an isolated copy-on-write GPU fork of this materialized store
+    /// without copying owned relation buffers or recompiling the program.
+    ///
+    /// Both lower (`L`) and three-valued upper (`U`) relation stores retain
+    /// shared references to existing GPU allocations while allowing independent
+    /// hypothesis delta evaluations on the forked snapshot.
+    pub fn fork_cow(&self) -> Result<Self> {
+        let store = self.store.fork_cow()?;
+        let upper_store = self
+            .upper_store
+            .as_ref()
+            .map(RelationStore::fork_cow)
+            .transpose()?;
+        Ok(Self {
+            reusable_state_identity: Arc::clone(&self.reusable_state_identity),
+            store,
+            upper_store,
+        })
+    }
+
+    /// Return `true` when `name` is present in either bound store (`L` or `U`)
+    /// and its underlying GPU storage is currently shared with another view
+    /// (for example a sibling [`Self::fork_cow`] snapshot or external DLPack
+    /// buffer).
+    ///
+    /// Callers transferring ownership via [`Self::into_bounds`] can inspect
+    /// this before consuming the snapshot so a fail-closed refusal leaves the
+    /// materialized state intact.
+    pub fn has_shared_relation(&self, name: &str) -> bool {
+        self.store.is_cow_shared(name)
+            || self
+                .upper_store
+                .as_ref()
+                .is_some_and(|upper| upper.is_cow_shared(name))
+    }
+
+    /// Consume this materialized snapshot and return owned `(lower, upper)`
+    /// relation stores without copying GPU buffers or performing device-to-host
+    /// transfers.
+    ///
+    /// Consuming `self` retires the reusable program-state identity so the
+    /// caller cannot accidentally reuse buffers handed off to external mutable
+    /// consumers (such as zero-copy DLPack exports). For two-valued plans,
+    /// `upper` is `None`.
+    pub fn into_bounds(self) -> (RelationStore, Option<RelationStore>) {
+        (self.store, self.upper_store)
+    }
+
     /// Compute the GPU-resident undefined extension `U \ L` for `predicate`.
     ///
     /// Returns `Ok(None)` if `predicate` is absent from the store, an empty GPU buffer
@@ -1606,6 +1654,10 @@ pub struct LogicProgram {
     source_program: Program,
     /// Normalized or reduced program used by compilation and execution.
     program: Program,
+    /// Normalized program retained before modal-stripping epistemic reductions
+    /// so Why-Provenance preserves authored modal premise kinds (`know`,
+    /// `not know`, `possible`, `not possible`).
+    provenance_source_program: Option<Program>,
     /// Integrity constraints as authored before normalization, retained only when
     /// their order matches the source-order constraint provenance used by the plan.
     authored_constraints: Option<Vec<Constraint>>,
@@ -3021,6 +3073,7 @@ impl LogicProgram {
                 reusable_state_identity,
                 source_program,
                 program: normalized,
+                provenance_source_program: None,
                 authored_constraints,
                 plan: LogicExecutionPlan::Ordinary(Box::new(plan)),
                 schemas,
@@ -3123,8 +3176,10 @@ impl LogicProgram {
         )
     }
 
-    pub(crate) fn normalized_program(&self) -> &Program {
-        &self.program
+    pub(crate) fn provenance_ast(&self) -> &Program {
+        self.provenance_source_program
+            .as_ref()
+            .unwrap_or(&self.program)
     }
 
     pub(crate) fn user_schemas(&self) -> HashMap<String, Schema> {
@@ -3205,6 +3260,7 @@ impl LogicProgram {
                 reusable_state_identity,
                 source_program,
                 program: reduction.refinement_program().clone(),
+                provenance_source_program: Some(normalized),
                 authored_constraints,
                 plan: LogicExecutionPlan::EpistemicG91Compatibility(Box::new(plan)),
                 schemas,
@@ -3311,6 +3367,7 @@ impl LogicProgram {
                 reusable_state_identity,
                 source_program,
                 program: normalized,
+                provenance_source_program: None,
                 authored_constraints,
                 plan,
                 schemas,
@@ -3354,6 +3411,7 @@ impl LogicProgram {
                     reusable_state_identity,
                     source_program,
                     program: recursive_reduced,
+                    provenance_source_program: Some(normalized),
                     authored_constraints,
                     plan: LogicExecutionPlan::EpistemicWfsGpu(Box::new(wfs_plan)),
                     schemas,
@@ -3373,6 +3431,7 @@ impl LogicProgram {
                 reusable_state_identity,
                 source_program,
                 program: recursive_reduced,
+                provenance_source_program: Some(normalized),
                 authored_constraints,
                 plan: LogicExecutionPlan::Ordinary(Box::new(plan)),
                 schemas: clone_compilation_schemas(compiler.schemas(), scope)?,
@@ -3444,6 +3503,7 @@ impl LogicProgram {
             reusable_state_identity,
             source_program,
             program: normalized,
+            provenance_source_program: None,
             authored_constraints,
             plan,
             schemas,
@@ -4642,7 +4702,8 @@ impl LogicProgram {
 
         let mut report = logic_delta_report(delta_stats, insert_rows, delete_rows);
         report.changed_relation_names = changed_relation_names;
-        report.planner_telemetry = DeltaPlannerTelemetry::from_delta_report(&report, false, None);
+        report.planner_telemetry =
+            DeltaPlannerTelemetry::from_delta_report(&report, cache_reused, None);
         report.debug_trace = delta_debug_trace(&report);
         if let Some(seed) = report_seed {
             report.input_delta_count = seed.input_delta_count;
@@ -4651,7 +4712,7 @@ impl LogicProgram {
             report.coalesced_delete_rows = seed.coalesced_delete_rows;
             report.canceled_rows = seed.canceled_rows;
             report.planner_telemetry =
-                DeltaPlannerTelemetry::from_delta_report(&report, false, None);
+                DeltaPlannerTelemetry::from_delta_report(&report, cache_reused, None);
             report.debug_trace = delta_debug_trace(&report);
         }
 
@@ -14257,6 +14318,22 @@ mod tests {
     #[test]
     fn staged_wfs_delta_violation_exposes_all_constraints_and_preserves_prior_bounds() -> Result<()>
     {
+        let program = LogicProgram::compile(
+            r#"
+                pred edge(u32, u32).
+                pred bad_a(symbol, u32).
+                pred bad_b(u32, symbol).
+                pred cyc(u32).
+
+                cyc(X) :- edge(X, Y), not know cyc(Y).
+                :- bad_a(S, X).
+                :- bad_b(X, S).
+
+                ?- cyc(X).
+            "#,
+        )?;
+        assert!(program.is_wfs_plan());
+
         let Some(provider) = ground_term_encoding_test_provider() else {
             return Ok(());
         };
@@ -14266,20 +14343,6 @@ mod tests {
         let sym_a = symbol::intern("staged_wfs_slot_a");
         assert!(sym_z < sym_a);
 
-        let program = LogicProgram::compile(
-            r#"
-                pred edge(u32, u32).
-                pred bad_a(symbol, u32).
-                pred bad_b(u32, symbol).
-                pred cyc(u32).
-
-                cyc(X) :- edge(X, Y), not cyc(Y).
-                :- bad_a(S, X).
-                :- bad_b(X, S).
-
-                ?- cyc(X).
-            "#,
-        )?;
         let edge_schema = program.schema("edge").expect("edge schema").clone();
         let bad_a_schema = program.schema("bad_a").expect("bad_a schema").clone();
         let bad_b_schema = program.schema("bad_b").expect("bad_b schema").clone();
@@ -14374,6 +14437,249 @@ mod tests {
                 vec![LogicScalarValue::U32(1)],
                 vec![LogicScalarValue::U32(2)],
             ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cow_fork_isolates_wfs_and_ordinary_gpu_hypothesis_deltas_with_zero_copy() -> Result<()> {
+        let program = LogicProgram::compile(
+            r#"
+                pred edge(u32, u32).
+                pred cyc(u32).
+
+                cyc(X) :- edge(X, Y), not know cyc(Y).
+
+                ?- cyc(X).
+            "#,
+        )?;
+        assert!(program.is_wfs_plan());
+
+        let ordinary_program = LogicProgram::compile(
+            r#"
+                pred edge(u32, u32).
+                pred reach(u32, u32).
+
+                reach(X, Y) :- edge(X, Y).
+                reach(X, Z) :- reach(X, Y), edge(Y, Z).
+
+                ?- reach(X, Y).
+            "#,
+        )?;
+        assert!(!ordinary_program.is_wfs_plan());
+
+        let Some(provider) = ground_term_encoding_test_provider() else {
+            return Ok(());
+        };
+        let edge_schema = program.schema("edge").expect("edge schema").clone();
+
+        let mut base_store = program.create_relation_store(provider.clone())?;
+        let mut base_cache = None;
+        let mut base_runtime = None;
+
+        // Commit an initial 2-cycle: both 1 and 2 are undefined in (L, U).
+        let init_edges = upload_u32_rows(&provider, edge_schema.clone(), &[[1, 2], [2, 1]])?;
+        program.apply_relation_delta_batch_with_session_runtime(
+            provider.clone(),
+            &mut base_store,
+            &mut base_cache,
+            &mut base_runtime,
+            vec![(
+                "edge".to_string(),
+                RelationDelta {
+                    insert: Some(init_edges),
+                    delete: None,
+                },
+            )],
+        )?;
+        let parent_mat = base_cache.as_ref().expect("parent WFS materialized store");
+        let parent_edge_ptr = *base_store
+            .get("edge")
+            .expect("parent edge")
+            .column(0)
+            .expect("col 0")
+            .device_ptr();
+        let bytes_before_fork = provider.memory().allocated_bytes();
+
+        provider.reset_untracked_metadata_dtoh_count();
+        provider.reset_deterministic_d2h_violations();
+        provider.enable_strict_deterministic_d2h();
+        let mut fork_base = base_store.fork_cow()?;
+        let mut fork_cache = Some(parent_mat.fork_cow()?);
+        provider.disable_strict_deterministic_d2h();
+
+        assert_eq!(provider.memory().allocated_bytes(), bytes_before_fork);
+        assert_eq!(provider.untracked_metadata_dtoh_count(), 0);
+        assert_eq!(provider.deterministic_d2h_violation_count(), 0);
+        assert_eq!(
+            *fork_base
+                .get("edge")
+                .expect("fork edge")
+                .column(0)
+                .expect("col 0")
+                .device_ptr(),
+            parent_edge_ptr
+        );
+
+        // Hypothesis on fork deletes edge(2, 1) -> cyc(1) becomes true (L={1}, U={1}, undef={}).
+        let del_edge = upload_u32_rows(&provider, edge_schema, &[[2, 1]])?;
+        let mut fork_runtime = None;
+        program.apply_relation_delta_batch_with_session_runtime(
+            provider.clone(),
+            &mut fork_base,
+            &mut fork_cache,
+            &mut fork_runtime,
+            vec![(
+                "edge".to_string(),
+                RelationDelta {
+                    insert: None,
+                    delete: Some(del_edge),
+                },
+            )],
+        )?;
+
+        let fork_mat = fork_cache.as_ref().expect("fork WFS materialized store");
+        assert_eq!(
+            download_logic_rows(
+                &provider,
+                fork_mat.as_relation_store().get("cyc").expect("fork cyc L"),
+            )?,
+            vec![vec![LogicScalarValue::U32(1)]]
+        );
+        assert!(fork_mat.undefined_tuples(&provider, "cyc")?.is_empty());
+
+        // Parent base_store and parent (L, U) materialized snapshot remain completely unchanged.
+        assert_eq!(
+            download_logic_rows(&provider, base_store.get("edge").expect("parent edge"))?,
+            vec![
+                vec![LogicScalarValue::U32(1), LogicScalarValue::U32(2)],
+                vec![LogicScalarValue::U32(2), LogicScalarValue::U32(1)],
+            ]
+        );
+        let parent_mat_after = base_cache.as_ref().expect("parent WFS cache intact");
+        assert!(download_logic_rows(
+            &provider,
+            parent_mat_after
+                .as_relation_store()
+                .get("cyc")
+                .expect("parent cyc L"),
+        )?
+        .is_empty());
+        assert_eq!(
+            parent_mat_after.undefined_tuples(&provider, "cyc")?,
+            vec![
+                vec![LogicScalarValue::U32(1)],
+                vec![LogicScalarValue::U32(2)],
+            ]
+        );
+
+        // Verify has_shared_relation and zero-copy consuming ownership handoff via into_bounds.
+        let parent_clone_for_handoff = parent_mat_after.fork_cow()?;
+        assert!(parent_clone_for_handoff.has_shared_relation("cyc"));
+        assert!(parent_mat_after.has_shared_relation("cyc"));
+        drop(base_cache);
+        assert!(!parent_clone_for_handoff.has_shared_relation("cyc"));
+        let expected_upper_ptr = *parent_clone_for_handoff
+            .upper_relation_store()
+            .get("cyc")
+            .expect("upper cyc")
+            .column(0)
+            .expect("col 0")
+            .device_ptr();
+        let bytes_before_handoff = provider.memory().allocated_bytes();
+        let (owned_lower, owned_upper) = parent_clone_for_handoff.into_bounds();
+        assert_eq!(provider.memory().allocated_bytes(), bytes_before_handoff);
+        let owned_upper = owned_upper.expect("WFS snapshot must yield owned upper store");
+        assert_eq!(
+            *owned_upper
+                .get("cyc")
+                .expect("owned upper cyc")
+                .column(0)
+                .expect("col 0")
+                .device_ptr(),
+            expected_upper_ptr
+        );
+        assert_eq!(
+            provider.validated_logical_row_count(owned_lower.get("cyc").expect("owned lower"))?,
+            0
+        );
+        assert_eq!(
+            provider.validated_logical_row_count(owned_upper.get("cyc").expect("owned upper"))?,
+            2
+        );
+
+        // Verify ordinary (2-valued) plan CoW fork isolation as well.
+        let ord_edge_schema = ordinary_program
+            .schema("edge")
+            .expect("ordinary edge schema")
+            .clone();
+        let mut ord_base = ordinary_program.create_relation_store(provider.clone())?;
+        let mut ord_cache = None;
+        let mut ord_runtime = None;
+        let ord_init = upload_u32_rows(&provider, ord_edge_schema.clone(), &[[1, 2]])?;
+        let ord_cold_report = ordinary_program.apply_relation_delta_batch_with_session_runtime(
+            provider.clone(),
+            &mut ord_base,
+            &mut ord_cache,
+            &mut ord_runtime,
+            vec![(
+                "edge".to_string(),
+                RelationDelta {
+                    insert: Some(ord_init),
+                    delete: None,
+                },
+            )],
+        )?;
+        assert!(!ord_cold_report.planner_telemetry.cache_reused);
+        let ord_parent_mat = ord_cache.as_ref().expect("ordinary parent cache");
+        let ord_bytes_before = provider.memory().allocated_bytes();
+        let mut ord_fork_base = ord_base.fork_cow()?;
+        let mut ord_fork_cache = Some(ord_parent_mat.fork_cow()?);
+        assert_eq!(provider.memory().allocated_bytes(), ord_bytes_before);
+
+        let ord_hyp = upload_u32_rows(&provider, ord_edge_schema, &[[2, 3]])?;
+        let mut ord_fork_runtime = None;
+        let ord_fork_report = ordinary_program.apply_relation_delta_batch_with_session_runtime(
+            provider.clone(),
+            &mut ord_fork_base,
+            &mut ord_fork_cache,
+            &mut ord_fork_runtime,
+            vec![(
+                "edge".to_string(),
+                RelationDelta {
+                    insert: Some(ord_hyp),
+                    delete: None,
+                },
+            )],
+        )?;
+        assert!(ord_fork_report.planner_telemetry.cache_reused);
+        assert_eq!(
+            download_logic_rows(
+                &provider,
+                ord_fork_cache
+                    .as_ref()
+                    .expect("ordinary fork cache")
+                    .as_relation_store()
+                    .get("reach")
+                    .expect("fork reach"),
+            )?,
+            vec![
+                vec![LogicScalarValue::U32(1), LogicScalarValue::U32(2)],
+                vec![LogicScalarValue::U32(1), LogicScalarValue::U32(3)],
+                vec![LogicScalarValue::U32(2), LogicScalarValue::U32(3)],
+            ]
+        );
+        assert_eq!(
+            download_logic_rows(
+                &provider,
+                ord_cache
+                    .as_ref()
+                    .expect("ordinary parent cache intact")
+                    .as_relation_store()
+                    .get("reach")
+                    .expect("parent reach"),
+            )?,
+            vec![vec![LogicScalarValue::U32(1), LogicScalarValue::U32(2)]]
         );
         Ok(())
     }

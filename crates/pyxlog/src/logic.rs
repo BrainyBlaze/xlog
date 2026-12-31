@@ -32,6 +32,8 @@ use super::{
     RelationChangeCallback,
 };
 
+mod device;
+mod provenance;
 pub(crate) mod rows;
 use rows::{logic_error, typed_row};
 
@@ -287,18 +289,11 @@ impl CompiledLogicProgram {
             .program
             .create_relation_store(self.provider.clone())
             .map_err(types::xlog_err)?;
-        Ok(LogicRelationSession {
-            program: self.program.clone(),
-            provider: self.provider.clone(),
+        Ok(LogicRelationSession::from_store(
+            self.program.clone(),
+            self.provider.clone(),
             relation_store,
-            evaluation_store: None,
-            session_runtime: None,
-            last_delta_stats: None,
-            relation_callbacks: Vec::new(),
-            next_relation_callback_id: 1,
-            relation_generations: HashMap::new(),
-            relation_metadata: RelationMetadataStore::default(),
-        })
+        ))
     }
 
     /// Return memory diagnostics including allocated_bytes and memory_limit_bytes.
@@ -319,6 +314,23 @@ impl CompiledLogicProgram {}
 
 #[pymethods]
 impl LogicRelationSession {
+    /// Fork the current inputs, evidence and any evaluated snapshot on this GPU.
+    /// The program and provider are shared. Callbacks, delta reports and the
+    /// mutable executor belong to one branch only.
+    pub fn fork_cow(&self) -> PyResult<Self> {
+        let base = self.relation_store.fork_cow().map_err(types::xlog_err)?;
+        let mut branch = Self::from_store(self.program.clone(), self.provider.clone(), base);
+        branch.evaluation_store = self
+            .evaluation_store
+            .as_ref()
+            .map(gpu_logic::LogicMaterializedStore::fork_cow)
+            .transpose()
+            .map_err(types::xlog_err)?;
+        branch.relation_generations = self.relation_generations.clone();
+        branch.relation_metadata = self.relation_metadata.clone();
+        Ok(branch)
+    }
+
     pub fn put_relation(
         &mut self,
         name: String,
@@ -566,11 +578,15 @@ impl LogicRelationSession {
         self.apply_single_relation_delta(py, name, insert, delete, insert_evidence)
     }
 
+    #[pyo3(signature = (updates, *, constraint_key=None, constraint_tensors=false))]
     pub fn apply_relation_delta_batch(
         &mut self,
         py: Python<'_>,
         updates: &Bound<'_, PyAny>,
+        constraint_key: Option<&Bound<'_, PyAny>>,
+        constraint_tensors: bool,
     ) -> PyResult<Py<PyAny>> {
+        let key = constraint_key.map(rows::ConstraintKey::parse).transpose()?;
         let parsed = self.parse_relation_delta_batch("apply_relation_delta_batch", updates)?;
         let (batch, metadata_updates, relation_names, schemas, cancellation_capture_relations) =
             split_parsed_relation_updates(&self.program, parsed)?;
@@ -588,17 +604,28 @@ impl LogicRelationSession {
             metadata_updates,
             &prepared_batch,
         )?;
-        let data_commit = self
+        let report = match self
             .program
-            .prepare_relation_delta_commit_with_session_runtime(
+            .stage_relation_delta_commit_with_session_runtime(
                 self.provider.clone(),
                 &mut self.relation_store,
                 &mut self.evaluation_store,
                 &mut self.session_runtime,
                 prepared_batch,
             )
-            .map_err(|error| logic_error(py, error))?;
-        let report = data_commit.commit();
+            .map_err(|error| logic_error(py, error))?
+        {
+            gpu_logic::StagedRelationDeltaOutcome::Ready(commit) => commit.commit(),
+            gpu_logic::StagedRelationDeltaOutcome::Violated(rejected) => {
+                return Err(rows::batch_error(
+                    py,
+                    &self.provider,
+                    rejected,
+                    key,
+                    constraint_tensors,
+                ));
+            }
+        };
         metadata_transition.commit(&mut self.relation_metadata);
         let stats = logic_delta_stats_from_report(report);
         self.last_delta_stats = Some(stats.clone());
@@ -765,6 +792,12 @@ impl LogicRelationSession {
         Ok(dict.into())
     }
 
+    /// Number of provider metadata reads omitted from tracked host payload statistics.
+    /// Sessions created by the same compiled program share this counter.
+    pub fn untracked_metadata_dtoh_count(&self) -> u64 {
+        self.provider.untracked_metadata_dtoh_count()
+    }
+
     pub fn join_index_cache_stats(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let dict = PyDict::new(py);
         let stats = self
@@ -854,21 +887,18 @@ impl LogicRelationSession {
         provider_memory_stats(py, &self.provider)
     }
 
-    pub fn export_relation(&mut self, py: Python<'_>, name: &str) -> PyResult<Vec<Py<PyAny>>> {
+    /// Return writable DLPack data without mutating the session or any fork.
+    pub fn export_relation(&self, py: Python<'_>, name: &str) -> PyResult<Vec<Py<PyAny>>> {
         let existing = self.relation_store.get(name).ok_or_else(|| {
             PyValueError::new_err(format!(
                 "Relation '{}' not found in persistent session",
                 name
             ))
         })?;
-        let replacement = self
+        let buffer = self
             .provider
             .clone_buffer(existing)
             .map_err(types::xlog_err)?;
-        let stored = self.relation_store.get_mut(name).ok_or_else(|| {
-            PyRuntimeError::new_err(format!("Relation '{}' disappeared during export", name))
-        })?;
-        let buffer = std::mem::replace(stored, replacement);
         export_buffer_columns(py, &self.provider, buffer)
     }
 
@@ -887,7 +917,7 @@ impl LogicRelationSession {
     }
 
     pub fn export_relation_with_provenance(
-        &mut self,
+        &self,
         py: Python<'_>,
         name: &str,
     ) -> PyResult<Py<PyAny>> {
@@ -957,6 +987,25 @@ fn staged_queries_match(
 }
 
 impl LogicRelationSession {
+    fn from_store(
+        program: Arc<gpu_logic::LogicProgram>,
+        provider: Arc<xlog_cuda::CudaKernelProvider>,
+        relation_store: xlog_runtime::RelationStore,
+    ) -> Self {
+        Self {
+            program,
+            provider,
+            relation_store,
+            evaluation_store: None,
+            session_runtime: None,
+            last_delta_stats: None,
+            relation_callbacks: Vec::new(),
+            next_relation_callback_id: 1,
+            relation_generations: HashMap::new(),
+            relation_metadata: RelationMetadataStore::default(),
+        }
+    }
+
     fn evaluate_new_snapshot(
         &mut self,
         py: Python<'_>,
