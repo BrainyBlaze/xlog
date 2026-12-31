@@ -1101,7 +1101,7 @@ fn compute_topological_sccs(head_preds: &BTreeSet<String>, rules: &[Rule]) -> Ve
     tarjan.sccs
 }
 
-fn format_rule_text(rule: &Rule) -> String {
+pub(crate) fn format_rule_text(rule: &Rule) -> String {
     let head = xlog_logic::format_atom(&rule.head);
     if rule.body.is_empty() {
         format!("{head}.")
