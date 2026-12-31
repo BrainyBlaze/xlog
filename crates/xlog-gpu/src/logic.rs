@@ -4546,6 +4546,7 @@ impl LogicProgram {
             session_runtime,
             deltas,
             Some(report_seed),
+            true,
         )
     }
 
@@ -4593,12 +4594,14 @@ impl LogicProgram {
             session_runtime,
             deltas,
             report_seed,
+            false,
         )? {
             StagedRelationDeltaOutcome::Ready(commit) => Ok(commit),
             StagedRelationDeltaOutcome::Violated(violated) => Err(violated.into_error()?),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stage_relation_delta_commit<'a>(
         &self,
         provider: Arc<CudaKernelProvider>,
@@ -4607,6 +4610,7 @@ impl LogicProgram {
         session_runtime: &'a mut Option<LogicSessionRuntime>,
         deltas: HashMap<String, RelationDelta>,
         report_seed: Option<PreparedRelationDeltaReportSeed>,
+        preserve_cache_on_violation: bool,
     ) -> Result<StagedRelationDeltaOutcome<'a>> {
         self.validate_reusable_state_slots(cached_store.as_ref(), session_runtime.as_ref())?;
         self.reject_compiler_generated_query_relation_names(
@@ -4710,6 +4714,12 @@ impl LogicProgram {
             working_runtime.executor.store(),
         )?;
         if !violations.is_empty() {
+            // Preserve the unmutated pre-delta materialized snapshot on staged
+            // constraint rejection (matching `stage_wfs_relation_delta_commit`),
+            // while dropping the mutated `working_runtime`.
+            if preserve_cache_on_violation {
+                *cached_store = prior_cached_store;
+            }
             return Ok(StagedRelationDeltaOutcome::Violated(
                 ViolatedRelationDelta {
                     provider,
