@@ -1069,9 +1069,15 @@ extern "C" __global__ void tensor_loss_f32(
 extern "C" __global__ void tensor_sum_squares_f32(
     const float* input, float* partials, uint64_t elements
 ) {
-    const uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const float value = i < elements ? input[i] : 0.0f;
-    const float sum = block_sum(value * value);
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    float local_sum = 0.0f;
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < elements;
+         i += stride) {
+        const float value = input[i];
+        local_sum += value * value;
+    }
+    const float sum = block_sum(local_sum);
     if (threadIdx.x == 0) partials[blockIdx.x] = sum;
 }
 
