@@ -33,6 +33,7 @@ use super::{
 };
 
 mod device;
+pub(crate) use device::{device_columns, DeviceColumn};
 mod provenance;
 pub(crate) mod rows;
 use rows::{logic_error, typed_row};

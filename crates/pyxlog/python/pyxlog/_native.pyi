@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import sys
 from os import PathLike
-from typing import Any, Callable, Iterable, Literal, NoReturn, Optional, Sequence, TypedDict, Union
+from typing import Any, Callable, ClassVar, Iterable, Literal, NoReturn, Optional, Sequence, TypedDict, Union
 
 if sys.version_info >= (3, 11):
     from typing import Unpack
@@ -3562,6 +3562,30 @@ class _AssumptionResult(TypedDict):
     core: Optional[list[int]]
     conflicts: int
 
+class DeviceMusResult:
+    """One owned query result. Only the device prefix of core is valid."""
+
+    ERROR: ClassVar[int]
+    MINIMAL: ClassVar[int]
+    SAT: ClassVar[int]
+    BUDGET_EXHAUSTED: ClassVar[int]
+    TRIMMED_WITHIN_BUDGET: ClassVar[int]
+    INVALID_INPUT: ClassVar[int]
+    LEARNED_CLAUSES_OVERFLOW: ClassVar[int]
+    LEARNED_LITS_OVERFLOW: ClassVar[int]
+    WATCH_OVERFLOW: ClassVar[int]
+
+    @property
+    def status(self) -> DeviceColumn: ...
+    @property
+    def error(self) -> DeviceColumn: ...
+    @property
+    def conflicts(self) -> DeviceColumn: ...
+    @property
+    def core(self) -> DeviceColumn: ...
+    @property
+    def core_len(self) -> DeviceColumn: ...
+
 class GpuSatSession:
     """Upload a CNF once and reuse its GPU workspace for successive assumption sets.
 
@@ -3592,6 +3616,14 @@ class GpuSatSession:
         with minimality undecided. An empty core proves an unsatisfiable base.
         The conflict count includes the initial solve and all deletion checks.
         """
+        ...
+    def extract_mus_device(
+        self, assumptions: Any, *, max_conflicts: int = 0
+    ) -> DeviceMusResult:
+        """Consume a 1D int32 CUDA DLPack vector. Search outcomes stay on device."""
+        ...
+    def host_transfer_stats(self) -> dict[str, int]:
+        """Cumulative provider counts including launch metadata and final observations."""
         ...
 
 def solve_wcnf(

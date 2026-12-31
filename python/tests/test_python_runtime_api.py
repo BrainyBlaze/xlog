@@ -46,6 +46,8 @@ def test_runtime_methods_are_native_descriptors() -> None:
         "ConstraintKeys",
         "DeviceColumn",
         "DeviceRelation",
+        "DeviceMusResult",
+        "GpuSatSession",
         "DeviceBounds",
         "ProvenanceAtom",
         "PremiseRef",
@@ -82,6 +84,11 @@ def test_runtime_methods_are_native_descriptors() -> None:
 
 
 def test_runtime_api_signatures_keep_public_controls() -> None:
+    device_mus = inspect.signature(pyxlog.GpuSatSession.extract_mus_device)
+    assert list(device_mus.parameters) == ["self", "assumptions", "max_conflicts"]
+    assert device_mus.parameters["max_conflicts"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert device_mus.parameters["max_conflicts"].default == 0
+
     assert list(inspect.signature(pyxlog.LogicRelationSession.fork_cow).parameters) == ["self"]
     bounds = inspect.signature(pyxlog.LogicRelationSession.take_device_bounds)
     assert list(bounds.parameters) == ["self", "predicates", "copy_shared"]
