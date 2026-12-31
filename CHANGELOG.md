@@ -17,6 +17,7 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- *(pyxlog)* transfer selected lower and upper relation bounds from an evaluated snapshot to CUDA consumers with `take_device_bounds()` and explicit copy permission for shared buffers.
 - *(pyxlog)* fork a GPU logic session with `fork_cow()`, retaining evaluated bounds and fact evidence while isolating delta changes and writable exports.
 - *(pyxlog)* report every violated ordinary constraint on staged batch rejection, project distinct keys across constraints and export full witnesses or keys as CUDA DLPack columns.
 - *(pyxlog)* explain typed targets from a session snapshot with `explain` or `explain_many`. A batch shares relation downloads. Provider metadata reads are visible separately from payload statistics.

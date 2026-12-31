@@ -8,7 +8,7 @@ use xlog_core::{ConstraintViolationDetails, ConstraintWitnessValue, ScalarType, 
 use xlog_cuda::{CudaBuffer, CudaKernelProvider};
 use xlog_gpu::logic::{DistinctConstraintKeySummary, ViolatedGpuConstraint, ViolatedRelationDelta};
 
-use super::device::{DeviceColumn, DeviceRelation};
+use super::device::{DeviceBounds, DeviceColumn, DeviceRelation};
 use crate::types;
 
 pyo3::create_exception!(
@@ -34,6 +34,7 @@ struct ConstraintViolation {
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<DeviceColumn>()?;
     module.add_class::<DeviceRelation>()?;
+    module.add_class::<DeviceBounds>()?;
     module.add_class::<ConstraintKeys>()?;
     module.add_class::<ConstraintViolation>()?;
     module.add(

@@ -1826,6 +1826,18 @@ class DeviceRelation:
     @property
     def row_count(self) -> DeviceColumn: ...
 
+class DeviceBounds:
+    """Lower (true) and upper (possible) relations on the session's CUDA device.
+
+    In a two-valued plan both fields return the same table. In a well-founded
+    plan they may have different row counts and orders. Match rows by value.
+    """
+
+    @property
+    def lower(self) -> DeviceRelation: ...
+    @property
+    def upper(self) -> DeviceRelation: ...
+
 class ConstraintKeys:
     """Distinct keys from all violations matching a witness variable or index.
 
@@ -2109,6 +2121,19 @@ class LogicRelationSession:
         """Evaluate the program against all currently stored relations,
         optionally enforcing per-call memory, fixpoint iteration, tuple
         cardinality, and host-boundary wall-clock timeout quotas."""
+        ...
+
+    def take_device_bounds(
+        self, predicates: Sequence[str], *, copy_shared: bool = False
+    ) -> dict[str, DeviceBounds]:
+        """Consume the evaluated snapshot and return the selected CUDA tables.
+
+        Pass one or more distinct public predicate names. A shared buffer
+        raises BufferError unless copy_shared=True permits a device copy.
+        Errors leave the snapshot available. Success retains the base and
+        invalidates the whole evaluated snapshot, including unselected bounds.
+        Call evaluate() or apply a new delta before asking for derived data.
+        """
         ...
 
     def undefined_tuples(self, predicate: str) -> list[_LogicRow]:

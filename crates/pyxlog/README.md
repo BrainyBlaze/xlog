@@ -272,6 +272,40 @@ copy data on the GPU when building an executor and staging a new snapshot.
 `export_relation()` and `export_relation_with_provenance()` return writable
 device copies. Mutating an exported tensor cannot change either branch.
 
+## Taking evaluated bounds as CUDA tensors
+
+After evaluating the parent above, use `take_device_bounds` to transfer
+selected relations to the caller. The operation consumes the entire evaluated
+snapshot, including unselected bounds. It keeps the committed inputs, evidence
+and callbacks. Evaluate again or apply a new delta to obtain another snapshot.
+
+```python
+bounds = session.take_device_bounds(["cyc", "edge"])
+possible = bounds["cyc"].upper
+values = torch.from_dlpack(possible.columns[0])
+count = torch.from_dlpack(possible.row_count)
+valid = torch.arange(possible.capacity, device=values.device) < count.to(torch.int64)
+```
+
+Each `DeviceBounds` has a `lower` table of true tuples and an `upper`
+table of possible tuples. Their set difference gives the undefined tuples.
+In a two-valued plan both fields are the same table. In a well-founded plan,
+match tuples by value, including any scenario columns. The two tables can have
+different lengths and row orders.
+
+Only the prefix below each table's CUDA count is valid. The example creates
+a device mask without reading that count on the host. A relation with no
+columns still has a count. Keep the imported tensors alive through their last
+use on the consumer stream.
+
+The transfer retains exclusive allocations without copying their contents.
+If a selected buffer is shared with another fork or backed by external storage,
+the call raises `BufferError` and leaves the snapshot in place. Pass
+`copy_shared=True` to allow a private device copy of shared buffers. Copies
+may synchronize the device. Consumer writes to the returned columns or counts
+cannot change later evaluations or other branches. Keep the counts intact to
+preserve the prefix lengths. Evaluation itself may read GPU metadata.
+
 ## Repeated SAT queries and minimal conflicts
 
 `GpuSatSession` uploads a formula in conjunctive normal form (CNF) once and
