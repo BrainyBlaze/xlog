@@ -1,4 +1,4 @@
-use xlog_cpu::{CpuProgram, CpuSession, EdbDelta, ScalarValue, TruthValue, Tuple};
+use xlog_cpu::{CpuProgram, CpuSession, EdbDelta, PremiseKind, ScalarValue, TruthValue, Tuple};
 
 fn u32_tuple(values: &[u32]) -> Tuple {
     Tuple::new(values.iter().copied().map(ScalarValue::U32).collect())
@@ -7,12 +7,18 @@ fn u32_tuple(values: &[u32]) -> Tuple {
 #[test]
 fn cyclic_negated_modal_wfs_converges_and_matches_ordinary_negation() {
     let variants = [
-        "cyc(X) :- edge(X, Y), not cyc(Y).",
-        "cyc(X) :- edge(X, Y), not know cyc(Y).",
-        "cyc(X) :- edge(X, Y), not possible cyc(Y).",
+        ("cyc(X) :- edge(X, Y), not cyc(Y).", PremiseKind::Negated),
+        (
+            "cyc(X) :- edge(X, Y), not know cyc(Y).",
+            PremiseKind::NotKnow,
+        ),
+        (
+            "cyc(X) :- edge(X, Y), not possible cyc(Y).",
+            PremiseKind::NotPossible,
+        ),
     ];
 
-    for rule in variants {
+    for (rule, kind) in variants {
         let src = format!(
             r#"
             #pragma epistemic_mode = faeel
@@ -66,6 +72,15 @@ fn cyclic_negated_modal_wfs_converges_and_matches_ordinary_negation() {
             TruthValue::True
         );
 
+        for id in [1, 2] {
+            let dag = session.explain("cyc", &[ScalarValue::U32(id)], 4).unwrap();
+            assert!(dag.is_explained(), "missing derivation for {rule} on {id}");
+            assert!(dag.root().derivations[0]
+                .premises
+                .iter()
+                .any(|p| p.kind == kind));
+        }
+
         // Breaking the 2-cycle resolves cyc(2)=False and cyc(1)=True.
         let delta = EdbDelta::new().delete("edge", u32_tuple(&[2, 1]));
         session
@@ -79,6 +94,29 @@ fn cyclic_negated_modal_wfs_converges_and_matches_ordinary_negation() {
             session.truth_value("cyc", &[ScalarValue::U32(2)]),
             TruthValue::False
         );
+
+        // A true head can use the false neighbor (3), never the undefined one (2).
+        let delta = EdbDelta::new()
+            .insert("edge", u32_tuple(&[1, 3]))
+            .insert("edge", u32_tuple(&[2, 2]));
+        session.apply_delta(&delta).unwrap();
+        assert_eq!(
+            session.truth_value("cyc", &[ScalarValue::U32(2)]),
+            TruthValue::Undefined
+        );
+        let dag = session.explain("cyc", &[ScalarValue::U32(1)], 4).unwrap();
+        assert_eq!(dag.target.truth, TruthValue::True);
+        assert_eq!(
+            dag.root().derivations.len(),
+            1,
+            "unsupported proof for {rule}"
+        );
+        let guard = dag.root().derivations[0]
+            .premises
+            .iter()
+            .find(|premise| premise.kind == kind)
+            .expect("negative premise");
+        assert_eq!(guard.atom.as_ref().unwrap().tuple, u32_tuple(&[3]));
     }
 }
 
@@ -136,4 +174,12 @@ fn positive_intra_scc_possible_cycle_remains_founded_and_lower_strata_modals_sta
         .collect();
     possible_rows.sort();
     assert_eq!(possible_rows, vec![u32_tuple(&[1]), u32_tuple(&[2])]);
+    for name in ["not_known_cyc", "possible_cyc"] {
+        let dag = session.explain(name, &[ScalarValue::U32(1)], 4).unwrap();
+        assert_eq!(dag.target.truth, TruthValue::True);
+        assert!(
+            dag.is_explained(),
+            "missing lower-stratum support for {name}"
+        );
+    }
 }
