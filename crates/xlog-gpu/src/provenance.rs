@@ -1,7 +1,7 @@
 //! Demand-driven host Why-Provenance over GPU-materialized `(L, U)` relation stores.
 //!
-//! Reuses the canonical [`xlog_cpu::explain_with_source_and_limits`] backward-chaining
-//! engine through a lazy [`xlog_cpu::ProvenanceRelationSource`] adapter so predicates
+//! Reuses the canonical [`xlog_provenance::explain_with_source_and_limits`] backward-chaining
+//! engine through a lazy [`xlog_provenance::ProvenanceRelationSource`] adapter so predicates
 //! outside the queried target atom's proof cone are never downloaded from GPU memory.
 //!
 //! Use [`LogicProgram::provenance_session`] for multiple targets on one snapshot.
@@ -9,11 +9,16 @@
 use std::collections::{BTreeSet, HashMap};
 
 use xlog_core::{symbol, Result, ScalarType, XlogError};
-use xlog_cpu::{explain_with_source_and_limits, CpuRelation, ProvenanceRelationSource, Tuple};
 use xlog_cuda::{CudaBuffer, CudaKernelProvider};
+use xlog_provenance::{
+    explain_with_source_and_limits, CpuRelation, ProvenanceRelationSource, Tuple,
+};
 use xlog_runtime::RelationStore;
 
-pub use xlog_cpu::{ExplainLimits, ProvenanceProgram, ScalarValue, WhyProvenanceDag};
+pub use xlog_provenance::{
+    DerivationStep, ExplainLimits, PremiseKind, PremiseRef, ProvenanceAtom, ProvenanceNode,
+    ProvenanceProgram, ScalarValue, TruthValue, WhyProvenanceDag, DEFAULT_MAX_DERIVATIONS_PER_ATOM,
+};
 
 use crate::logic::{LogicMaterializedStore, LogicProgram, LogicScalarValue};
 
@@ -459,7 +464,7 @@ mod tests {
 
         for id in [1, 2, 1] {
             let dag = session.explain("active", &[ScalarValue::U32(id)], 0)?;
-            assert_eq!(dag.target.truth, xlog_cpu::TruthValue::Undefined);
+            assert_eq!(dag.target.truth, TruthValue::Undefined);
             assert!(dag.root().truncated_by_depth);
             // Both bounds plus the EDB relation, even though the name is shared.
             assert_eq!(session.download_count(), 3);

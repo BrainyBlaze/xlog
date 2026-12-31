@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/xlog-core",
+    "crates/xlog-provenance",
     "crates/xlog-cpu",
     "crates/xlog-ir",
     "crates/xlog-cuda",
@@ -48,6 +49,7 @@ xlog-ir = { version = "0.13.0", path = "crates/xlog-ir" }
 xlog-logic = { version = "0.13.0", path = "crates/xlog-logic" }
 xlog-neural = { version = "0.13.0", path = "crates/xlog-neural" }
 xlog-prob = { version = "0.13.0", path = "crates/xlog-prob" }
+xlog-provenance = { version = "0.13.0", path = "crates/xlog-provenance" }
 xlog-runtime = { version = "0.13.0", path = "crates/xlog-runtime" }
 xlog-solve = { version = "0.13.0", path = "crates/xlog-solve" }
 xlog-stats = { version = "0.13.0", path = "crates/xlog-stats" }

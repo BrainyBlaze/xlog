@@ -10,8 +10,7 @@ use xlog_logic::ast::{
     EpistemicOp, PredColumn, PredDecl, Program, Rule, Term, TypeRef,
 };
 use xlog_logic::{normalize_program_for_execution, parse_program, Compiler};
-
-use crate::value::{ScalarValue, Tuple};
+use xlog_provenance::{index_provenance_rules, ProvenanceHead, ScalarValue, Tuple};
 
 /// Internal prefix for the lower-bound (`know` / definitely true) extension of a WFS predicate.
 pub(crate) const LOWER_PREFIX: &str = "__xlog_cpu_lower_";
@@ -83,50 +82,6 @@ pub(crate) struct CompiledStratum {
     pub(crate) dependencies: BTreeSet<String>,
     /// Compiled execution plan for this stratum.
     pub(crate) kind: CompiledStratumKind,
-}
-
-/// Source rule retained for on-demand targeted Why-Provenance explanation.
-#[derive(Debug, Clone)]
-pub(crate) struct ProvenanceRule {
-    /// Zero-based rule index in the normalized program.
-    pub(crate) index: usize,
-    /// Original normalized AST rule.
-    pub(crate) rule: Rule,
-    /// Formatted rule string for human/machine explanation.
-    pub(crate) rule_text: String,
-}
-
-/// Rules with a common head share its strongly connected component (SCC).
-#[derive(Debug, Clone, Default)]
-pub(crate) struct ProvenanceHead {
-    pub(crate) rules: Vec<ProvenanceRule>,
-    pub(crate) component: Option<usize>,
-}
-
-pub(crate) fn index_provenance_rules<'a>(
-    rules: impl Iterator<Item = &'a Rule>,
-    components: &[Vec<String>],
-) -> HashMap<String, ProvenanceHead> {
-    let mut heads: HashMap<String, ProvenanceHead> = HashMap::new();
-    for (index, rule) in rules.enumerate() {
-        heads
-            .entry(rule.head.predicate.clone())
-            .or_default()
-            .rules
-            .push(ProvenanceRule {
-                index,
-                rule: rule.clone(),
-                rule_text: format_rule_text(rule),
-            });
-    }
-    for (id, members) in components.iter().enumerate() {
-        for name in members {
-            if let Some(head) = heads.get_mut(name) {
-                head.component = Some(id);
-            }
-        }
-    }
-    heads
 }
 
 /// Compiled constraint check descriptor.
@@ -1124,16 +1079,6 @@ fn compute_topological_sccs(head_preds: &BTreeSet<String>, rules: &[Rule]) -> Ve
         }
     }
     tarjan.sccs
-}
-
-pub(crate) fn format_rule_text(rule: &Rule) -> String {
-    let head = xlog_logic::format_atom(&rule.head);
-    if rule.body.is_empty() {
-        format!("{head}.")
-    } else {
-        // `format_constraint_body` already emits the leading `:- ` and trailing `.`.
-        format!("{head} {}", xlog_logic::format_constraint_body(&rule.body))
-    }
 }
 
 fn format_constraint_text(constraint: &Constraint) -> String {

@@ -1,0 +1,20 @@
+[package]
+name = "xlog-provenance"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+description = "Backend-independent typed values, scalar expressions, and demand-driven Why-Provenance DAG engine for XLOG (no CUDA, no Arrow, no executor)"
+documentation = "https://docs.rs/xlog-provenance"
+readme = "../../README.md"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+xlog-core = { workspace = true, default-features = false }
+xlog-ir.workspace = true
+xlog-logic.workspace = true
+
+[lints]
+workspace = true
