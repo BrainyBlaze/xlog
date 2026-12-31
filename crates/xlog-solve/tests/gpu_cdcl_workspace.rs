@@ -4,8 +4,8 @@ use xlog_core::MemoryBudget;
 use xlog_cuda::CudaKernelProvider;
 
 use xlog_solve::{
-    Clause, GpuCdclConfig, GpuCdclSolver, GpuCnf, GpuSolverProductionAdapter, Literal,
-    SolveInstance,
+    Clause, GpuCdclAssumptionOutcome, GpuCdclConfig, GpuCdclSolver, GpuCnf, GpuMusOutcome,
+    GpuSolverProductionAdapter, Literal, SolveInstance,
 };
 
 /// Serializes the tests in this binary. Concurrent CDCL solves from
@@ -25,6 +25,9 @@ fn try_provider() -> Option<Arc<CudaKernelProvider>> {
         .build()
     {
         Ok(p) => Some(Arc::new(p)),
+        Err(e) if std::env::var("XLOG_REQUIRE_CUDA").as_deref() == Ok("1") => {
+            panic!("XLOG_REQUIRE_CUDA=1 but CUDA kernel provider initialization failed: {e}")
+        }
         Err(e) => {
             eprintln!(
                 "Skipping test: failed to create CUDA kernel provider: {}",
@@ -33,6 +36,97 @@ fn try_provider() -> Option<Arc<CudaKernelProvider>> {
             None
         }
     }
+}
+
+#[test]
+fn assumption_queries_minimize_only_unsatisfiable_subsets_on_one_workspace() -> xlog_core::Result<()>
+{
+    let _guard = solver_test_lock();
+    let Some(provider) = try_provider() else {
+        return Ok(());
+    };
+    let [x, a, b, spare] = [0, 1, 2, 3].map(Literal::positive);
+    let instance = SolveInstance::new(
+        4,
+        vec![
+            Clause::new(vec![x]),
+            Clause::new(vec![a.negate(), b.negate()]),
+        ],
+    );
+    let cnf = GpuCnf::from_host(&instance, &provider)?;
+    let solver = GpuCdclSolver::new(provider.clone(), GpuCdclConfig::default());
+    let mut ws = solver.new_workspace(4, 2)?;
+    let ptr = ws.assign_device_ptr();
+
+    let result = solver.extract_mus_ws(&mut ws, &cnf, 4, &[spare, a, b, a], 0)?;
+    let GpuMusOutcome::Minimal { core, .. } = result else {
+        panic!("expected a minimal core, got {result:?}");
+    };
+    assert_eq!(core.len(), 2);
+    assert!(core.contains(&a) && core.contains(&b));
+    let allocations = provider.memory().alloc_count();
+    for remaining in core {
+        let result = solver.solve_assumptions_ws(&mut ws, &cnf, 4, &[remaining], 0)?;
+        let GpuCdclAssumptionOutcome::Sat { assignment, .. } = result else {
+            panic!("each single deletion must be SAT, got {result:?}");
+        };
+        assert!(instance.is_satisfied(&assignment) && remaining.eval(&assignment));
+    }
+
+    let pair = [x, x.negate()];
+    let raw = solver.solve_assumptions_ws(&mut ws, &cnf, 4, &pair, 0)?;
+    assert!(matches!(raw, GpuCdclAssumptionOutcome::Unsat {core, ..} if core == pair));
+    let minimal = solver.extract_mus_ws(&mut ws, &cnf, 4, &pair, 0)?;
+    assert!(matches!(minimal, GpuMusOutcome::Minimal {core, ..} if core == [x.negate()]));
+    let invalid = [x, x.negate(), Literal::positive(4)];
+    assert!(matches!(
+        solver.solve_assumptions_ws(&mut ws, &cnf, 4, &invalid, 0),
+        Err(xlog_core::XlogError::Compilation(_))
+    ));
+    assert!(solver.extract_mus_ws(&mut ws, &cnf, 3, &pair, 0).is_err());
+    let sat = solver.extract_mus_ws(&mut ws, &cnf, 4, &[a, a], 0)?;
+    assert!(matches!(sat, GpuMusOutcome::Sat {assignment, ..}
+        if instance.is_satisfied(&assignment) && a.eval(&assignment)));
+    assert_eq!(ws.assign_device_ptr(), ptr);
+    assert_eq!(provider.memory().alloc_count(), allocations);
+    Ok(())
+}
+
+#[test]
+fn assumption_conflict_budget_distinguishes_unknown_from_proven_unsat() -> xlog_core::Result<()> {
+    let _guard = solver_test_lock();
+    let Some(provider) = try_provider() else {
+        return Ok(());
+    };
+    let [x, y, spare] = [0, 1, 2].map(Literal::positive);
+    // Exclude every assignment of x and y without introducing a root unit.
+    let instance = SolveInstance::new(
+        3,
+        vec![
+            Clause::new(vec![x, y]),
+            Clause::new(vec![x, y.negate()]),
+            Clause::new(vec![x.negate(), y]),
+            Clause::new(vec![x.negate(), y.negate()]),
+        ],
+    );
+    let cnf = GpuCnf::from_host(&instance, &provider)?;
+    let solver = GpuCdclSolver::new(provider, GpuCdclConfig::default());
+    let mut ws = solver.new_workspace(3, 4)?;
+    assert_eq!(
+        solver.extract_mus_ws(&mut ws, &cnf, 3, &[], 1)?,
+        GpuMusOutcome::BudgetExhausted { conflicts: 1 }
+    );
+    let pair = [spare, spare.negate()];
+    assert_eq!(
+        solver.extract_mus_ws(&mut ws, &cnf, 3, &pair, 1)?,
+        GpuMusOutcome::TrimmedWithinBudget {
+            core: pair.to_vec(),
+            conflicts: 1
+        }
+    );
+    assert!(matches!(solver.extract_mus_ws(&mut ws, &cnf, 3, &pair, 0)?,
+        GpuMusOutcome::Minimal { core, .. } if core.is_empty()));
+    Ok(())
 }
 
 /// Two consecutive solves on the same workspace both return UNSAT and reuse
