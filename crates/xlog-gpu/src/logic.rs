@@ -981,7 +981,6 @@ struct WfsDeltaCommitMeta<'a> {
     changed_relation_names: Vec<String>,
     insert_rows: u64,
     delete_rows: u64,
-    cache_reused: bool,
     report_seed: Option<PreparedRelationDeltaReportSeed>,
 }
 
@@ -4104,9 +4103,6 @@ impl LogicProgram {
         let mut changed_relation_names = deltas.keys().cloned().collect::<Vec<_>>();
         changed_relation_names.sort();
 
-        let prior_cached_store = cached_store.take();
-        let prior_session_runtime = session_runtime.take();
-
         let missing_relation_count = changed_relation_names
             .iter()
             .filter(|name| !relation_store.contains(name))
@@ -4115,6 +4111,8 @@ impl LogicProgram {
 
         if deltas.is_empty() {
             if let Some(seed) = report_seed {
+                let prior_cached_store = cached_store.take();
+                let prior_session_runtime = session_runtime.take();
                 return Ok(PreparedRelationDeltaCommit {
                     provider,
                     authoritative_relation_store: relation_store,
@@ -4134,7 +4132,6 @@ impl LogicProgram {
                 changed_relation_names,
                 insert_rows,
                 delete_rows,
-                cache_reused,
                 report_seed,
             };
             return self.prepare_wfs_relation_delta_commit(
@@ -4146,6 +4143,9 @@ impl LogicProgram {
                 meta,
             );
         }
+
+        let prior_cached_store = cached_store.take();
+        let prior_session_runtime = session_runtime.take();
 
         let mut working_runtime = match prior_session_runtime {
             Some(runtime) => runtime,
@@ -4194,8 +4194,7 @@ impl LogicProgram {
 
         let mut report = logic_delta_report(delta_stats, insert_rows, delete_rows);
         report.changed_relation_names = changed_relation_names;
-        report.planner_telemetry =
-            DeltaPlannerTelemetry::from_delta_report(&report, cache_reused, None);
+        report.planner_telemetry = DeltaPlannerTelemetry::from_delta_report(&report, false, None);
         report.debug_trace = delta_debug_trace(&report);
         if let Some(seed) = report_seed {
             report.input_delta_count = seed.input_delta_count;
@@ -4204,7 +4203,7 @@ impl LogicProgram {
             report.coalesced_delete_rows = seed.coalesced_delete_rows;
             report.canceled_rows = seed.canceled_rows;
             report.planner_telemetry =
-                DeltaPlannerTelemetry::from_delta_report(&report, true, None);
+                DeltaPlannerTelemetry::from_delta_report(&report, false, None);
             report.debug_trace = delta_debug_trace(&report);
         }
 
@@ -4234,7 +4233,6 @@ impl LogicProgram {
             changed_relation_names,
             insert_rows,
             delete_rows,
-            cache_reused,
             report_seed,
         } = meta;
         let runtime_config = RuntimeConfig::default();
@@ -4290,8 +4288,7 @@ impl LogicProgram {
         };
         let mut report = logic_delta_report(delta_stats, insert_rows, delete_rows);
         report.changed_relation_names = changed_relation_names;
-        report.planner_telemetry =
-            DeltaPlannerTelemetry::from_delta_report(&report, cache_reused, None);
+        report.planner_telemetry = DeltaPlannerTelemetry::from_delta_report(&report, false, None);
         report.debug_trace = delta_debug_trace(&report);
         if let Some(seed) = report_seed {
             report.input_delta_count = seed.input_delta_count;
@@ -4300,7 +4297,7 @@ impl LogicProgram {
             report.coalesced_delete_rows = seed.coalesced_delete_rows;
             report.canceled_rows = seed.canceled_rows;
             report.planner_telemetry =
-                DeltaPlannerTelemetry::from_delta_report(&report, true, None);
+                DeltaPlannerTelemetry::from_delta_report(&report, false, None);
             report.debug_trace = delta_debug_trace(&report);
         }
 
@@ -13259,6 +13256,7 @@ mod tests {
             )],
         )?;
         assert_eq!(report.changed_relations, 1);
+        assert!(!report.planner_telemetry.cache_reused);
         assert!(session_runtime.is_none());
         let materialized = cached_store.as_ref().expect("WFS materialized store");
         assert!(materialized.is_three_valued());
@@ -13303,6 +13301,19 @@ mod tests {
             download_logic_rows(&provider, base_store.get("edge").expect("base edge"))?,
             vec![vec![LogicScalarValue::U32(1), LogicScalarValue::U32(2)]]
         );
+        // The prior materialized (L, U) snapshot must also remain intact on rollback.
+        let preserved = cached_store
+            .as_ref()
+            .expect("prior WFS materialized store preserved on rollback");
+        assert!(preserved.is_three_valued());
+        assert_eq!(
+            download_logic_rows(
+                &provider,
+                preserved.as_relation_store().get("cyc").expect("cyc L"),
+            )?,
+            vec![vec![LogicScalarValue::U32(1)]]
+        );
+        assert!(preserved.undefined_tuples(&provider, "cyc")?.is_empty());
         Ok(())
     }
 
