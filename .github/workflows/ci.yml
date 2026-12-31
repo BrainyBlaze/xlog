@@ -100,6 +100,7 @@ jobs:
           cargo check --locked -p pyxlog --lib --no-default-features --features host-io,extension-module
           cargo check --locked -p pyxlog-cpu --lib --features extension-module
           cargo check --locked -p xlog-runtime --lib --tests
+          cargo check --locked -p xlog-gpu --lib --tests
 
       - name: Run pure-CPU crate tests
         env:

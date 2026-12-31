@@ -2040,8 +2040,10 @@ fn lower_positive_rule(
 
 #[cfg(test)]
 mod semantic_program_lowering_tests {
-    use super::compile_positive_binary_task;
-    use xlog_cuda::{SemanticProgramFact, SemanticProgramRule};
+    use super::compile_positive_task;
+    use xlog_cuda::{
+        SemanticProgramAtom, SemanticProgramFact, SemanticProgramRule, SemanticProgramTerm,
+    };
 
     #[test]
     fn admitted_source_lowers_base_rules_facts_and_ordered_queries() {
@@ -2049,28 +2051,34 @@ mod semantic_program_lowering_tests {
                       t(X, Y) :- q(X, Y).\n";
         let facts = "p(1, 2).\nq(6, 7).\np(4, 5).\n";
         let queries = ["t(1, 3)", "t(6, 7)", "t(4, 3)"];
-        let admission = compile_positive_binary_task(theory, facts, queries).unwrap();
+        let admission = compile_positive_task(theory, facts, &queries, &[2, 0, 1]).unwrap();
         assert_eq!(admission.predicate_count, 3);
         assert_eq!(admission.initial_facts.len(), 3);
         assert_eq!(admission.initial_rules.len(), 1);
         assert_eq!(
-            admission.queries[0],
-            SemanticProgramFact {
+            admission.queries,
+            [(4, 3), (1, 3), (6, 7)].map(|(first, second)| SemanticProgramFact {
                 predicate: 2,
-                first: 1,
-                second: 3
-            }
+                arity: 2,
+                first,
+                second,
+            })
         );
+        let atom = |predicate| SemanticProgramAtom {
+            predicate,
+            arity: 2,
+            terms: [0, 1].map(|value| SemanticProgramTerm { kind: 0, value }),
+        };
         assert_eq!(
             admission.initial_rules[0],
             SemanticProgramRule {
-                head_predicate: 2,
-                left_predicate: 1,
-                right_predicate: 0,
+                head: atom(2),
+                body: [
+                    atom(1),
+                    SemanticProgramAtom::default(),
+                    SemanticProgramAtom::default()
+                ],
                 body_count: 1,
-                head_variables: [0, 1],
-                left_variables: [0, 1],
-                right_variables: [0, 0],
             }
         );
     }
@@ -2081,8 +2089,8 @@ mod semantic_program_lowering_tests {
                       pred u(u32, u32).\npred t(u32, u32).\n\
                       u(X, Y) :- p(X, Y).\nu(X, Y) :- r(X, Y).\nt(X, Y) :- r(X, Y).\n";
         let facts = "p(1, 2).\np(4, 5).\nq(2, 3).\nq(1, 4).\nr(6, 7).\n";
-        let admission =
-            compile_positive_binary_task(theory, facts, ["t(1, 3)", "t(1, 4)", "t(4, 3)"]).unwrap();
+        let queries = ["t(1, 3)", "t(1, 4)", "t(4, 3)"];
+        let admission = compile_positive_task(theory, facts, &queries, &[0, 1, 2]).unwrap();
         assert_eq!(admission.predicate_count, 5);
         assert_eq!(admission.initial_facts.len(), 5);
         assert_eq!(admission.initial_rules.len(), 3);
@@ -2093,37 +2101,47 @@ mod semantic_program_lowering_tests {
             .initial_rules
             .iter()
             .all(|rule| rule.body_count == 1));
-        assert!(!admission.initial_rules.iter().any(|rule| {
-            rule.head_predicate == 4 && rule.left_predicate == 0 && rule.right_predicate == 1
-        }));
+        assert_eq!(
+            admission
+                .initial_rules
+                .iter()
+                .map(|rule| (rule.head.predicate, rule.body[0].predicate))
+                .collect::<Vec<_>>(),
+            [(3, 0), (3, 2), (4, 2)]
+        );
     }
 
     #[test]
     fn unsupported_or_unsafe_source_cannot_become_partial_program() {
         let declaration = "pred p(u32, u32).\npred t(u32, u32).\n";
         let queries = ["t(1, 2)", "t(2, 3)", "t(3, 4)"];
-        assert!(compile_positive_binary_task(
+        let records = &[0, 1, 2];
+        assert!(compile_positive_task(
             &(declaration.to_owned() + "t(X, Z) :- p(X, Y).\n"),
             "p(1, 2).\n",
-            queries,
+            &queries,
+            records,
         )
         .is_err());
-        assert!(compile_positive_binary_task(
+        assert!(compile_positive_task(
             &(declaration.to_owned() + "t(X, Y) :- not p(X, Y).\n"),
             "p(1, 2).\n",
-            queries,
+            &queries,
+            records,
         )
         .is_err());
-        assert!(compile_positive_binary_task(
+        assert!(compile_positive_task(
             declaration,
             "p(1, 2).\nt(X, Y) :- p(X, Y).\n",
-            queries,
+            &queries,
+            records,
         )
         .is_err());
-        assert!(compile_positive_binary_task(
+        assert!(compile_positive_task(
             declaration,
             "p(1, 2).\n",
-            ["t(1, 2)", "t(X, 2)", "t(3, 4)"],
+            &["t(1, 2)", "t(X, 2)", "t(3, 4)"],
+            records,
         )
         .is_err());
     }
@@ -6570,16 +6588,9 @@ impl LogicProgram {
                 ))
             })?;
 
-            if buf.num_rows() == 0 {
-                continue;
+            if provider.validated_logical_row_count(buf)? > 0 {
+                return Err(self.constraint_violation_error(i));
             }
-
-            let rows = provider.download_column::<u32>(buf, 0).unwrap_or_default();
-            if rows.is_empty() {
-                continue;
-            }
-
-            return Err(self.constraint_violation_error(i));
         }
 
         Ok(())
@@ -9353,7 +9364,8 @@ mod tests {
             "pred rainfall(u32). rainfall(8). ?- rainfall(8). ?- rainfall(2).",
             "pred connected(u32,u32). connected(3,4). ?- connected(3,4). ?- connected(4,3).",
         ] {
-            let observer = SemanticLogicTaskProgram::compile(source.to_owned(), [1, 0, 1]).unwrap();
+            let observer =
+                SemanticLogicTaskProgram::compile(source.to_owned(), vec![1, 0, 1]).unwrap();
             assert_eq!(observer.source, source);
             assert_eq!(observer.query_ordinals, [1, 0, 1]);
         }
@@ -9362,10 +9374,10 @@ mod tests {
     #[test]
     fn semantic_task_program_rejects_non_boolean_or_missing_queries() {
         let source = "pred rainfall(u32). rainfall(8). ?- rainfall(X). ?- rainfall(8).";
-        assert!(SemanticLogicTaskProgram::compile(source.to_owned(), [0, 1, 1]).is_err());
-        assert!(SemanticLogicTaskProgram::compile(source.to_owned(), [1, 2, 1]).is_err());
+        assert!(SemanticLogicTaskProgram::compile(source.to_owned(), vec![0, 1, 1]).is_err());
+        assert!(SemanticLogicTaskProgram::compile(source.to_owned(), vec![1, 2, 1]).is_err());
         assert!(
-            SemanticLogicTaskProgram::compile("invalid program".to_owned(), [0, 1, 0]).is_err()
+            SemanticLogicTaskProgram::compile("invalid program".to_owned(), vec![0, 1, 0]).is_err()
         );
     }
 
@@ -9484,14 +9496,14 @@ mod tests {
             XlogError::Execution("authorized CUDA observer test requires a working provider".into())
         })?;
         let source = "pred connected(u32,u32). pred reachable(u32,u32). connected(3,4). reachable(X,Y) :- connected(X,Y). ?- reachable(3,4). ?- reachable(4,3).";
-        let forward = SemanticLogicTaskProgram::compile(source.to_owned(), [0, 1, 1])?;
-        let reversed = SemanticLogicTaskProgram::compile(source.to_owned(), [1, 0, 0])?;
+        let forward = SemanticLogicTaskProgram::compile(source.to_owned(), vec![0, 1, 1])?;
+        let reversed = SemanticLogicTaskProgram::compile(source.to_owned(), vec![1, 0, 0])?;
         let observed = xlog_cuda::SemanticTaskProgram::observe(&forward, Arc::clone(&provider))
             .map_err(|error| XlogError::Execution(error.to_string()))?;
         let reordered = xlog_cuda::SemanticTaskProgram::observe(&reversed, provider)
             .map_err(|error| XlogError::Execution(error.to_string()))?;
         assert_eq!(
-            observed.expected_truth,
+            observed.actual_truths,
             [
                 xlog_cuda::SemanticTruth::True,
                 xlog_cuda::SemanticTruth::Neither,
@@ -9499,7 +9511,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            reordered.expected_truth,
+            reordered.actual_truths,
             [
                 xlog_cuda::SemanticTruth::Neither,
                 xlog_cuda::SemanticTruth::True,
@@ -12718,6 +12730,61 @@ mod tests {
             .get("__xlog_query_0")
             .ok_or_else(|| XlogError::Execution("missing query result".to_string()))?;
         assert_eq!(provider.download_column::<u32>(query, 0)?, vec![7]);
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_constraints_use_validated_counts_without_payload_downloads() -> Result<()> {
+        let Some(provider) = ground_term_encoding_test_provider() else {
+            return Ok(());
+        };
+        let program = LogicProgram::compile(
+            "pred forbidden(u32). forbidden(9). :- forbidden(8). :- forbidden(X). ?- forbidden(X).",
+        )?;
+        let mut executor = program.prepare_executor(&provider, HashMap::new(), false)?;
+        executor.execute_plan(program.ordinary_plan("constraint count test")?)?;
+
+        provider.enable_strict_deterministic_d2h();
+        let violation = program.enforce_constraints(&provider, &executor);
+        provider.disable_strict_deterministic_d2h();
+        assert!(matches!(
+            violation,
+            Err(XlogError::Execution(message)) if message.contains("Constraint 1 violated")
+        ));
+        assert_eq!(provider.deterministic_d2h_violation_count(), 0);
+
+        // Keep the device count intact but make the reported capacity inconsistent.
+        executor
+            .store_mut()
+            .get_mut("__xlog_constraint_1")
+            .expect("second constraint result")
+            .set_row_capacity(0);
+        assert!(matches!(
+            program.enforce_constraints(&provider, &executor),
+            Err(XlogError::Kernel(message)) if message.contains("exceeds row capacity")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn recursive_query_with_satisfied_constraint_returns_exact_logical_rows() -> Result<()> {
+        let Some(provider) = ground_term_encoding_test_provider() else {
+            return Ok(());
+        };
+        let program = LogicProgram::compile(
+            "edge(1,2). edge(2,3). reach(X,Y) :- edge(X,Y). \
+             reach(X,Z) :- reach(X,Y), edge(Y,Z). :- reach(1,99). ?- reach(1,Z).",
+        )?;
+        let result = program.evaluate(provider.clone(), HashMap::new())?;
+        let query = &result.queries[0].buffer;
+        assert_eq!(provider.validated_logical_row_count(query)?, 2);
+        assert_eq!(
+            download_logic_rows(&provider, query)?,
+            vec![
+                vec![LogicScalarValue::U32(2)],
+                vec![LogicScalarValue::U32(3)]
+            ]
+        );
         Ok(())
     }
 
