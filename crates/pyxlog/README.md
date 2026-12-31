@@ -143,13 +143,69 @@ batch preserves the base inputs and the previous WFS snapshot. Use
 both query bounds with an independent evaluation.
 
 Catch `pyxlog.ConstraintViolationError` (a `RuntimeError`) to inspect
-`exc.violation`. The immutable snapshot describes the first failed
-constraint. Its `witness_columns` tuple names up to 16 projected variables in
-source order. `witness_count` counts projected rows. `witnesses` is a tuple
-containing up to 256 sampled tuples. A ground constraint has one empty
-tuple. If `truncated` is true the sample is incomplete and can be empty under
-strict transfer controls. Other constraints can still fail after those rows
-are addressed. Retry a corrected batch as a whole.
+`exc.violation`. The snapshot describes the first failed constraint.
+`witness_columns` names up to 16 projected variables in source order.
+`witness_count` counts projected rows. The sample in `witnesses` contains
+up to 256 tuples. `truncated` indicates an incomplete host sample, which
+can be empty under strict transfer controls. A ground violation has one
+empty tuple.
+
+For a staged batch rejection, `exc.violations` reports **all violated
+ordinary constraints** in source order. The first is `exc.violation`.
+Additional entries report counts and column names without downloading
+more samples. Outside staged batch inspection, `exc.violations` and
+`exc.constraint_keys` are `None`. Retry a corrected batch as a whole.
+An ordinary rejection discards the working runtime and cache. The base
+inputs and their metadata stay intact. Call `evaluate()` again before
+requesting derived results or explanations in that case.
+
+Select a variable by name or zero-based column to find all distinct keys
+across the matching constraints, including keys outside the host sample.
+
+```python
+try:
+    session.apply_relation_delta_batch(updates, constraint_key="K")
+except pyxlog.ConstraintViolationError as exc:
+    keys = exc.constraint_keys
+    if keys is None or keys.unmatched_constraint_indices:
+        raise  # Some violations cannot be assigned to individual keys.
+    affected = list(zip(keys.scalar_types, keys.values))
+```
+
+Names match an exact projected variable even if it occupies different
+columns. The parallel host tuples preserve the difference between e.g.
+`u32` and `u64` values. Requesting host keys downloads the projection.
+
+Set `constraint_tensors=True` to skip host samples. With a key, this
+exports one distinct CUDA column in `exc.constraint_keys.device`. If no
+constraint matches, the table is `None`. Incompatible key types raise a
+`RuntimeError` with the original rejection as its cause. Without a key,
+each non-ground violation exposes its full table in `violation.device`.
+
+```python
+try:
+    session.apply_relation_delta_batch(
+        updates, constraint_key="K", constraint_tensors=True
+    )
+except pyxlog.ConstraintViolationError as exc:
+    import torch
+
+    keys = exc.constraint_keys
+    if keys is None or keys.unmatched_constraint_indices or keys.device is None:
+        raise
+    table = keys.device
+    values = torch.from_dlpack(table.columns[0])
+    count = torch.from_dlpack(table.row_count)
+    valid = torch.arange(table.capacity, device=values.device) < count.to(torch.int64)
+```
+
+Only the prefix below the logical count is valid. Columns have a fixed
+capacity and the count is a one-element CUDA `u32` tensor. Symbols are
+device `u32` IDs. The DLPack producer orders writes onto the consumer
+stream. It can issue multiple capsules, which share the same writable
+result storage. Keep consumer tensors alive until their last device use.
+The handoff avoids reading the count on the host. Staging and projection
+can still read metadata and may allocate separate device storage.
 
 ## Explaining a result
 

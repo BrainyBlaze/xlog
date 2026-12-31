@@ -81,8 +81,12 @@ def test_session_uses_both_wfs_bounds_and_keeps_them_on_delta_rejection() -> Non
         {"name": "forbidden", "insert_columns": [column(99)]},
     ]
     with pytest.raises(pyxlog.ConstraintViolationError) as rejected:
-        session.apply_relation_delta_batch(updates)
+        session.apply_relation_delta_batch(updates, constraint_key="X")
     violation = rejected.value.violation
+    assert rejected.value.violations == (violation,)
+    assert rejected.value.constraint_keys.values == (99,)
+    assert rejected.value.constraint_keys.unmatched_constraint_indices == ()
+    assert violation.device is None
     assert isinstance(violation, pyxlog.ConstraintViolation)
     assert violation.index == 0
     assert violation.witness_columns == ("X",)

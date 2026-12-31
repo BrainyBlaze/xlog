@@ -32,6 +32,7 @@ use super::{
     RelationChangeCallback,
 };
 
+mod device;
 mod provenance;
 pub(crate) mod rows;
 use rows::{logic_error, typed_row};
@@ -567,11 +568,15 @@ impl LogicRelationSession {
         self.apply_single_relation_delta(py, name, insert, delete, insert_evidence)
     }
 
+    #[pyo3(signature = (updates, *, constraint_key=None, constraint_tensors=false))]
     pub fn apply_relation_delta_batch(
         &mut self,
         py: Python<'_>,
         updates: &Bound<'_, PyAny>,
+        constraint_key: Option<&Bound<'_, PyAny>>,
+        constraint_tensors: bool,
     ) -> PyResult<Py<PyAny>> {
+        let key = constraint_key.map(rows::ConstraintKey::parse).transpose()?;
         let parsed = self.parse_relation_delta_batch("apply_relation_delta_batch", updates)?;
         let (batch, metadata_updates, relation_names, schemas, cancellation_capture_relations) =
             split_parsed_relation_updates(&self.program, parsed)?;
@@ -589,17 +594,28 @@ impl LogicRelationSession {
             metadata_updates,
             &prepared_batch,
         )?;
-        let data_commit = self
+        let report = match self
             .program
-            .prepare_relation_delta_commit_with_session_runtime(
+            .stage_relation_delta_commit_with_session_runtime(
                 self.provider.clone(),
                 &mut self.relation_store,
                 &mut self.evaluation_store,
                 &mut self.session_runtime,
                 prepared_batch,
             )
-            .map_err(|error| logic_error(py, error))?;
-        let report = data_commit.commit();
+            .map_err(|error| logic_error(py, error))?
+        {
+            gpu_logic::StagedRelationDeltaOutcome::Ready(commit) => commit.commit(),
+            gpu_logic::StagedRelationDeltaOutcome::Violated(rejected) => {
+                return Err(rows::batch_error(
+                    py,
+                    &self.provider,
+                    rejected,
+                    key,
+                    constraint_tensors,
+                ));
+            }
+        };
         metadata_transition.commit(&mut self.relation_metadata);
         let stats = logic_delta_stats_from_report(report);
         self.last_delta_stats = Some(stats.clone());
