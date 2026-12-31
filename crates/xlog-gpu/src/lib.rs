@@ -2,3 +2,4 @@
 #![warn(missing_docs)]
 
 pub mod logic;
+pub mod provenance;

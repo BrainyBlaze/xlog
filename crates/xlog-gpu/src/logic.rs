@@ -696,12 +696,63 @@ impl LogicProgramIdentity {
 pub struct LogicMaterializedStore {
     reusable_state_identity: Arc<LogicProgramIdentity>,
     store: RelationStore,
+    upper_store: Option<RelationStore>,
 }
 
 impl LogicMaterializedStore {
-    /// Borrow the materialized relations for read-only result inspection.
+    /// Borrow the lower-bound (`True` / `know`) materialized relations for read-only inspection.
     pub fn as_relation_store(&self) -> &RelationStore {
         &self.store
+    }
+
+    /// Borrow the upper-bound (`Possible` / `U`) materialized relations.
+    ///
+    /// For 2-valued (ordinary) plans where `L == U`, this returns the same store as
+    /// [`Self::as_relation_store`]. For 3-valued GPU WFS plans, this returns the
+    /// converged upper-bound store `U`.
+    pub fn upper_relation_store(&self) -> &RelationStore {
+        self.upper_store.as_ref().unwrap_or(&self.store)
+    }
+
+    /// Return `true` when this materialized store carries distinct 3-valued `(L, U)` bounds.
+    pub fn is_three_valued(&self) -> bool {
+        self.upper_store.is_some()
+    }
+
+    /// Compute the GPU-resident undefined extension `U \ L` for `predicate`.
+    ///
+    /// Returns `Ok(None)` if `predicate` is absent from the store, an empty GPU buffer
+    /// for 2-valued plans (`L == U`), or `provider.diff_gpu(U, L)` for 3-valued WFS plans.
+    pub fn undefined_buffer(
+        &self,
+        provider: &CudaKernelProvider,
+        predicate: &str,
+    ) -> Result<Option<CudaBuffer>> {
+        let Some(upper_store) = self.upper_store.as_ref() else {
+            return match self.store.get(predicate) {
+                Some(lower) => Ok(Some(provider.create_empty_buffer(lower.schema().clone())?)),
+                None => Ok(None),
+            };
+        };
+        let Some(upper) = upper_store.get(predicate) else {
+            return Ok(None);
+        };
+        let Some(lower) = self.store.get(predicate) else {
+            return Ok(Some(provider.clone_buffer(upper)?));
+        };
+        Ok(Some(provider.diff_gpu(upper, lower)?))
+    }
+
+    /// Download the deterministic undefined tuples (`U \ L`) for `predicate`.
+    pub fn undefined_tuples(
+        &self,
+        provider: &CudaKernelProvider,
+        predicate: &str,
+    ) -> Result<Vec<Vec<LogicScalarValue>>> {
+        match self.undefined_buffer(provider, predicate)? {
+            Some(buffer) => download_logic_rows(provider, &buffer),
+            None => Ok(Vec::new()),
+        }
     }
 }
 
@@ -2706,6 +2757,56 @@ impl LogicProgram {
         LogicMaterializedStore {
             reusable_state_identity: self.reusable_state_identity.clone(),
             store,
+            upper_store: None,
+        }
+    }
+
+    fn bind_wfs_materialized_store(
+        &self,
+        lower_store: RelationStore,
+        upper_store: RelationStore,
+    ) -> LogicMaterializedStore {
+        LogicMaterializedStore {
+            reusable_state_identity: self.reusable_state_identity.clone(),
+            store: lower_store,
+            upper_store: Some(upper_store),
+        }
+    }
+
+    pub(crate) fn validate_materialized_store_identity(
+        &self,
+        materialized: &LogicMaterializedStore,
+    ) -> Result<()> {
+        self.validate_reusable_state_identity(
+            &materialized.reusable_state_identity,
+            "materialized store",
+        )
+    }
+
+    pub(crate) fn normalized_program(&self) -> &Program {
+        &self.program
+    }
+
+    pub(crate) fn user_schemas(&self) -> HashMap<String, Schema> {
+        self.schemas
+            .iter()
+            .filter(|(name, _)| is_user_visible_relation(name))
+            .map(|(name, schema)| (name.clone(), schema.clone()))
+            .collect()
+    }
+
+    /// Return `true` when this compiled program executes via the GPU 3-valued WFS plan.
+    pub fn is_wfs_plan(&self) -> bool {
+        matches!(self.plan, LogicExecutionPlan::EpistemicWfsGpu(_))
+    }
+
+    /// Return the set of intensional predicates evaluated under 3-valued `(L, U)` WFS bounds.
+    pub fn wfs_predicates(&self) -> HashSet<String> {
+        match &self.plan {
+            LogicExecutionPlan::EpistemicWfsGpu(wfs) => {
+                wfs.intensional_predicates.iter().cloned().collect()
+            }
+            _ => HashSet::new(),
         }
     }
 
@@ -3317,6 +3418,42 @@ impl LogicProgram {
             "persistent caller",
         )?;
         let resident_mode = ResidentSelectionMode::from_env()?;
+        if let LogicExecutionPlan::EpistemicWfsGpu(wfs) = &self.plan {
+            if resident_mode == ResidentSelectionMode::Require {
+                return Err(XlogError::Execution(
+                    "resident conditional-graph execution was required, but GPU WFS evaluation requires the alternating-fixpoint GPU path"
+                        .to_string(),
+                ));
+            }
+            let eval_started_at = std::time::Instant::now();
+            runtime_config.check_eval_timeout(eval_started_at, "epistemic WFS evaluation")?;
+            let base_executor = self.executor_from_materialized_store_with_config(
+                provider.clone(),
+                relation_store,
+                runtime_config.clone(),
+            )?;
+            let base_store = self.clone_relation_store(&provider, base_executor.store())?;
+            let mut stats = profiling.then(ExecutionStats::default);
+            let (lower_store, upper_store) = self.run_wfs_gpu_fixpoint(
+                &provider,
+                &base_store,
+                wfs,
+                profiling,
+                &runtime_config,
+                eval_started_at,
+                &mut stats,
+            )?;
+            self.enforce_constraints_in_store(provider.as_ref(), &lower_store)?;
+            if stats.is_some() {
+                let total_output_rows = self.total_query_rows(provider.as_ref(), &lower_store)?;
+                finalize_iterative_execution_stats(&mut stats, total_output_rows);
+            }
+            let result = self.logic_result_from_store(provider.as_ref(), &lower_store, stats)?;
+            return Ok((
+                result,
+                self.bind_wfs_materialized_store(lower_store, upper_store),
+            ));
+        }
         let mut executor = self.executor_from_materialized_store_with_config(
             provider.clone(),
             relation_store,
@@ -5899,7 +6036,7 @@ impl LogicProgram {
         runtime_config.check_eval_timeout(eval_started_at, "epistemic WFS evaluation")?;
         let base_store = self.clone_relation_store(&provider, base_executor.store())?;
         let mut stats = profiling.then(ExecutionStats::default);
-        let lower_store = self.run_wfs_gpu_fixpoint(
+        let (lower_store, _upper_store) = self.run_wfs_gpu_fixpoint(
             &provider,
             &base_store,
             wfs,
@@ -5926,7 +6063,7 @@ impl LogicProgram {
         runtime_config: &RuntimeConfig,
         eval_started_at: std::time::Instant,
         stats: &mut Option<ExecutionStats>,
-    ) -> Result<RelationStore> {
+    ) -> Result<(RelationStore, RelationStore)> {
         let upper_executor = self.run_gpu_ordinary_pass(
             provider,
             &wfs.overapprox,
@@ -5989,7 +6126,7 @@ impl LogicProgram {
             lower_store = next_lower;
             upper_store = next_upper;
             if lower_converged && upper_converged {
-                return Ok(lower_store);
+                return Ok((lower_store, upper_store));
             }
         }
 
@@ -6155,7 +6292,7 @@ impl LogicProgram {
                         self.gpu_clone_or_empty(provider, &schemas, source, fixed, source_store)?;
                     pass_base.put(fixed, buffer);
                 }
-                self.run_wfs_gpu_fixpoint(
+                let (lower_store, _upper_store) = self.run_wfs_gpu_fixpoint(
                     provider,
                     &pass_base,
                     wfs,
@@ -6163,7 +6300,8 @@ impl LogicProgram {
                     runtime_config,
                     eval_started_at,
                     stats,
-                )
+                )?;
+                Ok(lower_store)
             }
         }
     }
@@ -12785,6 +12923,115 @@ mod tests {
                 vec![LogicScalarValue::U32(3)]
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn crisp_shared_var_epistemic_constraint_compiles_and_prunes_logical_rows() -> Result<()> {
+        let constrained = LogicProgram::compile(
+            r#"
+                #pragma epistemic_mode = faeel
+                pred node(u32).
+                pred active(u32).
+                pred crisp(u32).
+                pred known_node(u32).
+                node(1).
+                active(1).
+                crisp(X) :- node(X).
+                known_node(X) :- know node(X).
+                :- possible crisp(X), active(X).
+                ?- known_node(X).
+            "#,
+        )?;
+        assert_eq!(constrained.plan_kind_label(), "epistemic_single");
+        let plan_json = constrained
+            .epistemic_plan_json()
+            .expect("epistemic plan summary");
+        assert!(plan_json.contains("__epi_join_0"), "{plan_json}");
+
+        let Some(provider) = ground_term_encoding_test_provider() else {
+            return Ok(());
+        };
+        let result = constrained.evaluate(provider.clone(), HashMap::new())?;
+        let query = &result.queries[0].buffer;
+        assert_eq!(provider.validated_logical_row_count(query)?, 0);
+        assert!(download_logic_rows(&provider, query)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn wfs_materialized_store_exports_upper_undefined_and_demand_provenance() -> Result<()> {
+        let Some(provider) = ground_term_encoding_test_provider() else {
+            return Ok(());
+        };
+        let program = LogicProgram::compile(
+            r#"
+                #pragma epistemic_mode = faeel
+                pred edge(u32, u32).
+                pred base(u32).
+                pred unused_heavy(u32, u32).
+                pred cyc(u32).
+                pred ok_node(u32).
+                edge(1, 2).
+                edge(2, 1).
+                base(10).
+                unused_heavy(99, 100).
+                cyc(X) :- edge(X, Y), not know cyc(Y).
+                ok_node(X) :- base(X), not edge(X, _).
+                ?- cyc(X).
+            "#,
+        )?;
+        assert!(program.is_wfs_plan());
+        let edb_store = program.create_relation_store(provider.clone())?;
+        let (eval_result, materialized) =
+            program.evaluate_with_relation_store_and_cache(provider.clone(), &edb_store, false)?;
+        assert!(materialized.is_three_valued());
+        assert_eq!(
+            provider.validated_logical_row_count(&eval_result.queries[0].buffer)?,
+            0
+        );
+        let lower_cyc = download_logic_rows(
+            &provider,
+            materialized
+                .as_relation_store()
+                .get("cyc")
+                .expect("lower cyc"),
+        )?;
+        let upper_cyc = download_logic_rows(
+            &provider,
+            materialized
+                .upper_relation_store()
+                .get("cyc")
+                .expect("upper cyc"),
+        )?;
+        let undefined_cyc = materialized.undefined_tuples(&provider, "cyc")?;
+        assert!(lower_cyc.is_empty());
+        assert_eq!(
+            upper_cyc,
+            vec![
+                vec![LogicScalarValue::U32(1)],
+                vec![LogicScalarValue::U32(2)]
+            ]
+        );
+        assert_eq!(undefined_cyc, upper_cyc);
+
+        let prov_program = program.provenance_program();
+        let mut source =
+            crate::provenance::GpuProvenanceSource::new(&provider, &edb_store, &materialized);
+        let dag = xlog_cpu::explain_with_source(
+            &prov_program,
+            &mut source,
+            "ok_node",
+            &[xlog_cpu::ScalarValue::U32(10)],
+            4,
+        )?;
+        assert!(dag.is_explained());
+        assert!(!source.downloaded_predicates().contains("unused_heavy"));
+        assert!(dag.root().derivations[0].premises.iter().any(|p| {
+            p.kind == xlog_cpu::PremiseKind::Negated
+                && p.text == "not edge(10, _)"
+                && p.atom.is_none()
+        }));
         Ok(())
     }
 

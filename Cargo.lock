@@ -2468,6 +2468,7 @@ dependencies = [
  "criterion",
  "serial_test",
  "xlog-core",
+ "xlog-cpu",
  "xlog-cuda",
  "xlog-ir",
  "xlog-logic",
