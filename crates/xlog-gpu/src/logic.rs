@@ -976,6 +976,14 @@ struct PreparedRelationDeltaReportSeed {
     canceled_rows: u64,
 }
 
+struct WfsDeltaCommitMeta<'a> {
+    deltas: &'a HashMap<String, RelationDelta>,
+    changed_relation_names: Vec<String>,
+    insert_rows: u64,
+    delete_rows: u64,
+    report_seed: Option<PreparedRelationDeltaReportSeed>,
+}
+
 /// Device-coalesced relation updates prepared for validation and later application.
 ///
 /// Dropping this value releases its GPU-resident net-delta and cancellation
@@ -3959,12 +3967,24 @@ impl LogicProgram {
         authoritative_relation_store: &RelationStore,
         prepared_batch: &PreparedRelationDeltaBatch,
     ) -> Result<RelationStore> {
+        self.clone_prospective_base_store_with_deltas(
+            provider,
+            authoritative_relation_store,
+            prepared_batch.net_deltas(),
+        )
+    }
+
+    fn clone_prospective_base_store_with_deltas(
+        &self,
+        provider: &Arc<CudaKernelProvider>,
+        authoritative_relation_store: &RelationStore,
+        deltas: &HashMap<String, RelationDelta>,
+    ) -> Result<RelationStore> {
         self.reject_compiler_generated_query_relation_names(
             authoritative_relation_store.names(),
             "persistent caller",
         )?;
 
-        let deltas = prepared_batch.net_deltas();
         let mut unchanged_names = authoritative_relation_store
             .names()
             .filter(|name| !deltas.contains_key(*name))
@@ -4083,9 +4103,6 @@ impl LogicProgram {
         let mut changed_relation_names = deltas.keys().cloned().collect::<Vec<_>>();
         changed_relation_names.sort();
 
-        let prior_cached_store = cached_store.take();
-        let prior_session_runtime = session_runtime.take();
-
         let missing_relation_count = changed_relation_names
             .iter()
             .filter(|name| !relation_store.contains(name))
@@ -4094,6 +4111,8 @@ impl LogicProgram {
 
         if deltas.is_empty() {
             if let Some(seed) = report_seed {
+                let prior_cached_store = cached_store.take();
+                let prior_session_runtime = session_runtime.take();
                 return Ok(PreparedRelationDeltaCommit {
                     provider,
                     authoritative_relation_store: relation_store,
@@ -4106,6 +4125,27 @@ impl LogicProgram {
                 });
             }
         }
+
+        if let LogicExecutionPlan::EpistemicWfsGpu(wfs) = &self.plan {
+            let meta = WfsDeltaCommitMeta {
+                deltas: &deltas,
+                changed_relation_names,
+                insert_rows,
+                delete_rows,
+                report_seed,
+            };
+            return self.prepare_wfs_relation_delta_commit(
+                provider,
+                relation_store,
+                cached_store,
+                session_runtime,
+                wfs,
+                meta,
+            );
+        }
+
+        let prior_cached_store = cached_store.take();
+        let prior_session_runtime = session_runtime.take();
 
         let mut working_runtime = match prior_session_runtime {
             Some(runtime) => runtime,
@@ -4154,8 +4194,7 @@ impl LogicProgram {
 
         let mut report = logic_delta_report(delta_stats, insert_rows, delete_rows);
         report.changed_relation_names = changed_relation_names;
-        report.planner_telemetry =
-            DeltaPlannerTelemetry::from_delta_report(&report, cache_reused, None);
+        report.planner_telemetry = DeltaPlannerTelemetry::from_delta_report(&report, false, None);
         report.debug_trace = delta_debug_trace(&report);
         if let Some(seed) = report_seed {
             report.input_delta_count = seed.input_delta_count;
@@ -4164,7 +4203,7 @@ impl LogicProgram {
             report.coalesced_delete_rows = seed.coalesced_delete_rows;
             report.canceled_rows = seed.canceled_rows;
             report.planner_telemetry =
-                DeltaPlannerTelemetry::from_delta_report(&report, true, None);
+                DeltaPlannerTelemetry::from_delta_report(&report, false, None);
             report.debug_trace = delta_debug_trace(&report);
         }
 
@@ -4176,6 +4215,100 @@ impl LogicProgram {
             staged_base_updates,
             prospective_cached_store,
             prospective_session_runtime: Some(working_runtime),
+            report,
+        })
+    }
+
+    fn prepare_wfs_relation_delta_commit<'a>(
+        &self,
+        provider: Arc<CudaKernelProvider>,
+        relation_store: &'a mut RelationStore,
+        cached_store: &'a mut Option<LogicMaterializedStore>,
+        session_runtime: &'a mut Option<LogicSessionRuntime>,
+        wfs: &EpistemicWfsGpuPlan,
+        meta: WfsDeltaCommitMeta<'_>,
+    ) -> Result<PreparedRelationDeltaCommit<'a>> {
+        let WfsDeltaCommitMeta {
+            deltas,
+            changed_relation_names,
+            insert_rows,
+            delete_rows,
+            report_seed,
+        } = meta;
+        let runtime_config = RuntimeConfig::default();
+        runtime_config.validate_execution_quotas()?;
+        let eval_started_at = std::time::Instant::now();
+        runtime_config.check_eval_timeout(eval_started_at, "epistemic WFS delta evaluation")?;
+
+        let prospective_base =
+            self.clone_prospective_base_store_with_deltas(&provider, relation_store, deltas)?;
+        let base_executor = self.executor_from_materialized_store_with_config(
+            provider.clone(),
+            &prospective_base,
+            runtime_config.clone(),
+        )?;
+        let base_store = self.clone_relation_store(&provider, base_executor.store())?;
+        let (lower_store, upper_store) = self.run_wfs_gpu_fixpoint(
+            &provider,
+            &base_store,
+            wfs,
+            false,
+            &runtime_config,
+            eval_started_at,
+            &mut None,
+        )?;
+        self.enforce_constraints_in_store(provider.as_ref(), &lower_store)?;
+
+        let mut staged_base_updates = Vec::with_capacity(changed_relation_names.len());
+        for name in &changed_relation_names {
+            let updated = prospective_base.get(name).ok_or_else(|| {
+                XlogError::Execution(format!(
+                    "Delta relation {} missing after WFS base staging",
+                    name
+                ))
+            })?;
+            let context = format!("cloning staged WFS base relation '{name}'");
+            staged_base_updates.push((
+                name.clone(),
+                provider
+                    .clone_buffer(updated)
+                    .map_err(|error| relation_clone_error(context, error))?,
+            ));
+        }
+        let prospective_cached_store =
+            Some(self.bind_wfs_materialized_store(lower_store, upper_store));
+
+        let affected_sccs = wfs.lower.plan.sccs.len();
+        let delta_stats = DeltaRecomputeStats {
+            changed_relations: changed_relation_names.len(),
+            has_deletes: delete_rows > 0,
+            affected_sccs,
+            recomputed_sccs: affected_sccs,
+            incremental_sccs: 0,
+        };
+        let mut report = logic_delta_report(delta_stats, insert_rows, delete_rows);
+        report.changed_relation_names = changed_relation_names;
+        report.planner_telemetry = DeltaPlannerTelemetry::from_delta_report(&report, false, None);
+        report.debug_trace = delta_debug_trace(&report);
+        if let Some(seed) = report_seed {
+            report.input_delta_count = seed.input_delta_count;
+            report.changed_relations = seed.changed_relations;
+            report.coalesced_insert_rows = seed.coalesced_insert_rows;
+            report.coalesced_delete_rows = seed.coalesced_delete_rows;
+            report.canceled_rows = seed.canceled_rows;
+            report.planner_telemetry =
+                DeltaPlannerTelemetry::from_delta_report(&report, false, None);
+            report.debug_trace = delta_debug_trace(&report);
+        }
+
+        Ok(PreparedRelationDeltaCommit {
+            provider,
+            authoritative_relation_store: relation_store,
+            cached_store_slot: cached_store,
+            session_runtime_slot: session_runtime,
+            staged_base_updates,
+            prospective_cached_store,
+            prospective_session_runtime: None,
             report,
         })
     }
@@ -13033,6 +13166,261 @@ mod tests {
                 && p.atom.is_none()
         }));
         Ok(())
+    }
+
+    #[test]
+    fn wfs_and_slot_batched_dag_programs_compile_for_persistent_batching() -> Result<()> {
+        let wfs_program = LogicProgram::compile(
+            r#"
+                #pragma epistemic_mode = faeel
+                pred edge(u32, u32).
+                pred forbidden(u32).
+                pred cyc(u32).
+                edge(1, 2).
+                edge(2, 1).
+                cyc(X) :- edge(X, Y), not know cyc(Y).
+                :- forbidden(X).
+                ?- cyc(X).
+            "#,
+        )?;
+        assert!(wfs_program.is_wfs_plan());
+
+        let slot_dag_program = LogicProgram::compile(
+            r#"
+                pred dag_node(u32).
+                pred dag_inherits(u32, u32).
+                pred prop_a(u32, u32, u32).
+                pred override_mod(u32, u32, u32).
+                pred blocked(u32, u32, u32).
+                pred direct_verdict(u32, u32, u32, u32).
+                pred eff_verdict(u32, u32, u32, u32).
+
+                dag_node(1). dag_node(2). dag_node(3).
+                dag_inherits(2, 1).
+                dag_inherits(3, 2).
+
+                :- prop_a(S, X, 1), prop_a(S, X, 2).
+
+                blocked(S, N, R) :- override_mod(S, N, R).
+                blocked(S, Child, R) :- dag_inherits(Child, Parent), blocked(S, Parent, R).
+                direct_verdict(S, 1, 10, X) :- prop_a(S, X, 1).
+                eff_verdict(S, N, R, X) :- dag_node(N), direct_verdict(S, N, R, X), not blocked(S, N, R).
+                eff_verdict(S, Child, R, X) :- dag_inherits(Child, Parent), eff_verdict(S, Parent, R, X), not blocked(S, Child, R).
+
+                ?- eff_verdict(S, N, R, X).
+            "#,
+        )?;
+        assert_eq!(slot_dag_program.plan_kind_label(), "ordinary");
+        Ok(())
+    }
+
+    #[test]
+    fn wfs_relation_delta_batch_updates_bounds_and_rolls_back_on_constraint_violation() -> Result<()>
+    {
+        let Some(provider) = ground_term_encoding_test_provider() else {
+            return Ok(());
+        };
+        let program = LogicProgram::compile(
+            r#"
+                #pragma epistemic_mode = faeel
+                pred edge(u32, u32).
+                pred forbidden(u32).
+                pred cyc(u32).
+                edge(1, 2).
+                edge(2, 1).
+                cyc(X) :- edge(X, Y), not know cyc(Y).
+                :- forbidden(X).
+                ?- cyc(X).
+            "#,
+        )?;
+        assert!(program.is_wfs_plan());
+
+        let mut base_store = program.create_relation_store(provider.clone())?;
+        let mut cached_store = None;
+        let mut session_runtime = None;
+
+        // Break the 2-cycle by deleting edge(2, 1): cyc(2) becomes False, cyc(1) becomes True.
+        let edge_schema = program.schema("edge").expect("edge schema").clone();
+        let delete_edge = upload_u32_rows(&provider, edge_schema, &[[2, 1]])?;
+        let report = program.apply_relation_delta_batch_with_session_runtime(
+            provider.clone(),
+            &mut base_store,
+            &mut cached_store,
+            &mut session_runtime,
+            vec![(
+                "edge".to_string(),
+                RelationDelta {
+                    insert: None,
+                    delete: Some(delete_edge),
+                },
+            )],
+        )?;
+        assert_eq!(report.changed_relations, 1);
+        assert!(!report.planner_telemetry.cache_reused);
+        assert!(session_runtime.is_none());
+        let materialized = cached_store.as_ref().expect("WFS materialized store");
+        assert!(materialized.is_three_valued());
+        assert_eq!(
+            download_logic_rows(
+                &provider,
+                materialized.as_relation_store().get("cyc").expect("cyc L"),
+            )?,
+            vec![vec![LogicScalarValue::U32(1)]]
+        );
+        assert!(materialized.undefined_tuples(&provider, "cyc")?.is_empty());
+
+        // Inject a constraint violation: must fail and leave authoritative base_store untouched.
+        let forbidden_schema = program
+            .schema("forbidden")
+            .expect("forbidden schema")
+            .clone();
+        let bad_insert = upload_u32_rows(&provider, forbidden_schema, &[[99]])?;
+        let Err(err) = program.apply_relation_delta_batch_with_session_runtime(
+            provider.clone(),
+            &mut base_store,
+            &mut cached_store,
+            &mut session_runtime,
+            vec![(
+                "forbidden".to_string(),
+                RelationDelta {
+                    insert: Some(bad_insert),
+                    delete: None,
+                },
+            )],
+        ) else {
+            panic!("constraint violation must reject WFS delta batch");
+        };
+        assert!(err.to_string().contains("Constraint 0 violated"), "{err}");
+        assert_eq!(
+            provider.validated_logical_row_count(
+                base_store.get("forbidden").expect("base forbidden"),
+            )?,
+            0
+        );
+        assert_eq!(
+            download_logic_rows(&provider, base_store.get("edge").expect("base edge"))?,
+            vec![vec![LogicScalarValue::U32(1), LogicScalarValue::U32(2)]]
+        );
+        // The prior materialized (L, U) snapshot must also remain intact on rollback.
+        let preserved = cached_store
+            .as_ref()
+            .expect("prior WFS materialized store preserved on rollback");
+        assert!(preserved.is_three_valued());
+        assert_eq!(
+            download_logic_rows(
+                &provider,
+                preserved.as_relation_store().get("cyc").expect("cyc L"),
+            )?,
+            vec![vec![LogicScalarValue::U32(1)]]
+        );
+        assert!(preserved.undefined_tuples(&provider, "cyc")?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn slot_keyed_relation_delta_batch_isolates_scenarios_and_rolls_back_conflict() -> Result<()> {
+        let Some(provider) = ground_term_encoding_test_provider() else {
+            return Ok(());
+        };
+        let program = LogicProgram::compile(
+            r#"
+                pred dag_node(u32).
+                pred dag_inherits(u32, u32).
+                pred prop_a(u32, u32, u32).
+                pred override_mod(u32, u32, u32).
+                pred blocked(u32, u32, u32).
+                pred direct_verdict(u32, u32, u32, u32).
+                pred eff_verdict(u32, u32, u32, u32).
+
+                dag_node(1). dag_node(2). dag_node(3).
+                dag_inherits(2, 1).
+                dag_inherits(3, 2).
+
+                :- prop_a(S, X, 1), prop_a(S, X, 2).
+
+                blocked(S, N, R) :- override_mod(S, N, R).
+                blocked(S, Child, R) :- dag_inherits(Child, Parent), blocked(S, Parent, R).
+                direct_verdict(S, 1, 10, X) :- prop_a(S, X, 1).
+                eff_verdict(S, N, R, X) :- dag_node(N), direct_verdict(S, N, R, X), not blocked(S, N, R).
+                eff_verdict(S, Child, R, X) :- dag_inherits(Child, Parent), eff_verdict(S, Parent, R, X), not blocked(S, Child, R).
+
+                ?- eff_verdict(S, N, R, X).
+            "#,
+        )?;
+        let prop_schema = program.schema("prop_a").expect("prop_a schema").clone();
+
+        for batch_size in [1_u32, 16, 64] {
+            let mut base_store = program.create_relation_store(provider.clone())?;
+            let mut cached_store = None;
+            let mut session_runtime = None;
+
+            let rows: Vec<[u32; 3]> = (0..batch_size).map(|slot| [slot, 42, 1]).collect();
+            let insert_buf = upload_u32_rows(&provider, prop_schema.clone(), &rows)?;
+            program.apply_relation_delta_batch_with_session_runtime(
+                provider.clone(),
+                &mut base_store,
+                &mut cached_store,
+                &mut session_runtime,
+                vec![(
+                    "prop_a".to_string(),
+                    RelationDelta {
+                        insert: Some(insert_buf),
+                        delete: None,
+                    },
+                )],
+            )?;
+            let mat = cached_store.as_ref().expect("materialized store");
+            let verdict_buf = mat.as_relation_store().get("eff_verdict").expect("verdict");
+            assert_eq!(
+                provider.validated_logical_row_count(verdict_buf)?,
+                (batch_size as usize) * 3
+            );
+
+            // Inject a conflict in one slot: entire batch rolls back atomically.
+            let mut bad_rows = rows.clone();
+            bad_rows.push([batch_size / 2, 42, 2]);
+            let bad_buf = upload_u32_rows(&provider, prop_schema.clone(), &bad_rows)?;
+            let Err(err) = program.apply_relation_delta_batch_with_session_runtime(
+                provider.clone(),
+                &mut base_store,
+                &mut cached_store,
+                &mut session_runtime,
+                vec![(
+                    "prop_a".to_string(),
+                    RelationDelta {
+                        insert: Some(bad_buf),
+                        delete: None,
+                    },
+                )],
+            ) else {
+                panic!("single conflicting slot must reject batch");
+            };
+            assert!(err.to_string().contains("Constraint 0 violated"), "{err}");
+            assert_eq!(
+                provider
+                    .validated_logical_row_count(base_store.get("prop_a").expect("base prop_a"),)?,
+                batch_size as usize
+            );
+        }
+        Ok(())
+    }
+
+    fn upload_u32_rows<const N: usize>(
+        provider: &CudaKernelProvider,
+        schema: Schema,
+        rows: &[[u32; N]],
+    ) -> Result<CudaBuffer> {
+        if rows.is_empty() {
+            return provider.create_empty_buffer(schema);
+        }
+        let mut cols = vec![Vec::with_capacity(rows.len()); N];
+        for row in rows {
+            for (c, &val) in row.iter().enumerate() {
+                cols[c].push(val);
+            }
+        }
+        let col_slices: Vec<&[u32]> = cols.iter().map(Vec::as_slice).collect();
+        provider.create_buffer_from_u32_columns(&col_slices, schema)
     }
 
     #[test]
