@@ -5,6 +5,7 @@
 //! execution.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use xlog_core::{Schema, XlogError};
@@ -57,6 +58,7 @@ pub struct RelationStore {
 struct VersionedCudaBuffer {
     buffer: CudaBuffer,
     version: u64,
+    cow_shared: AtomicBool,
 }
 
 impl RelationStore {
@@ -92,7 +94,66 @@ impl RelationStore {
         self.relations.get(name).map(|e| &e.buffer)
     }
 
+    /// Create an isolated copy-on-write GPU fork of this store without copying
+    /// owned relation buffers or performing any device-to-host transfers.
+    ///
+    /// Owned columns share their underlying GPU allocations until a relation is
+    /// replaced (`put`/`remove`) or mutably borrowed (`try_get_mut`/`get_mut`),
+    /// at which point copy-on-write materializes a private buffer before in-place
+    /// mutation. External DLPack/Arrow buffers are defensively cloned.
+    pub fn fork_cow(&self) -> xlog_core::Result<Self> {
+        let mut forked = Self::new(Arc::clone(&self.provider));
+        forked.try_reserve_relations(self.relations.len())?;
+        forked.mutation_epoch = self.mutation_epoch;
+
+        for (name, entry) in &self.relations {
+            let buffer = self.provider.retain_buffer_shallow(&entry.buffer)?;
+            entry.cow_shared.store(true, Ordering::Release);
+            forked.relations.insert(
+                name.clone(),
+                VersionedCudaBuffer {
+                    buffer,
+                    version: entry.version,
+                    cow_shared: AtomicBool::new(true),
+                },
+            );
+        }
+        Ok(forked)
+    }
+
+    /// Return `true` when `name` exists and its GPU buffers are currently
+    /// copy-on-write shared with another [`RelationStore`] created via
+    /// [`Self::fork_cow`].
+    pub fn is_cow_shared(&self, name: &str) -> bool {
+        self.relations
+            .get(name)
+            .is_some_and(|entry| entry.cow_shared.load(Ordering::Acquire))
+    }
+
+    /// Get a mutable reference to a relation by name, materializing a private
+    /// GPU copy first if this entry is copy-on-write shared with a forked store.
+    ///
+    /// If copy-on-write cloning fails (for example under GPU memory pressure),
+    /// the store's mutation epoch and relation version remain unchanged.
+    pub fn try_get_mut(&mut self, name: &str) -> xlog_core::Result<Option<&mut CudaBuffer>> {
+        let Some(entry) = self.relations.get_mut(name) else {
+            return Ok(None);
+        };
+        if entry.cow_shared.load(Ordering::Acquire) {
+            let private = self.provider.clone_buffer(&entry.buffer)?;
+            entry.buffer = private;
+            entry.cow_shared.store(false, Ordering::Release);
+        }
+        entry.version = entry.version.saturating_add(1);
+        self.advance_mutation_epoch();
+        Ok(self.relations.get_mut(name).map(|e| &mut e.buffer))
+    }
+
     /// Get a mutable reference to a relation by name
+    ///
+    /// If this entry is copy-on-write shared from [`Self::fork_cow`], a private
+    /// GPU clone is materialized first; prefer [`Self::try_get_mut`] when the
+    /// caller wants to handle GPU allocation errors fallibly.
     ///
     /// # Arguments
     /// * `name` - The name of the relation
@@ -100,15 +161,8 @@ impl RelationStore {
     /// # Returns
     /// `Some(&mut CudaBuffer)` if the relation exists, `None` otherwise
     pub fn get_mut(&mut self, name: &str) -> Option<&mut CudaBuffer> {
-        if self.relations.contains_key(name) {
-            self.advance_mutation_epoch();
-        }
-        self.relations.get_mut(name).map(|e| {
-            // Any mutable access may change the contents; bump the version so cached
-            // indexes can be invalidated conservatively.
-            e.version = e.version.saturating_add(1);
-            &mut e.buffer
-        })
+        self.try_get_mut(name)
+            .expect("copy-on-write GPU buffer clone failed in RelationStore::get_mut")
     }
 
     /// Get a relation by name along with its current version.
@@ -145,8 +199,14 @@ impl RelationStore {
             .get(name.as_str())
             .map(|e| e.version.saturating_add(1))
             .unwrap_or(1);
-        self.relations
-            .insert(name, VersionedCudaBuffer { buffer, version });
+        self.relations.insert(
+            name,
+            VersionedCudaBuffer {
+                buffer,
+                version,
+                cow_shared: AtomicBool::new(false),
+            },
+        );
     }
 
     /// Reserve map capacity for `additional` new relation names.
@@ -181,8 +241,14 @@ impl RelationStore {
     ) -> xlog_core::Result<&CudaBuffer> {
         if !self.relations.contains_key(name) {
             let buffer = self.provider.create_empty_buffer(schema.clone())?;
-            self.relations
-                .insert(name.to_string(), VersionedCudaBuffer { buffer, version: 1 });
+            self.relations.insert(
+                name.to_string(),
+                VersionedCudaBuffer {
+                    buffer,
+                    version: 1,
+                    cow_shared: AtomicBool::new(false),
+                },
+            );
             self.advance_mutation_epoch();
         }
         Ok(&self
@@ -211,16 +277,25 @@ impl RelationStore {
     ) -> xlog_core::Result<&mut CudaBuffer> {
         if !self.relations.contains_key(name) {
             let buffer = self.provider.create_empty_buffer(schema.clone())?;
-            self.relations
-                .insert(name.to_string(), VersionedCudaBuffer { buffer, version: 1 });
+            self.relations.insert(
+                name.to_string(),
+                VersionedCudaBuffer {
+                    buffer,
+                    version: 1,
+                    cow_shared: AtomicBool::new(false),
+                },
+            );
+            self.advance_mutation_epoch();
+            let entry = self
+                .relations
+                .get_mut(name)
+                .expect("Relation must exist after insertion");
+            entry.version = entry.version.saturating_add(1);
+            return Ok(&mut entry.buffer);
         }
-        self.advance_mutation_epoch();
-        let entry = self
-            .relations
-            .get_mut(name)
-            .expect("Relation must exist after insertion");
-        entry.version = entry.version.saturating_add(1);
-        Ok(&mut entry.buffer)
+        Ok(self
+            .try_get_mut(name)?
+            .expect("Relation must exist when contained in store"))
     }
 
     /// Check if a relation exists in the store
@@ -235,6 +310,11 @@ impl RelationStore {
     }
 
     /// Remove a relation from the store
+    ///
+    /// Note: if this entry was copy-on-write shared via [`Self::fork_cow`],
+    /// the returned [`CudaBuffer`] may still share underlying GPU slices with
+    /// sibling forks; clone it before mutating or exporting it to external
+    /// mutable consumers.
     ///
     /// # Arguments
     /// * `name` - The name of the relation
@@ -687,5 +767,95 @@ mod tests {
 
         store.clear();
         assert!(store.is_empty());
+    }
+
+    #[test]
+    fn fork_cow_shares_device_allocations_with_zero_copy_and_isolates_mutations() {
+        let Some((mut parent, provider)) = setup_store() else {
+            return;
+        };
+        let schema = Schema::new(vec![("id".to_string(), ScalarType::U32)]);
+        let buf_a = provider
+            .create_buffer_from_u32_columns(&[&[1, 2, 3]], schema.clone())
+            .expect("buf_a");
+        let buf_b = provider
+            .create_buffer_from_u32_columns(&[&[10, 20]], schema.clone())
+            .expect("buf_b");
+        parent.put("a", buf_a);
+        parent.put("b", buf_b);
+
+        let ptr_a_before = *parent.get("a").unwrap().column(0).unwrap().device_ptr();
+        let ptr_b_before = *parent.get("b").unwrap().column(0).unwrap().device_ptr();
+        let bytes_before = provider.memory().allocated_bytes();
+
+        provider.reset_untracked_metadata_dtoh_count();
+        provider.reset_deterministic_d2h_violations();
+        provider.enable_strict_deterministic_d2h();
+        let mut child = parent.fork_cow().expect("fork_cow");
+        provider.disable_strict_deterministic_d2h();
+
+        assert_eq!(provider.memory().allocated_bytes(), bytes_before);
+        assert_eq!(provider.untracked_metadata_dtoh_count(), 0);
+        assert_eq!(provider.deterministic_d2h_violation_count(), 0);
+        assert_eq!(
+            *child.get("a").unwrap().column(0).unwrap().device_ptr(),
+            ptr_a_before
+        );
+        assert_eq!(
+            *child.get("b").unwrap().column(0).unwrap().device_ptr(),
+            ptr_b_before
+        );
+
+        assert!(parent.is_cow_shared("a"));
+        assert!(child.is_cow_shared("a"));
+        assert!(parent.is_cow_shared("b"));
+        assert!(child.is_cow_shared("b"));
+
+        // Replacing "a" on child isolates child without mutating parent or copying "b".
+        let replacement = provider
+            .create_buffer_from_u32_columns(&[&[99, 100, 101, 102]], schema)
+            .expect("replacement");
+        child.put("a", replacement);
+        assert!(!child.is_cow_shared("a"));
+        assert_eq!(
+            provider
+                .download_column::<u32>(parent.get("a").unwrap(), 0)
+                .unwrap(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            provider
+                .download_column::<u32>(child.get("a").unwrap(), 0)
+                .unwrap(),
+            vec![99, 100, 101, 102]
+        );
+        assert_eq!(
+            *child.get("b").unwrap().column(0).unwrap().device_ptr(),
+            ptr_b_before
+        );
+
+        // Mutable borrow of shared "b" on child triggers copy-on-write privatization.
+        let child_b_mut = child
+            .try_get_mut("b")
+            .expect("try_get_mut")
+            .expect("b exists");
+        let ptr_b_child_after = *child_b_mut.column(0).unwrap().device_ptr();
+        assert_ne!(ptr_b_child_after, ptr_b_before);
+        assert_eq!(
+            *parent.get("b").unwrap().column(0).unwrap().device_ptr(),
+            ptr_b_before
+        );
+        assert_eq!(
+            provider
+                .download_column::<u32>(parent.get("b").unwrap(), 0)
+                .unwrap(),
+            vec![10, 20]
+        );
+        assert_eq!(
+            provider
+                .download_column::<u32>(child.get("b").unwrap(), 0)
+                .unwrap(),
+            vec![10, 20]
+        );
     }
 }

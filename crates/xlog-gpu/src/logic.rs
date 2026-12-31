@@ -769,6 +769,26 @@ impl LogicMaterializedStore {
         self.upper_store.is_some()
     }
 
+    /// Create an isolated copy-on-write GPU fork of this materialized store
+    /// without copying owned relation buffers or recompiling the program.
+    ///
+    /// Both lower (`L`) and three-valued upper (`U`) relation stores retain
+    /// shared references to existing GPU allocations while allowing independent
+    /// hypothesis delta evaluations on the forked snapshot.
+    pub fn fork_cow(&self) -> Result<Self> {
+        let store = self.store.fork_cow()?;
+        let upper_store = self
+            .upper_store
+            .as_ref()
+            .map(RelationStore::fork_cow)
+            .transpose()?;
+        Ok(Self {
+            reusable_state_identity: Arc::clone(&self.reusable_state_identity),
+            store,
+            upper_store,
+        })
+    }
+
     /// Compute the GPU-resident undefined extension `U \ L` for `predicate`.
     ///
     /// Returns `Ok(None)` if `predicate` is absent from the store, an empty GPU buffer
@@ -14370,6 +14390,125 @@ mod tests {
         assert!(preserved.is_three_valued());
         assert_eq!(
             preserved.undefined_tuples(&provider, "cyc")?,
+            vec![
+                vec![LogicScalarValue::U32(1)],
+                vec![LogicScalarValue::U32(2)],
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cow_fork_isolates_wfs_and_ordinary_gpu_hypothesis_deltas_with_zero_copy() -> Result<()> {
+        let Some(provider) = ground_term_encoding_test_provider() else {
+            return Ok(());
+        };
+        let program = LogicProgram::compile(
+            r#"
+                pred edge(u32, u32).
+                pred cyc(u32).
+
+                cyc(X) :- edge(X, Y), not cyc(Y).
+
+                ?- cyc(X).
+            "#,
+        )?;
+        let edge_schema = program.schema("edge").expect("edge schema").clone();
+
+        let mut base_store = program.create_relation_store(provider.clone())?;
+        let mut base_cache = None;
+        let mut base_runtime = None;
+
+        // Commit an initial 2-cycle: both 1 and 2 are undefined in (L, U).
+        let init_edges = upload_u32_rows(&provider, edge_schema.clone(), &[[1, 2], [2, 1]])?;
+        program.apply_relation_delta_batch_with_session_runtime(
+            provider.clone(),
+            &mut base_store,
+            &mut base_cache,
+            &mut base_runtime,
+            vec![(
+                "edge".to_string(),
+                RelationDelta {
+                    insert: Some(init_edges),
+                    delete: None,
+                },
+            )],
+        )?;
+        let parent_mat = base_cache.as_ref().expect("parent WFS materialized store");
+        let parent_edge_ptr = *base_store
+            .get("edge")
+            .expect("parent edge")
+            .column(0)
+            .expect("col 0")
+            .device_ptr();
+        let bytes_before_fork = provider.memory().allocated_bytes();
+
+        provider.reset_untracked_metadata_dtoh_count();
+        provider.reset_deterministic_d2h_violations();
+        provider.enable_strict_deterministic_d2h();
+        let mut fork_base = base_store.fork_cow()?;
+        let mut fork_cache = Some(parent_mat.fork_cow()?);
+        provider.disable_strict_deterministic_d2h();
+
+        assert_eq!(provider.memory().allocated_bytes(), bytes_before_fork);
+        assert_eq!(provider.untracked_metadata_dtoh_count(), 0);
+        assert_eq!(provider.deterministic_d2h_violation_count(), 0);
+        assert_eq!(
+            *fork_base
+                .get("edge")
+                .expect("fork edge")
+                .column(0)
+                .expect("col 0")
+                .device_ptr(),
+            parent_edge_ptr
+        );
+
+        // Hypothesis on fork deletes edge(2, 1) -> cyc(1) becomes true (L={1}, U={1}, undef={}).
+        let del_edge = upload_u32_rows(&provider, edge_schema, &[[2, 1]])?;
+        let mut fork_runtime = None;
+        program.apply_relation_delta_batch_with_session_runtime(
+            provider.clone(),
+            &mut fork_base,
+            &mut fork_cache,
+            &mut fork_runtime,
+            vec![(
+                "edge".to_string(),
+                RelationDelta {
+                    insert: None,
+                    delete: Some(del_edge),
+                },
+            )],
+        )?;
+
+        let fork_mat = fork_cache.as_ref().expect("fork WFS materialized store");
+        assert_eq!(
+            download_logic_rows(
+                &provider,
+                fork_mat.as_relation_store().get("cyc").expect("fork cyc L"),
+            )?,
+            vec![vec![LogicScalarValue::U32(1)]]
+        );
+        assert!(fork_mat.undefined_tuples(&provider, "cyc")?.is_empty());
+
+        // Parent base_store and parent (L, U) materialized snapshot remain completely unchanged.
+        assert_eq!(
+            download_logic_rows(&provider, base_store.get("edge").expect("parent edge"))?,
+            vec![
+                vec![LogicScalarValue::U32(1), LogicScalarValue::U32(2)],
+                vec![LogicScalarValue::U32(2), LogicScalarValue::U32(1)],
+            ]
+        );
+        let parent_mat_after = base_cache.as_ref().expect("parent WFS cache intact");
+        assert!(download_logic_rows(
+            &provider,
+            parent_mat_after
+                .as_relation_store()
+                .get("cyc")
+                .expect("parent cyc L"),
+        )?
+        .is_empty());
+        assert_eq!(
+            parent_mat_after.undefined_tuples(&provider, "cyc")?,
             vec![
                 vec![LogicScalarValue::U32(1)],
                 vec![LogicScalarValue::U32(2)],
