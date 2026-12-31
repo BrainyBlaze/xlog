@@ -1282,6 +1282,15 @@ pub struct CompiledIlpProgram {
     pub(crate) compile_timing: Vec<(&'static str, f64)>,
 }
 
+fn register_logic_bindings(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<LogicProgram>()?;
+    m.add_class::<CompiledLogicProgram>()?;
+    m.add_class::<CompiledConditionedProgram>()?;
+    m.add_class::<LogicRelationSession>()?;
+    logic::rows::register(m)?;
+    pyxlog_provenance::register(m)
+}
+
 #[pymodule]
 #[pyo3(name = "_native")]
 fn pyxlog(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -1312,11 +1321,7 @@ fn pyxlog(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_class::<causal_decoder::PyNativeLogits>()?;
     }
     m.add_class::<CompiledProgram>()?;
-    m.add_class::<LogicProgram>()?;
-    m.add_class::<CompiledLogicProgram>()?;
-    m.add_class::<CompiledConditionedProgram>()?;
-    m.add_class::<LogicRelationSession>()?;
-    logic::rows::register(m)?;
+    register_logic_bindings(m)?;
     #[cfg(feature = "semantic-policy")]
     m.add_class::<semantic_transition::direct_session::PyDirectSemanticSession>()?;
     m.add_class::<semantic_transition::program_image::PySemanticProgramImage>()?;

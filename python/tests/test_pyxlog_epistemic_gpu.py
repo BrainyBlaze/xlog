@@ -64,6 +64,14 @@ def test_session_uses_both_wfs_bounds_and_keeps_them_on_delta_rejection() -> Non
     session.evaluate()
     assert session.undefined_tuples("cyc") == [(1,), (2,)]
     assert session.undefined_tuples("edge") == []
+    targets = [("cyc", (1,)), ("cyc", (2,)), ("cyc", (3,))]
+    proofs = session.explain_many(targets)
+    assert [proof.target.truth for proof in proofs] == ["undefined", "undefined", "false"]
+    support = proofs[0].root().derivations[0].premises
+    assert {p.kind for p in support} == {"positive", "not_know"}
+    modal = next(p for p in support if p.kind == "not_know")
+    assert modal.atom.tuple == (2,) and modal.atom.truth == "undefined"
+    assert proofs[0].node(proofs[0].root_id).atom.tuple == (1,)
     with pytest.raises(KeyError):
         session.undefined_tuples("missing")
     events = []
@@ -89,6 +97,7 @@ def test_session_uses_both_wfs_bounds_and_keeps_them_on_delta_rejection() -> Non
     assert session.undefined_tuples("cyc") == [(1,), (2,)]
     assert sorted(session.export_relation_rows("edge")) == [["1", "2"], ["2", "1"]]
     assert session.export_relation_rows("forbidden") == []
+    assert session.explain(*targets[0]).to_dict() == proofs[0].to_dict()
 
     stats = session.apply_relation_delta_debug(
         [{"name": "edge", "delete_columns": [column(2), column(1)]}],
@@ -97,6 +106,8 @@ def test_session_uses_both_wfs_bounds_and_keeps_them_on_delta_rejection() -> Non
     assert stats["equivalent_to_full_recompute"] is True
     assert session.undefined_tuples("cyc") == []
     assert session.export_relation_rows("cyc") == [["1"]]
+    assert [g.target.truth for g in session.explain_many(targets)] == ["true", "false", "false"]
+    assert [g.target.truth for g in proofs] == ["undefined", "undefined", "false"]
     session.apply_relation_delta("edge", insert_columns=[column(2), column(1)])
     session.evaluate()
     assert session.undefined_tuples("cyc") == [(1,), (2,)]

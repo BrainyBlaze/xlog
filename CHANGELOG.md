@@ -10,11 +10,14 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- *(pyxlog-cpu)* preserve the symbol actually examined during a read-only explanation when the caller provides a changing Python sequence.
+
 - *(solve)* validate the entire assumption list and the logical variable count before returning a contradictory pair. Reject malformed or repeated literals in GPU cores.
 - *(logic,gpu)* guard shared-variable epistemic constraint desugaring (`xlog_logic::non_crisp_epistemic_predicates` in `execution_normalize.rs` and `xlog-gpu/src/logic.rs`) against predicates in non-monotone WFS negation/aggregation cycles (`L != U`) and their transitive dependents, preventing constraints such as `:- possible cyc(X), active(X).` from silently collapsing onto `L` while skipping SCC analysis when no shared-variable epistemic constraint is present
 
 ### Added
 
+- *(pyxlog)* explain typed targets from a session snapshot with `explain` or `explain_many`. A batch shares relation downloads. Provider metadata reads are visible separately from payload statistics.
 - *(pyxlog)* evaluate persistent WFS sessions, export undefined tuples, compare both query bounds in delta diagnostics and expose immutable constraint samples on rejection.
 
 - *(pyxlog)* add `GpuSatSession` to solve repeated assumption sets and extract minimal cores without uploading the base clauses again.

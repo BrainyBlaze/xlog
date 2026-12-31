@@ -42,6 +42,19 @@ def test_runtime_methods_are_native_descriptors() -> None:
     assert pyxlog.ConstraintViolation is native.ConstraintViolation
     assert pyxlog.ConstraintViolationError is native.ConstraintViolationError
     assert issubclass(pyxlog.ConstraintViolationError, RuntimeError)
+    for name in (
+        "ProvenanceAtom",
+        "PremiseRef",
+        "DerivationStep",
+        "ProvenanceNode",
+        "WhyProvenanceDag",
+    ):
+        assert getattr(pyxlog, name) is getattr(native, name)
+    assert pyxlog.DEFAULT_MAX_DERIVATIONS_PER_ATOM == native.DEFAULT_MAX_DERIVATIONS_PER_ATOM
+    for name in ("explain", "explain_many", "untracked_metadata_dtoh_count"):
+        method = vars(native.LogicRelationSession)[name]
+        assert inspect.ismethoddescriptor(method)
+        assert method.__objclass__ is native.LogicRelationSession
 
     for method_name in (
         "undefined_tuples",
@@ -59,6 +72,12 @@ def test_runtime_methods_are_native_descriptors() -> None:
 
 
 def test_runtime_api_signatures_keep_public_controls() -> None:
+    for method in (pyxlog.LogicRelationSession.explain, pyxlog.LogicRelationSession.explain_many):
+        params = inspect.signature(method).parameters
+        assert params["max_depth"].default == 16
+        assert params["max_derivations_per_atom"].default == pyxlog.DEFAULT_MAX_DERIVATIONS_PER_ATOM
+        assert params["max_nodes"].default is None
+
     for cls in (pyxlog.CompiledLogicProgram, pyxlog.LogicRelationSession):
         params = inspect.signature(cls.evaluate).parameters
         for name in (

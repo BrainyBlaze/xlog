@@ -1,0 +1,16 @@
+[package]
+name = "pyxlog-provenance"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Shared native Python tuple validation and proof graphs for XLOG"
+
+[dependencies]
+pyo3.workspace = true
+xlog-core = { workspace = true, default-features = false }
+xlog-provenance.workspace = true
+
+[lints]
+workspace = true

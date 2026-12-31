@@ -16,6 +16,7 @@ doctest = false
 
 [dependencies]
 pyo3 = { workspace = true, features = ["multiple-pymethods"] }
+pyxlog-provenance = { path = "../pyxlog-provenance" }
 cudarc = { workspace = true }
 rand = "0.8"
 ed25519-dalek = { version = "2.2", features = ["rand_core"] }
