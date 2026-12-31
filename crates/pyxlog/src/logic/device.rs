@@ -16,7 +16,7 @@ use crate::{
 
 /// One CUDA column, or the logical row count of its table.
 #[pyclass(frozen, module = "pyxlog._native")]
-pub(super) struct DeviceColumn {
+pub(crate) struct DeviceColumn {
     table: Arc<DlpackTable>,
     index: Option<usize>,
     ordinal: usize,
@@ -100,37 +100,48 @@ impl DeviceRelation {
         provider: &CudaKernelProvider,
         buffer: CudaBuffer,
     ) -> PyResult<Py<Self>> {
-        let ordinal = provider.device().ordinal();
         let capacity = buffer.num_rows();
-        let schema = buffer.schema().clone();
-        let table = Arc::new(provider.to_dlpack_table(buffer));
-        let column = |index, scalar_type, length| {
-            Py::new(
-                py,
-                DeviceColumn {
-                    table: table.clone(),
-                    index,
-                    ordinal,
-                    scalar_type: types::scalar_type_name(scalar_type),
-                    shape: (length,),
-                },
-            )
-        };
-        let columns = schema
-            .columns
-            .iter()
-            .enumerate()
-            .map(|(i, (_, ty))| column(Some(i), ty, capacity))
-            .collect::<PyResult<Vec<_>>>()?;
+        let (columns, row_count) = device_columns(py, provider, buffer)?;
         Py::new(
             py,
             Self {
                 capacity,
                 columns: PyTuple::new(py, columns)?.unbind(),
-                row_count: column(None, &ScalarType::U32, 1)?,
+                row_count,
             },
         )
     }
+}
+
+/// Wrap caller-owned storage. The caller must detach any writable aliases.
+pub(crate) fn device_columns(
+    py: Python<'_>,
+    provider: &CudaKernelProvider,
+    buffer: CudaBuffer,
+) -> PyResult<(Vec<Py<DeviceColumn>>, Py<DeviceColumn>)> {
+    let ordinal = provider.device().ordinal();
+    let capacity = buffer.num_rows();
+    let schema = buffer.schema().clone();
+    let table = Arc::new(provider.to_dlpack_table(buffer));
+    let column = |index, scalar_type, length| {
+        Py::new(
+            py,
+            DeviceColumn {
+                table: table.clone(),
+                index,
+                ordinal,
+                scalar_type: types::scalar_type_name(scalar_type),
+                shape: (length,),
+            },
+        )
+    };
+    let columns = schema
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(i, (_, ty))| column(Some(i), ty, capacity))
+        .collect::<PyResult<Vec<_>>>()?;
+    Ok((columns, column(None, &ScalarType::U32, 1)?))
 }
 
 /// Device-resident lower (true) and upper (possible) relation bounds.

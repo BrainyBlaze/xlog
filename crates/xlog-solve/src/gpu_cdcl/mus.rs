@@ -1,9 +1,10 @@
+use super::assumptions::AssumptionReport;
 use super::{
-    remaining_conflict_budget, AssumptionVerdict, GpuCdclAssumptionOutcome, GpuCdclSolver,
-    GpuCdclWorkspace,
+    GpuCdclSolver, GpuCdclWorkspace, SAT_STATUS_BUDGET_EXHAUSTED, SAT_STATUS_SAT,
+    SAT_STATUS_TRIMMED, SAT_STATUS_UNSAT,
 };
 use crate::{GpuCnf, Literal};
-use xlog_core::Result;
+use xlog_core::{Result, XlogError};
 
 /// Result of minimizing a set of assumptions against a fixed base formula.
 ///
@@ -43,7 +44,7 @@ impl GpuCdclSolver {
     ///
     /// The base CNF stays on the device. One initial solve and at most one deletion
     /// check per member of its core reuse the same workspace. The conflict budget
-    /// spans all calls, with zero meaning unlimited. Capacity and device failures
+    /// spans all trials in one launch, with zero meaning unlimited. Capacity and device failures
     /// propagate as errors. Minimality is by inclusion, with no cardinality guarantee.
     pub fn extract_mus_ws(
         &self,
@@ -53,179 +54,81 @@ impl GpuCdclSolver {
         assumptions: &[Literal],
         max_conflicts: u32,
     ) -> Result<GpuMusOutcome> {
-        match self.solve_assumptions_ws(ws, cnf, num_vars, assumptions, max_conflicts)? {
-            GpuCdclAssumptionOutcome::Sat {
-                assignment,
-                conflicts,
-            } => Ok(GpuMusOutcome::Sat {
-                assignment,
-                conflicts: u64::from(conflicts),
-            }),
-            GpuCdclAssumptionOutcome::BudgetExhausted { conflicts } => {
-                Ok(GpuMusOutcome::BudgetExhausted {
-                    conflicts: u64::from(conflicts),
-                })
-            }
-            GpuCdclAssumptionOutcome::Unsat { core, conflicts } => minimize_core(
-                core,
-                u64::from(conflicts),
-                max_conflicts,
-                |trial, budget| self.check_assumptions(ws, cnf, trial, budget),
-            ),
-        }
+        let report = self.host_assumptions(ws, cnf, num_vars, assumptions, max_conflicts, true)?;
+        report.into_mus(|| self.read_assignment(ws, num_vars))
     }
 }
 
-fn minimize_core(
-    mut core: Vec<Literal>,
-    mut conflicts: u64,
-    max_conflicts: u32,
-    mut check: impl FnMut(&[Literal], u32) -> Result<(AssumptionVerdict, u32)>,
-) -> Result<GpuMusOutcome> {
-    // Deleting a necessary literal stays satisfiable as the core shrinks.
-    // Track literals by identity because the kernel can reorder the next core.
-    let mut trial = Vec::with_capacity(core.len());
-    for candidate in core.clone() {
-        if !core.contains(&candidate) {
-            continue;
-        }
-        let Some(budget) = remaining_conflict_budget(max_conflicts, conflicts) else {
-            return Ok(GpuMusOutcome::TrimmedWithinBudget { core, conflicts });
-        };
-        trial.clear();
-        trial.extend(core.iter().copied().filter(|&lit| lit != candidate));
-        let (verdict, used) = check(&trial, budget)?;
-        conflicts += u64::from(used);
-        match verdict {
-            AssumptionVerdict::Sat => {}
-            AssumptionVerdict::Unsat(smaller) => core = smaller,
-            AssumptionVerdict::BudgetExhausted => {
-                return Ok(GpuMusOutcome::TrimmedWithinBudget { core, conflicts });
-            }
+impl AssumptionReport {
+    fn into_mus(
+        self,
+        read_assignment: impl FnOnce() -> Result<Vec<bool>>,
+    ) -> Result<GpuMusOutcome> {
+        let conflicts = self.conflicts;
+        match self.status {
+            SAT_STATUS_SAT => Ok(GpuMusOutcome::Sat {
+                assignment: read_assignment()?,
+                conflicts,
+            }),
+            SAT_STATUS_UNSAT => Ok(GpuMusOutcome::Minimal {
+                core: self.core,
+                conflicts,
+            }),
+            SAT_STATUS_TRIMMED if !self.core.is_empty() => Ok(GpuMusOutcome::TrimmedWithinBudget {
+                core: self.core,
+                conflicts,
+            }),
+            SAT_STATUS_BUDGET_EXHAUSTED => Ok(GpuMusOutcome::BudgetExhausted { conflicts }),
+            other => Err(XlogError::Kernel(format!(
+                "Invalid GPU minimization status {other}"
+            ))),
         }
     }
-    Ok(GpuMusOutcome::Minimal { core, conflicts })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Clause, SolveInstance};
-    use xlog_core::XlogError;
 
     #[test]
-    fn deletion_is_minimal_for_every_two_variable_truth_table_and_assumption_set() {
-        let literals = [
-            Literal::positive(0),
-            Literal::negative(0),
-            Literal::positive(1),
-            Literal::negative(1),
-        ];
-        let assignments = [[false, false], [false, true], [true, false], [true, true]];
-        for excluded in 0..16 {
-            // Each clause rules out exactly one assignment.
-            let clauses = assignments
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| excluded & (1 << i) != 0)
-                .map(|(_, &[x, y])| Clause::new(vec![Literal::new(0, x), Literal::new(1, y)]))
-                .collect();
-            let cnf = SolveInstance::new(2, clauses);
-            let has_model = |assumptions: &[Literal]| {
-                assignments
-                    .iter()
-                    .any(|a| cnf.is_satisfied(a) && assumptions.iter().all(|lit| lit.eval(a)))
-            };
-            for selected in 0..16 {
-                let input: Vec<_> = literals
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| selected & (1 << i) != 0)
-                    .map(|(_, &lit)| lit)
-                    .collect();
-                if has_model(&input) {
-                    continue;
-                }
-                let result = minimize_core(input.clone(), 0, 0, |trial, budget| {
-                    assert_eq!(budget, 0);
-                    let verdict = if has_model(trial) {
-                        AssumptionVerdict::Sat
-                    } else {
-                        AssumptionVerdict::Unsat(trial.iter().rev().copied().collect())
-                    };
-                    Ok((verdict, 0))
-                })
-                .unwrap();
-                let GpuMusOutcome::Minimal { core, .. } = result else {
-                    panic!("unlimited minimization returned {result:?}");
-                };
-                assert!(core.iter().all(|lit| input.contains(lit)));
-                assert!(!has_model(&core));
-                for index in 0..core.len() {
-                    let mut subset = core.clone();
-                    subset.remove(index);
-                    assert!(has_model(&subset));
-                }
+    fn only_a_proven_unsatisfiable_base_has_an_empty_minimal_core() {
+        let conflicts = u64::from(u32::MAX) + 1;
+        let decode = |status, core| {
+            AssumptionReport {
+                status,
+                conflicts,
+                core,
             }
-        }
-    }
-
-    #[test]
-    fn interrupted_deletion_retains_the_last_proven_core_and_counts_all_conflicts() {
-        let [a, b, c, d] = [0, 1, 2, 3].map(Literal::positive);
-        let result = minimize_core(vec![a, b, c, d], 2, 5, |trial, budget| {
-            if budget == 3 {
-                assert_eq!(trial, [b, c, d]);
-                return Ok((AssumptionVerdict::Unsat(vec![d, c]), 1));
-            }
-            assert_eq!(budget, 2);
-            assert_eq!(trial, [d]);
-            Ok((AssumptionVerdict::BudgetExhausted, 2))
-        })
-        .unwrap();
+            .into_mus(|| panic!("assignments are only valid for SAT"))
+        };
         assert_eq!(
-            result,
-            GpuMusOutcome::TrimmedWithinBudget {
-                core: vec![d, c],
-                conflicts: 5
-            }
-        );
-
-        let stopped = minimize_core(vec![a], 1, 1, |_, _| {
-            panic!("zero must not disable the cap")
-        })
-        .unwrap();
-        assert_eq!(
-            stopped,
-            GpuMusOutcome::TrimmedWithinBudget {
-                core: vec![a],
-                conflicts: 1
-            }
-        );
-        let done = minimize_core(vec![a], 0, 1, |trial, _| {
-            assert!(trial.is_empty());
-            Ok((AssumptionVerdict::Unsat(vec![]), 1))
-        })
-        .unwrap();
-        assert_eq!(
-            done,
+            decode(SAT_STATUS_UNSAT, vec![]).unwrap(),
             GpuMusOutcome::Minimal {
                 core: vec![],
-                conflicts: 1
+                conflicts
             }
         );
+        assert_eq!(
+            decode(SAT_STATUS_BUDGET_EXHAUSTED, vec![]).unwrap(),
+            GpuMusOutcome::BudgetExhausted { conflicts }
+        );
+        let core = vec![Literal::negative(1)];
+        assert_eq!(
+            decode(SAT_STATUS_TRIMMED, core.clone()).unwrap(),
+            GpuMusOutcome::TrimmedWithinBudget { core, conflicts }
+        );
+        assert!(decode(SAT_STATUS_TRIMMED, vec![]).is_err());
+        assert!(decode(-1, vec![]).is_err());
     }
 
     #[test]
-    fn deletion_propagates_solver_failures() {
-        let result = minimize_core(vec![Literal::positive(0)], 0, 0, |_, _| {
-            Err(XlogError::CapacityExceeded {
-                context: "learned clause arena".into(),
-                required: 2,
-                limit: 1,
-                unit: "clauses".into(),
-            })
-        });
-        assert!(matches!(result, Err(XlogError::CapacityExceeded { .. })));
+    fn a_failed_model_read_does_not_return_sat() {
+        let report = AssumptionReport {
+            status: SAT_STATUS_SAT,
+            conflicts: 0,
+            core: vec![],
+        };
+        let outcome = report.into_mus(|| Err(XlogError::Kernel("assignment read failed".into())));
+        assert!(matches!(outcome, Err(XlogError::Kernel(_))));
     }
 }

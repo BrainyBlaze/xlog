@@ -10,6 +10,8 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- *(solve)* keep GPU watch traversal convergent across partial chunks and check that reusable CDCL workspaces fit the configured storage for learned clauses, literals and proofs.
+
 - *(pyxlog-cpu)* preserve the symbol actually examined during a read-only explanation when the caller provides a changing Python sequence.
 
 - *(solve)* validate the entire assumption list and the logical variable count before returning a contradictory pair. Reject malformed or repeated literals in GPU cores.
@@ -23,6 +25,7 @@ All notable changes to this project are documented in this file.
 - *(pyxlog)* explain typed targets from a session snapshot with `explain` or `explain_many`. A batch shares relation downloads. Provider metadata reads are visible separately from payload statistics.
 - *(pyxlog)* evaluate persistent WFS sessions, export undefined tuples, compare both query bounds in delta diagnostics and expose immutable constraint samples on rejection.
 
+- *(solve, pyxlog)* minimize signed assumptions in one GPU launch. `GpuSatSession.extract_mus_device` accepts a CUDA DLPack vector and returns independently owned core, count, status, error and conflict tensors.
 - *(pyxlog)* add `GpuSatSession` to solve repeated assumption sets and extract minimal cores without uploading the base clauses again.
 - *(solve)* add `GpuCdclSolver::extract_mus_ws` for inclusion-minimal unsatisfiable assumptions on a resident CNF. Conflict limits apply across deletion checks and distinguish an unminimized core from an undecided solve.
 - *(pyxlog,pyxlog-cpu)* expose the source revision, enabled Cargo features and compiled CUDA targets through `__git_sha__`, `__features__` and `__cuda_arch__` on both Python packages
