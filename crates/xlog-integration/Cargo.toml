@@ -20,7 +20,7 @@ xlog-stats.workspace = true
 bytemuck = "1.14"
 
 [dev-dependencies]
-rand = "0.8"
+rand = "0.10"
 rand_chacha = "0.3"
 serde_json.workspace = true
 # cudarc::driver::sys is needed for raw column device-to-host transfers in the

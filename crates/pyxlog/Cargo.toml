@@ -18,7 +18,7 @@ doctest = false
 pyo3 = { workspace = true, features = ["multiple-pymethods"] }
 pyxlog-provenance = { path = "../pyxlog-provenance" }
 cudarc = { workspace = true }
-rand = "0.8"
+rand = "0.10"
 ed25519-dalek = { version = "2.2", features = ["rand_core"] }
 sha2 = "0.11"
 serde = { version = "1", features = ["derive"] }
