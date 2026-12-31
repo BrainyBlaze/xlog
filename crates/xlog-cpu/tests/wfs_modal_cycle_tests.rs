@@ -94,6 +94,29 @@ fn cyclic_negated_modal_wfs_converges_and_matches_ordinary_negation() {
             session.truth_value("cyc", &[ScalarValue::U32(2)]),
             TruthValue::False
         );
+
+        // A true head can use the false neighbor (3), never the undefined one (2).
+        let delta = EdbDelta::new()
+            .insert("edge", u32_tuple(&[1, 3]))
+            .insert("edge", u32_tuple(&[2, 2]));
+        session.apply_delta(&delta).unwrap();
+        assert_eq!(
+            session.truth_value("cyc", &[ScalarValue::U32(2)]),
+            TruthValue::Undefined
+        );
+        let dag = session.explain("cyc", &[ScalarValue::U32(1)], 4).unwrap();
+        assert_eq!(dag.target.truth, TruthValue::True);
+        assert_eq!(
+            dag.root().derivations.len(),
+            1,
+            "unsupported proof for {rule}"
+        );
+        let guard = dag.root().derivations[0]
+            .premises
+            .iter()
+            .find(|premise| premise.kind == kind)
+            .expect("negative premise");
+        assert_eq!(guard.atom.as_ref().unwrap().tuple, u32_tuple(&[3]));
     }
 }
 
