@@ -399,10 +399,7 @@ impl Executor {
     /// On return, `self.store` holds exact `R_new[p]` for every `p` in this SCC, and
     /// `del_deltas`, `ins_deltas`, and `old_snapshots` are updated with this SCC's
     /// exact net changes for downstream strata.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "DRed SCC execution threads the SCC rules, recursion flag, and cross-stratum delta/snapshot maps explicitly"
-    )]
+    /// Execute DRed on a monotone SCC.
     fn seed_buffer_from_base_facts(
         &self,
         base_facts: Option<&RelationStore>,
@@ -436,6 +433,10 @@ impl Executor {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "DRed SCC execution threads the SCC rules, recursion flag, cross-stratum delta/snapshot maps, and optional base facts explicitly"
+    )]
     pub(crate) fn execute_dred_monotone_scc(
         &mut self,
         rules: &[CompiledRule],

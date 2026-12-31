@@ -248,17 +248,23 @@ impl Executor {
         plan: &ExecutionPlan,
         deltas: &HashMap<String, RelationDelta>,
     ) -> Result<DeltaRecomputeStats> {
-        self.apply_deltas_and_recompute_with_base_facts(plan, deltas, None)
+        let (stats, _) = self.apply_deltas_and_recompute_with_base_facts(plan, deltas, None)?;
+        Ok(stats)
     }
 
     /// Apply base-relation deltas and recompute affected SCCs while preserving
     /// extensional base facts from `base_facts` for hybrid EDB+IDB predicates.
+    ///
+    /// Returns the recompute telemetry along with the updated extensional base
+    /// buffers for any directly-mutated hybrid EDB+IDB predicates so callers
+    /// can stage or retain authoritative base storage without duplicating
+    /// delta application.
     pub fn apply_deltas_and_recompute_with_base_facts(
         &mut self,
         plan: &ExecutionPlan,
         deltas: &HashMap<String, RelationDelta>,
         base_facts: Option<&RelationStore>,
-    ) -> Result<DeltaRecomputeStats> {
+    ) -> Result<(DeltaRecomputeStats, HashMap<String, CudaBuffer>)> {
         self.config.validate_execution_quotas()?;
         let owns_timer = self.eval_started_at.is_none();
         if owns_timer {
@@ -390,9 +396,9 @@ impl Executor {
         plan: &ExecutionPlan,
         deltas: &HashMap<String, RelationDelta>,
         base_facts: Option<&RelationStore>,
-    ) -> Result<DeltaRecomputeStats> {
+    ) -> Result<(DeltaRecomputeStats, HashMap<String, CudaBuffer>)> {
         if deltas.is_empty() {
-            return Ok(DeltaRecomputeStats::default());
+            return Ok((DeltaRecomputeStats::default(), HashMap::new()));
         }
         self.check_eval_timeout("delta recompute")?;
 
@@ -520,13 +526,16 @@ impl Executor {
         let recompute_sccs = classification.recompute;
 
         if affected.is_empty() {
-            return Ok(DeltaRecomputeStats {
-                changed_relations: deltas.len(),
-                has_deletes,
-                affected_sccs: 0,
-                recomputed_sccs: 0,
-                incremental_sccs: 0,
-            });
+            return Ok((
+                DeltaRecomputeStats {
+                    changed_relations: deltas.len(),
+                    has_deletes,
+                    affected_sccs: 0,
+                    recomputed_sccs: 0,
+                    incremental_sccs: 0,
+                },
+                updated_hybrid_bases,
+            ));
         }
 
         // 3) Execute affected SCCs in topological stratum order:
@@ -653,13 +662,16 @@ impl Executor {
             }
         }
 
-        Ok(DeltaRecomputeStats {
-            changed_relations: deltas.len(),
-            has_deletes,
-            affected_sccs: affected.len(),
-            recomputed_sccs: executed_recompute_sccs,
-            incremental_sccs: affected.len().saturating_sub(executed_recompute_sccs),
-        })
+        Ok((
+            DeltaRecomputeStats {
+                changed_relations: deltas.len(),
+                has_deletes,
+                affected_sccs: affected.len(),
+                recomputed_sccs: executed_recompute_sccs,
+                incremental_sccs: affected.len().saturating_sub(executed_recompute_sccs),
+            },
+            updated_hybrid_bases,
+        ))
     }
 
     pub(crate) fn collect_scan_rels(node: &RirNode, out: &mut Vec<RelId>) {
