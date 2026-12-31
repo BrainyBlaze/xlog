@@ -618,6 +618,11 @@ impl Executor {
         &mut self.store
     }
 
+    /// Consume the executor and return its owned relation store without cloning buffers.
+    pub fn into_store(self) -> RelationStore {
+        self.store
+    }
+
     /// Get a mutable reference to the ILP registry.
     pub fn ilp_registry_mut(&mut self) -> &mut IlpRegistry {
         &mut self.ilp_registry
