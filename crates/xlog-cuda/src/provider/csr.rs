@@ -46,8 +46,10 @@ impl CudaKernelProvider {
     /// - `row_col` and `col_col` must have type `ScalarType::U32` or `ScalarType::Symbol`.
     /// - `weight_col`, when `Some(idx)`, must have type `ScalarType::F32`.
     /// - When `input` is already canonically sorted by `(row_col, col_col)` and
-    ///   uses XLOG-owned columns, skips radix sort and shallow-retains
-    ///   `col_indices`, optional `weights`, and `d_num_edges` with zero D2D copies.
+    ///   uses XLOG-owned columns with exact byte length `row_cap * 4`, skips radix
+    ///   sort and shallow-retains `col_indices` and optional `weights` with zero
+    ///   D2D copies (`d_num_edges` is always a fresh `[1] u32` clamped to
+    ///   `edge_capacity` so the input count is never mutated or aliased).
     /// - Otherwise runs stream-ordered [`Self::sort_recorded`] on `[row_col, col_col]`
     ///   before computing `row_offsets` on `launch_stream`.
     pub fn pack_csr_on_stream(
