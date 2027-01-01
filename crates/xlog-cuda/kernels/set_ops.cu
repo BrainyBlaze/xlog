@@ -102,7 +102,7 @@ extern "C" __global__ void sorted_diff_mark(
     // Binary search in b for val
     uint32_t lo = 0, hi = b_len;
     while (lo < hi) {
-        uint32_t mid = (lo + hi) / 2;
+        uint32_t mid = lo + ((hi - lo) >> 1);
         if (b[mid] < val) {
             lo = mid + 1;
         } else {

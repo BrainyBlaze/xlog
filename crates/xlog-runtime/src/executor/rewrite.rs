@@ -391,6 +391,15 @@ impl Executor {
         Ok((old_buf, updated))
     }
 
+    fn has_delete_rows(&self, deltas: &HashMap<String, RelationDelta>) -> Result<bool> {
+        for delete in deltas.values().filter_map(|delta| delta.delete.as_ref()) {
+            if self.buffer_row_count(delete)? > 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn apply_deltas_and_recompute_body(
         &mut self,
         plan: &ExecutionPlan,
@@ -402,9 +411,7 @@ impl Executor {
         }
         self.check_eval_timeout("delta recompute")?;
 
-        let has_deletes = deltas
-            .values()
-            .any(|d| d.delete.as_ref().map(|b| !b.is_empty()).unwrap_or(false));
+        let has_deletes = self.has_delete_rows(deltas)?;
         let use_dred = dred_ivm_enabled()?;
         let non_identity_idb_heads = self.non_identity_idb_heads(plan);
 
@@ -1013,6 +1020,47 @@ impl Executor {
             }
         }
     }
+}
+
+#[test]
+fn padded_delete_triggers_deletion_planning_only_for_live_rows() -> Result<()> {
+    use std::sync::Arc;
+    use xlog_core::MemoryBudget;
+    use xlog_cuda::CudaProviderBuilder;
+
+    let provider = match CudaProviderBuilder::new(0, MemoryBudget::with_limit(1 << 30)).build() {
+        Ok(provider) => Arc::new(provider),
+        Err(error) if std::env::var("XLOG_REQUIRE_CUDA").as_deref() != Ok("1") => {
+            eprintln!("Skipping delete planning test because CUDA is unavailable ({error})");
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+    let mut compiler = xlog_logic::Compiler::new();
+    let plan = compiler.compile("pred fact(u32). pred visible(u32). visible(X) :- fact(X).")?;
+    let mut executor = Executor::new(provider.clone());
+    for (name, id) in compiler.rel_ids() {
+        executor.register_relation(*id, name);
+    }
+    let facts = |values: &[u32]| {
+        provider.create_buffer_from_u32_columns(&[values], compiler.schemas()["fact"].clone())
+    };
+    executor.put_relation("fact", facts(&[1, 2])?);
+    executor.execute_plan(&plan)?;
+
+    let all = facts(&[1, 2])?;
+    for (keep, expected_delete) in [(&[1, 2][..], false), (&[2][..], true)] {
+        let delete = provider.diff_gpu(&all, &facts(keep)?)?;
+        assert_eq!(delete.num_rows(), 2);
+        assert!(delete.cached_row_count().is_none());
+        let delta = RelationDelta::new(None, Some(delete));
+        let updates = HashMap::from([("fact".to_string(), delta)]);
+        let stats = executor.apply_deltas_and_recompute(&plan, &updates)?;
+        assert_eq!(stats.has_deletes, expected_delete);
+        let visible = executor.store().get("visible").expect("derived rows");
+        assert_eq!(provider.download_column::<u32>(visible, 0)?, keep);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
