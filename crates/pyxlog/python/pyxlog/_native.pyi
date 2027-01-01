@@ -3128,6 +3128,14 @@ class IlpProgramFactory:
     """Factory for compiling ILP programs."""
 
     @staticmethod
+    def replace_learnable_rule(source: str, mask_name: str, rule: str) -> str:
+        """Substitute one named learnable declaration, preserving surrounding text.
+
+        Raises ValueError for invalid source syntax or a missing or ambiguous mask.
+        """
+        ...
+
+    @staticmethod
     def compile(
         source: str,
         device: int = 0,
@@ -3405,7 +3413,11 @@ class CompiledIlpProgram:
         ...
 
     def commit_induced_rule(self, rule_source: str) -> None:
-        """Append *rule_source* to the base program and recompile."""
+        """Remove templates, append the rule and evaluate on the existing provider.
+
+        On success, uploaded relations persist and candidate IDs, masks and
+        tags are reset. On failure, the previous program remains usable.
+        """
         ...
 
     def induce_exact_native(

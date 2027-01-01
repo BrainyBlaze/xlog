@@ -450,20 +450,70 @@ fn extract_tmj_meta_for_mask(plan: &ExecutionPlan, mask_name: Option<&str>) -> T
     }
 }
 
-fn strip_learnable_declarations(source: &str) -> String {
-    source
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("learnable("))
-        .collect::<Vec<_>>()
-        .join("\n")
+/// A named trial replaces just the requested template. Committing to the
+/// program removes the templates and appends the learned rule to its facts.
+fn induced_source(source: &str, target: Option<&str>, rule: &str) -> PyResult<String> {
+    let mut rewritten = String::with_capacity(source.len());
+    let mut cursor = 0;
+    for (name, span) in xlog_logic::parser::learnable_rule_spans(source).map_err(types::val_err)? {
+        if target.is_some_and(|mask| mask != name) {
+            continue;
+        }
+        rewritten.push_str(&source[cursor..span.start]);
+        if target.is_some() {
+            if cursor != 0 {
+                return Err(PyValueError::new_err(format!(
+                    "Multiple learnable declarations for mask '{name}'"
+                )));
+            }
+            rewritten.push_str(rule);
+        }
+        cursor = span.end;
+    }
+    rewritten.push_str(&source[cursor..]);
+    match target {
+        Some(name) if cursor == 0 => Err(PyValueError::new_err(format!(
+            "No learnable declaration for mask '{name}'"
+        ))),
+        Some(_) => Ok(rewritten),
+        None => {
+            rewritten.push('\n');
+            rewritten.push_str(rule);
+            Ok(rewritten)
+        }
+    }
 }
 
-fn extract_learnable_declarations(source: &str) -> String {
-    source
-        .lines()
-        .filter(|line| line.trim_start().starts_with("learnable("))
-        .collect::<Vec<_>>()
-        .join("\n")
+fn load_ilp_relations(
+    ast: &AstProgram,
+    provider: &CudaKernelProvider,
+    executor: &mut Executor,
+    schemas: &HashMap<String, Schema>,
+    overrides: &HashMap<String, xlog_cuda::CudaBuffer>,
+) -> xlog_core::Result<()> {
+    for (name, schema) in schemas {
+        let empty = provider.create_empty_buffer(schema.clone())?;
+        executor.store_mut().put(name, empty);
+    }
+    load_facts_into_store(ast, provider, executor, schemas)?;
+    for (name, stored) in overrides {
+        let prior = stored.schema();
+        let Some(schema) = schemas.get(name).filter(|schema| {
+            schema.columns == prior.columns && schema.key_columns == prior.key_columns
+        }) else {
+            return Err(xlog_core::XlogError::Execution(format!(
+                "Uploaded relation '{name}' no longer matches the compiled schema"
+            )));
+        };
+        let mut live = provider.clone_buffer(stored)?;
+        // A concrete head can replace generated sort labels with variable
+        // names. Apply them only to the new executor's private copy.
+        if live.schema() != schema {
+            live.set_schema(schema.clone());
+        }
+        executor.put_relation(name, live);
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -472,6 +522,12 @@ fn extract_learnable_declarations(source: &str) -> String {
 
 #[pymethods]
 impl IlpProgramFactory {
+    /// Replace one named template without disturbing adjacent declarations or comments.
+    #[staticmethod]
+    pub fn replace_learnable_rule(source: &str, mask_name: &str, rule: &str) -> PyResult<String> {
+        induced_source(source, Some(mask_name), rule)
+    }
+
     #[staticmethod]
     #[pyo3(signature = (source, device=0, memory_mb=512, max_active_rules=None))]
     pub fn compile(
@@ -496,6 +552,7 @@ impl IlpProgramFactory {
             source,
             max_active_rules,
             ProviderFor::New { device, memory_mb },
+            &HashMap::new(),
         )
     }
 }
@@ -512,19 +569,16 @@ fn ms_since(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1000.0
 }
 
-/// Shared body of [`IlpProgramFactory::compile`] and
-/// [`CompiledIlpProgram::compile_variant`].
+/// Compile, evaluate and build a fresh catalog for new, trial and committed programs.
 fn build_ilp_program(
     source: &str,
     max_active_rules: Option<usize>,
     provider_for: ProviderFor,
+    overrides: &HashMap<String, xlog_cuda::CudaBuffer>,
 ) -> PyResult<CompiledIlpProgram> {
     let mut timing: Vec<(&'static str, f64)> = Vec::new();
     let t = Instant::now();
     let ast = xlog_logic::parse_program(source).map_err(types::val_err)?;
-
-    let base_source = strip_learnable_declarations(source);
-    let learnable_source = extract_learnable_declarations(source);
 
     let mut compiler = xlog_logic::Compiler::new();
     if let Some(max) = max_active_rules {
@@ -561,14 +615,8 @@ fn build_ilp_program(
         executor.register_relation(*rel_id, name);
     }
 
-    for (name, schema) in &schemas {
-        let empty = provider
-            .create_empty_buffer(schema.clone())
-            .map_err(types::xlog_err)?;
-        executor.store_mut().put(name, empty);
-    }
-
-    load_facts_into_store(&ast, &provider, &mut executor, &schemas).map_err(types::xlog_err)?;
+    load_ilp_relations(&ast, &provider, &mut executor, &schemas, overrides)
+        .map_err(types::xlog_err)?;
     timing.push(("facts", ms_since(t)));
 
     let t = Instant::now();
@@ -580,8 +628,7 @@ fn build_ilp_program(
     let active_rules = max_active_rules.unwrap_or(32);
 
     Ok(CompiledIlpProgram {
-        base_source,
-        _learnable_source: learnable_source,
+        source: source.to_owned(),
         ast,
         executor,
         provider,
@@ -630,6 +677,7 @@ impl CompiledIlpProgram {
                 source,
                 Some(self.max_active_rules),
                 ProviderFor::Shared(Arc::clone(&self.provider)),
+                &HashMap::new(),
             )
         })
     }
@@ -1554,30 +1602,19 @@ use train_only(..., strict_gpu_native=True) or export an explicit compatibility 
     /// After reset, the program is in the same state as a fresh compile()
     /// with the same source — ready for set_rule_mask / evaluate cycles.
     pub fn reset_runtime(&mut self, py: Python<'_>) -> PyResult<()> {
-        let _result: xlog_core::Result<()> = py.detach(|| {
-            // 1. Clear all mutable state (ILP registry, store, caches, stats)
+        py.detach(|| -> xlog_core::Result<()> {
             self.executor.reset_for_ilp();
-
-            // 2. Re-register schemas with empty buffers
-            for (name, schema) in &self.schemas {
-                let empty = self.provider.create_empty_buffer(schema.clone())?;
-                self.executor.store_mut().put(name, empty);
-            }
-
-            // 3. Reload base facts from preserved AST
-            load_facts_into_store(&self.ast, &self.provider, &mut self.executor, &self.schemas)?;
-
-            // 3b. Reapply persistent relation uploads on top of AST/base facts.
-            self.apply_relation_overrides()?;
-
-            // 4. Re-execute plan (populates derived relations)
+            load_ilp_relations(
+                &self.ast,
+                &self.provider,
+                &mut self.executor,
+                &self.schemas,
+                &self.relation_overrides,
+            )?;
             self.executor.execute_plan(&self.plan)?;
-
             Ok(())
-        });
-        _result.map_err(types::xlog_err)?;
-
-        // 5. Reset D2H transfer counter
+        })
+        .map_err(types::xlog_err)?;
         self.provider.reset_d2h_transfer_count();
 
         Ok(())
@@ -1915,38 +1952,22 @@ use train_only(..., strict_gpu_native=True) or export an explicit compatibility 
         Ok(result)
     }
 
-    pub fn commit_induced_rule(&mut self, rule_source: &str) -> PyResult<()> {
-        let new_base = format!("{}\n{}", self.base_source, rule_source);
-
-        let ast = xlog_logic::parse_program(&new_base).map_err(types::val_err)?;
-        let mut compiler = xlog_logic::Compiler::new();
-        compiler.set_max_active_rules(self.max_active_rules);
-        let plan = compiler.compile_program(&ast).map_err(types::xlog_err)?;
-        let schemas = compiler.schemas().clone();
-
-        self.executor.reset_for_mc();
-        for (name, rel_id) in compiler.rel_ids() {
-            self.executor.register_relation(*rel_id, name);
-        }
-        for (name, schema) in &schemas {
-            let empty = self
-                .provider
-                .create_empty_buffer(schema.clone())
-                .map_err(types::xlog_err)?;
-            self.executor.store_mut().put(name, empty);
-        }
-        load_facts_into_store(&ast, &self.provider, &mut self.executor, &schemas)
-            .map_err(types::xlog_err)?;
-        self.apply_relation_overrides().map_err(types::xlog_err)?;
-        self.executor.execute_plan(&plan).map_err(types::xlog_err)?;
-
-        self.base_source = new_base;
-        self.ast = ast;
-        let tmj = extract_tmj_meta(&plan);
-        self.compiled_schema_size = tmj.schema_size;
-        self.head_rel_name = tmj.head_rel_name;
-        self.plan = plan;
-        self.schemas = schemas;
+    /// Replace the learnable templates and evaluate on the same provider.
+    /// Keep the previous runtime usable until all new relations are ready.
+    pub fn commit_induced_rule(&mut self, py: Python<'_>, rule_source: &str) -> PyResult<()> {
+        let mut next = py.detach(|| {
+            let source = induced_source(&self.source, None, rule_source)?;
+            build_ilp_program(
+                &source,
+                Some(self.max_active_rules),
+                ProviderFor::Shared(Arc::clone(&self.provider)),
+                &self.relation_overrides,
+            )
+        })?;
+        next.relation_overrides = std::mem::take(&mut self.relation_overrides);
+        next.coo_chunk_budget = self.coo_chunk_budget;
+        next.strict_zero_dtoh = self.strict_zero_dtoh;
+        *self = next;
         Ok(())
     }
 
@@ -2338,28 +2359,16 @@ impl CompiledIlpProgram {
         Ok(groups)
     }
 
-    fn apply_relation_overrides(&mut self) -> xlog_core::Result<()> {
-        let relation_names: Vec<String> = self.relation_overrides.keys().cloned().collect();
-        for name in relation_names {
-            let stored = self
-                .relation_overrides
-                .get(&name)
-                .expect("relation override disappeared during runtime reset");
-            let live = self.provider.clone_buffer(stored)?;
-            self.executor.put_relation(&name, live);
-        }
-        Ok(())
-    }
-
     fn evaluate_ilp_plan(&mut self, py: Python<'_>) -> PyResult<()> {
         let result: xlog_core::Result<xlog_cuda::CudaBuffer> = py.detach(|| {
             self.executor.reset_for_mc();
-            for (name, schema) in &self.schemas {
-                let empty = self.provider.create_empty_buffer(schema.clone())?;
-                self.executor.store_mut().put(name, empty);
-            }
-            load_facts_into_store(&self.ast, &self.provider, &mut self.executor, &self.schemas)?;
-            self.apply_relation_overrides()?;
+            load_ilp_relations(
+                &self.ast,
+                &self.provider,
+                &mut self.executor,
+                &self.schemas,
+                &self.relation_overrides,
+            )?;
             self.executor.execute_plan(&self.plan)
         });
         result.map_err(types::xlog_err)?;

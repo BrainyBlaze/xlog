@@ -255,6 +255,28 @@ fn parse_program_with_stats_owned(
     }
 }
 
+/// Return each learnable mask name and the UTF-8 byte range of its complete
+/// declaration, including the terminating period, in source order.
+/// Ranges address the original text so callers can retain adjacent facts,
+/// comments and whitespace when replacing a template with a concrete rule.
+pub fn learnable_rule_spans(
+    input: &str,
+) -> Result<impl Iterator<Item = (&str, std::ops::Range<usize>)>> {
+    let program =
+        XlogParser::parse(Rule::program, input).map_err(|e| XlogError::Parse(e.to_string()))?;
+    Ok(program
+        .flatten()
+        .filter(|pair| pair.as_rule() == Rule::learnable_rule)
+        .map(|pair| {
+            let span = pair.as_span();
+            let mask = pair
+                .into_inner()
+                .next()
+                .expect("learnable_rule starts with a mask name");
+            (mask.as_str(), span.start()..span.end())
+        }))
+}
+
 /// Parse a single statement (low-level, returns pest pairs)
 pub fn parse_statement(input: &str) -> Result<ParseResult<'_>> {
     XlogParser::parse(Rule::statement, input).map_err(|e| XlogError::Parse(e.to_string()))
@@ -1876,6 +1898,23 @@ fn build_is_expr(pair: Pair<'_, Rule>) -> Result<IsExpr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn learnable_spans_cover_only_the_declared_rules() {
+        let first = "learnable ( W ) :: reach(X,Y) :- bL(X,Z),\r\n bR(Z,Y).";
+        let second = "learnable(W_other) :: next(X,Y) :- p(X,Z), q(Z,Y).";
+        let source = format!(
+            "// π learnable(ignored) :: a(X) :- b(X), c(X).\r\n\
+             edge(1,2). {first} edge(2,3).{second}// tail"
+        );
+        let found: Vec<_> = learnable_rule_spans(&source)
+            .unwrap()
+            .map(|(name, range)| (name, &source[range]))
+            .collect();
+        assert_eq!(found, [("W", first), ("W_other", second)]);
+        assert_eq!(learnable_rule_spans("edge(1,2).").unwrap().count(), 0);
+        assert!(learnable_rule_spans(&format!("{source}\nlearnable(")).is_err());
+    }
 
     #[test]
     fn test_parse_fact() {

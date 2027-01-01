@@ -86,8 +86,10 @@ def loo_holdout_f1(
             fold_f1s.append(0.0)
             continue
 
-        trial_source = _commit_rule(source, mask_name, result.discovered_rule)
         try:
+            trial_source = pyxlog.IlpProgramFactory.replace_learnable_rule(
+                source, mask_name, result.discovered_rule
+            )
             if base is None:
                 base = pyxlog.IlpProgramFactory.compile(
                     source, device=config.device, memory_mb=config.memory_mb,
@@ -166,7 +168,9 @@ def k_fold_holdout_f1_and_variance(
             continue
 
         try:
-            trial_source = _commit_rule(source, mask_name, result.discovered_rule)
+            trial_source = pyxlog.IlpProgramFactory.replace_learnable_rule(
+                source, mask_name, result.discovered_rule
+            )
             if base is None:
                 base = pyxlog.IlpProgramFactory.compile(
                     source, device=config.device, memory_mb=config.memory_mb,
@@ -227,15 +231,3 @@ def _evaluate_holdout_f1(
     if precision + recall > 0:
         return 2 * precision * recall / (precision + recall)
     return 0.0
-
-
-def _commit_rule(source: str, mask_name: str, rule: str) -> str:
-    """Replace learnable declaration with discovered rule."""
-    lines = source.splitlines()
-    result = []
-    for line in lines:
-        if line.strip().startswith(f"learnable({mask_name})"):
-            result.append(f"    {rule}")
-        else:
-            result.append(line)
-    return "\n".join(result)

@@ -5,6 +5,22 @@ import pyxlog
 import pyxlog._native as native
 
 
+def test_replacing_a_learnable_rule_preserves_surrounding_source() -> None:
+    replace = pyxlog.IlpProgramFactory.replace_learnable_rule
+    before = "// π learnable(W) is just a comment\r\nedge(1,2)."
+    template = "learnable ( W ) :: reach(X,Y) :- bL(X,Z),\r\n bR(Z,Y)."
+    after = " edge(2,3). learnable(W2) :: out(X,Y) :- p(X,Z), q(Z,Y)."
+    rule = "reach(X,Y) :- edge(X,Z), edge(Z,Y)."
+    source = before + template + after
+    assert replace(source, "W", rule) == before + rule + after
+    with pytest.raises(ValueError, match="No learnable declaration"):
+        replace(source, "absent", rule)
+    with pytest.raises(ValueError, match="Multiple learnable declarations"):
+        replace(source + template, "W", rule)
+    with pytest.raises(ValueError):
+        replace(source + " unexpected(", "W", rule)
+
+
 def test_runtime_methods_are_native_descriptors() -> None:
     evaluators = (
         native.CompiledLogicProgram,
