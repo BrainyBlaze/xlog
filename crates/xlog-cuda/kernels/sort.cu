@@ -296,20 +296,19 @@ extern "C" __global__ void radix_scatter(
     }
 }
 
-/** Initialize identity permutation: indices[i] = i */
+/** Initialize identity permutation on [0, actual) and zero-fill padded tail [actual, row_cap). */
 extern "C" __global__ void init_indices(
     uint32_t* __restrict__ indices,
     const uint32_t* __restrict__ num_rows_device,
     uint32_t row_cap
 ) {
     uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= row_cap) return;
     uint32_t actual = num_rows_device[0];
     if (actual > row_cap) {
         actual = row_cap;
     }
-    if (gid < actual) {
-        indices[gid] = gid;
-    }
+    indices[gid] = (gid < actual) ? gid : 0u;
 }
 
 /** Apply permutation to reorder a uint32 column: output[i] = input[perm[i]] */
