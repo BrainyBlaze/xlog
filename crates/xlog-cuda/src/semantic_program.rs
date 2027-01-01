@@ -564,62 +564,109 @@ mod tests {
 
     #[test]
     fn program_bank_words_match_the_native_decoder_layout() {
+        let var = |value| SemanticProgramTerm { kind: 0, value };
+        let queries = vec![
+            SemanticProgramFact {
+                predicate: 1,
+                arity: 2,
+                first: 1,
+                second: 3,
+            },
+            SemanticProgramFact {
+                predicate: 1,
+                arity: 2,
+                first: 2,
+                second: 3,
+            },
+            SemanticProgramFact {
+                predicate: 1,
+                arity: 2,
+                first: 3,
+                second: 4,
+            },
+        ];
+        let query_records = vec![0, 1, 2];
+        let observation_facts = query_records
+            .iter()
+            .copied()
+            .zip(queries.iter().copied())
+            .collect::<Vec<_>>();
+        let rule = SemanticProgramRule {
+            head: SemanticProgramAtom {
+                predicate: 1,
+                arity: 2,
+                terms: [var(0), var(1)],
+            },
+            body: [
+                SemanticProgramAtom {
+                    predicate: 0,
+                    arity: 2,
+                    terms: [var(0), var(1)],
+                },
+                SemanticProgramAtom::default(),
+                SemanticProgramAtom::default(),
+            ],
+            body_count: 1,
+        };
+        let image = SemanticProgramImageAdmission::flat(&queries, &query_records, 1).unwrap();
         let program = SemanticProgramAdmission {
+            image: image.clone(),
             predicate_count: 2,
+            predicate_arities: vec![2, 2],
             initial_facts: vec![SemanticProgramFact {
                 predicate: 0,
+                arity: 2,
                 first: 1,
                 second: 3,
             }],
-            initial_rules: vec![SemanticProgramRule {
-                head_predicate: 1,
-                left_predicate: 0,
-                right_predicate: 0,
-                body_count: 1,
-                head_variables: [0, 1],
-                left_variables: [0, 1],
-                right_variables: [0, 0],
-            }],
-            queries: [
-                SemanticProgramFact {
-                    predicate: 1,
-                    first: 1,
-                    second: 3,
-                },
-                SemanticProgramFact {
-                    predicate: 1,
-                    first: 2,
-                    second: 3,
-                },
-                SemanticProgramFact {
-                    predicate: 1,
-                    first: 3,
-                    second: 4,
-                },
-            ],
+            initial_rules: vec![rule],
+            queries,
+            query_records,
+            observation_facts,
         };
-        assert_eq!(
-            program.words(),
-            [2, 1, 1, 1, 1, 3, 1, 2, 3, 1, 3, 4, 0, 1, 3, 1, 0, 0, 1, 0, 1, 0, 1, 0, 0]
-        );
         assert_eq!(program.validate(), Ok(()));
+        assert_eq!(program.fact_capacity(), Ok(32));
+
+        let mut expected = vec![
+            3, 2, 1, 1, 3, 32,
+            3, // header: version, predicates, facts, rules, queries, fact_cap, obs
+            2, 2, // predicate arities
+            1, 2, 1, 3, 1, 2, 2, 3, 1, 2, 3, 4, // queries
+            0, 2, 1, 3, // initial facts
+        ];
+        expected.extend_from_slice(&rule.words());
+        expected.extend_from_slice(&[
+            0, 1, 2, 1, 3, // observation_facts[0]
+            1, 1, 2, 2, 3, // observation_facts[1]
+            2, 1, 2, 3, 4, // observation_facts[2]
+        ]);
+        image.visit_words(|word| expected.push(word));
+        assert_eq!(program.words(), expected);
+        assert_eq!(program.word_count(), Some(expected.len()));
+
         let mut unsafe_rule = program.clone();
-        unsafe_rule.initial_rules[0].head_variables = [2, 2];
+        unsafe_rule.initial_rules[0].head.terms = [var(2), var(2)];
         assert_eq!(
             unsafe_rule.validate(),
-            Err("binary rule head contains an unbound variable")
+            Err("positive rule head contains an unbound variable")
         );
-        let mut too_many_facts = program.clone();
-        too_many_facts.initial_facts = vec![program.initial_facts[0]; 4097];
+        let mut bad_arity = program.clone();
+        bad_arity.initial_facts[0].arity = 1;
         assert_eq!(
-            too_many_facts.validate(),
-            Err("binary program exceeds resident fact capacity")
+            bad_arity.validate(),
+            Err("positive program has an invalid predicate, arity, or fact count")
         );
-        let mut too_many_rules = program.clone();
-        too_many_rules.initial_rules = vec![program.initial_rules[0]; 255];
+        let mut bad_body_count = program.clone();
+        bad_body_count.initial_rules[0].body_count = 0;
         assert_eq!(
-            too_many_rules.validate(),
-            Err("binary program leaves no room for two rule edits")
+            bad_body_count.validate(),
+            Err("program rule body exceeds its declared grammar")
+        );
+        let mut bad_unused_tail = program.clone();
+        bad_unused_tail.initial_rules[0].body[1] = rule.body[0];
+        assert_eq!(
+            bad_unused_tail.validate(),
+            Err("positive program has an invalid rule atom or body")
         );
     }
 }

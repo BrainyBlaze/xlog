@@ -1387,18 +1387,97 @@ fn public_session_evaluates_actual_carry_edits_and_task_local_refusals() {
                     .flat_map(u32::to_le_bytes)
                     .collect(),
                 result_bytes: results.into_iter().flat_map(u32::to_le_bytes).collect(),
-                expected_truth: results.map(|value| {
-                    if value == 1 {
-                        xlog_cuda::SemanticTruth::True
-                    } else {
-                        xlog_cuda::SemanticTruth::False
-                    }
-                }),
+                actual_truths: results
+                    .map(|value| {
+                        if value == 1 {
+                            xlog_cuda::SemanticTruth::True
+                        } else {
+                            xlog_cuda::SemanticTruth::False
+                        }
+                    })
+                    .to_vec(),
             })
         }
     }
+    let test_world_context = || {
+        use xlog_ir::semantic_world::{
+            SemanticContextDeclaration, SemanticContextView, SemanticEventNode,
+            SemanticInitialRuleCells, SemanticMeasureCapacities, SemanticMeasureFactor,
+            SemanticQueryView, SemanticSignedProgram, SemanticValueProofKind,
+            SemanticValueQueryKind, SemanticWorldDeclaration, UNIT_RULE_COEFFICIENT_CODE,
+        };
+
+        let query = xlog_cuda::SemanticProgramFact {
+            predicate: 0,
+            arity: 2,
+            first: 1,
+            second: 2,
+        };
+        let queries = vec![query; 3];
+        let query_records = vec![0, 1, 2];
+        let program = Arc::new(xlog_cuda::SemanticProgramAdmission {
+            image: xlog_cuda::SemanticProgramImageAdmission::flat(&queries, &query_records, 0)
+                .unwrap(),
+            predicate_count: 1,
+            predicate_arities: vec![2],
+            initial_facts: vec![query],
+            initial_rules: vec![],
+            queries: queries.clone(),
+            query_records: query_records.clone(),
+            observation_facts: query_records.into_iter().zip(queries).collect(),
+        });
+        let declaration = Arc::new(SemanticWorldDeclaration {
+            contexts: vec![SemanticContextDeclaration {
+                view: SemanticContextView {
+                    world_ordinal: 0,
+                    kind: SemanticValueQueryKind::Assignment,
+                    condition_event: 1,
+                    assignment: vec![],
+                },
+                program: SemanticSignedProgram::NativeProgram,
+                rule_cells: SemanticInitialRuleCells::Uniform(UNIT_RULE_COEFFICIENT_CODE),
+                queries: (0..3)
+                    .map(|q| SemanticQueryView {
+                        query: q,
+                        kind: SemanticValueQueryKind::Assignment,
+                        proof: SemanticValueProofKind::Structural,
+                    })
+                    .collect(),
+            }],
+            event_nodes: vec![SemanticEventNode::False, SemanticEventNode::True],
+            measure_factors: vec![SemanticMeasureFactor::Unit],
+            capacities: SemanticMeasureCapacities {
+                nodes: 4,
+                edges: 4,
+                unique_slots: 8,
+                apply_entries: 4,
+                dependency_edges: 4,
+                frontier_entries: 4,
+                particles: 0,
+                variables: 0,
+            },
+        });
+        let source = xlog_cuda::SemanticWorldSource::new(
+            declaration,
+            vec![program],
+            Arc::from(b"test-world-material".as_slice()),
+            xlog_cuda::Identity256::from_bytes([1; 32]),
+            xlog_cuda::Identity256::from_bytes([2; 32]),
+            vec![[
+                xlog_cuda::Identity256::from_bytes([3; 32]),
+                xlog_cuda::Identity256::from_bytes([4; 32]),
+            ]],
+            xlog_cuda::Identity256::from_bytes([5; 32]),
+        )
+        .unwrap();
+        source.context(0).unwrap()
+    };
     let task_spec = || SemanticTaskEvaluationSpec {
-        statement_records: [0, 1, 1],
+        semantic_context: test_world_context(),
+        rule_library: None,
+        evaluation_intervention: None,
+        statement_records: vec![0, 1, 1],
+        task_ground: xlog_cuda::SemanticTaskGround::Logical,
         allowed_support_records: vec![0, 1, 2, 3],
         program: Arc::new(ArithmeticProgram),
         scoring: SemanticTaskScoring {
@@ -1410,7 +1489,7 @@ fn public_session_evaluates_actual_carry_edits_and_task_local_refusals() {
             spent_weight: 1,
         },
         priority_levels: vec![],
-        admissible_truth_masks: [7, 7, 7],
+        admissible_truth_masks: vec![7, 7, 7],
         actor_eligible: true,
         training_domain: None,
     };
@@ -1695,10 +1774,22 @@ fn public_session_evaluates_actual_carry_edits_and_task_local_refusals() {
         }
         let evaluation = observation.task_evaluation.as_ref().unwrap();
         assert_eq!(evaluation.binding, binding, "{name}");
-        assert_eq!(evaluation.return_value, expected_return, "{name}");
+        assert_eq!(
+            f64::from_bits(evaluation.return_bits),
+            expected_return as f64,
+            "{name}"
+        );
         assert_eq!(evaluation.query_count, expected_queries, "{name}");
-        assert_eq!(evaluation.facts[0].correct, [0, 0, 0], "{name}");
-        assert_eq!(evaluation.facts[0].v, 0, "{name}");
+        assert_eq!(
+            evaluation.facts[0].correct,
+            Some(vec![Some(0), Some(0), Some(0)]),
+            "{name}"
+        );
+        assert_eq!(
+            f64::from_bits(evaluation.facts[0].value_bits),
+            0.0,
+            "{name}"
+        );
         assert_eq!(evaluation.winner, u64::from(expected_return > 0), "{name}");
         for (index, lane) in observation.lanes.iter().enumerate() {
             assert_eq!(lane.task_refusal, refusals[index], "{name}, lane {index}");
@@ -1717,10 +1808,16 @@ fn public_session_evaluates_actual_carry_edits_and_task_local_refusals() {
             );
         }
         if expected_return > 0 {
-            let facts = evaluation.facts[1];
+            let facts = &evaluation.facts[1];
             assert_eq!(
-                (facts.correct, facts.g, facts.p, facts.c, facts.v),
-                ([1, 1, 1], 3, 1, 4, 45)
+                (
+                    facts.correct.as_ref(),
+                    f64::from_bits(facts.expected_g_bits),
+                    f64::from_bits(facts.expected_p_bits),
+                    facts.c,
+                    f64::from_bits(facts.value_bits),
+                ),
+                (Some(&vec![Some(1), Some(1), Some(1)]), 3.0, 1.0, 4, 45.0)
             );
         }
         drop(session);
@@ -1908,18 +2005,26 @@ fn public_catalogue_has_one_canonical_identity_and_exact_roster() {
     assert_eq!(
         digest,
         [
-            0xaf, 0xf7, 0xd1, 0x0a, 0x14, 0xb5, 0x66, 0x99, 0x65, 0xf0, 0x07, 0xf9, 0x34, 0xe8,
-            0x7e, 0xc0, 0x8a, 0xee, 0xf7, 0x36, 0x62, 0x32, 0x6a, 0xcf, 0x20, 0xd1, 0x16, 0x24,
-            0xc2, 0x4a, 0x39, 0xd2
+            0x12, 0x63, 0xd5, 0x58, 0x5f, 0xa3, 0x48, 0x5b, 0xce, 0xba, 0x3d, 0x7f, 0xf6, 0xb9,
+            0x80, 0x5d, 0xaa, 0x39, 0x4b, 0x62, 0xd8, 0x8f, 0x64, 0x0b, 0x15, 0xe3, 0xff, 0x33,
+            0xeb, 0xb9, 0xcf, 0x80
         ]
     );
-    assert_eq!(catalogue.binding().generation, 4);
-    assert!(normalized.starts_with("domain xlog.semantic-action-catalogue.v1\ngeneration 4\n"));
+    assert_eq!(catalogue.binding().generation, 8);
+    assert!(normalized.starts_with("domain xlog.semantic-action-catalogue.v3\ngeneration 8\n"));
     assert_eq!(catalogue.text_cardinality(), 248077);
     assert_eq!(catalogue.scratch_bytes(), 24 * 1024 * 1024);
     assert_eq!(
         catalogue.field_masks(),
-        [(1, 0x3fffe), (0x2087f, 0x1f780), (0x007ff, 0x3f800)]
+        [
+            (0x00001, 0x3fffe),
+            (0x2087f, 0x1f780),
+            (0x207ff, 0x1f800),
+            (0x1f007, 0x20ff8),
+            (0x20007, 0x1fff8),
+            (0x02007, 0x3dff8),
+            (0x0000f, 0x3fff0),
+        ]
     );
     assert_eq!(catalogue.fields().len(), 18);
     let names: Vec<_> = catalogue.fields().iter().map(|f| f.name).collect();
@@ -1953,7 +2058,7 @@ fn public_catalogue_has_one_canonical_identity_and_exact_roster() {
             if i == 0 {
                 2
             } else if i == 1 {
-                3
+                7
             } else {
                 1
             }
@@ -1986,7 +2091,31 @@ fn public_catalogue_has_one_canonical_identity_and_exact_roster() {
                 2,
                 "INSERT_RULE",
                 "INSERT_RULE_ACTIVE_MASK INSERT_RULE_NULL_MASK"
-            )
+            ),
+            (
+                "opcode",
+                3,
+                "REPLACE_BRANCH",
+                "REPLACE_BRANCH_ACTIVE_MASK REPLACE_BRANCH_NULL_MASK"
+            ),
+            (
+                "opcode",
+                4,
+                "REPLACE_LEAF",
+                "REPLACE_LEAF_ACTIVE_MASK REPLACE_LEAF_NULL_MASK"
+            ),
+            (
+                "opcode",
+                5,
+                "REPLACE_ROOT",
+                "REPLACE_ROOT_ACTIVE_MASK REPLACE_ROOT_NULL_MASK"
+            ),
+            (
+                "opcode",
+                6,
+                "REPLACE_WEIGHT",
+                "REPLACE_WEIGHT_ACTIVE_MASK REPLACE_WEIGHT_NULL_MASK"
+            ),
         ]
     );
     let mut offset = 0;
@@ -2022,8 +2151,8 @@ fn public_catalogue_has_one_canonical_identity_and_exact_roster() {
     assert_ne!(identity, xlog_cuda::Identity256::from_bytes(reversed));
     // Byte order, generation, domain, and logical field order all bind identity.
     for changed in [
-        normalized.replacen("generation 4", "generation 5", 1),
-        normalized.replacen("catalogue.v1", "catalogue.v2", 1),
+        normalized.replacen("generation 8", "generation 9", 1),
+        normalized.replacen("catalogue.v3", "catalogue.v4", 1),
         normalized.replacen("field 3 operand_0", "field 3 operand_1", 1),
     ] {
         let changed_digest: [u8; 32] = Sha256::digest(changed.as_bytes()).into();
