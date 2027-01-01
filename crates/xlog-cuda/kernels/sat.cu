@@ -2025,30 +2025,42 @@ iter_done:
     return;
 }
 
-// By-value launch descriptors. Each group consists entirely of device
-// pointers or entirely of u32 values. Rust checks the same sizes and alignment.
-struct SatInputs {
+// Keep these fixed-width layouts in sync with gpu_cdcl/device.rs. Rows after
+// the first live in a persistent table. A single query needs no table upload.
+struct SatInstance {
     const uint32_t* clause_offsets;
     const int32_t* clause_lits;
     const uint32_t* num_vars;
     const uint32_t* num_clauses;
+    const uint32_t* num_lits;
+    uint64_t vars_before;
+    uint64_t clauses_before;
+    uint32_t var_cap;
+    uint32_t clause_cap;
+    uint32_t lit_cap;
+    uint32_t capacity;
+};
+static_assert(sizeof(SatInstance) == 72 && alignof(SatInstance) == 8, "SatInstance layout");
+
+struct SatInputs {
+    SatInstance first;
+    const SatInstance* remaining;
     const int32_t* assumptions;
     const uint32_t* num_assumptions;
+    const uint32_t* data_rows;
+    const uint32_t* length_rows;
 };
-static_assert(sizeof(SatInputs) == 48 && alignof(SatInputs) == 8, "SatInputs layout");
+static_assert(sizeof(SatInputs) == 112 && alignof(SatInputs) == 8, "SatInputs layout");
 
 struct SatLimits {
-    uint32_t capacity;
     uint32_t minimize;
-    uint32_t max_vars_cap;
-    uint32_t max_clauses_cap;
     uint32_t max_learned_clauses;
     uint32_t max_learned_lits;
     uint32_t restart_base;
     uint32_t reduce_interval;
     uint32_t max_conflicts;
 };
-static_assert(sizeof(SatLimits) == 36 && alignof(SatLimits) == 4, "SatLimits layout");
+static_assert(sizeof(SatLimits) == 24 && alignof(SatLimits) == 4, "SatLimits layout");
 
 struct SatArena {
     int8_t* assign;
@@ -2247,7 +2259,7 @@ __device__ void sat_reset_trial_arena(
         w.learned_activity[i] = 0u;
         w.learned_locked[i] = 0u;
     }
-    for (uint32_t i = static_cast<uint32_t>(threadIdx.x); i < 2u * f.nv; i += static_cast<uint32_t>(blockDim.x)) {
+    for (uint64_t i = threadIdx.x; i < 2ull * f.nv; i += blockDim.x) {
         w.watch_head[i] = -1;
     }
     uint32_t max_total_clauses = f.nc + limits.max_learned_clauses;
@@ -2702,13 +2714,13 @@ __device__ bool sat_next_deletion(
 }
 
 __device__ bool sat_begin_core_search(
-    SatCoreSearch& search, uint32_t nv, uint32_t nc, const SatLimits& limits,
+    SatCoreSearch& search, uint32_t nv, bool valid, const SatLimits& limits,
     const int32_t* raw, uint32_t count, const SatCoreBuffers& buffers
 ) {
     search = {};
     search.status = SAT_STATUS_ERROR;
     search.error = SAT_ERR_INVALID_INPUT;
-    if (nv == 0u || nv > 0x7fffffffu || nv > limits.max_vars_cap || nc > limits.max_clauses_cap || count > limits.capacity) {
+    if (!valid) {
         return false;
     }
     // Check the whole logical prefix, even after a complementary pair.
@@ -2780,29 +2792,101 @@ __device__ bool sat_accept_trial(
            sat_next_deletion(search, limits.max_conflicts, buffers.core, buffers.order, buffers.trial);
 }
 
-// Return a raw core, or minimize it in the same block without intermediate
-// host decisions. The output count and report stay on the launch stream.
+// Variable arrays have a leading sentinel per row. The two watch heads
+// per variable have none. All offsets are in elements of the target array.
+__device__ void sat_select_arena(
+    SatArena& w, const SatInstance& slot, const SatLimits& limits,
+    uint64_t row, uint64_t stride
+) {
+    const uint64_t var = slot.vars_before + row;
+    const uint64_t learned = row * limits.max_learned_clauses;
+    const uint64_t clause = slot.clauses_before + learned;
+    w.assign += var;
+    w.level += var;
+    w.reason += var;
+    w.var_activity += var;
+    w.var_phase += var;
+    w.decision_heap += var;
+    w.decision_heap_pos += var;
+    w.trail += var;
+    w.trail_lim += var;
+    w.seen += var;
+    w.learnt_tmp += var;
+    w.proof_vars_tmp += var;
+    w.proof_reason_tmp += var;
+    w.watch0_pos += clause;
+    w.watch1_pos += clause;
+    w.watch_head += 2 * slot.vars_before;
+    w.watch_next += 2 * clause;
+    w.watch_prev += 2 * clause;
+    w.learned_offsets += learned + row;
+    w.learned_lits += row * limits.max_learned_lits;
+    w.learned_deleted += learned;
+    w.learned_lbd += learned;
+    w.learned_activity += learned;
+    w.learned_locked += learned;
+    w.scratch += 3 * row * stride;
+}
+
+// Check device counts before dereferencing any variable-length input. A
+// malformed formula must never let a watch or literal escape its own arena.
+__device__ bool sat_valid_instance(
+    const SatInstance& slot, const SatFormula& f, const SatLimits& limits
+) {
+    const uint32_t nl = slot.num_lits[0];
+    // Watch links encode twice the clause index plus a bit in a signed word.
+    if (f.nv == 0u || f.nv > 0x7fffffffu || f.nv > slot.var_cap ||
+        f.nc > slot.clause_cap || nl > slot.lit_cap ||
+        uint64_t(f.nc) + limits.max_learned_clauses > 0x40000000ull) {
+        return false;
+    }
+    bool valid = f.clause_offsets[0] == 0 && f.clause_offsets[f.nc] == nl;
+    for (uint64_t i = threadIdx.x; i < f.nc; i += blockDim.x) {
+        valid &= f.clause_offsets[i] <= f.clause_offsets[i + 1];
+    }
+    for (uint64_t i = threadIdx.x; i < nl; i += blockDim.x) {
+        valid &= sat_valid_assumption(f.clause_lits[i], f.nv);
+    }
+    return valid;
+}
+
+__device__ bool sat_start_instance(
+    SatCoreSearch& search, const SatInputs& inputs, const SatLimits& limits,
+    const SatCoreBuffers& buffers, uint32_t nv, bool valid
+) {
+    const uint64_t row = blockIdx.x;
+    const uint32_t capacity = inputs.first.capacity;
+    const bool full = inputs.data_rows == nullptr ||
+        (inputs.data_rows[0] == uint64_t(gridDim.x) * capacity &&
+         inputs.length_rows[0] == gridDim.x);
+    const uint32_t count = full ? inputs.num_assumptions[row] : 0u;
+    const bool in_bounds = valid && full && count <= capacity;
+    const int32_t* raw = in_bounds && count != 0u ? inputs.assumptions + row * capacity : nullptr;
+    return sat_begin_core_search(search, nv, in_bounds, limits, raw, count, buffers);
+}
+
+// Each block solves one independent formula, including all deletion trials.
+// The same entry point serves a single by-value row and a prepared batch.
 extern "C" __global__ void sat_cdcl_solve_assumptions(
     SatInputs inputs, SatLimits limits, SatArena workspace, SatReport report
 ) {
-    if (blockIdx.x != 0) {
-        return;
-    }
     __shared__ SatCoreSearch search;
     __shared__ SatTrialResult result;
+    const uint64_t row = blockIdx.x;
+    const SatInstance& slot = row == 0 ? inputs.first : inputs.remaining[row - 1];
     const SatFormula formula = {
-        inputs.clause_offsets, inputs.clause_lits, inputs.num_vars[0], inputs.num_clauses[0]
+        slot.clause_offsets, slot.clause_lits, slot.num_vars[0], slot.num_clauses[0]
     };
-    // Empty inputs still have one physical element per scratch region.
-    const uint32_t stride = limits.capacity == 0u ? 1u : limits.capacity;
+    const bool valid = __syncthreads_and(sat_valid_instance(slot, formula, limits));
+    // Empty rows still have one physical element per scratch and output range.
+    const uint64_t stride = slot.capacity == 0u ? 1u : slot.capacity;
+    sat_select_arena(workspace, slot, limits, row, stride);
     const SatCoreBuffers buffers = {
         workspace.seen, workspace.scratch, workspace.scratch + stride,
-        workspace.scratch + stride + stride, report.core
+        workspace.scratch + stride + stride, report.core + row * stride
     };
     if (threadIdx.x == 0) {
-        search.run = sat_begin_core_search(
-            search, formula.nv, formula.nc, limits, inputs.assumptions,
-            inputs.num_assumptions[0], buffers);
+        search.run = sat_start_instance(search, inputs, limits, buffers, formula.nv, valid);
     }
     for (;;) {
         __syncthreads();
@@ -2821,13 +2905,13 @@ extern "C" __global__ void sat_cdcl_solve_assumptions(
 
     // Consumers can see the full allocation, including unused capacity.
     for (uint64_t i = uint64_t(search.core_len) + threadIdx.x; i < stride; i += blockDim.x) {
-        report.core[i] = 0;
+        buffers.core[i] = 0;
     }
     if (threadIdx.x == 0) {
-        report.core_len[0] = search.core_len;
-        report.status[0] = search.status;
-        report.error[0] = search.error;
-        report.conflicts[0] = search.conflicts;
+        report.core_len[row] = search.core_len;
+        report.status[row] = search.status;
+        report.error[row] = search.error;
+        report.conflicts[row] = search.conflicts;
     }
 }
 

@@ -15,7 +15,7 @@ mod assumptions;
 mod device;
 mod mus;
 use assumptions::AssumptionBuffers;
-pub use device::GpuDeviceMus;
+pub use device::{GpuDeviceMus, GpuMusBatch};
 pub use mus::GpuMusOutcome;
 
 pub(crate) fn remaining_conflict_budget(max_conflicts: u32, used_conflicts: u64) -> Option<u32> {
@@ -497,26 +497,39 @@ impl GpuCdclSolver {
     /// `GpuCnf` that will be solved with this workspace. If a solve call exceeds these
     /// capacities, it returns `XlogError::Kernel`.
     pub fn new_workspace(&self, max_var_cap: u32, max_clause_cap: u32) -> Result<GpuCdclWorkspace> {
-        let num_vars_cap = max_var_cap as usize;
-        let num_clauses_cap = max_clause_cap as usize;
-        let max_learned_clauses = self.config.max_learned_clauses as usize;
-        let max_learned_lits = self.config.max_learned_lits as usize;
-        let max_proof_u32 = self.config.max_proof_u32 as usize;
-
         if max_var_cap == 0 {
             return Err(XlogError::Compilation(
                 "GpuCdclSolver workspace requires max_var_cap > 0".to_string(),
             ));
         }
-        self.config.validate_arenas()?;
+        self.allocate_workspace(max_var_cap as usize, max_clause_cap as usize, 1)
+    }
 
+    // Every independent search needs its own sentinel variable and learned
+    // terminator. Watched-literal lists, in contrast, are zero-based.
+    fn allocate_workspace(
+        &self,
+        num_vars_cap: usize,
+        num_clauses_cap: usize,
+        slots: usize,
+    ) -> Result<GpuCdclWorkspace> {
+        self.config.validate_arenas()?;
+        let per_slot = |n: u32| {
+            (n as usize)
+                .checked_mul(slots)
+                .ok_or_else(|| XlogError::Kernel("SAT workspace size overflow".into()))
+        };
+        let max_learned_clauses = per_slot(self.config.max_learned_clauses)?;
+        let max_learned_lits = per_slot(self.config.max_learned_lits)?;
         let max_total_clauses = num_clauses_cap
             .checked_add(max_learned_clauses)
             .ok_or_else(|| XlogError::Kernel("SAT clause capacity overflow".to_string()))?;
-        let vars_plus_one =
-            checked_solver_len_add_one("SAT workspace variable arena", num_vars_cap)?;
-        let learned_offsets_len =
-            checked_solver_len_add_one("SAT workspace learned offsets", max_learned_clauses)?;
+        let variable_cells = num_vars_cap
+            .checked_add(slots)
+            .ok_or_else(|| XlogError::Kernel("SAT variable capacity overflow".into()))?;
+        let learned_offsets_len = max_learned_clauses
+            .checked_add(slots)
+            .ok_or_else(|| XlogError::Kernel("SAT offset capacity overflow".into()))?;
         let watch_head_len = checked_solver_len_double("SAT workspace watch head", num_vars_cap)?;
         let watch_clause_len =
             checked_solver_len_double("SAT workspace watch clauses", max_total_clauses)?;
@@ -528,23 +541,23 @@ impl GpuCdclSolver {
             clause_total_cap: max_total_clauses,
 
             // Variable state
-            assign: memory.alloc::<i8>(vars_plus_one)?,
-            level: memory.alloc::<u32>(vars_plus_one)?,
-            reason: memory.alloc::<i32>(vars_plus_one)?,
-            var_activity: memory.alloc::<u32>(vars_plus_one)?,
-            var_phase: memory.alloc::<i8>(vars_plus_one)?,
-            decision_heap: memory.alloc::<u32>(vars_plus_one)?,
-            decision_heap_pos: memory.alloc::<u32>(vars_plus_one)?,
+            assign: memory.alloc::<i8>(variable_cells)?,
+            level: memory.alloc::<u32>(variable_cells)?,
+            reason: memory.alloc::<i32>(variable_cells)?,
+            var_activity: memory.alloc::<u32>(variable_cells)?,
+            var_phase: memory.alloc::<i8>(variable_cells)?,
+            decision_heap: memory.alloc::<u32>(variable_cells)?,
+            decision_heap_pos: memory.alloc::<u32>(variable_cells)?,
 
             // Trail
-            trail: memory.alloc::<i32>(vars_plus_one)?,
-            trail_lim: memory.alloc::<u32>(vars_plus_one)?,
+            trail: memory.alloc::<i32>(variable_cells)?,
+            trail_lim: memory.alloc::<u32>(variable_cells)?,
 
             // Analysis scratch
-            seen: memory.alloc::<u8>(vars_plus_one)?,
-            learnt_tmp: memory.alloc::<i32>(vars_plus_one)?,
-            proof_vars_tmp: memory.alloc::<u32>(vars_plus_one)?,
-            proof_reason_tmp: memory.alloc::<u32>(vars_plus_one)?,
+            seen: memory.alloc::<u8>(variable_cells)?,
+            learnt_tmp: memory.alloc::<i32>(variable_cells)?,
+            proof_vars_tmp: memory.alloc::<u32>(variable_cells)?,
+            proof_reason_tmp: memory.alloc::<u32>(variable_cells)?,
 
             // Watch lists
             watch0_pos: memory.alloc::<u32>(max_total_clauses)?,
@@ -561,9 +574,14 @@ impl GpuCdclSolver {
             learned_activity: memory.alloc::<u32>(max_learned_clauses)?,
             learned_locked: memory.alloc::<u8>(max_learned_clauses)?,
 
-            // Proof
-            proof_offsets: memory.alloc::<u32>(learned_offsets_len)?,
-            proof_data: memory.alloc::<u32>(max_proof_u32)?,
+            // The assumption kernel never emits a resolution trace. Multi-instance
+            // workspaces are private to it and need no proof storage.
+            proof_offsets: memory.alloc::<u32>(if slots == 1 { learned_offsets_len } else { 0 })?,
+            proof_data: memory.alloc::<u32>(if slots == 1 {
+                self.config.max_proof_u32 as usize
+            } else {
+                0
+            })?,
 
             // Outputs
             out_status: memory.alloc::<i32>(1)?,

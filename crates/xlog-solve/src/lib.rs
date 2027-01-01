@@ -48,7 +48,7 @@ mod solver;
 
 pub use gpu_cdcl::{
     GpuCdclAssumptionOutcome, GpuCdclConfig, GpuCdclOutcome, GpuCdclRawOutput, GpuCdclSolver,
-    GpuCdclWorkspace, GpuDeviceMus, GpuMusOutcome,
+    GpuCdclWorkspace, GpuDeviceMus, GpuMusBatch, GpuMusOutcome,
 };
 pub use gpu_cnf::GpuCnf;
 pub use instance::{Clause, Literal, Objective, SolveInstance};

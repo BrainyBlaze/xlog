@@ -263,6 +263,216 @@ fn retained_literal_column_rejects_foreign_or_invalid_storage() -> xlog_core::Re
     Ok(())
 }
 
+fn without_host_transfers<T>(
+    provider: &CudaKernelProvider,
+    run: impl FnOnce() -> xlog_core::Result<T>,
+) -> xlog_core::Result<T> {
+    provider.reset_host_transfer_stats();
+    provider.reset_final_observation_transfer_stats();
+    provider.reset_d2h_transfer_count();
+    provider.reset_untracked_metadata_dtoh_count();
+    provider.reset_deterministic_d2h_violations();
+    provider.enable_strict_deterministic_d2h();
+    let result = run();
+    provider.disable_strict_deterministic_d2h();
+    let transfers = provider.host_transfer_stats();
+    let metadata = provider.host_launch_metadata_transfer_stats();
+    let observations = provider.final_observation_transfer_stats();
+    assert_eq!((transfers.dtoh_calls, transfers.dtoh_bytes), (0, 0));
+    assert_eq!((transfers.htod_calls, transfers.htod_bytes), (0, 0));
+    assert_eq!((metadata.htod_calls, metadata.htod_bytes), (0, 0));
+    assert_eq!((observations.dtoh_calls, observations.dtoh_bytes), (0, 0));
+    assert_eq!(provider.untracked_metadata_dtoh_count(), 0);
+    assert_eq!(provider.d2h_transfer_count(), 0);
+    assert_eq!(provider.deterministic_d2h_violation_count(), 0);
+    result
+}
+
+fn length_column(provider: &CudaKernelProvider, lengths: &[u32]) -> xlog_core::Result<CudaBuffer> {
+    let bytes: Vec<_> = lengths.iter().flat_map(|x| x.to_ne_bytes()).collect();
+    provider.create_buffer_from_slices(
+        &[&bytes],
+        Schema::new(vec![("length".into(), ScalarType::U32)]),
+    )
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CoreRow {
+    status: i32,
+    error: i32,
+    conflicts: u64,
+    literals: Vec<i32>,
+}
+
+fn read_core_rows(provider: &CudaKernelProvider, result: &GpuDeviceMus) -> Vec<CoreRow> {
+    let device = provider.device().inner();
+    let status = device.dtoh_sync_copy(&result.status).unwrap();
+    let errors = device.dtoh_sync_copy(&result.error).unwrap();
+    let conflicts = device.dtoh_sync_copy(&result.conflicts).unwrap();
+    let cores = device.dtoh_sync_copy(&result.core).unwrap();
+    let lengths = device.dtoh_sync_copy(&result.core_len).unwrap();
+    let stride = cores.len() / status.len();
+    assert_eq!(cores.len(), stride * status.len());
+    status
+        .into_iter()
+        .enumerate()
+        .map(|(i, status)| {
+            let row = &cores[i * stride..(i + 1) * stride];
+            let (prefix, tail) = row.split_at(lengths[i] as usize);
+            assert!(tail.iter().all(|&x| x == 0));
+            CoreRow {
+                status,
+                error: errors[i],
+                conflicts: conflicts[i],
+                literals: prefix.to_vec(),
+            }
+        })
+        .collect()
+}
+
+fn exclude_all_pairs() -> SolveInstance {
+    let [x, y] = [0, 1].map(Literal::positive);
+    SolveInstance::new(
+        3,
+        vec![
+            Clause::new(vec![x, y]),
+            Clause::new(vec![x, y.negate()]),
+            Clause::new(vec![x.negate(), y]),
+            Clause::new(vec![x.negate(), y.negate()]),
+        ],
+    )
+}
+
+fn batch_solver(provider: &Arc<CudaKernelProvider>) -> GpuCdclSolver {
+    let mut config = GpuCdclConfig::default();
+    config.max_learned_clauses = 32;
+    config.max_learned_lits = 128;
+    GpuCdclSolver::new(provider.clone(), config)
+}
+
+#[test]
+fn independent_assumption_rows_match_singles_and_survive_reuse() -> xlog_core::Result<()> {
+    let _guard = solver_test_lock();
+    let Some(provider) = try_provider() else {
+        return Ok(());
+    };
+    let solver = batch_solver(&provider);
+    let base = Arc::new(GpuCnf::from_host(
+        &SolveInstance::new(
+            4,
+            vec![Clause::new(vec![
+                Literal::negative(1),
+                Literal::negative(2),
+            ])],
+        ),
+        &provider,
+    )?);
+    let hard = Arc::new(GpuCnf::from_host(&exclude_all_pairs(), &provider)?);
+    let unit = Arc::new(GpuCnf::from_host(
+        &SolveInstance::new(1, vec![Clause::new(vec![Literal::positive(0)])]),
+        &provider,
+    )?);
+    // Duplicate formula references must share only read-only storage.
+    let instances = [&base, &hard, &unit, &base, &hard, &base].map(Arc::clone);
+    let data = [
+        [2, 2, 3, 0],
+        [3, -3, 0, 0],
+        [-1, i32::MIN, 0, 0],
+        [1, -1, 5, 0],
+        [0; 4],
+        [2, 4, 0, 0],
+    ];
+    let counts = [3, 2, 1, 3, 0, 2];
+    let input = assumption_column(&provider, &data.concat(), 24)?;
+    let lengths = length_column(&provider, &counts)?;
+    let next = assumption_column(&provider, &[0; 24], 24)?;
+    let zeros = length_column(&provider, &[0; 6])?;
+    provider.reset_host_transfer_stats();
+    let mut batch = solver.prepare_mus_batch(&instances, 4)?;
+    assert_eq!(provider.host_launch_metadata_transfer_stats().htod_calls, 1);
+    let (a, b) = without_host_transfers(&provider, || {
+        Ok((
+            batch.extract_mus_device(&input, &lengths, 1)?,
+            batch.extract_mus_device(&next, &zeros, 0)?,
+        ))
+    })?;
+    drop(batch);
+    let result = read_core_rows(&provider, &a);
+    let changed = read_core_rows(&provider, &b);
+    assert_eq!(result.len(), instances.len());
+    assert_eq!(changed.len(), instances.len());
+    assert_eq!(result[0].status, GpuDeviceMus::MINIMAL);
+    assert_eq!(result[1].status, GpuDeviceMus::TRIMMED_WITHIN_BUDGET);
+    assert_eq!(result[2].literals, [-1]);
+    assert_eq!(result[3].error, GpuDeviceMus::INVALID_INPUT);
+    assert_eq!(result[4].status, GpuDeviceMus::BUDGET_EXHAUSTED);
+    assert_eq!(result[5].status, GpuDeviceMus::SAT);
+    let mut ws = solver.new_workspace(4, 4)?;
+    for (i, cnf) in instances.iter().enumerate() {
+        let one = assumption_column(&provider, &data[i], counts[i])?;
+        let reference = solver.extract_mus_device_ws(&mut ws, cnf, &one, 1)?;
+        assert_eq!(result[i], read_core_rows(&provider, &reference)[0]);
+        assert_eq!(
+            changed[i].status,
+            if Arc::ptr_eq(cnf, &hard) {
+                GpuDeviceMus::MINIMAL
+            } else {
+                GpuDeviceMus::SAT
+            }
+        );
+        assert!(changed[i].literals.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn assumption_batch_checks_dimensions_and_isolates_invalid_device_data() -> xlog_core::Result<()> {
+    let _guard = solver_test_lock();
+    let Some(provider) = try_provider() else {
+        return Ok(());
+    };
+    let solver = GpuCdclSolver::new(provider.clone(), GpuCdclConfig::default());
+    let instance = SolveInstance::new(2, vec![Clause::new(vec![Literal::positive(0)])]);
+    let good = Arc::new(GpuCnf::from_host(&instance, &provider)?);
+    assert!(solver.prepare_mus_batch(&[], 1).is_err());
+    let empty = assumption_column(&provider, &[], 0)?;
+    let zeros = length_column(&provider, &[0])?;
+    let mut one = solver.prepare_mus_batch(std::slice::from_ref(&good), 0)?;
+    let result = one.extract_mus_device(&empty, &zeros, 0)?;
+    check_device_core(&provider, &result, GpuDeviceMus::SAT, 0, &[])?;
+    let mut invalid = GpuCnf::from_host(&instance, &provider)?;
+    provider
+        .device()
+        .inner()
+        .htod_sync_copy_into(&[0u32, 2], &mut invalid.clause_offsets)
+        .unwrap();
+    let instances = [good.clone(), Arc::new(invalid), good.clone(), good];
+    let mut batch = solver.prepare_mus_batch(&instances, 1)?;
+    drop(instances);
+    let values = assumption_column(&provider, &[-1; 4], 4)?;
+    let lengths = length_column(&provider, &[1, 1, 2, 0])?;
+    assert!(batch.extract_mus_device(&values, &zeros, 0).is_err());
+    assert!(batch.extract_mus_device(&values, &values, 0).is_err());
+    assert!(batch.extract_mus_device(&empty, &lengths, 0).is_err());
+    let short = assumption_column(&provider, &[-1; 4], 3)?;
+    let (a, b) = without_host_transfers(&provider, || {
+        Ok((
+            batch.extract_mus_device(&values, &lengths, 0)?,
+            batch.extract_mus_device(&short, &lengths, 0)?,
+        ))
+    })?;
+    let actual = read_core_rows(&provider, &a);
+    assert_eq!(actual[0].literals, [-1]);
+    assert_eq!(actual[3].status, GpuDeviceMus::SAT);
+    let short_rows = read_core_rows(&provider, &b);
+    for row in actual[1..3].iter().chain(&short_rows) {
+        assert_eq!(row.status, GpuDeviceMus::ERROR);
+        assert_eq!(row.error, GpuDeviceMus::INVALID_INPUT);
+        assert!(row.literals.is_empty());
+    }
+    Ok(())
+}
+
 #[test]
 fn device_cores_keep_distinct_storage_and_do_not_transfer_counts_or_payloads(
 ) -> xlog_core::Result<()> {
@@ -285,26 +495,12 @@ fn device_cores_keep_distinct_storage_and_do_not_transfer_counts_or_payloads(
     let second = assumption_column(&provider, &[1, -1], 2)?;
     let empty = assumption_column(&provider, &[0], 0)?;
 
-    provider.reset_host_transfer_stats();
-    provider.reset_final_observation_transfer_stats();
-    provider.reset_d2h_transfer_count();
-    provider.reset_untracked_metadata_dtoh_count();
-    provider.reset_deterministic_d2h_violations();
-    provider.enable_strict_deterministic_d2h();
-    let a = solver.extract_mus_device_ws(&mut ws, &cnf, &first, 0)?;
-    let b = solver.extract_mus_device_ws(&mut ws, &cnf, &second, 0)?;
-    let c = solver.extract_mus_device_ws(&mut ws, &cnf, &empty, 0)?;
-    provider.disable_strict_deterministic_d2h();
-    let transfers = provider.host_transfer_stats();
-    let metadata = provider.host_launch_metadata_transfer_stats();
-    let observations = provider.final_observation_transfer_stats();
-    assert_eq!((transfers.dtoh_calls, transfers.dtoh_bytes), (0, 0));
-    assert_eq!((transfers.htod_calls, transfers.htod_bytes), (0, 0));
-    assert_eq!((metadata.htod_calls, metadata.htod_bytes), (0, 0));
-    assert_eq!((observations.dtoh_calls, observations.dtoh_bytes), (0, 0));
-    assert_eq!(provider.untracked_metadata_dtoh_count(), 0);
-    assert_eq!(provider.d2h_transfer_count(), 0);
-    assert_eq!(provider.deterministic_d2h_violation_count(), 0);
+    let (a, b, c) = without_host_transfers(&provider, || {
+        let a = solver.extract_mus_device_ws(&mut ws, &cnf, &first, 0)?;
+        let b = solver.extract_mus_device_ws(&mut ws, &cnf, &second, 0)?;
+        let c = solver.extract_mus_device_ws(&mut ws, &cnf, &empty, 0)?;
+        Ok((a, b, c))
+    })?;
 
     check_device_core(&provider, &a, GpuDeviceMus::MINIMAL, 0, &[2, 3])?;
     check_device_core(&provider, &b, GpuDeviceMus::MINIMAL, 0, &[-1])?;
@@ -386,6 +582,8 @@ fn deletion_is_minimal_for_every_two_variable_truth_table_and_assumption_set(
     };
     let solver = GpuCdclSolver::new(provider.clone(), GpuCdclConfig::default());
     let mut ws = solver.new_workspace(2, 4)?;
+    let (mut formulas, mut expected, mut packed, mut lengths) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let literals = [
         Literal::positive(0),
         Literal::negative(0),
@@ -402,7 +600,7 @@ fn deletion_is_minimal_for_every_two_variable_truth_table_and_assumption_set(
             .map(|(_, &[x, y])| Clause::new(vec![Literal::new(0, x), Literal::new(1, y)]))
             .collect();
         let cnf = SolveInstance::new(2, clauses);
-        let device_cnf = GpuCnf::from_host(&cnf, &provider)?;
+        let device_cnf = Arc::new(GpuCnf::from_host(&cnf, &provider)?);
         let has_model = |assumptions: &[Literal]| {
             assignments
                 .iter()
@@ -416,12 +614,16 @@ fn deletion_is_minimal_for_every_two_variable_truth_table_and_assumption_set(
                 .map(|(_, &lit)| lit)
                 .collect();
             let result = solver.extract_mus_ws(&mut ws, &device_cnf, 2, &input, 0)?;
-            match result {
-                GpuMusOutcome::Sat { assignment, .. } => {
+            let (status, conflicts, core) = match result {
+                GpuMusOutcome::Sat {
+                    assignment,
+                    conflicts,
+                } => {
                     assert!(cnf.is_satisfied(&assignment));
                     assert!(input.iter().all(|lit| lit.eval(&assignment)));
+                    (GpuDeviceMus::SAT, conflicts, Vec::new())
                 }
-                GpuMusOutcome::Minimal { core, .. } => {
+                GpuMusOutcome::Minimal { core, conflicts } => {
                     assert!(core.iter().all(|lit| input.contains(lit)));
                     assert!(!has_model(&core));
                     for index in 0..core.len() {
@@ -429,11 +631,32 @@ fn deletion_is_minimal_for_every_two_variable_truth_table_and_assumption_set(
                         subset.remove(index);
                         assert!(has_model(&subset));
                     }
+                    (GpuDeviceMus::MINIMAL, conflicts, core)
                 }
                 other => panic!("unlimited minimization returned {other:?}"),
-            }
+            };
+            formulas.push(Arc::clone(&device_cnf));
+            expected.push(CoreRow {
+                status,
+                error: 0,
+                conflicts,
+                literals: core.iter().map(|lit| lit.to_dimacs()).collect(),
+            });
+            lengths.push(input.len() as u32);
+            packed.extend(input.iter().map(|lit| lit.to_dimacs()));
+            packed.resize(formulas.len() * literals.len(), i32::MIN);
         }
     }
+
+    // One block per row must reproduce all 256 independently checked searches,
+    // including the exact conflict counts and any empty core.
+    let rows = assumption_column(&provider, &packed, packed.len() as u32)?;
+    let counts = length_column(&provider, &lengths)?;
+    let mut batch = batch_solver(&provider).prepare_mus_batch(&formulas, literals.len() as u32)?;
+    drop(formulas);
+    let result = without_host_transfers(&provider, || batch.extract_mus_device(&rows, &counts, 0))?;
+    assert_eq!(expected.len(), 256);
+    assert_eq!(read_core_rows(&provider, &result), expected);
     Ok(())
 }
 
@@ -497,17 +720,8 @@ fn assumption_conflict_budget_distinguishes_unknown_from_proven_unsat() -> xlog_
     let Some(provider) = try_provider() else {
         return Ok(());
     };
-    let [x, y, spare] = [0, 1, 2].map(Literal::positive);
-    // Exclude every assignment of x and y without introducing a root unit.
-    let instance = SolveInstance::new(
-        3,
-        vec![
-            Clause::new(vec![x, y]),
-            Clause::new(vec![x, y.negate()]),
-            Clause::new(vec![x.negate(), y]),
-            Clause::new(vec![x.negate(), y.negate()]),
-        ],
-    );
+    let spare = Literal::positive(2);
+    let instance = exclude_all_pairs();
     let cnf = GpuCnf::from_host(&instance, &provider)?;
     let solver = GpuCdclSolver::new(provider.clone(), GpuCdclConfig::default());
     let mut ws = solver.new_workspace(3, 4)?;

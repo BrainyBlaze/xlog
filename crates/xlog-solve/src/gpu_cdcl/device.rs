@@ -18,32 +18,79 @@ use super::{
 };
 use crate::GpuCnf;
 
-// CUDA takes these four standard-layout values by copy. Every field within
-// a descriptor is the same width, with no padding or borrowed host pointers.
+mod batch;
+pub use batch::GpuMusBatch;
+
+// The first formula is a by-value kernel argument. A reusable device table
+// supplies the remaining formulas and their offsets in the packed workspace.
+#[derive(Clone, Copy)]
 #[repr(C)]
-struct SatInputs {
+struct SatInstance {
     clause_offsets: u64,
     clause_lits: u64,
     num_vars: u64,
     num_clauses: u64,
+    num_lits: u64,
+    vars_before: u64,
+    clauses_before: u64,
+    var_cap: u32,
+    clause_cap: u32,
+    lit_cap: u32,
+    capacity: u32,
+}
+const _: () = assert!(size_of::<SatInstance>() == 72 && align_of::<SatInstance>() == 8);
+
+// SAFETY: all fields are fixed-width integers with no padding. Addresses
+// belong to retained formula allocations, never to Rust host references.
+unsafe impl DeviceRepr for SatInstance {}
+
+impl SatInstance {
+    fn new(cnf: &GpuCnf, capacity: u32, vars_before: usize, clauses_before: usize) -> Self {
+        Self {
+            clause_offsets: *cnf.clause_offsets.device_ptr(),
+            clause_lits: *cnf.literals.device_ptr(),
+            num_vars: *cnf.num_vars.device_ptr(),
+            num_clauses: *cnf.num_clauses.device_ptr(),
+            num_lits: *cnf.num_lits.device_ptr(),
+            vars_before: vars_before as u64,
+            clauses_before: clauses_before as u64,
+            var_cap: cnf.var_cap,
+            clause_cap: cnf.clause_cap,
+            lit_cap: cnf.lit_cap,
+            capacity,
+        }
+    }
+}
+
+fn read_formula(rec: &mut LaunchRecorder, cnf: &GpuCnf) {
+    rec.read(&cnf.clause_offsets)
+        .read(&cnf.literals)
+        .read(&cnf.num_vars)
+        .read(&cnf.num_clauses)
+        .read(&cnf.num_lits);
+}
+
+#[repr(C)]
+struct SatInputs {
+    first: SatInstance,
+    remaining: u64,
     assumptions: u64,
     num_assumptions: u64,
+    data_rows: u64,
+    length_rows: u64,
 }
-const _: () = assert!(size_of::<SatInputs>() == 48 && align_of::<SatInputs>() == 8);
+const _: () = assert!(size_of::<SatInputs>() == 112 && align_of::<SatInputs>() == 8);
 
 #[repr(C)]
 struct SatLimits {
-    capacity: u32,
     minimize: u32,
-    max_vars_cap: u32,
-    max_clauses_cap: u32,
     max_learned_clauses: u32,
     max_learned_lits: u32,
     restart_base: u32,
     reduce_interval: u32,
     max_conflicts: u32,
 }
-const _: () = assert!(size_of::<SatLimits>() == 36 && align_of::<SatLimits>() == 4);
+const _: () = assert!(size_of::<SatLimits>() == 24 && align_of::<SatLimits>() == 4);
 
 #[repr(C)]
 struct SatArena {
@@ -85,18 +132,20 @@ struct SatReport {
 }
 const _: () = assert!(size_of::<SatReport>() == 40 && align_of::<SatReport>() == 8);
 
-/// Owned CUDA columns from one assumption minimization. Reusing the workspace
-/// never mutates an earlier result. Read the status before using the core.
+/// CUDA results in request order. Each row has an independent status, error,
+/// conflict count and valid core length. Reuse never mutates prior results.
 pub struct GpuDeviceMus {
-    /// One i32. See the status constants on this type.
+    /// One i32 per row. See the status constants on this type.
     pub status: TrackedCudaSlice<i32>,
-    /// One i32 CDCL error code. Zero for all search outcomes.
+    /// One i32 CDCL error per row. Zero for all search outcomes.
     pub error: TrackedCudaSlice<i32>,
-    /// One u64 with the total conflict count across all attempts.
+    /// Total conflicts per row across its initial solve and deletion trials.
     pub conflicts: TrackedCudaSlice<u64>,
-    /// Signed DIMACS literals. Only the prefix of length `core_len[0]` is valid.
+    /// Signed DIMACS literals in row-major order. Each row has
+    /// `core.len() / status.len()` entries. Unused entries are zero.
     pub core: TrackedCudaSlice<i32>,
-    /// One u32. A minimal core of length zero means the base is unsatisfiable.
+    /// Length of each valid prefix. Only trust a core with a proven UNSAT
+    /// status. A minimal core of length zero means the base is unsatisfiable.
     pub core_len: TrackedCudaSlice<u32>,
 }
 
@@ -121,13 +170,20 @@ impl GpuDeviceMus {
     pub const INVALID_INPUT: i32 = 7;
 
     pub(super) fn allocate(provider: &CudaKernelProvider, capacity: usize) -> Result<Self> {
+        Self::allocate_rows(provider, 1, capacity)
+    }
+
+    fn allocate_rows(provider: &CudaKernelProvider, rows: usize, capacity: usize) -> Result<Self> {
         let memory = provider.memory();
+        let cells = rows
+            .checked_mul(capacity.max(1))
+            .ok_or_else(|| XlogError::Kernel("GPU assumption output size overflow".into()))?;
         Ok(Self {
-            status: memory.alloc(1)?,
-            error: memory.alloc(1)?,
-            conflicts: memory.alloc(1)?,
-            core: memory.alloc(capacity.max(1))?,
-            core_len: memory.alloc(1)?,
+            status: memory.alloc(rows)?,
+            error: memory.alloc(rows)?,
+            conflicts: memory.alloc(rows)?,
+            core: memory.alloc(cells)?,
+            core_len: memory.alloc(rows)?,
         })
     }
 }
@@ -170,13 +226,29 @@ impl GpuCdclSolver {
         input: &'a CudaBuffer,
         max_conflicts: u32,
     ) -> Result<AssumptionQuery<'a, CudaColumn>> {
+        let (data, capacity) = self.assumption_column(input, ScalarType::I32)?;
+        Ok(AssumptionQuery {
+            data,
+            count: input.num_rows_device(),
+            capacity,
+            max_conflicts,
+            minimize: true,
+        })
+    }
+
+    fn assumption_column<'a>(
+        &self,
+        input: &'a CudaBuffer,
+        scalar: ScalarType,
+    ) -> Result<(&'a CudaColumn, u32)> {
         let data = input
             .column(0)
-            .filter(|_| {
-                input.arity() == 1 && input.schema().column_type(0) == Some(ScalarType::I32)
-            })
+            .filter(|_| input.arity() == 1 && input.schema().column_type(0) == Some(scalar))
             .ok_or_else(|| {
-                XlogError::Compilation("GPU assumptions require one i32 DIMACS column".into())
+                XlogError::Compilation(match scalar {
+                    ScalarType::I32 => "GPU assumptions require one i32 DIMACS column".into(),
+                    _ => "GPU assumption lengths require one u32 column".into(),
+                })
             })?;
         let capacity =
             u32::try_from(input.num_rows()).map_err(|_| XlogError::CapacityExceeded {
@@ -205,13 +277,7 @@ impl GpuCdclSolver {
                 "Invalid GPU assumption storage or count shape".into(),
             ));
         }
-        Ok(AssumptionQuery {
-            data,
-            count,
-            capacity,
-            max_conflicts,
-            minimize: true,
-        })
+        Ok((data, capacity))
     }
 
     pub(super) fn check_assumption_workspace(
@@ -251,6 +317,40 @@ impl GpuCdclSolver {
         query: AssumptionQuery<'_, Input>,
         output: &GpuDeviceMus,
     ) -> Result<()> {
+        let mut rec = LaunchRecorder::new_strict(StreamId::DEFAULT);
+        read_formula(&mut rec, cnf);
+        rec.read(query.data).read(query.count);
+        let inputs = SatInputs {
+            first: SatInstance::new(cnf, query.capacity, 0, 0),
+            remaining: 0,
+            assumptions: *query.data.device_view().device_ptr(),
+            num_assumptions: *query.count.device_ptr(),
+            data_rows: 0,
+            length_rows: 0,
+        };
+        let limits = self.assumption_limits(query.minimize, query.max_conflicts);
+        self.submit_assumptions(ws, rec, inputs, limits, output)
+    }
+
+    fn assumption_limits(&self, minimize: bool, max_conflicts: u32) -> SatLimits {
+        SatLimits {
+            minimize: u32::from(minimize),
+            max_learned_clauses: self.config.max_learned_clauses,
+            max_learned_lits: self.config.max_learned_lits,
+            restart_base: self.config.restart_base,
+            reduce_interval: self.config.reduce_interval,
+            max_conflicts,
+        }
+    }
+
+    fn submit_assumptions(
+        &self,
+        ws: &GpuCdclWorkspace,
+        mut rec: LaunchRecorder,
+        inputs: SatInputs,
+        limits: SatLimits,
+        output: &GpuDeviceMus,
+    ) -> Result<()> {
         let sat_fn = self
             .provider
             .device()
@@ -266,39 +366,12 @@ impl GpuCdclSolver {
             .assumption_scratch
             .as_ref()
             .expect("prepared before launch");
-        let minimize = u32::from(query.minimize);
-        let mut rec = LaunchRecorder::new_strict(StreamId::DEFAULT);
-        rec.read(&cnf.clause_offsets)
-            .read(&cnf.literals)
-            .read(&cnf.num_vars)
-            .read(&cnf.num_clauses)
-            .read(query.data)
-            .read(query.count);
         rec.read_write(scratch)
             .read_write(&output.core)
             .write(&output.core_len)
             .write(&output.status)
             .write(&output.error)
             .write(&output.conflicts);
-        let inputs = SatInputs {
-            clause_offsets: *cnf.clause_offsets.device_ptr(),
-            clause_lits: *cnf.literals.device_ptr(),
-            num_vars: *cnf.num_vars.device_ptr(),
-            num_clauses: *cnf.num_clauses.device_ptr(),
-            assumptions: *query.data.device_view().device_ptr(),
-            num_assumptions: *query.count.device_ptr(),
-        };
-        let limits = SatLimits {
-            capacity: query.capacity,
-            minimize,
-            max_vars_cap: cnf.var_cap,
-            max_clauses_cap: cnf.clause_cap,
-            max_learned_clauses: self.config.max_learned_clauses,
-            max_learned_lits: self.config.max_learned_lits,
-            restart_base: self.config.restart_base,
-            reduce_interval: self.config.reduce_interval,
-            max_conflicts: query.max_conflicts,
-        };
         let arena = SatArena {
             assign: workspace_ptr(&mut rec, &ws.assign),
             level: workspace_ptr(&mut rec, &ws.level),
@@ -340,7 +413,7 @@ impl GpuCdclSolver {
             std::ptr::from_ref(&report).cast_mut().cast(),
         ];
         let cfg = LaunchConfig {
-            grid_dim: (1, 1, 1),
+            grid_dim: (output.status.len() as u32, 1, 1),
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };

@@ -93,6 +93,32 @@ surfaces that as a typed `VerifyBudgetExceeded` error.
 A budget-exhausted result is *indeterminate*: the solver ran out of budget before
 deciding. It is never a proof of either SAT or UNSAT.
 
+## Independent assumption batches
+
+Use `GpuCdclSolver::prepare_mus_batch` to prepare a nonempty slice of
+`Arc<GpuCnf>` values from one CUDA provider. Repeating an arc tests several
+hypotheses on the same formula. The solver retains each distinct formula
+and allocates separate assignments, watches, learned clauses and search
+scratch for every row. The first descriptor is passed by value. Additional
+descriptors are uploaded once during preparation.
+
+For a batch of `B` formulas and a fixed width `K`, pass two full device columns
+to `GpuMusBatch::extract_mus_device`. The first holds `B * K` signed 32-bit
+DIMACS literals in row-major order. The second holds `B` unsigned 32-bit
+lengths. Only each row's prefix participates. Both column counts must match
+their allocated dimensions. A wrong column type or capacity rejects the call.
+A bad logical count invalidates the batch. A malformed formula, excessive
+length or invalid literal invalidates only its row.
+
+One CUDA block per row performs the initial search and deletion trials in
+one launch. The conflict budget applies independently to each row. Zero
+allows unlimited search. Repeated calls use new inputs and keep previous
+outputs intact. Check each `GpuDeviceMus` status and error before using
+its core. Rows in `core` have stride `max(1, K)` with zero padding.
+`core_len` gives the valid prefix lengths. Only `MINIMAL` certifies
+inclusion minimality. `TRIMMED_WITHIN_BUDGET` certifies an unsatisfiable
+subset. `BUDGET_EXHAUSTED` leaves the decision open.
+
 ## Standalone GPU Weighted Partial MaxSAT (`GpuMaxSatSolver`)
 
 `xlog-solve::GpuMaxSatSolver` extends the GPU CDCL workspace to general Boolean
