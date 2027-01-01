@@ -1548,6 +1548,7 @@ enum StratumPlanKind {
     /// stratum's user-visible output relation.
     Ordinary {
         plan: Box<ExecutionPlan>,
+        rel_ids: HashMap<String, RelId>,
         /// User-visible output head predicate(s) this stratum computes.
         head_predicates: Vec<String>,
     },
@@ -3399,7 +3400,6 @@ impl LogicProgram {
                 strata,
                 ordinary_post,
             }));
-            let rel_ids = epistemic_relation_ids_core(&plan, scope)?;
             return Ok(Self {
                 reusable_state_identity,
                 source_program,
@@ -3408,7 +3408,8 @@ impl LogicProgram {
                 authored_constraints,
                 plan,
                 schemas,
-                rel_ids,
+                // The executor binds each component's own IDs before its scans.
+                rel_ids: HashMap::new(),
                 fact_arity_qualifications: OnceLock::new(),
                 fact_relation_names: OnceLock::new(),
                 epistemic_provenance: Some(EpistemicProvenance {
@@ -3498,7 +3499,6 @@ impl LogicProgram {
         // may be the only reference to a second arity of a modal predicate.
         let source = provenance_source_program.as_ref().unwrap_or(active_program);
         let plan = Self::compile_direct_epistemic_plan(source, &mut schemas, scope)?;
-        let rel_ids = epistemic_relation_ids_core(&plan, scope)?;
         Ok(Self {
             reusable_state_identity,
             source_program,
@@ -3507,7 +3507,8 @@ impl LogicProgram {
             authored_constraints,
             plan,
             schemas,
-            rel_ids,
+            // The executor binds each component's own IDs before its scans.
+            rel_ids: HashMap::new(),
             fact_arity_qualifications: OnceLock::new(),
             fact_relation_names: OnceLock::new(),
             epistemic_provenance: Some(EpistemicProvenance {
@@ -3599,6 +3600,7 @@ impl LogicProgram {
             let head_predicates = epistemic_stratum_output_heads_core(stratum_program, scope)?;
             return Ok(StratumPlanKind::Ordinary {
                 plan: Box::new(plan),
+                rel_ids: clone_compilation_rel_ids(compiler.rel_ids(), scope)?,
                 head_predicates,
             });
         }
@@ -7391,10 +7393,11 @@ impl LogicProgram {
                 }
                 StratumPlanKind::Ordinary {
                     plan,
+                    rel_ids,
                     head_predicates,
                 } => {
                     // The recursive plan reads previously gated heads as base relations.
-                    executor.execute_plan(plan)?;
+                    executor.execute_epistemic_reduced_plan(plan, rel_ids)?;
                     if !default_outputs {
                         continue;
                     }
@@ -9285,108 +9288,11 @@ fn epistemic_stratum_output_heads_core(
         .collect())
 }
 
-fn epistemic_relation_ids(plan: &LogicExecutionPlan) -> Result<HashMap<String, RelId>> {
-    epistemic_relation_ids_core(plan, &mut None)
-}
-
 fn is_ordinary_constraint(constraint: &Constraint) -> bool {
     constraint
         .body
         .iter()
         .all(|literal| !matches!(literal, BodyLiteral::Epistemic(_)))
-}
-
-fn epistemic_relation_ids_core(
-    plan: &LogicExecutionPlan,
-    scope: &mut Option<&mut CompilationAllocationScope<'_>>,
-) -> Result<HashMap<String, RelId>> {
-    let mut rel_ids = HashMap::new();
-    match plan {
-        LogicExecutionPlan::EpistemicDirect { stage, .. } => match stage {
-            ModalStage::Single(executable) => {
-                for (name, rel_id) in &executable.relation_ids {
-                    insert_epistemic_relation_id_core(&mut rel_ids, name, *rel_id, scope)?;
-                }
-            }
-            ModalStage::Split(split) => {
-                for component in &split.components {
-                    for (name, rel_id) in &component.executable.relation_ids {
-                        insert_epistemic_relation_id_core(&mut rel_ids, name, *rel_id, scope)?;
-                    }
-                }
-            }
-        },
-        LogicExecutionPlan::EpistemicStratified(stratified) => {
-            for stratum in &stratified.strata {
-                match &stratum.plan {
-                    StratumPlanKind::Modal(ModalStage::Single(executable)) => {
-                        for (name, rel_id) in &executable.relation_ids {
-                            // Each stratum is a distinct sub-program compiled with a
-                            // fresh compiler, so relation ids legitimately differ
-                            // across strata; keep the last writer per name.
-                            insert_compilation_rel_id(&mut rel_ids, name, *rel_id, scope)?;
-                        }
-                    }
-                    StratumPlanKind::Modal(ModalStage::Split(split)) => {
-                        for component in &split.components {
-                            for (name, rel_id) in &component.executable.relation_ids {
-                                insert_compilation_rel_id(&mut rel_ids, name, *rel_id, scope)?;
-                            }
-                        }
-                    }
-                    // An ordinary (Case-A recursive) stratum carries no epistemic
-                    // relation-id map; its relations are owned by its own ordinary
-                    // RIR plan and surfaced from the store after execution.
-                    StratumPlanKind::Ordinary { .. } => {}
-                }
-            }
-        }
-        LogicExecutionPlan::EpistemicWfsGpu(wfs) => {
-            for plan in [&wfs.overapprox, &wfs.lower, &wfs.upper] {
-                for (name, rel_id) in &plan.rel_ids {
-                    insert_compilation_rel_id(&mut rel_ids, name, *rel_id, scope)?;
-                }
-            }
-        }
-        LogicExecutionPlan::EpistemicG91Compatibility(g91) => {
-            for pass in [&g91.upper_bound, &g91.refinement] {
-                for (name, rel_id) in gpu_evaluation_pass_rel_ids_core(pass, scope)? {
-                    insert_compilation_rel_id(&mut rel_ids, &name, rel_id, scope)?;
-                }
-            }
-        }
-        LogicExecutionPlan::Ordinary(_) => {}
-    }
-    Ok(rel_ids)
-}
-
-fn insert_epistemic_relation_id(
-    rel_ids: &mut HashMap<String, RelId>,
-    name: &str,
-    rel_id: RelId,
-) -> Result<()> {
-    insert_epistemic_relation_id_core(rel_ids, name, rel_id, &mut None)
-}
-
-fn insert_epistemic_relation_id_core(
-    rel_ids: &mut HashMap<String, RelId>,
-    name: &str,
-    rel_id: RelId,
-    scope: &mut Option<&mut CompilationAllocationScope<'_>>,
-) -> Result<()> {
-    if let Some(previous) = rel_ids.get(name).copied() {
-        if previous != rel_id {
-            return Err(compilation_diagnostic(
-                scope,
-                format_args!(
-                    "epistemic split components assigned conflicting relation ids for {name}: \
-                 {previous:?} vs {rel_id:?}"
-                ),
-            )?);
-        }
-    }
-    insert_compilation_rel_id(rel_ids, name, rel_id, scope)?;
-    Ok(())
 }
 
 fn capacities_for_epistemic_executable(
@@ -15929,6 +15835,38 @@ mod tests {
 
         assert!(program.schema("p/1").is_some());
         assert!(program.schema("p/2").is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn recursive_modal_plan_binds_its_materialized_inputs() -> Result<()> {
+        let program = LogicProgram::compile(
+            r#"
+            #pragma epistemic_mode = faeel
+            pred seed(u32). pred gate(u32). pred a(u32).
+            seed(2). seed(3). gate(2).
+            a(X) :- seed(X), know gate(X).
+            b(X) :- seed(X), know a(X).
+            b(X) :- b(X), know a(X).
+            ?- b(B). ?- a(A).
+            "#,
+        )?;
+        let LogicExecutionPlan::EpistemicStratified(plan) = &program.plan else {
+            panic!("expected stratified modal execution");
+        };
+        let StratumPlanKind::Ordinary { plan, rel_ids, .. } = &plan.strata[1].plan else {
+            panic!("expected recursive upper stratum");
+        };
+        for name in ["seed", "a", "b"] {
+            let id = rel_ids[name];
+            assert!(
+                plan.rules_by_scc
+                    .iter()
+                    .flatten()
+                    .any(|rule| { rule.body.referenced_relations().contains(&id) }),
+                "no scan bound to {name}"
+            );
+        }
         Ok(())
     }
 
