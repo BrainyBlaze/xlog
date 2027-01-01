@@ -2516,8 +2516,12 @@ impl CudaKernelProvider {
         n: u32,
     ) -> Result<()> {
         let mut scan_scratch = Vec::new();
-        let res =
-            self.multiblock_scan_u32_view_inplace_async_keep_scratch(data, n, &mut scan_scratch);
+        let res = self.multiblock_scan_u32_view_inplace_async_keep_scratch(
+            data,
+            n,
+            &mut scan_scratch,
+            None,
+        );
         self.device.synchronize()?;
         res
     }
@@ -2525,6 +2529,8 @@ impl CudaKernelProvider {
     /// Enqueue an in-place exclusive prefix sum over `data[..n]` on the device
     /// default stream without inserting redundant intermediate host barriers.
     ///
+    /// If requested for nonempty input, the last reduction writes its sum
+    /// to the single device word in `total` before replacing sums by offsets.
     /// Any temporary `block_sums` allocations required when `n > 256` are pushed
     /// into `keep_alive` so callers can keep them live until a later stream
     /// synchronization (even when the async memory pool is disabled).
@@ -2533,6 +2539,7 @@ impl CudaKernelProvider {
         data: &mut DeviceMemoryView<u32>,
         n: u32,
         keep_alive: &mut Vec<TrackedCudaSlice<u32>>,
+        mut total: Option<&mut TrackedCudaSlice<u32>>,
     ) -> Result<()> {
         if n == 0 {
             return Ok(());
@@ -2541,7 +2548,7 @@ impl CudaKernelProvider {
         let device = self.device.inner();
         let block_size = 256u32;
 
-        if n <= block_size {
+        if n <= block_size && total.is_none() {
             let phase2_fn = device
                 .get_func(SCAN_MODULE, scan_kernels::MULTIBLOCK_SCAN_PHASE2)
                 .ok_or_else(|| {
@@ -2564,7 +2571,17 @@ impl CudaKernelProvider {
         }
 
         let num_blocks = n.div_ceil(block_size);
-        let mut block_sums = self.memory.alloc::<u32>(num_blocks as usize)?;
+        // The last block can write directly into the caller's scalar. Keep
+        // intermediate storage alive even if a later launch returns an error.
+        let mut block_sums = match total.as_mut() {
+            Some(out) if num_blocks == 1 => out.slice_mut(..1),
+            _ => {
+                let mut scratch = self.memory.alloc::<u32>(num_blocks as usize)?;
+                let view = scratch.slice_mut(..);
+                keep_alive.push(scratch);
+                view
+            }
+        };
 
         let phase1_u32_fn = device
             .get_func(SCAN_MODULE, scan_kernels::MULTIBLOCK_SCAN_U32_PHASE1)
@@ -2585,14 +2602,15 @@ impl CudaKernelProvider {
         }
         .map_err(|e| XlogError::Kernel(format!("multiblock_scan_u32_phase1 failed: {}", e)))?;
 
-        if num_blocks > 1 {
-            let mut block_sums_view = block_sums.slice_mut(0..num_blocks as usize);
-            self.multiblock_scan_u32_view_inplace_async_keep_scratch(
-                &mut block_sums_view,
-                num_blocks,
-                keep_alive,
-            )?;
+        if num_blocks == 1 {
+            return Ok(());
         }
+        self.multiblock_scan_u32_view_inplace_async_keep_scratch(
+            &mut block_sums,
+            num_blocks,
+            keep_alive,
+            total,
+        )?;
 
         let phase3_fn = device
             .get_func(SCAN_MODULE, scan_kernels::MULTIBLOCK_SCAN_PHASE3)
@@ -2613,7 +2631,6 @@ impl CudaKernelProvider {
         }
         .map_err(|e| XlogError::Kernel(format!("multiblock_scan_phase3 failed: {}", e)))?;
 
-        keep_alive.push(block_sums);
         Ok(())
     }
 

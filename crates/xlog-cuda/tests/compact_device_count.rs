@@ -133,3 +133,39 @@ fn semi_and_anti_joins_accept_live_length_masks_on_padded_inputs() {
         check_compacted(&provider, &indexed, &expected);
     }
 }
+
+#[test]
+fn mask_scan_preserves_nonzero_counts_across_recursive_block_offsets() {
+    let Some(provider) = setup_provider() else {
+        eprintln!("Skipping: no CUDA device");
+        return;
+    };
+
+    // 256 rows fill one mask block. More than 256 such blocks require a
+    // further reduction of their sums before propagating the offsets.
+    for n in [
+        1u32, 31, 32, 33, 255, 256, 257, 65_535, 65_536, 65_537, 131_073,
+    ] {
+        let ids = (0..n).collect::<Vec<_>>();
+        let input = id_buffer(&provider, &ids, n);
+        for tail in [0u8, 255] {
+            let mut mask = ids
+                .iter()
+                .map(|&id| [0, 2, 128, 0, 1][id as usize % 5])
+                .collect::<Vec<u8>>();
+            mask[n as usize - 1] = tail;
+            let expected = ids
+                .iter()
+                .zip(&mask)
+                .filter_map(|(&id, &mark)| (mark != 0).then_some(id))
+                .collect::<Vec<_>>();
+            let device_mask = upload_mask(&provider, &mask);
+            let before = provider.untracked_metadata_dtoh_count();
+            let filtered = provider
+                .filter_by_device_mask(&input, &device_mask)
+                .unwrap();
+            assert_eq!(provider.untracked_metadata_dtoh_count() - before, 1);
+            check_compacted(&provider, &filtered, &expected);
+        }
+    }
+}
