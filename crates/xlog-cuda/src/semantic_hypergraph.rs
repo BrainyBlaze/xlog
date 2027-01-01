@@ -7695,7 +7695,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::cuda_graph::CapturedCudaGraph;
     use crate::CudaProviderBuilder;
-    use xlog_core::MemoryBudget;
+    use xlog_core::{MemoryBudget, XlogError};
 
     const OP_RETIRE_ROOT: u64 = 12;
 
@@ -8434,7 +8434,7 @@ pub(crate) mod tests {
                 insertions: vec![SemanticRootInsertion {
                     statement,
                     reconstruction,
-                    support: 3,
+                    support: SemanticRootSupport::Admitted(3),
                     version,
                 }],
                 digest: material_root_digest(empty_digest, version, [1; 3]),
@@ -8484,11 +8484,19 @@ pub(crate) mod tests {
                 )
                 .unwrap();
                 let mut insert = DeviceCommand::default();
+                let restored_support = match insertion.support {
+                    SemanticRootSupport::Admitted(record) => {
+                        admission.support_event(record).unwrap()
+                    }
+                    SemanticRootSupport::Authenticated { .. } => {
+                        panic!("expected admitted support in material restoration test")
+                    }
+                };
                 encode_support_insertion(
                     &mut insert,
                     SemanticForkHandle::new(91, 0, 1 + u64::from(reuse)),
                     &restored_key,
-                    &admission.support_event(insertion.support).unwrap(),
+                    &restored_support,
                     &insertion.reconstruction,
                 );
                 commands.push(insert);
@@ -8525,7 +8533,8 @@ pub(crate) mod tests {
                 let capacities = SemanticHypergraphCapacities::try_new(4, 4, 8, 8).unwrap();
                 let arena = &words[RECEIPT_WORDS..];
                 let observed =
-                    material_from_arena(arena, capacities, root, snapshot, &admission).unwrap();
+                    material_from_arena(arena, capacities, root, snapshot, &admission, &[])
+                        .unwrap();
                 assert_eq!(
                     observed, decoded,
                     "native restoration changed original/derived target or support occurrence"
@@ -8538,7 +8547,7 @@ pub(crate) mod tests {
                 std::fs::remove_file(output_path).unwrap();
             }
             let mut changed = material.clone();
-            changed.insertions[0].support = 2;
+            changed.insertions[0].support = SemanticRootSupport::Admitted(2);
             assert!(changed.validate_lineage(&admission).is_err());
             if statement.is_none() {
                 for (field, value) in [(0, 1), (1, u32::MAX), (1, 2), (5, 1), (9, 2)] {
@@ -8747,7 +8756,7 @@ pub(crate) mod tests {
             material.insertions.push(SemanticRootInsertion {
                 statement: Some(statement),
                 reconstruction: [0; 10],
-                support,
+                support: SemanticRootSupport::Admitted(support),
                 version,
             });
             material.extents = [(ordinal + 1) as u32; 3];
@@ -8819,7 +8828,7 @@ pub(crate) mod tests {
             material.insertions.push(SemanticRootInsertion {
                 statement: Some(statement),
                 reconstruction: [0; 10],
-                support,
+                support: SemanticRootSupport::Admitted(support),
                 version,
             });
             material.extents = extents;
@@ -8834,32 +8843,50 @@ pub(crate) mod tests {
             SemanticRootMaterial::decode(&material.encode().unwrap(), root_material_limits())
                 .unwrap();
         let roots = material
-            .task_observation_roots(&admission, [0, 8, 8])
+            .task_observation_roots(&admission, &[0, 8, 8])
             .unwrap();
         assert_eq!(roots.query_records, [0, 8, 8]);
         assert_eq!(roots.root_digest.as_bytes(), &material.digest);
         assert_eq!(roots.root_extents, [2, 3, 3]);
-        assert_eq!(roots.contributors, [(0, Some(7), 0), (0, Some(7), 1)]);
+        assert_eq!(
+            roots.contributors,
+            [
+                (0, Some(7), SemanticRootSupport::Admitted(0)),
+                (0, Some(7), SemanticRootSupport::Admitted(1)),
+            ]
+        );
         let reverse = material
-            .task_observation_roots(&admission, [8, 0, 8])
+            .task_observation_roots(&admission, &[8, 0, 8])
             .unwrap();
-        assert_eq!(reverse.contributors, [(1, Some(7), 0), (1, Some(7), 1)]);
+        assert_eq!(
+            reverse.contributors,
+            [
+                (1, Some(7), SemanticRootSupport::Admitted(0)),
+                (1, Some(7), SemanticRootSupport::Admitted(1)),
+            ]
+        );
         let mut corrupt = material.clone();
         corrupt.insertions[0].version[0] ^= 1;
         assert!(corrupt
-            .task_observation_roots(&admission, [0, 8, 8])
+            .task_observation_roots(&admission, &[0, 8, 8])
             .is_err());
         assert!(material
-            .task_observation_roots(&admission, [0, 2, 2])
+            .task_observation_roots(&admission, &[0, 2, 2])
             .is_err());
         let mut derived = material;
         derived.insertions[0].statement = None;
         derived.insertions[0].reconstruction = [0; 10];
         derived.insertions[0].reconstruction[9] = u32::MAX;
         let roots = derived
-            .task_observation_roots(&admission, [0, 8, 8])
+            .task_observation_roots(&admission, &[0, 8, 8])
             .unwrap();
-        assert_eq!(roots.contributors, [(0, None, 0), (0, Some(7), 1)]);
+        assert_eq!(
+            roots.contributors,
+            [
+                (0, None, SemanticRootSupport::Admitted(0)),
+                (0, Some(7), SemanticRootSupport::Admitted(1)),
+            ]
+        );
     }
 
     #[test]
@@ -9002,7 +9029,8 @@ pub(crate) mod tests {
         arena[root_offset + 6..root_offset + 10].copy_from_slice(&identity_words(digest));
         let snapshot =
             SemanticRootSnapshot::new(SemanticRootDigest(digest), SemanticExtents::new(2, 2, 2));
-        let material = material_from_arena(&arena, capacities, root, snapshot, &admission).unwrap();
+        let material =
+            material_from_arena(&arena, capacities, root, snapshot, &admission, &[]).unwrap();
         assert_eq!(
             material
                 .insertions
@@ -9017,7 +9045,10 @@ pub(crate) mod tests {
                 .iter()
                 .map(|insertion| insertion.support)
                 .collect::<Vec<_>>(),
-            [0, 3]
+            [
+                SemanticRootSupport::Admitted(0),
+                SemanticRootSupport::Admitted(3),
+            ]
         );
         assert_eq!(material.extents, [2; 3]);
         for (offset, value) in [
@@ -9034,7 +9065,9 @@ pub(crate) mod tests {
         ] {
             let mut damaged = arena.clone();
             damaged[offset] = value;
-            assert!(material_from_arena(&damaged, capacities, root, snapshot, &admission).is_err());
+            assert!(
+                material_from_arena(&damaged, capacities, root, snapshot, &admission, &[]).is_err()
+            );
         }
     }
 
@@ -9137,7 +9170,12 @@ pub(crate) mod tests {
                 .iter()
                 .map(|insertion| (insertion.statement, insertion.support))
                 .collect::<Vec<_>>(),
-            [(Some(0), 0), (Some(1), 0), (Some(0), 1), (Some(1), 1)]
+            [
+                (Some(0), SemanticRootSupport::Admitted(0)),
+                (Some(1), SemanticRootSupport::Admitted(0)),
+                (Some(0), SemanticRootSupport::Admitted(1)),
+                (Some(1), SemanticRootSupport::Admitted(1)),
+            ]
         );
         assert_eq!(
             material.admission_base_digest,
