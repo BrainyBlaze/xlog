@@ -1730,13 +1730,18 @@ def test_signed_evidence_keeps_all_four_states_distinct_across_a_fork():
     child = _checked_fork(parent)
     child.apply_relation_delta_batch(updates)
     child.evaluate()
+
+    def states(session):
+        bounds = session.take_device_bounds(["state"])["state"]
+        assert bounds.lower is bounds.upper
+        return _import_device_table(bounds.lower)
+
     before = context.host_transfer_stats()
-    bounds = child.take_device_bounds(["state"])["state"]
-    assert bounds.lower is bounds.upper
-    result = _import_device_table(bounds.lower)
+    updated = states(child)
+    original = states(parent)
     assert context.host_transfer_stats() == before
-    assert _read_device_table(result) == [(old, new, new) for old, new in keys]
-    assert _exported_rows(parent, "state") == [(old, new, old) for old, new in keys]
+    assert _read_device_table(updated) == [(old, new, new) for old, new in keys]
+    assert _read_device_table(original) == [(old, new, old) for old, new in keys]
 
 
 def test_take_device_bounds_separates_scenarios_streams_and_lifetimes():
