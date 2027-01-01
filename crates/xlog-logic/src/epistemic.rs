@@ -2450,12 +2450,19 @@ fn prepare_epistemic_program_core(
     drop(ephemeral_compilation(scope, |scope| {
         validate_prepared_epistemic_source_program_core(&prepared.value, scope)
     })?);
+    activate_epistemic_source(&prepared.value, scope)
+}
+
+fn activate_epistemic_source(
+    program: &Program,
+    scope: &mut AllocationScope<'_, '_>,
+) -> Result<PreparedEpistemicProgram> {
     let removed_rule_indices = ephemeral_compilation(scope, |scope| {
-        faeel_unfounded_exact_tuple_self_support_rule_indices_core(&prepared.value, scope)
+        faeel_unfounded_exact_tuple_self_support_rule_indices_core(program, scope)
     })?;
     Ok(PreparedEpistemicProgram {
         active_program: program_without_rule_indices_core(
-            &prepared.value,
+            program,
             &removed_rule_indices.value,
             scope,
         )?,
@@ -3543,13 +3550,13 @@ pub fn validate_epistemic_source_program(program: &Program) -> Result<()> {
 }
 
 fn validate_prepared_epistemic_source_program(program: &Program) -> Result<()> {
-    validate_prepared_epistemic_source_program_core(program, &mut None)
+    validate_prepared_epistemic_source_program_core(program, &mut None).map(drop)
 }
 
 fn validate_prepared_epistemic_source_program_core(
     program: &Program,
     scope: &mut AllocationScope<'_, '_>,
-) -> Result<()> {
+) -> Result<Compiler> {
     validate_authored_modal_key_shapes_core(program, scope)?;
     let invariant = InvariantRelations::analyze_with_scope(program, scope)?;
     let determined = EpistemicallyDeterminedPredicates::analyze_with_scope(program, scope)?;
@@ -3584,11 +3591,13 @@ fn validate_prepared_epistemic_source_program_core(
 
     let multi_arity_predicates = all_multi_arity_predicates_core(program, scope)?;
     qualify_predicate_signatures_core(&mut validation, &multi_arity_predicates, scope)?;
+    let mut compiler = Compiler::new();
     match scope.as_deref_mut() {
-        Some(scope) => Compiler::new()
-            .validate_program_without_stratification_with_allocation_owner(&validation, scope),
-        None => Compiler::new().validate_program_without_stratification(&validation),
+        Some(scope) => compiler
+            .validate_program_without_stratification_with_allocation_owner(&validation, scope)?,
+        None => compiler.validate_program_without_stratification(&validation)?,
     }
+    Ok(compiler)
 }
 
 /// Validate every authored modal tuple key against the relation signatures it can
@@ -6915,6 +6924,28 @@ fn try_plan_stratified_epistemic_program_core(
         return Ok(None);
     };
 
+    let Some(mut strata) =
+        build_epistemic_strata(program, stratum_level, &overloaded.value, scope)?
+    else {
+        return Ok(None);
+    };
+    let mut ordinary_post_program = ordinary_post_program_core(program, scope)?;
+    qualify_predicate_signatures_core(&mut ordinary_post_program, &overloaded.value, scope)?;
+    validate_epistemic_strata(&mut strata, &mut ordinary_post_program, scope)?;
+    validate_authored_constraint_identity_with_scope(&ordinary_post_program, scope)?;
+
+    Ok(Some(EpistemicStratifiedPlan {
+        strata,
+        ordinary_post_program,
+    }))
+}
+
+fn build_epistemic_strata(
+    program: &Program,
+    stratum_level: &BTreeMap<String, usize>,
+    overloaded: &BTreeSet<String>,
+    scope: &mut AllocationScope<'_, '_>,
+) -> Result<Option<Vec<EpistemicStratum>>> {
     // Group epistemic-bearing rules by their head's stratum level.
     let _levels_owner = reserve_scratch(
         scope,
@@ -6970,7 +7001,7 @@ fn try_plan_stratified_epistemic_program_core(
             stratum_level,
             scope,
         )?;
-        qualify_predicate_signatures_core(&mut stratum_program, &overloaded.value, scope)?;
+        qualify_predicate_signatures_core(&mut stratum_program, overloaded, scope)?;
         strata.push(EpistemicStratum {
             head_predicates,
             rule_indices,
@@ -6978,6 +7009,15 @@ fn try_plan_stratified_epistemic_program_core(
             recursive_reduced: None,
         });
     }
+    Ok(Some(strata))
+}
+
+fn validate_epistemic_strata(
+    strata: &mut [EpistemicStratum],
+    ordinary_post_program: &mut Program,
+    scope: &mut AllocationScope<'_, '_>,
+) -> Result<()> {
+    let declared_count = ordinary_post_program.predicates.len();
 
     // Validate each stratum according to the reducer that will execute it. An
     // admissible recursive stratum resolves modal literals into ordinary rule bodies
@@ -6985,9 +7025,28 @@ fn try_plan_stratified_epistemic_program_core(
     // materializer and therefore require its union/shape checks. Retain the computed
     // recursive reduction on the stratum so schema inference and stratum compilation
     // reuse it directly without re-running full-stratum preparation and lowering.
-    for stratum in &mut strata {
+    for stratum in strata {
+        // A lower head is now an input. Carry its public fields forward
+        // before validation loses the rule that determined their types.
+        for decl in &ordinary_post_program.predicates[declared_count..] {
+            let declarations = &mut stratum.program.predicates;
+            acquire_push(declarations, declarations.capacity(), scope)?;
+            acquire(scope, decl.owned_allocation_bytes()?)?;
+            declarations.push(decl.clone());
+        }
+        let compiler = ephemeral_compilation(scope, |scope| {
+            validate_authored_constraint_identity_with_scope(&stratum.program, scope)?;
+            validate_prepared_epistemic_source_program_core(&stratum.program, scope)
+        })?;
+        declare_gated_heads(
+            ordinary_post_program,
+            &stratum.program,
+            compiler.value.schemas(),
+            scope,
+        )?;
+        drop(compiler);
         let prepared = ephemeral_compilation(scope, |scope| {
-            prepare_epistemic_program_core(&stratum.program, scope)
+            activate_epistemic_source(&stratum.program, scope)
         })?;
         let reduced = match scope.as_deref_mut() {
             Some(scope) => try_reduce_prepared_recursive_epistemic_program_with_allocation_owner(
@@ -7004,15 +7063,7 @@ fn try_plan_stratified_epistemic_program_core(
             })?);
         }
     }
-
-    let mut ordinary_post_program = ordinary_post_program_core(program, scope)?;
-    qualify_predicate_signatures_core(&mut ordinary_post_program, &overloaded.value, scope)?;
-    validate_authored_constraint_identity_with_scope(&ordinary_post_program, scope)?;
-
-    Ok(Some(EpistemicStratifiedPlan {
-        strata,
-        ordinary_post_program,
-    }))
+    Ok(())
 }
 
 /// Heads of rules gated by at least one epistemic literal, in source order.
@@ -9161,6 +9212,42 @@ mod tests {
         crate::compile::Compiler::new()
             .compile_program(&reduced)
             .expect("reconciled ordinary-bound augmentation should compile");
+    }
+
+    #[test]
+    fn inferred_modal_types_reach_later_strata_without_private_keys() -> Result<()> {
+        use xlog_core::ScalarType::{U32, U64};
+
+        let program = parse_program(
+            r#"
+                #pragma epistemic_mode = faeel
+                pred seed(u32, u64). pred edge(u32, u64).
+                seed(2, 4294967297). edge(2, 9).
+                selected(Y, X) :- seed(X, Y), know edge(X, K).
+                confirmed(X, Y) :- seed(X, Y), know selected(Y, X).
+                answer(Y) :- confirmed(X, Y).
+                ?- selected(Y, X). ?- confirmed(X, Y). ?- answer(Y).
+            "#,
+        )?;
+        let plan = try_plan_stratified_epistemic_program(&program)?.expect("two modal levels");
+        assert_eq!(plan.strata.len(), 2);
+
+        // A consumer needs the reordered public pair, without the private edge key.
+        let upper =
+            validate_prepared_epistemic_source_program_core(&plan.strata[1].program, &mut None)?;
+        let mut post = Compiler::new();
+        post.compile_program(&plan.ordinary_post_program)?;
+        for compiler in [&upper, &post] {
+            let input = &compiler.schemas()["selected"];
+            assert_eq!(input.arity(), 2);
+            assert_eq!(input.column_type(0), Some(U64));
+            assert_eq!(input.column_type(1), Some(U32));
+        }
+        let output = &post.schemas()["confirmed"];
+        assert_eq!(output.column_type(0), Some(U32));
+        assert_eq!(output.column_type(1), Some(U64));
+        assert_eq!(post.schemas()["answer"].column_type(0), Some(U64));
+        Ok(())
     }
 
     #[test]

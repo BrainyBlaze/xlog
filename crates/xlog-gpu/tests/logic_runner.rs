@@ -1639,6 +1639,54 @@ fn modal_programs_without_queries_keep_final_heads() -> Result<()> {
 }
 
 #[test]
+fn stratified_queries_preserve_inferred_column_types() -> Result<()> {
+    let Some(provider) = create_test_provider() else {
+        assert_ne!(std::env::var("XLOG_REQUIRE_CUDA").as_deref(), Ok("1"));
+        return Ok(());
+    };
+
+    for declaration in ["", "pred selected(u64, u32)."] {
+        let program = xlog_gpu::logic::LogicProgram::compile(&format!(
+            r#"
+            #pragma epistemic_mode = faeel
+            pred seed(u32, u64). pred edge(u32, u64).
+            {declaration}
+            seed(2, 4294967297). seed(3, 5). edge(2, 9).
+            selected(Y, X) :- seed(X, Y), know edge(X, K).
+            confirmed(X, Y) :- seed(X, Y), know selected(Y, X).
+            answer(Y) :- confirmed(X, Y).
+            ?- selected(Y, X). ?- confirmed(X, Y). ?- answer(Y).
+        "#
+        ))?;
+        let result = program.evaluate(provider.clone(), Default::default())?;
+        assert_eq!(result.queries.len(), 3);
+        for (query, (name, wide_column)) in
+            result
+                .queries
+                .iter()
+                .zip([("selected", 0), ("confirmed", 1), ("answer", 0)])
+        {
+            assert_eq!(query.relation_name, name);
+            assert_eq!(
+                query.buffer.schema().column_type(wide_column),
+                Some(ScalarType::U64)
+            );
+            assert_eq!(
+                provider.download_column::<u64>(&query.buffer, wide_column)?,
+                [4_294_967_297]
+            );
+            if name != "answer" {
+                assert_eq!(
+                    provider.download_column::<u32>(&query.buffer, 1 - wide_column)?,
+                    [2]
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn stratified_plan_json_exposes_ordinary_post_stage() -> Result<()> {
     let source = r#"
         #pragma epistemic_mode = faeel
