@@ -1410,7 +1410,12 @@ impl Executor {
                 self.store_put_checked(head, rows)?;
             }
         }
-        self.ilp_last_result = Some(IlpTaggedResult { entries });
+        let tags = IlpTaggedResult { entries };
+        if let Some(plan) = &mut self.ilp_plan_tags {
+            plan.record(&self.provider, tags)?;
+        } else {
+            self.ilp_last_result = Some(tags);
+        }
         Ok(result)
     }
 }

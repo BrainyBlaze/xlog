@@ -1,6 +1,6 @@
 //! ILP (Inductive Logic Programming) registry for tensor mask management.
 
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
 use xlog_core::XlogError;
 use xlog_cuda::{CudaBuffer, CudaKernelProvider};
 
@@ -75,10 +75,83 @@ pub struct IlpTagEntry {
     pub j: u32,
     /// Head relation index.
     pub k: u32,
-    /// Number of result rows for this entry.
+    /// Projected rows for one contribution, or distinct rows in the union
+    /// when multiple templates contribute this candidate.
     pub num_rows: u32,
     /// The projected join result buffer, retained for batch credit queries.
     pub buffer: Option<CudaBuffer>,
+}
+
+/// Credit accumulated during one execution plan. The usual single template
+/// keeps its projected buffers and does not need a candidate index.
+#[derive(Default)]
+pub(crate) struct IlpPlanTags {
+    result: Option<IlpTaggedResult>,
+    positions: Option<HashMap<(u32, u32, u32), usize>>,
+}
+
+impl IlpPlanTags {
+    pub(crate) fn record(
+        &mut self,
+        provider: &CudaKernelProvider,
+        incoming: IlpTaggedResult,
+    ) -> Result<(), XlogError> {
+        let Some(result) = self.result.as_mut().filter(|tags| !tags.entries.is_empty()) else {
+            self.result = Some(incoming);
+            return Ok(());
+        };
+        if incoming.entries.is_empty() {
+            return Ok(());
+        }
+        let positions = self.positions.get_or_insert_with(|| {
+            result
+                .entries
+                .iter()
+                .enumerate()
+                .map(|(slot, tag)| (tag.candidate(), slot))
+                .collect()
+        });
+        for tag in incoming.entries {
+            match positions.entry(tag.candidate()) {
+                Entry::Vacant(slot) => {
+                    slot.insert(result.entries.len());
+                    result.entries.push(tag);
+                }
+                Entry::Occupied(slot) => {
+                    result.entries[*slot.get()].merge_projection(provider, tag)?
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> Option<IlpTaggedResult> {
+        self.result
+    }
+}
+
+impl IlpTagEntry {
+    fn candidate(&self) -> (u32, u32, u32) {
+        (self.i, self.j, self.k)
+    }
+
+    // One candidate has one probability. Multiple templates can produce the
+    // same fact, which must contribute that probability only once.
+    fn merge_projection(
+        &mut self,
+        provider: &CudaKernelProvider,
+        other: Self,
+    ) -> Result<(), XlogError> {
+        let (Some(left), Some(right)) = (&self.buffer, &other.buffer) else {
+            return Err(XlogError::Execution(
+                "Missing projected rows for an active rule".into(),
+            ));
+        };
+        let merged = provider.union_gpu(left, right)?;
+        self.num_rows = provider.validated_logical_row_count(&merged)? as u32;
+        self.buffer = Some(merged);
+        Ok(())
+    }
 }
 
 impl IlpRegistry {
