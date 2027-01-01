@@ -18,7 +18,7 @@ use super::{
 };
 use crate::device_runtime::{StreamId, XlogDeviceRuntime};
 use crate::launch::{LaunchEnqueueError, LaunchRecorder};
-use crate::memory::{CudaColumn, DeviceRead, TrackedCudaSlice};
+use crate::memory::{CudaColumn, DeviceMemoryAccess, DeviceRead, TrackedCudaSlice};
 use crate::CudaBuffer;
 
 // Per-column scalar-type encoding used by the deterministic full-row
@@ -6306,27 +6306,62 @@ impl super::CudaKernelProvider {
         Ok(cloned)
     }
 
-    fn validate_copy_storage(source: &CudaBuffer, target: &CudaBuffer) -> Result<()> {
+    /// Validate every destination against all reads and writes before invalidating
+    /// target metadata. Alias checks cover capacity even when no rows are live.
+    fn validate_copy_storage(
+        &self,
+        source: &CudaBuffer,
+        target: &CudaBuffer,
+        counted: bool,
+    ) -> crate::device_runtime::ResourceResult<Vec<DeviceMemoryAccess>> {
+        use crate::device_runtime::{Access, ResourceError};
         if source.num_rows_device().len() != 1 || target.num_rows_device().len() != 1 {
-            return Err(XlogError::Kernel(
+            return Err(ResourceError::StreamMisuse(
                 "Buffer copy requires scalar row counts".into(),
             ));
         }
-        for (index, col) in source.columns().iter().enumerate() {
+        let context = self.device.inner().stream().context().cu_ctx() as usize;
+        let mut accesses = Vec::with_capacity(2 * (source.arity() + 1));
+        let mut add_pair = |read: DeviceMemoryAccess, write: DeviceMemoryAccess| {
+            if write.context() != context || (counted && read.context() != context) {
+                return Err(ResourceError::StreamMisuse(
+                    "Buffer copy requires local destinations and local counted inputs".into(),
+                ));
+            }
+            read.validate_copy_to(&write)?;
+            if accesses
+                .iter()
+                .any(|prior| read.conflicts(prior) || write.conflicts(prior))
+            {
+                return Err(ResourceError::StreamMisuse(
+                    "Buffer copy overlaps another column or the row count".into(),
+                ));
+            }
+            accesses.extend([read, write]);
+            Ok(())
+        };
+        add_pair(
+            source.num_rows_device().view().access(Access::Read)?,
+            target.num_rows_device().view().access(Access::Write)?,
+        )?;
+        for (index, (src, dst)) in source.columns().iter().zip(target.columns()).enumerate() {
             let width = source.schema().columns[index].1.size_bytes();
-            if source.num_rows() > (col.len() / width) as u64 {
-                return Err(XlogError::Kernel(format!(
+            if source.num_rows() > (src.len() / width) as u64 {
+                return Err(ResourceError::StreamMisuse(format!(
                     "Column {index} has {} bytes for capacity {} and width {width}",
-                    col.len(),
+                    src.len(),
                     source.num_rows()
                 )));
             }
+            add_pair(
+                src.device_view().access(Access::Read)?,
+                dst.device_view().access(Access::Write)?,
+            )?;
         }
-        Ok(())
+        Ok(accesses)
     }
 
-    /// The caller provides equally sized columns with the same schema and
-    /// capacity. Check all source lengths before overwriting a captured input.
+    /// The caller provides equally sized columns with the same schema and capacity.
     pub(super) fn copy_buffer_contents(
         &self,
         source: &CudaBuffer,
@@ -6342,33 +6377,9 @@ impl super::CudaKernelProvider {
                 XlogError::Kernel("Device-counted copy capacity exceeds u32".into())
             })?,
         };
-        Self::validate_copy_storage(source, target)?;
-        if rows > 0 && cached.is_none() && source.arity() > 0 {
-            self.copy_device_counted_columns(source, target, rows)
-                .map_err(|e| XlogError::Kernel(format!("Device-counted copy failed: {e}")))?;
-        } else if rows > 0 {
-            for (index, (src, dst)) in source
-                .columns()
-                .iter()
-                .zip(target.columns_mut())
-                .enumerate()
-            {
-                let bytes = rows as usize * source.schema().columns[index].1.size_bytes();
-                let prefix = self.column_bytes_view(src, bytes)?;
-                self.device
-                    .inner()
-                    .dtod_copy_async(&prefix, dst)
-                    .map_err(|e| {
-                        XlogError::Kernel(format!("Failed to copy column {index}: {e}"))
-                    })?;
-            }
-        }
-        // This synchronous scalar copy completes all earlier work on the same
-        // stream. Mutating the count also invalidates the old host metadata.
-        self.device
-            .inner()
-            .dtod_copy(source.num_rows_device(), target.num_rows_device_mut())
-            .map_err(|e| XlogError::Kernel(format!("Failed to copy row count: {e}")))?;
+        let counted = rows > 0 && cached.is_none() && source.arity() > 0;
+        self.copy_buffer_rows(source, target, rows, counted)
+            .map_err(|error| XlogError::Kernel(format!("Buffer copy failed: {error}")))?;
         if let Some(live) = cached {
             target.set_cached_row_count_after_device_copy(live);
         }
@@ -6380,68 +6391,85 @@ impl super::CudaKernelProvider {
         Ok(())
     }
 
-    /// Admit the count and all column owners together so a producer on a
-    /// different stream completes before the kernel reads any of its rows.
+    /// Admit all columns and both row counts together. A rejection during
+    /// admission must leave earlier columns and their certificates intact.
+    fn copy_buffer_rows(
+        &self,
+        source: &CudaBuffer,
+        target: &mut CudaBuffer,
+        rows: u32,
+        counted: bool,
+    ) -> crate::device_runtime::ResourceResult<()> {
+        let stream = self.device.inner().stream();
+        let accesses = self.validate_copy_storage(source, target, counted)?;
+        let _ordinary = crate::cuda_graph::reserve_uncaptured_stream(stream)?;
+        crate::memory::with_memory_access(Arc::clone(stream), accesses, |memory| {
+            if counted {
+                self.copy_device_counted_columns(source, target, rows, memory)?;
+            } else if rows > 0 {
+                for (index, (src, dst)) in source
+                    .columns()
+                    .iter()
+                    .zip(target.columns_mut())
+                    .enumerate()
+                {
+                    let bytes = rows as usize * source.schema().columns[index].1.size_bytes();
+                    memory.copy(
+                        &src.device_view().slice(..bytes),
+                        &dst.device_view().slice(..bytes),
+                    )?;
+                }
+            }
+            memory.copy(
+                &source.num_rows_device().view(),
+                &target.num_rows_device_mut().view(),
+            )?;
+            Ok(stream.synchronize()?)
+        })
+    }
+
     fn copy_device_counted_columns(
         &self,
         source: &CudaBuffer,
         target: &mut CudaBuffer,
         capacity: u32,
+        memory: &crate::memory::MemoryEnqueue<'_>,
     ) -> crate::device_runtime::ResourceResult<()> {
-        use crate::device_runtime::{resource::MemoryUse, Access, ResourceError};
+        use crate::device_runtime::ResourceError;
         let device = self.device.inner();
-        let context = device.stream().context().cu_ctx() as usize;
-        let mut accesses = Vec::with_capacity(2 * source.arity() + 1);
-        accesses.push(source.num_rows_device().view().access(Access::Read)?);
-        for (src, dst) in source.columns().iter().zip(target.columns()) {
-            MemoryUse::new(*src.device_ptr(), src.len(), Access::Read)?.validate_copy_to(
-                context,
-                MemoryUse::new(*dst.device_ptr(), dst.len(), Access::Write)?,
-                context,
-            )?;
-            accesses.push(src.device_view().access(Access::Read)?);
-            accesses.push(dst.device_view().access(Access::Write)?);
-        }
-        if accesses.iter().any(|a| a.context() != context) {
-            return Err(ResourceError::StreamMisuse(
-                "Device-counted copies require a single CUDA context".into(),
-            ));
-        }
         let unpack = device
             .get_func(PACK_MODULE, pack_kernels::UNPACK_COLUMN_COUNTED)
             .ok_or_else(|| {
                 ResourceError::Driver("unpack_column_counted kernel not found".into())
             })?;
         let config = LaunchConfig::for_num_elems(capacity);
-        crate::memory::with_memory_access(Arc::clone(device.stream()), accesses, |memory| {
-            let enqueue = memory.cuda_enqueue()?;
-            for (index, (src, dst)) in source
-                .columns()
-                .iter()
-                .zip(target.columns_mut())
-                .enumerate()
-            {
-                let width = source.schema().columns[index].1.size_bytes() as u32;
-                // SAFETY: Each row is one scalar. The disjoint allocations cover
-                // capacity and the kernel also bounds reads by the device count.
-                unsafe {
-                    unpack.clone().launch_in(
-                        &enqueue,
-                        config,
-                        (
-                            src,
-                            width,
-                            0u32,
-                            width,
-                            source.num_rows_device(),
-                            capacity,
-                            dst,
-                        ),
-                    )
-                }?;
-            }
-            Ok(())
-        })
+        let enqueue = memory.cuda_enqueue()?;
+        for (index, (src, dst)) in source
+            .columns()
+            .iter()
+            .zip(target.columns_mut())
+            .enumerate()
+        {
+            let width = source.schema().columns[index].1.size_bytes() as u32;
+            // SAFETY: Each row is one scalar. The disjoint allocations cover
+            // capacity and the kernel also bounds reads by the device count.
+            unsafe {
+                unpack.clone().launch_in(
+                    &enqueue,
+                    config,
+                    (
+                        src,
+                        width,
+                        0u32,
+                        width,
+                        source.num_rows_device(),
+                        capacity,
+                        dst,
+                    ),
+                )
+            }?;
+        }
+        Ok(())
     }
 
     fn verify_cloned_columns(&self, source: &CudaBuffer, cloned: &CudaBuffer) -> Result<()> {

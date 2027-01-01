@@ -3609,10 +3609,7 @@ mod tests {
             }
         }
         let alias = provider.retain_buffer_shallow(&target).unwrap();
-        alias.invalidate_cached_row_count();
-        assert!(provider
-            .overwrite_resident_source(&mut target, &alias)
-            .is_err());
+        assert_copy_alias_rejected(&provider, &mut target, &alias);
         assert_copied_rows(&provider, &target, &[5], true);
         let mut invalid = ordered_copy_input(&provider, &[1], false);
         invalid.set_cached_row_count_if_unset(5);
@@ -3627,6 +3624,108 @@ mod tests {
         invalid.set_row_capacity(0);
         invalid.set_cached_row_count_if_unset(1);
         assert!(provider.clone_buffer(&invalid).is_err());
+    }
+
+    fn assert_copy_alias_rejected(
+        provider: &CudaKernelProvider,
+        target: &mut CudaBuffer,
+        source: &CudaBuffer,
+    ) {
+        let count = target.cached_row_count().unwrap();
+        let ordered = target.canonical_col0_strictly_ascending();
+        for cached in [true, false] {
+            if !cached {
+                source.invalidate_cached_row_count();
+            }
+            assert_eq!(source.cached_row_count().is_some(), cached);
+            let error = provider
+                .overwrite_resident_source(target, source)
+                .unwrap_err();
+            assert!(error.to_string().contains("overlap"), "{error}");
+            assert_eq!(target.cached_row_count(), Some(count));
+            assert!(target.canonical_full_row_set_certified());
+            assert_eq!(target.canonical_col0_strictly_ascending(), ordered);
+        }
+    }
+
+    #[test]
+    fn resident_source_rejects_partial_aliases_before_the_first_write() {
+        let Some((provider, _)) = logical_copy_provider() else {
+            return;
+        };
+        let mut target = ordered_copy_input(&provider, &[10, 20], true);
+        let mut retained = provider.retain_buffer_shallow(&target).unwrap();
+        let mut late = ordered_copy_input(&provider, &[60, 70], true);
+        std::mem::swap(&mut late.columns_mut()[1], &mut retained.columns_mut()[1]);
+        late.certify_canonical_col0_strictly_ascending();
+        assert_copy_alias_rejected(&provider, &mut target, &late);
+        assert_copied_rows(&provider, &target, &[10, 20], true);
+
+        let mut count_only = ordered_copy_input(&provider, &[13, 17], true);
+        *count_only.num_rows_device_mut() = target.num_rows_device().retain();
+        count_only.set_cached_row_count_if_unset(2);
+        count_only.certify_canonical_col0_strictly_ascending();
+        assert_copy_alias_rejected(&provider, &mut target, &count_only);
+        assert_copied_rows(&provider, &target, &[10, 20], true);
+
+        let empty = ordered_copy_input(&provider, &[], true);
+        provider
+            .overwrite_resident_source(&mut target, &empty)
+            .unwrap();
+        let empty_alias = provider.retain_buffer_shallow(&target).unwrap();
+        assert_copy_alias_rejected(&provider, &mut target, &empty_alias);
+        assert_copied_rows(&provider, &target, &[], true);
+        let fresh = ordered_copy_input(&provider, &[9], false);
+        provider
+            .overwrite_resident_source(&mut target, &fresh)
+            .unwrap();
+        assert_copied_rows(&provider, &target, &[9], false);
+
+        let mut truth = provider
+            .buffer_from_columns(Vec::new(), 1, Schema::new(Vec::new()))
+            .unwrap();
+        let alias = provider.retain_buffer_shallow(&truth).unwrap();
+        assert_copy_alias_rejected(&provider, &mut truth, &alias);
+    }
+
+    #[test]
+    fn resident_source_distinguishes_crossed_columns_from_shared_reads() {
+        let Some((provider, _)) = logical_copy_provider() else {
+            return;
+        };
+        let columns = |a: u32, b: u32| {
+            let schema = Schema::new(vec![
+                ("a".into(), ScalarType::U32),
+                ("b".into(), ScalarType::U32),
+            ]);
+            provider
+                .create_buffer_from_u32_columns(&[&[a], &[b]], schema)
+                .unwrap()
+        };
+        let mut target = columns(1, 2);
+        let mut crossed = provider.retain_buffer_shallow(&target).unwrap();
+        crossed.columns_mut().swap(0, 1);
+        *crossed.num_rows_device_mut() = provider.upload_device_row_count(1).unwrap();
+        crossed.set_cached_row_count_if_unset(1);
+        crossed.certify_canonical_col0_strictly_ascending();
+        assert_copy_alias_rejected(&provider, &mut target, &crossed);
+        assert_eq!(read_buffer_u32(&provider, &target, 0), [1]);
+        assert_eq!(read_buffer_u32(&provider, &target, 1), [2]);
+
+        let mut source = columns(7, 8);
+        let mut repeated = provider.retain_buffer_shallow(&source).unwrap();
+        std::mem::swap(&mut source.columns_mut()[1], &mut repeated.columns_mut()[0]);
+        source.certify_canonical_col0_strictly_ascending();
+        provider
+            .overwrite_resident_source(&mut target, &source)
+            .unwrap();
+        assert_eq!(read_buffer_u32(&provider, &target, 0), [7]);
+        assert_eq!(read_buffer_u32(&provider, &target, 1), [7]);
+
+        // A shared read is valid, but that same layout cannot receive two writes.
+        assert_copy_alias_rejected(&provider, &mut source, &columns(8, 9));
+        assert_eq!(read_buffer_u32(&provider, &source, 0), [7]);
+        assert_eq!(read_buffer_u32(&provider, &source, 1), [7]);
     }
 
     #[test]
