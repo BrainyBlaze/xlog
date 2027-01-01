@@ -647,13 +647,6 @@ extern "C" __global__ void ilp_exact_score_chain_smem(
     uint32_t local_pos = 0u;
     uint32_t local_neg = 0u;
     if (L_rows > 0u && R_rows > 0u) {
-        if (topology == ILP_EXACT_TOPO_DIAG_PROJ) {
-            if (q_ctx.qx == q_ctx.qy && L.rows > 0u) {
-                ilp_soft_disj_filtered_backward_f64(
-                    L, 1u, q_ctx, grad_a, out_grad_fact_probs + l_off);
-            }
-            continue;
-        }
         if (topology == ILP_EXACT_TOPO_CHAIN) {
             if (num_pos > 0u || num_neg > 0u) {
                 ilp_bloom_build_pair<uint64_t>(L_a0, L_rows, R_a1, R_rows, bloom_L0, bloom_R1);
@@ -736,13 +729,6 @@ extern "C" __global__ void ilp_exact_score_chain_smem_u32(
     uint32_t local_pos = 0u;
     uint32_t local_neg = 0u;
     if (L_rows > 0u && R_rows > 0u) {
-        if (topology == ILP_EXACT_TOPO_DIAG_PROJ) {
-            if (q_ctx.qx == q_ctx.qy && L.rows > 0u) {
-                ilp_soft_disj_filtered_backward_f64(
-                    L, 1u, q_ctx, grad_a, out_grad_fact_probs + l_off);
-            }
-            continue;
-        }
         if (topology == ILP_EXACT_TOPO_CHAIN) {
             if (num_pos > 0u || num_neg > 0u) {
                 ilp_bloom_build_pair<uint32_t>(L_a0, L_rows, R_a1, R_rows, bloom_L0, bloom_R1);
