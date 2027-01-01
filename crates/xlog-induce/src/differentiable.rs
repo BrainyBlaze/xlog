@@ -27,8 +27,8 @@ use xlog_core::{ScalarType, Schema};
 use xlog_cuda::memory::TrackedCudaSlice;
 #[cfg(feature = "cuda")]
 use xlog_cuda::{
-    CudaBuffer, CudaKernelProvider, IlpSoftEnsembleVjpDevice, IlpSoftEnsembleVjpRequest,
-    IlpSoftSemantics,
+    CudaBuffer, CudaKernelProvider, IlpSoftEnsembleFitDevice, IlpSoftEnsembleFitRequest,
+    IlpSoftEnsembleVjpDevice, IlpSoftEnsembleVjpRequest, IlpSoftSemantics,
 };
 
 use crate::types::Topology;
@@ -194,21 +194,101 @@ pub struct InduceSoftGpuRequest<'a> {
     pub config: SoftScoringConfig,
 }
 
-/// A candidate 2-body rule referencing indices into a `&[WeightedPairRelation]` slice.
+/// Rule topologies supported by differentiable soft-rule ensembles.
+///
+/// Covers the four 2-body binary [`Topology`] forms plus [`Self::DiagProj`],
+/// the 1-body existential projection onto the diagonal `H(X, X) :- L(X, Y)`.
+/// Kept separate from [`Topology`] so exact binary/n-ary APIs such as
+/// [`crate::canonical_binary_pattern`] remain strictly 2-body, head-arity-2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SoftRuleTopology {
+    /// `H(X,Y) :- L(X,Z), R(Z,Y)` — join on intermediate `Z`.
+    Chain,
+    /// `H(X,Y) :- L(X,Y), R(X,Y)` — shared `X,Y`.
+    Star,
+    /// `H(X,Y) :- L(X,Z), R(X,Y)` — left introduces `Z`.
+    Fanout,
+    /// `H(X,Y) :- L(X,Y), R(Z,Y)` — right introduces `Z`.
+    Fanin,
+    /// `H(X,X) :- L(X,Y)` — 1-body existential projection onto the diagonal `arg0 == arg1`.
+    DiagProj,
+}
+
+impl SoftRuleTopology {
+    /// Stable string form exposed to pyxlog / Python.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Chain => "chain",
+            Self::Star => "star",
+            Self::Fanout => "fanout",
+            Self::Fanin => "fanin",
+            Self::DiagProj => "diag_proj",
+        }
+    }
+
+    /// Kernel topology tag matching `ILP_EXACT_TOPO_*` in `ilp_exact.cu`.
+    pub const fn kernel_tag(self) -> u32 {
+        match self {
+            Self::Chain => 0,
+            Self::Star => 1,
+            Self::Fanout => 2,
+            Self::Fanin => 3,
+            Self::DiagProj => 4,
+        }
+    }
+
+    /// Convert to the 2-body exact [`Topology`] if applicable (`None` for [`Self::DiagProj`]).
+    pub const fn as_binary_topology(self) -> Option<Topology> {
+        match self {
+            Self::Chain => Some(Topology::Chain),
+            Self::Star => Some(Topology::Star),
+            Self::Fanout => Some(Topology::Fanout),
+            Self::Fanin => Some(Topology::Fanin),
+            Self::DiagProj => None,
+        }
+    }
+}
+
+impl From<Topology> for SoftRuleTopology {
+    fn from(value: Topology) -> Self {
+        match value {
+            Topology::Chain => Self::Chain,
+            Topology::Star => Self::Star,
+            Topology::Fanout => Self::Fanout,
+            Topology::Fanin => Self::Fanin,
+        }
+    }
+}
+
+/// A candidate rule referencing indices into a `&[WeightedPairRelation]` slice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SoftCandidateRule {
-    /// Rule topology.
-    pub topology: Topology,
+    /// Soft ensemble rule topology (`Chain`, `Star`, `Fanout`, `Fanin`, or `DiagProj`).
+    pub topology: SoftRuleTopology,
     /// Target head relation identifier.
     pub head_rel_idx: RelId,
     /// Index of the left body relation in the relations slice.
     pub left_idx: usize,
-    /// Index of the right body relation in the relations slice.
+    /// Index of the right body relation in the relations slice (unused for [`SoftRuleTopology::DiagProj`]).
     pub right_idx: usize,
     /// Left body relation identifier.
     pub left_rel_idx: RelId,
     /// Right body relation identifier.
     pub right_rel_idx: RelId,
+}
+
+impl SoftCandidateRule {
+    /// Construct a diagonal existential projection rule `H(X, X) :- L(X, Y)`.
+    pub const fn diag_proj(head_rel_idx: RelId, left_idx: usize, left_rel_idx: RelId) -> Self {
+        Self {
+            topology: SoftRuleTopology::DiagProj,
+            head_rel_idx,
+            left_idx,
+            right_idx: left_idx,
+            left_rel_idx,
+            right_rel_idx: left_rel_idx,
+        }
+    }
 }
 
 /// Enumerate all `4 * C * C` canonical 2-body candidate rules over `relations`.
@@ -219,10 +299,11 @@ pub fn enumerate_soft_candidate_rules(
     let c = relations.len();
     let mut rules = Vec::with_capacity(4 * c * c);
     for topology in Topology::ALL {
+        let soft_topology = SoftRuleTopology::from(topology);
         for (left_idx, left_rel) in relations.iter().enumerate() {
             for (right_idx, right_rel) in relations.iter().enumerate() {
                 rules.push(SoftCandidateRule {
-                    topology,
+                    topology: soft_topology,
                     head_rel_idx,
                     left_idx,
                     right_idx,
@@ -231,6 +312,24 @@ pub fn enumerate_soft_candidate_rules(
                 });
             }
         }
+    }
+    rules
+}
+
+/// Enumerate all `4 * C * C` binary 2-body rules plus `C` diagonal existential
+/// projection rules (`H(X, X) :- L(X, Y)`), yielding `4 * C * C + C` candidates.
+pub fn enumerate_soft_candidate_rules_with_diag_proj(
+    head_rel_idx: RelId,
+    relations: &[WeightedPairRelation],
+) -> Vec<SoftCandidateRule> {
+    let mut rules = enumerate_soft_candidate_rules(head_rel_idx, relations);
+    rules.reserve(relations.len());
+    for (left_idx, left_rel) in relations.iter().enumerate() {
+        rules.push(SoftCandidateRule::diag_proj(
+            head_rel_idx,
+            left_idx,
+            left_rel.rel_id,
+        ));
     }
     rules
 }
@@ -362,7 +461,7 @@ pub fn score_soft_candidate_rules(
 
                 for &(qx, qy) in positives {
                     let p = eval_rule_query_forward(
-                        topology,
+                        topology.into(),
                         &left_rel.facts,
                         &right_rel.facts,
                         qx,
@@ -374,7 +473,7 @@ pub fn score_soft_candidate_rules(
                 }
                 for &(qx, qy) in negatives {
                     let p = eval_rule_query_forward(
-                        topology,
+                        topology.into(),
                         &left_rel.facts,
                         &right_rel.facts,
                         qx,
@@ -522,18 +621,12 @@ pub struct EvaluateEnsembleVjpGpuRequest<'a> {
     pub l1_penalty: f64,
 }
 
-/// Evaluate a [`SoftRuleEnsemble`] and compute exact reverse-mode VJP gradients
-/// entirely on GPU with zero device-to-host transfers.
 #[cfg(feature = "cuda")]
-pub fn evaluate_ensemble_vjp_device_gpu(
-    provider: &CudaKernelProvider,
-    request: &EvaluateEnsembleVjpGpuRequest<'_>,
-) -> Result<IlpSoftEnsembleVjpDevice> {
-    let cuda_semantics = request.semantics.to_cuda()?;
-    let mut rule_topologies = Vec::with_capacity(request.rules.len());
-    let mut rule_left_idx = Vec::with_capacity(request.rules.len());
-    let mut rule_right_idx = Vec::with_capacity(request.rules.len());
-    for (r_idx, rule) in request.rules.iter().enumerate() {
+fn encode_soft_rules(rules: &[SoftCandidateRule]) -> Result<(Vec<u32>, Vec<u32>, Vec<u32>)> {
+    let mut rule_topologies = Vec::with_capacity(rules.len());
+    let mut rule_left_idx = Vec::with_capacity(rules.len());
+    let mut rule_right_idx = Vec::with_capacity(rules.len());
+    for (r_idx, rule) in rules.iter().enumerate() {
         let left = u32::try_from(rule.left_idx).map_err(|_| {
             XlogError::Execution(format!(
                 "soft_ilp: rule[{r_idx}] left_idx {} exceeds u32::MAX",
@@ -546,61 +639,19 @@ pub fn evaluate_ensemble_vjp_device_gpu(
                 rule.right_idx
             ))
         })?;
-        let topology_id = match rule.topology {
-            Topology::Chain => 0u32,
-            Topology::Star => 1u32,
-            Topology::Fanout => 2u32,
-            Topology::Fanin => 3u32,
-        };
-        rule_topologies.push(topology_id);
+        rule_topologies.push(rule.topology.kernel_tag());
         rule_left_idx.push(left);
         rule_right_idx.push(right);
     }
-    provider.ilp_soft_ensemble_vjp_device_f64(&IlpSoftEnsembleVjpRequest {
-        candidate_buffers: request.candidate_buffers,
-        queries: request.queries,
-        upstream_grad_pred: request.upstream_grad_pred,
-        rule_topologies: &rule_topologies,
-        rule_left_idx: &rule_left_idx,
-        rule_right_idx: &rule_right_idx,
-        rule_logits: request.rule_logits,
-        semantics: cuda_semantics,
-        l1_penalty: request.l1_penalty,
-    })
+    Ok((rule_topologies, rule_left_idx, rule_right_idx))
 }
 
-/// GPU-accelerated equivalent of [`evaluate_ensemble_vjp`] for host-slice inputs.
-///
-/// Uploads relation facts, queries, logits, and upstream cotangents to GPU,
-/// executes the batched CUDA VJP kernels via [`evaluate_ensemble_vjp_device_gpu`],
-/// and downloads the resulting predictions and gradients.
 #[cfg(feature = "cuda")]
-pub fn evaluate_ensemble_vjp_gpu(
+fn upload_soft_relations_and_pairs(
     provider: &CudaKernelProvider,
     relations: &[WeightedPairRelation],
     query_pairs: &[(u64, u64)],
-    ensemble: &SoftRuleEnsemble,
-    semantics: SoftLogicSemantics,
-    upstream_grad_pred: &[f64],
-) -> Result<SoftEnsembleVjp> {
-    semantics.validate()?;
-    validate_relations(relations)?;
-    validate_ensemble(ensemble, relations.len())?;
-    if upstream_grad_pred.len() != query_pairs.len() {
-        return Err(XlogError::Execution(format!(
-            "soft_ilp: upstream_grad_pred length {} != query_pairs length {}",
-            upstream_grad_pred.len(),
-            query_pairs.len()
-        )));
-    }
-    for (q_idx, &g) in upstream_grad_pred.iter().enumerate() {
-        if !g.is_finite() {
-            return Err(XlogError::Execution(format!(
-                "soft_ilp: upstream_grad_pred[{q_idx}] must be finite, got {g}"
-            )));
-        }
-    }
-
+) -> Result<(Vec<CudaBuffer>, CudaBuffer)> {
     let fact_schema = Schema::new(vec![
         ("arg0".to_string(), ScalarType::U64),
         ("arg1".to_string(), ScalarType::U64),
@@ -639,6 +690,219 @@ pub fn evaluate_ensemble_vjp_gpu(
         }
         provider.create_buffer_from_slices(&[&q0, &q1], query_schema)?
     };
+
+    Ok((owned_rels, queries_buf))
+}
+
+/// Evaluate a [`SoftRuleEnsemble`] and compute exact reverse-mode VJP gradients
+/// entirely on GPU with zero device-to-host transfers.
+#[cfg(feature = "cuda")]
+pub fn evaluate_ensemble_vjp_device_gpu(
+    provider: &CudaKernelProvider,
+    request: &EvaluateEnsembleVjpGpuRequest<'_>,
+) -> Result<IlpSoftEnsembleVjpDevice> {
+    let cuda_semantics = request.semantics.to_cuda()?;
+    let (rule_topologies, rule_left_idx, rule_right_idx) = encode_soft_rules(request.rules)?;
+    provider.ilp_soft_ensemble_vjp_device_f64(&IlpSoftEnsembleVjpRequest {
+        candidate_buffers: request.candidate_buffers,
+        queries: request.queries,
+        upstream_grad_pred: request.upstream_grad_pred,
+        rule_topologies: &rule_topologies,
+        rule_left_idx: &rule_left_idx,
+        rule_right_idx: &rule_right_idx,
+        rule_logits: request.rule_logits,
+        semantics: cuda_semantics,
+        l1_penalty: request.l1_penalty,
+    })
+}
+
+/// GPU-resident request for [`fit_soft_rule_ensemble_device_gpu`].
+#[cfg(feature = "cuda")]
+pub struct FitSoftEnsembleGpuRequest<'a> {
+    /// Candidate binary relations with schema `(U64, U64, F64)` (`arg0, arg1, prob`).
+    pub candidate_buffers: &'a [&'a CudaBuffer],
+    /// Query pairs with schema `(U64, U64)` (`arg0, arg1`) and populated `cached_row_count()`.
+    pub queries: &'a CudaBuffer,
+    /// Query truth labels in `[0.0, 1.0]` on GPU (`len == num_queries`).
+    pub query_labels: &'a TrackedCudaSlice<f64>,
+    /// Candidate rules defining the ensemble.
+    pub rules: &'a [SoftCandidateRule],
+    /// Initial rule logits on GPU (`len == rules.len()`); never mutated in place.
+    pub initial_rule_logits: &'a TrackedCudaSlice<f64>,
+    /// Adam optimization and semantics configuration.
+    pub config: SoftEnsembleTrainConfig,
+}
+
+/// Optimize rule logits of a [`SoftRuleEnsemble`] end-to-end on GPU with zero
+/// device-to-host transfers across all Adam steps.
+#[cfg(feature = "cuda")]
+pub fn fit_soft_rule_ensemble_device_gpu(
+    provider: &CudaKernelProvider,
+    request: &FitSoftEnsembleGpuRequest<'_>,
+) -> Result<IlpSoftEnsembleFitDevice> {
+    let cuda_semantics = request.config.semantics.to_cuda()?;
+    let (rule_topologies, rule_left_idx, rule_right_idx) = encode_soft_rules(request.rules)?;
+    provider.ilp_soft_ensemble_fit_device_f64(&IlpSoftEnsembleFitRequest {
+        candidate_buffers: request.candidate_buffers,
+        queries: request.queries,
+        query_labels: request.query_labels,
+        rule_topologies: &rule_topologies,
+        rule_left_idx: &rule_left_idx,
+        rule_right_idx: &rule_right_idx,
+        initial_rule_logits: request.initial_rule_logits,
+        semantics: cuda_semantics,
+        learning_rate: request.config.learning_rate,
+        steps: request.config.steps,
+        l1_penalty: request.config.l1_penalty,
+    })
+}
+
+/// GPU-accelerated equivalent of [`fit_soft_rule_ensemble`] for host-slice inputs.
+///
+/// Uploads relations, labeled queries, and initial logits once, runs all Adam
+/// steps on GPU with zero intermediate D2H transfers via
+/// [`fit_soft_rule_ensemble_device_gpu`], and downloads the final logits,
+/// weights, and scalar losses.
+#[cfg(feature = "cuda")]
+pub fn fit_soft_rule_ensemble_gpu(
+    provider: &CudaKernelProvider,
+    relations: &[WeightedPairRelation],
+    queries: &[LabeledPairQuery],
+    candidate_rules: Vec<SoftCandidateRule>,
+    initial_logits: Option<Vec<f64>>,
+    config: SoftEnsembleTrainConfig,
+) -> Result<SoftEnsembleFitResult> {
+    config.semantics.validate()?;
+    validate_relations(relations)?;
+    validate_queries(queries)?;
+    if !config.learning_rate.is_finite() || config.learning_rate <= 0.0 {
+        return Err(XlogError::Execution(format!(
+            "soft_ilp: learning_rate must be finite and > 0, got {}",
+            config.learning_rate
+        )));
+    }
+    if !config.l1_penalty.is_finite() || config.l1_penalty < 0.0 {
+        return Err(XlogError::Execution(format!(
+            "soft_ilp: l1_penalty must be finite and >= 0, got {}",
+            config.l1_penalty
+        )));
+    }
+    let m = candidate_rules.len();
+    let rule_logits = match initial_logits {
+        Some(logits) => {
+            if logits.len() != m {
+                return Err(XlogError::Execution(format!(
+                    "soft_ilp: initial_logits length {} != candidate_rules length {}",
+                    logits.len(),
+                    m
+                )));
+            }
+            logits
+        }
+        None => vec![-1.0f64; m],
+    };
+    let mut ensemble = SoftRuleEnsemble {
+        rules: candidate_rules,
+        rule_logits,
+        l1_penalty: config.l1_penalty,
+    };
+    validate_ensemble(&ensemble, relations.len())?;
+
+    let query_pairs: Vec<(u64, u64)> = queries.iter().map(|q| (q.arg0, q.arg1)).collect();
+    let labels_host: Vec<f64> = queries.iter().map(|q| q.label).collect();
+    let (owned_rels, queries_buf) =
+        upload_soft_relations_and_pairs(provider, relations, &query_pairs)?;
+
+    let device = provider.device().inner();
+    let mut d_labels = provider.memory().alloc::<f64>(labels_host.len())?;
+    if !labels_host.is_empty() {
+        device
+            .htod_sync_copy_into(&labels_host, &mut d_labels)
+            .map_err(|e| XlogError::Kernel(format!("soft_ilp: h2d query_labels: {e}")))?;
+    }
+    let mut d_init_logits = provider.memory().alloc::<f64>(m)?;
+    if m > 0 {
+        device
+            .htod_sync_copy_into(&ensemble.rule_logits, &mut d_init_logits)
+            .map_err(|e| XlogError::Kernel(format!("soft_ilp: h2d initial_rule_logits: {e}")))?;
+    }
+
+    let rel_refs: Vec<&CudaBuffer> = owned_rels.iter().collect();
+    let dev_out = fit_soft_rule_ensemble_device_gpu(
+        provider,
+        &FitSoftEnsembleGpuRequest {
+            candidate_buffers: &rel_refs,
+            queries: &queries_buf,
+            query_labels: &d_labels,
+            rules: &ensemble.rules,
+            initial_rule_logits: &d_init_logits,
+            config,
+        },
+    )?;
+
+    provider.device().synchronize()?;
+    let mut final_logits = vec![0.0f64; m];
+    let mut rule_weights = vec![0.0f64; m];
+    if m > 0 {
+        device
+            .dtoh_sync_copy_into(&dev_out.rule_logits, &mut final_logits)
+            .map_err(|e| XlogError::Kernel(format!("soft_ilp: d2h rule_logits: {e}")))?;
+        device
+            .dtoh_sync_copy_into(&dev_out.rule_weights, &mut rule_weights)
+            .map_err(|e| XlogError::Kernel(format!("soft_ilp: d2h rule_weights: {e}")))?;
+    }
+    let mut init_loss_host = [0.0f64; 1];
+    let mut final_loss_host = [0.0f64; 1];
+    device
+        .dtoh_sync_copy_into(&dev_out.initial_loss, &mut init_loss_host)
+        .map_err(|e| XlogError::Kernel(format!("soft_ilp: d2h initial_loss: {e}")))?;
+    device
+        .dtoh_sync_copy_into(&dev_out.final_loss, &mut final_loss_host)
+        .map_err(|e| XlogError::Kernel(format!("soft_ilp: d2h final_loss: {e}")))?;
+
+    ensemble.rule_logits = final_logits;
+    Ok(SoftEnsembleFitResult {
+        ensemble,
+        initial_loss: init_loss_host[0],
+        final_loss: final_loss_host[0],
+        rule_weights,
+    })
+}
+
+/// GPU-accelerated equivalent of [`evaluate_ensemble_vjp`] for host-slice inputs.
+///
+/// Uploads relation facts, queries, logits, and upstream cotangents to GPU,
+/// executes the batched CUDA VJP kernels via [`evaluate_ensemble_vjp_device_gpu`],
+/// and downloads the resulting predictions and gradients.
+#[cfg(feature = "cuda")]
+pub fn evaluate_ensemble_vjp_gpu(
+    provider: &CudaKernelProvider,
+    relations: &[WeightedPairRelation],
+    query_pairs: &[(u64, u64)],
+    ensemble: &SoftRuleEnsemble,
+    semantics: SoftLogicSemantics,
+    upstream_grad_pred: &[f64],
+) -> Result<SoftEnsembleVjp> {
+    semantics.validate()?;
+    validate_relations(relations)?;
+    validate_ensemble(ensemble, relations.len())?;
+    if upstream_grad_pred.len() != query_pairs.len() {
+        return Err(XlogError::Execution(format!(
+            "soft_ilp: upstream_grad_pred length {} != query_pairs length {}",
+            upstream_grad_pred.len(),
+            query_pairs.len()
+        )));
+    }
+    for (q_idx, &g) in upstream_grad_pred.iter().enumerate() {
+        if !g.is_finite() {
+            return Err(XlogError::Execution(format!(
+                "soft_ilp: upstream_grad_pred[{q_idx}] must be finite, got {g}"
+            )));
+        }
+    }
+
+    let (owned_rels, queries_buf) =
+        upload_soft_relations_and_pairs(provider, relations, query_pairs)?;
 
     let device = provider.device().inner();
     let mut d_upstream = provider.memory().alloc::<f64>(upstream_grad_pred.len())?;
@@ -1202,7 +1466,7 @@ fn disj_backward(vals: &[f64], grad_out: f64, semantics: SoftLogicSemantics) -> 
 }
 
 fn eval_rule_query_forward(
-    topology: Topology,
+    topology: SoftRuleTopology,
     left_facts: &[WeightedPairFact],
     right_facts: &[WeightedPairFact],
     qx: u64,
@@ -1210,7 +1474,7 @@ fn eval_rule_query_forward(
     semantics: SoftLogicSemantics,
 ) -> f64 {
     match topology {
-        Topology::Chain => {
+        SoftRuleTopology::Chain => {
             let mut witnesses = Vec::new();
             for lf in left_facts {
                 if lf.arg0 != qx {
@@ -1225,7 +1489,7 @@ fn eval_rule_query_forward(
             }
             disj_forward(&witnesses, semantics)
         }
-        Topology::Star => {
+        SoftRuleTopology::Star => {
             let l_vals: Vec<f64> = left_facts
                 .iter()
                 .filter(|f| f.arg0 == qx && f.arg1 == qy)
@@ -1242,7 +1506,7 @@ fn eval_rule_query_forward(
                 semantics,
             )
         }
-        Topology::Fanout => {
+        SoftRuleTopology::Fanout => {
             let l_vals: Vec<f64> = left_facts
                 .iter()
                 .filter(|f| f.arg0 == qx)
@@ -1259,7 +1523,7 @@ fn eval_rule_query_forward(
                 semantics,
             )
         }
-        Topology::Fanin => {
+        SoftRuleTopology::Fanin => {
             let l_vals: Vec<f64> = left_facts
                 .iter()
                 .filter(|f| f.arg0 == qx && f.arg1 == qy)
@@ -1276,6 +1540,43 @@ fn eval_rule_query_forward(
                 semantics,
             )
         }
+        SoftRuleTopology::DiagProj => {
+            if qx != qy {
+                return 0.0;
+            }
+            let l_vals: Vec<f64> = left_facts
+                .iter()
+                .filter(|f| f.arg0 == qx)
+                .map(|f| f.prob)
+                .collect();
+            disj_forward(&l_vals, semantics)
+        }
+    }
+}
+
+fn backprop_diag_proj_query(
+    left_facts: &[WeightedPairFact],
+    qx: u64,
+    qy: u64,
+    semantics: SoftLogicSemantics,
+    grad_out: f64,
+    grad_left: &mut [f64],
+) {
+    if qx != qy || grad_out == 0.0 {
+        return;
+    }
+    let (l_rows, l_vals): (Vec<usize>, Vec<f64>) = left_facts
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.arg0 == qx)
+        .map(|(i, f)| (i, f.prob))
+        .unzip();
+    if l_rows.is_empty() {
+        return;
+    }
+    let l_grads = disj_backward(&l_vals, grad_out, semantics);
+    for (row, g) in l_rows.into_iter().zip(l_grads) {
+        grad_left[row] += g;
     }
 }
 
@@ -1284,7 +1585,7 @@ fn eval_rule_query_forward(
     reason = "internal backprop helper passes query coordinates and gradient accumulators directly"
 )]
 fn backprop_rule_query(
-    topology: Topology,
+    topology: SoftRuleTopology,
     left_idx: usize,
     right_idx: usize,
     relations: &[WeightedPairRelation],
@@ -1298,7 +1599,7 @@ fn backprop_rule_query(
     let right_facts = &relations[right_idx].facts;
 
     match topology {
-        Topology::Chain => {
+        SoftRuleTopology::Chain => {
             let mut witness_pairs: Vec<(usize, usize)> = Vec::new();
             let mut witness_vals: Vec<f64> = Vec::new();
             for (li, lf) in left_facts.iter().enumerate() {
@@ -1324,14 +1625,24 @@ fn backprop_rule_query(
                 grad_fact_probs[right_idx][ri] += d_r;
             }
         }
-        Topology::Star | Topology::Fanout | Topology::Fanin => {
+        SoftRuleTopology::DiagProj => backprop_diag_proj_query(
+            left_facts,
+            qx,
+            qy,
+            semantics,
+            grad_out,
+            &mut grad_fact_probs[left_idx],
+        ),
+        SoftRuleTopology::Star | SoftRuleTopology::Fanout | SoftRuleTopology::Fanin => {
             let (l_rows, l_vals): (Vec<usize>, Vec<f64>) = left_facts
                 .iter()
                 .enumerate()
                 .filter(|(_, f)| match topology {
-                    Topology::Fanout => f.arg0 == qx,
-                    Topology::Star | Topology::Fanin => f.arg0 == qx && f.arg1 == qy,
-                    Topology::Chain => unreachable!(),
+                    SoftRuleTopology::Fanout => f.arg0 == qx,
+                    SoftRuleTopology::Star | SoftRuleTopology::Fanin => {
+                        f.arg0 == qx && f.arg1 == qy
+                    }
+                    SoftRuleTopology::Chain | SoftRuleTopology::DiagProj => unreachable!(),
                 })
                 .map(|(i, f)| (i, f.prob))
                 .unzip();
@@ -1339,9 +1650,11 @@ fn backprop_rule_query(
                 .iter()
                 .enumerate()
                 .filter(|(_, f)| match topology {
-                    Topology::Fanin => f.arg1 == qy,
-                    Topology::Star | Topology::Fanout => f.arg0 == qx && f.arg1 == qy,
-                    Topology::Chain => unreachable!(),
+                    SoftRuleTopology::Fanin => f.arg1 == qy,
+                    SoftRuleTopology::Star | SoftRuleTopology::Fanout => {
+                        f.arg0 == qx && f.arg1 == qy
+                    }
+                    SoftRuleTopology::Chain | SoftRuleTopology::DiagProj => unreachable!(),
                 })
                 .map(|(i, f)| (i, f.prob))
                 .unzip();
@@ -1523,7 +1836,7 @@ mod tests {
             rel(1, &[(1, 2, 0.5), (99, 2, 1.0), (98, 2, 1.0)]),
         ];
         let p_fanout = eval_rule_query_forward(
-            Topology::Fanout,
+            SoftRuleTopology::Fanout,
             &relations[0].facts,
             &relations[1].facts,
             1,
@@ -1534,7 +1847,7 @@ mod tests {
 
         // Symmetric check for Fanin: L=(1,2,0.5), R has two witnesses for Y=2 with prob 1.0.
         let p_fanin = eval_rule_query_forward(
-            Topology::Fanin,
+            SoftRuleTopology::Fanin,
             &relations[1].facts,
             &relations[1].facts,
             1,
@@ -1575,7 +1888,7 @@ mod tests {
         ];
         let rules = vec![
             SoftCandidateRule {
-                topology: Topology::Chain,
+                topology: SoftRuleTopology::Chain,
                 head_rel_idx: RelId(10),
                 left_idx: 0,
                 right_idx: 1,
@@ -1583,7 +1896,7 @@ mod tests {
                 right_rel_idx: RelId(1),
             },
             SoftCandidateRule {
-                topology: Topology::Chain,
+                topology: SoftRuleTopology::Chain,
                 head_rel_idx: RelId(10),
                 left_idx: 0,
                 right_idx: 0,
@@ -1591,7 +1904,7 @@ mod tests {
                 right_rel_idx: RelId(0),
             },
             SoftCandidateRule {
-                topology: Topology::Star,
+                topology: SoftRuleTopology::Star,
                 head_rel_idx: RelId(10),
                 left_idx: 0,
                 right_idx: 1,
@@ -1599,7 +1912,7 @@ mod tests {
                 right_rel_idx: RelId(1),
             },
             SoftCandidateRule {
-                topology: Topology::Fanout,
+                topology: SoftRuleTopology::Fanout,
                 head_rel_idx: RelId(10),
                 left_idx: 0,
                 right_idx: 1,
@@ -1607,7 +1920,7 @@ mod tests {
                 right_rel_idx: RelId(1),
             },
             SoftCandidateRule {
-                topology: Topology::Fanin,
+                topology: SoftRuleTopology::Fanin,
                 head_rel_idx: RelId(10),
                 left_idx: 0,
                 right_idx: 1,
@@ -1701,7 +2014,7 @@ mod tests {
         let queries = vec![LabeledPairQuery::new(1, 4, 1.0)];
         let ensemble = SoftRuleEnsemble {
             rules: vec![SoftCandidateRule {
-                topology: Topology::Chain,
+                topology: SoftRuleTopology::Chain,
                 head_rel_idx: RelId(9),
                 left_idx: 0,
                 right_idx: 1,
@@ -1738,7 +2051,7 @@ mod tests {
         let queries = vec![LabeledPairQuery::new(1, 4, 1.0)];
         let ensemble = SoftRuleEnsemble {
             rules: vec![SoftCandidateRule {
-                topology: Topology::Chain,
+                topology: SoftRuleTopology::Chain,
                 head_rel_idx: RelId(9),
                 left_idx: 0,
                 right_idx: 1,
@@ -1862,7 +2175,7 @@ mod tests {
             .rules
             .iter()
             .position(|r| {
-                r.topology == Topology::Chain
+                r.topology == SoftRuleTopology::Chain
                     && r.left_rel_idx == RelId(0)
                     && r.right_rel_idx == RelId(0)
             })
@@ -1976,7 +2289,7 @@ mod tests {
         ];
         let rules = vec![
             SoftCandidateRule {
-                topology: Topology::Chain,
+                topology: SoftRuleTopology::Chain,
                 head_rel_idx: RelId(2),
                 left_idx: 0,
                 right_idx: 0,
@@ -1984,7 +2297,7 @@ mod tests {
                 right_rel_idx: RelId(0),
             },
             SoftCandidateRule {
-                topology: Topology::Fanout,
+                topology: SoftRuleTopology::Fanout,
                 head_rel_idx: RelId(2),
                 left_idx: 0,
                 right_idx: 1,
@@ -1992,7 +2305,7 @@ mod tests {
                 right_rel_idx: RelId(1),
             },
             SoftCandidateRule {
-                topology: Topology::Star,
+                topology: SoftRuleTopology::Star,
                 head_rel_idx: RelId(2),
                 left_idx: 0,
                 right_idx: 1,
@@ -2200,7 +2513,7 @@ mod tests {
         ];
         let rules = vec![
             SoftCandidateRule {
-                topology: Topology::Chain,
+                topology: SoftRuleTopology::Chain,
                 head_rel_idx: RelId(99),
                 left_idx: 0,
                 right_idx: 1,
@@ -2208,7 +2521,7 @@ mod tests {
                 right_rel_idx: RelId(2),
             },
             SoftCandidateRule {
-                topology: Topology::Star,
+                topology: SoftRuleTopology::Star,
                 head_rel_idx: RelId(99),
                 left_idx: 0,
                 right_idx: 1,
@@ -2216,7 +2529,7 @@ mod tests {
                 right_rel_idx: RelId(2),
             },
             SoftCandidateRule {
-                topology: Topology::Fanout,
+                topology: SoftRuleTopology::Fanout,
                 head_rel_idx: RelId(99),
                 left_idx: 0,
                 right_idx: 1,
@@ -2224,7 +2537,7 @@ mod tests {
                 right_rel_idx: RelId(2),
             },
             SoftCandidateRule {
-                topology: Topology::Fanin,
+                topology: SoftRuleTopology::Fanin,
                 head_rel_idx: RelId(99),
                 left_idx: 0,
                 right_idx: 1,
@@ -2232,7 +2545,16 @@ mod tests {
                 right_rel_idx: RelId(2),
             },
             SoftCandidateRule {
-                topology: Topology::Chain,
+                topology: SoftRuleTopology::Chain,
+                head_rel_idx: RelId(99),
+                left_idx: 0,
+                right_idx: 2,
+                left_rel_idx: RelId(1),
+                right_rel_idx: RelId(3),
+            },
+            // Diagonal projection with empty right_idx=2 to verify DiagProj ignores R.
+            SoftCandidateRule {
+                topology: SoftRuleTopology::DiagProj,
                 head_rel_idx: RelId(99),
                 left_idx: 0,
                 right_idx: 2,
@@ -2242,11 +2564,11 @@ mod tests {
         ];
         let ensemble = SoftRuleEnsemble {
             rules,
-            rule_logits: vec![0.4, -0.7, 1.2, -0.1, 0.0],
+            rule_logits: vec![0.4, -0.7, 1.2, -0.1, 0.0, 0.6],
             l1_penalty: 0.03,
         };
-        let query_pairs = vec![(1, 4), (2, 4), (1, 5), (9, 9)];
-        let upstream = vec![0.8, -0.6, 0.0, 0.5];
+        let query_pairs = vec![(1, 4), (2, 4), (1, 1), (9, 9)];
+        let upstream = vec![0.8, -0.6, 0.9, 0.5];
 
         for sem in [
             SoftLogicSemantics::ProbabilisticNoisyOr,
@@ -2310,6 +2632,191 @@ mod tests {
                         "{sem:?} grad_fact[{r}][{f}] cpu={c} gpu={g}"
                     );
                 }
+            }
+
+            // Also verify CPU vs GPU parity for end-to-end Adam ensemble fitting
+            // across all 5 topologies (including DiagProj) and all 3 semantics.
+            let fit_queries = vec![
+                LabeledPairQuery::new(1, 4, 1.0),
+                LabeledPairQuery::new(1, 1, 1.0),
+                LabeledPairQuery::new(2, 4, 0.0),
+                LabeledPairQuery::new(9, 9, 0.0),
+            ];
+            let fit_cfg = SoftEnsembleTrainConfig {
+                semantics: sem,
+                learning_rate: 0.15,
+                steps: 25,
+                l1_penalty: 0.02,
+            };
+            let cpu_fit = fit_soft_rule_ensemble(
+                &relations,
+                &fit_queries,
+                ensemble.rules.clone(),
+                Some(ensemble.rule_logits.clone()),
+                fit_cfg,
+            )
+            .unwrap();
+            let gpu_fit = fit_soft_rule_ensemble_gpu(
+                &provider,
+                &relations,
+                &fit_queries,
+                ensemble.rules.clone(),
+                Some(ensemble.rule_logits.clone()),
+                fit_cfg,
+            )
+            .unwrap();
+            assert!(
+                (cpu_fit.initial_loss - gpu_fit.initial_loss).abs() < 1e-10,
+                "{sem:?} initial_loss cpu={} gpu={}",
+                cpu_fit.initial_loss,
+                gpu_fit.initial_loss
+            );
+            assert!(
+                (cpu_fit.final_loss - gpu_fit.final_loss).abs() < 1e-10,
+                "{sem:?} final_loss cpu={} gpu={}",
+                cpu_fit.final_loss,
+                gpu_fit.final_loss
+            );
+            assert!(gpu_fit.final_loss < gpu_fit.initial_loss);
+            for (i, (&c, &g)) in cpu_fit
+                .ensemble
+                .rule_logits
+                .iter()
+                .zip(gpu_fit.ensemble.rule_logits.iter())
+                .enumerate()
+            {
+                assert!(
+                    (c - g).abs() < 1e-9,
+                    "{sem:?} fit logit[{i}] cpu={c} gpu={g}"
+                );
+            }
+            for (i, (&c, &g)) in cpu_fit
+                .rule_weights
+                .iter()
+                .zip(gpu_fit.rule_weights.iter())
+                .enumerate()
+            {
+                assert!(
+                    (c - g).abs() < 1e-9,
+                    "{sem:?} fit weight[{i}] cpu={c} gpu={g}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn diag_proj_vjp_matches_finite_differences_and_fits_unary_diagonal_rule() {
+        let relations = vec![
+            WeightedPairRelation {
+                rel_id: RelId(1),
+                facts: vec![
+                    WeightedPairFact::new(10, 100, 0.7),
+                    WeightedPairFact::new(10, 101, 0.4),
+                    WeightedPairFact::new(20, 200, 0.85),
+                ],
+            },
+            WeightedPairRelation {
+                rel_id: RelId(2),
+                facts: vec![], // intentionally empty to confirm DiagProj ignores right_idx
+            },
+        ];
+        let rules = vec![SoftCandidateRule {
+            topology: SoftRuleTopology::DiagProj,
+            head_rel_idx: RelId(99),
+            left_idx: 0,
+            right_idx: 1,
+            left_rel_idx: RelId(1),
+            right_rel_idx: RelId(2),
+        }];
+        let ensemble = SoftRuleEnsemble {
+            rules: rules.clone(),
+            rule_logits: vec![0.35],
+            l1_penalty: 0.01,
+        };
+        // Diagonal (10,10) has 2 witnesses; non-diagonal (10,20) must evaluate to 0.0 with 0 grad.
+        let query_pairs = vec![(10, 10), (10, 20), (20, 20), (30, 30)];
+        let upstream = vec![0.9, 1.5, -0.4, 0.7];
+        let eps = 1e-6;
+
+        for sem in [
+            SoftLogicSemantics::ProbabilisticNoisyOr,
+            SoftLogicSemantics::GodelMaxMin,
+            SoftLogicSemantics::SmoothMaxProduct { beta: 3.0 },
+        ] {
+            let vjp =
+                evaluate_ensemble_vjp(&relations, &query_pairs, &ensemble, sem, &upstream).unwrap();
+            assert!(vjp.predictions[0] > 0.0);
+            assert_eq!(vjp.predictions[1], 0.0);
+            assert!(vjp.predictions[2] > 0.0);
+            assert_eq!(vjp.predictions[3], 0.0);
+
+            for f_idx in 0..relations[0].facts.len() {
+                let mut rel_plus = relations.clone();
+                rel_plus[0].facts[f_idx].prob += eps;
+                let mut rel_minus = relations.clone();
+                rel_minus[0].facts[f_idx].prob -= eps;
+                let p_plus =
+                    evaluate_ensemble_vjp(&rel_plus, &query_pairs, &ensemble, sem, &upstream)
+                        .unwrap()
+                        .predictions;
+                let p_minus =
+                    evaluate_ensemble_vjp(&rel_minus, &query_pairs, &ensemble, sem, &upstream)
+                        .unwrap()
+                        .predictions;
+                let fd: f64 = upstream
+                    .iter()
+                    .enumerate()
+                    .map(|(q, &u)| u * (p_plus[q] - p_minus[q]) / (2.0 * eps))
+                    .sum();
+                let analytic = vjp.grad_fact_probs[0][f_idx];
+                assert!(
+                    (analytic - fd).abs() < 1e-5,
+                    "{sem:?} DiagProj fact[{f_idx}] analytic={analytic} fd={fd}"
+                );
+            }
+        }
+
+        // Fit ensemble over enumerate_soft_candidate_rules_with_diag_proj and confirm
+        // DiagProj(rel 0) dominates weights for a diagonal target predicate.
+        let all_rules = enumerate_soft_candidate_rules_with_diag_proj(RelId(99), &relations);
+        assert_eq!(all_rules.len(), 4 * 2 * 2 + 2);
+        let fit = fit_soft_rule_ensemble(
+            &relations,
+            &[
+                LabeledPairQuery::new(10, 10, 1.0),
+                LabeledPairQuery::new(20, 20, 1.0),
+                LabeledPairQuery::new(10, 20, 0.0),
+                LabeledPairQuery::new(30, 30, 0.0),
+            ],
+            all_rules,
+            None,
+            SoftEnsembleTrainConfig {
+                semantics: SoftLogicSemantics::ProbabilisticNoisyOr,
+                learning_rate: 0.25,
+                steps: 60,
+                l1_penalty: 0.02,
+            },
+        )
+        .unwrap();
+        assert!(fit.final_loss < fit.initial_loss);
+        let diag_idx = fit
+            .ensemble
+            .rules
+            .iter()
+            .position(|r| r.topology == SoftRuleTopology::DiagProj && r.left_idx == 0)
+            .expect("DiagProj(0) rule present");
+        let diag_w = fit.rule_weights[diag_idx];
+        assert!(
+            diag_w > 0.85,
+            "expected learned DiagProj(0) weight > 0.85, got {diag_w}"
+        );
+        for (i, &w) in fit.rule_weights.iter().enumerate() {
+            if i != diag_idx {
+                assert!(
+                    w < 0.25,
+                    "expected distractor rule[{i}] ({:?}) weight < 0.25, got {w}",
+                    fit.ensemble.rules[i].topology
+                );
             }
         }
     }
