@@ -559,27 +559,31 @@ impl Executor {
 
                 let full_old_rows = self.buffer_row_count(full_old)?;
                 let full_new_rows = self.buffer_row_count(&full_new)?;
-                let delta_initial = if full_new_rows == 0 {
-                    self.create_empty_buffer(full_new.schema().clone())?
+                let (delta_initial, diff_start) = if full_new_rows == 0 {
+                    (self.create_empty_buffer(full_new.schema().clone())?, None)
                 } else if full_old_rows == 0 {
-                    self.clone_buffer(&full_new)?
+                    (self.clone_buffer(&full_new)?, None)
                 } else {
-                    let diff_input = full_new.num_rows() + full_old.num_rows();
                     let start = self.profiler.start_op();
                     let diffed = self.provider.diff_gpu(&full_new, full_old)?;
-                    if let Some(start) = start {
-                        let mem = self.provider.memory().allocated_bytes();
-                        self.profiler
-                            .record_op("diff", diff_input, diffed.num_rows(), start, mem);
-                        self.profiler.record_peak_memory(mem);
-                    }
-                    diffed
+                    (diffed, start)
                 };
 
                 // Seed-iteration cardinality refresh. Capture the actual
                 // `delta_initial` row count before the `store_put` move; after the
                 // move, the buffer is gone.
                 let delta_initial_rows = self.buffer_row_count(&delta_initial)? as u64;
+                if let Some(start) = diff_start {
+                    let mem = self.provider.memory().allocated_bytes();
+                    self.profiler.record_op(
+                        "diff",
+                        (full_new_rows + full_old_rows) as u64,
+                        delta_initial_rows,
+                        start,
+                        mem,
+                    );
+                    self.profiler.record_peak_memory(mem);
+                }
                 let seed_full_rows = full_new_rows as u64;
                 // Pre-resolve rel_id lookups before the &mut self stats
                 // borrow below.
@@ -764,8 +768,8 @@ impl Executor {
                     if !raw_bufs.is_empty() {
                         raw_bufs.append(&mut novel_bufs);
                     }
-                    let delta_new = if !novel_bufs.is_empty() {
-                        if novel_bufs.len() == 1 {
+                    let (delta_new, diff_profile) = if !novel_bufs.is_empty() {
+                        let buf = if novel_bufs.len() == 1 {
                             novel_bufs.pop().expect("len checked")
                         } else {
                             // Novel sets are deduped per rule, not across rules,
@@ -776,7 +780,8 @@ impl Executor {
                                 &mut self.profiler,
                                 &union_inputs,
                             )?
-                        }
+                        };
+                        (buf, None)
                     } else if !raw_bufs.is_empty() {
                         let delta_raw = if raw_bufs.len() == 1 {
                             raw_bufs.pop().expect("len checked")
@@ -791,31 +796,33 @@ impl Executor {
                             )?
                         };
                         drop(raw_bufs);
-                        if self.buffer_row_count(&delta_raw)? == 0 {
-                            self.create_empty_buffer(full.schema().clone())?
+                        let delta_raw_rows = self.buffer_row_count(&delta_raw)?;
+                        if delta_raw_rows == 0 {
+                            (self.create_empty_buffer(full.schema().clone())?, None)
                         } else {
-                            let diff_input = delta_raw.num_rows() + full.num_rows();
                             let start = self.profiler.start_op();
                             let diffed = self.provider.diff_gpu(&delta_raw, full)?;
-                            if let Some(start) = start {
-                                let mem = self.provider.memory().allocated_bytes();
-                                self.profiler.record_op(
-                                    "diff",
-                                    diff_input,
-                                    diffed.num_rows(),
+                            let diff_profile = match start {
+                                Some(start) => Some((
                                     start,
-                                    mem,
-                                );
-                                self.profiler.record_peak_memory(mem);
-                            }
-                            diffed
+                                    (delta_raw_rows + self.buffer_row_count(full)?) as u64,
+                                )),
+                                None => None,
+                            };
+                            (diffed, diff_profile)
                         }
                     } else {
-                        self.create_empty_buffer(full.schema().clone())?
+                        (self.create_empty_buffer(full.schema().clone())?, None)
                     };
 
                     let delta_name = delta_tracker.delta_name(pred)?.to_string();
                     let delta_new_rows = self.buffer_row_count(&delta_new)? as u64;
+                    if let Some((start, diff_input)) = diff_profile {
+                        let mem = self.provider.memory().allocated_bytes();
+                        self.profiler
+                            .record_op("diff", diff_input, delta_new_rows, start, mem);
+                        self.profiler.record_peak_memory(mem);
+                    }
                     if delta_new_rows != 0 {
                         delta_tracker.mark_changed();
                     }

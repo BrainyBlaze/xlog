@@ -306,6 +306,24 @@ pub(crate) fn pack_i64_columns_typed(
     Ok(columns)
 }
 
+// A zero-column row has no bytes from which to infer the batch length.
+// Preserve every query row. Set operations deduplicate stored facts later.
+fn upload_fact_columns(
+    provider: &CudaKernelProvider,
+    schema: &Schema,
+    columns: &[Vec<u8>],
+    rows: usize,
+) -> xlog_core::Result<xlog_cuda::CudaBuffer> {
+    if schema.arity() == 0 {
+        let count = u32::try_from(rows).map_err(|_| {
+            xlog_core::XlogError::Kernel(format!("Fact count {rows} exceeds u32::MAX"))
+        })?;
+        return provider.create_zero_arity_buffer(schema.clone(), count);
+    }
+    let slices: Vec<_> = columns.iter().map(Vec::as_slice).collect();
+    provider.create_buffer_from_slices(&slices, schema.clone())
+}
+
 pub(crate) fn load_facts_into_store(
     ast: &AstProgram,
     provider: &CudaKernelProvider,
@@ -348,8 +366,7 @@ pub(crate) fn load_facts_into_store(
             }
         }
 
-        let slices: Vec<&[u8]> = columns.iter().map(|c| c.as_slice()).collect();
-        let fact_buf = provider.create_buffer_from_slices(&slices, schema.clone())?;
+        let fact_buf = upload_fact_columns(provider, schema, &columns, rows.len())?;
 
         let existing = executor.store().get(pred).ok_or_else(|| {
             XlogError::Execution(format!(
@@ -628,11 +645,17 @@ impl CompiledIlpProgram {
             .collect()
     }
 
-    /// Upload candidate (i,j,k) -> index mapping. Called once per attempt.
+    /// Assign one ID per distinct candidate, in the supplied order.
     pub fn set_candidate_map(&mut self, candidates: Vec<(u32, u32, u32)>) -> PyResult<()> {
+        let count = u32::try_from(candidates.len())
+            .map_err(|_| PyValueError::new_err("candidate count exceeds u32::MAX"))?;
         let mut map = HashMap::with_capacity(candidates.len());
-        for (cidx, &(i, j, k)) in candidates.iter().enumerate() {
-            map.insert((i, j, k), cidx as u32);
+        for (id, &candidate) in (0..count).zip(&candidates) {
+            if let Some(first) = map.insert(candidate, id) {
+                return Err(PyValueError::new_err(format!(
+                    "duplicate candidate {candidate:?} at positions {first} and {id}"
+                )));
+            }
         }
         self.candidate_map = Some(map);
         self.candidate_order = Some(candidates);
@@ -865,19 +888,9 @@ impl CompiledIlpProgram {
                 .as_ref()
                 .ok_or_else(|| PyRuntimeError::new_err("internal: filtered entry has no buffer"))?;
             let arity = first_buf.arity();
-            if arity == 0 {
-                continue;
-            }
-            let schema = first_buf.schema().clone();
-
             let fact_values: Vec<Vec<i64>> =
                 facts_with_idx.iter().map(|(_, v)| v.clone()).collect();
-            let col_bytes = pack_i64_columns_typed(relation, &fact_values, &schema)?;
-            let col_slices: Vec<&[u8]> = col_bytes.iter().map(|c| c.as_slice()).collect();
-            let query_buf = self
-                .provider
-                .create_buffer_from_slices(&col_slices, schema)
-                .map_err(|e| types::gpu_err("create_buffer", e))?;
+            let query_buf = self.fact_query(relation, &fact_values, first_buf.schema())?;
 
             let keys: Vec<usize> = (0..arity).collect();
             let num_query = fact_values.len() as u32;
@@ -1121,10 +1134,6 @@ impl CompiledIlpProgram {
             }
 
             let arity = group.query_buf.arity();
-            if arity == 0 {
-                next_global_idx = next_global_idx.saturating_add(group.num_rows);
-                continue;
-            }
             let keys: Vec<usize> = (0..arity).collect();
 
             let global_indices: Vec<u32> =
@@ -1964,26 +1973,7 @@ use train_only(..., strict_gpu_native=True) or export an explicit compatibility 
                 .map_err(types::xlog_err)?;
             return export_device_bool_tensor(&self.provider, py, empty, 0);
         }
-        if buf.arity() == 0 {
-            let mut zeros = self
-                .provider
-                .memory()
-                .alloc::<u8>(facts.len())
-                .map_err(types::xlog_err)?;
-            self.provider
-                .device()
-                .inner()
-                .memset_zeros(&mut zeros)
-                .map_err(types::xlog_err)?;
-            return export_device_bool_tensor(&self.provider, py, zeros, facts.len());
-        }
-
-        let col_bytes = pack_i64_columns_typed(relation, &facts, buf.schema())?;
-        let col_slices: Vec<&[u8]> = col_bytes.iter().map(|c| c.as_slice()).collect();
-        let query_buf = self
-            .provider
-            .create_buffer_from_slices(&col_slices, buf.schema().clone())
-            .map_err(types::xlog_err)?;
+        let query_buf = self.fact_query(relation, &facts, buf.schema())?;
 
         let keys: Vec<usize> = (0..buf.arity()).collect();
         let mask = self
@@ -2012,17 +2002,7 @@ use train_only(..., strict_gpu_native=True) or export an explicit compatibility 
             })?;
 
         let arity = buf.arity();
-        if arity == 0 {
-            return Ok(vec![false; facts.len()]);
-        }
-
-        // Schema-aware typed upload
-        let col_bytes = pack_i64_columns_typed(relation, &facts, buf.schema())?;
-        let col_slices: Vec<&[u8]> = col_bytes.iter().map(|c| c.as_slice()).collect();
-        let query_buf = self
-            .provider
-            .create_buffer_from_slices(&col_slices, buf.schema().clone())
-            .map_err(types::xlog_err)?;
+        let query_buf = self.fact_query(relation, &facts, buf.schema())?;
 
         // All columns are keys (full-tuple match)
         let keys: Vec<usize> = (0..arity).collect();
@@ -2081,18 +2061,7 @@ use train_only(..., strict_gpu_native=True) or export an explicit compatibility 
             .as_ref()
             .ok_or_else(|| PyRuntimeError::new_err("internal: filtered entry has no buffer"))?;
         let arity = first_buf.arity();
-        if arity == 0 {
-            return Ok(vec![Vec::new(); facts.len()]);
-        }
-
-        // Schema-aware typed upload
-        let schema = first_buf.schema().clone();
-        let col_bytes = pack_i64_columns_typed(relation, &facts, &schema)?;
-        let col_slices: Vec<&[u8]> = col_bytes.iter().map(|c| c.as_slice()).collect();
-        let query_buf = self
-            .provider
-            .create_buffer_from_slices(&col_slices, schema)
-            .map_err(types::xlog_err)?;
+        let query_buf = self.fact_query(relation, &facts, first_buf.schema())?;
 
         let keys: Vec<usize> = (0..arity).collect();
 
@@ -2166,17 +2135,7 @@ use train_only(..., strict_gpu_native=True) or export an explicit compatibility 
             .as_ref()
             .ok_or_else(|| PyRuntimeError::new_err("internal: filtered entry has no buffer"))?;
         let arity = first_buf.arity();
-        if arity == 0 {
-            return empty_tagged_credit_device_result(&self.provider, py, facts.len());
-        }
-
-        let schema = first_buf.schema().clone();
-        let col_bytes = pack_i64_columns_typed(relation, &facts, &schema)?;
-        let col_slices: Vec<&[u8]> = col_bytes.iter().map(|c| c.as_slice()).collect();
-        let query_buf = self
-            .provider
-            .create_buffer_from_slices(&col_slices, schema)
-            .map_err(types::xlog_err)?;
+        let query_buf = self.fact_query(relation, &facts, first_buf.schema())?;
 
         let keys: Vec<usize> = (0..arity).collect();
         let num_facts = u32::try_from(facts.len())
@@ -2333,6 +2292,16 @@ use train_only(..., strict_gpu_native=True) or export an explicit compatibility 
 // ---------------------------------------------------------------------------
 
 impl CompiledIlpProgram {
+    fn fact_query(
+        &self,
+        relation: &str,
+        facts: &[Vec<i64>],
+        schema: &Schema,
+    ) -> PyResult<xlog_cuda::CudaBuffer> {
+        let columns = pack_i64_columns_typed(relation, facts, schema)?;
+        upload_fact_columns(&self.provider, schema, &columns, facts.len()).map_err(types::xlog_err)
+    }
+
     fn collect_relation_example_groups(
         &self,
         relations_obj: &Bound<'_, PyAny>,

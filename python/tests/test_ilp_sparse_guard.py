@@ -187,6 +187,9 @@ def test_device_mask_limits_the_ordered_selection_after_validating_all_ids(dtype
     right, head = names.index("via"), names.index("reach")
     candidates = [(names.index(f"r{i}"), right, head) for i in range(17)]
     prog.set_candidate_map(candidates)
+    with pytest.raises(ValueError, match="duplicate candidate"):
+        prog.set_candidate_map([candidates[-1], candidates[0], candidates[-1]])
+    assert prog.candidate_map_len() == len(candidates)
     soft = torch.ones(17, dtype=torch.float32, device="cuda")
 
     def select(ids):

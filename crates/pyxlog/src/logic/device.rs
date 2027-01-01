@@ -167,8 +167,8 @@ pub(super) struct DeviceBounds {
 #[pymethods]
 impl LogicRelationSession {
     /// Compute the undefined rows on CUDA and keep the evaluated snapshot.
-    /// Computing the difference can read scalar counts. Exporting the result
-    /// does not read a count or transfer any rows to the host.
+    /// Certified sorted sets keep their logical counts on the device.
+    /// Sorting other inputs may read counts before the difference runs.
     fn undefined_buffer(&self, py: Python<'_>, predicate: &str) -> PyResult<Py<DeviceRelation>> {
         let snapshot = self.evaluated_snapshot()?;
         let schema = self.device_predicate_schema(predicate)?;

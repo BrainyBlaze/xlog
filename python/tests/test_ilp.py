@@ -261,3 +261,16 @@ def test_ilp_projected_credit_path(head, expected):
     for fact in expected:
         assert prog.tagged_entries_containing_fact("reach", fact) == [entry]
     assert prog.tagged_entries_containing_fact("reach", [1, 2, 2, 3]) == []
+
+    queries = expected + expected[:1]
+    assert prog.batch_fact_membership("reach", queries) == [True] * len(queries)
+    assert prog.batch_tagged_credit("reach", queries) == [[entry]] * len(queries)
+    prog.reset_host_transfer_stats()
+    mask = prog.batch_fact_membership_device("reach", queries)
+    credit = prog.batch_tagged_credit_device("reach", queries)
+    assert prog.host_transfer_stats()["dtoh_calls"] == 0
+    assert torch.from_dlpack(mask).tolist() == [True] * len(queries)
+    assert torch.from_dlpack(credit.fact_row_offsets).tolist() == list(range(len(queries) + 1))
+    assert torch.from_dlpack(credit.entry_indices).tolist() == [0] * len(queries)
+    for field, index in zip((credit.entry_i, credit.entry_j, credit.entry_k), entry):
+        assert torch.from_dlpack(field).tolist() == [index]

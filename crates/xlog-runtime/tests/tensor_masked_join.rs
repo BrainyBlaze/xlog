@@ -148,6 +148,19 @@ fn masked_head_checks_the_merged_relation_before_install() {
     );
 }
 
+fn device_vector(provider: &CudaKernelProvider, values: &[u32], live: u32) -> CudaBuffer {
+    let schema = xlog_core::Schema::new(vec![("value".into(), xlog_core::ScalarType::U32)]);
+    let mut buffer = provider
+        .create_buffer_from_u32_columns(&[values], schema)
+        .unwrap();
+    provider
+        .device()
+        .inner()
+        .htod_sync_copy_into(&[live], buffer.num_rows_device_mut())
+        .unwrap();
+    buffer
+}
+
 #[test]
 fn device_selection_preserves_id_priority_without_using_padding() {
     let Some(provider) = setup() else { return };
@@ -171,14 +184,10 @@ fn device_selection_preserves_id_priority_without_using_padding() {
         (reach, edge, reach),
         (edge, edge, reach),
     ];
-    let schema = xlog_core::Schema::new(vec![("id".into(), xlog_core::ScalarType::U32)]);
-    let mut ids = provider
-        .create_buffer_from_u32_columns(&[&[2, 1, 0]], schema)
-        .unwrap();
+    // The padding includes both an unselected ID and a duplicate.
+    let ids = device_vector(&provider, &[2, 1, 0, 2], 2);
     provider
-        .device()
-        .inner()
-        .htod_sync_copy_into(&[2_u32], ids.num_rows_device_mut())
+        .validate_selected_ids(&ids, candidates.len())
         .unwrap();
     let flags = provider
         .build_selected_id_mask(&ids, candidates.len())
@@ -290,4 +299,31 @@ fn rejects_masks_from_a_different_relation_catalog_without_installing() {
         assert_eq!(executor.store().version("reach"), version);
         assert!(rows(&provider, executor.store().get("reach").unwrap()).is_empty());
     }
+
+    let edge = rel_index.iter().position(|(_, n)| n == "edge").unwrap() as u32;
+    let flags = device_vector(&provider, &[0, 0, 1], 2);
+    for name in ["edge", "reach"] {
+        let input = executor.store().get(name).unwrap();
+        let result = provider.filter_buffer_by_candidate_flag(input, &flags, 2);
+        assert!(matches!(
+            result,
+            Err(XlogError::Kernel(detail)) if detail.contains("candidate flag index 2 out of range")
+        ));
+    }
+    executor.ilp_registry_mut().insert_selected_mask_device(
+        mask_name.clone(),
+        *schema_size,
+        vec![(head, edge, head), (edge, head, head), (edge, edge, head)],
+        flags,
+        1,
+    );
+    let error = executor
+        .execute_non_recursive_scc(std::slice::from_ref(&rule))
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        XlogError::Execution(detail) if detail.contains("2 flags for 3 candidates")
+    ));
+    assert_eq!(executor.store().version("reach"), version);
+    assert!(rows(&provider, executor.store().get("reach").unwrap()).is_empty());
 }

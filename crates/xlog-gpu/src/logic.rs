@@ -1542,12 +1542,6 @@ pub enum StagedRelationDeltaOutcome<'a> {
     Violated(ViolatedRelationDelta),
 }
 
-#[derive(Default)]
-struct PendingRelationDelta {
-    insert: Option<CudaBuffer>,
-    delete: Option<CudaBuffer>,
-}
-
 /// One stratum of a stratified epistemic plan: the epistemic head(s) it
 /// materializes plus the GPU executable plan that computes them.
 ///
@@ -4114,16 +4108,7 @@ impl LogicProgram {
         if deltas.is_empty() {
             return Ok(logic_delta_report(DeltaRecomputeStats::default(), 0, 0));
         }
-        let insert_rows = deltas
-            .values()
-            .filter_map(|delta| delta.insert.as_ref())
-            .map(CudaBuffer::num_rows)
-            .sum();
-        let delete_rows = deltas
-            .values()
-            .filter_map(|delta| delta.delete.as_ref())
-            .map(CudaBuffer::num_rows)
-            .sum();
+        let (insert_rows, delete_rows) = delta_row_counts(provider, &deltas)?;
         let mut changed_relation_names = deltas.keys().cloned().collect::<Vec<_>>();
         changed_relation_names.sort();
 
@@ -4621,16 +4606,10 @@ impl LogicProgram {
             deltas.keys().map(String::as_str),
             "caller delta",
         )?;
-        let insert_rows = deltas
-            .values()
-            .filter_map(|delta| delta.insert.as_ref())
-            .map(CudaBuffer::num_rows)
-            .sum();
-        let delete_rows = deltas
-            .values()
-            .filter_map(|delta| delta.delete.as_ref())
-            .map(CudaBuffer::num_rows)
-            .sum();
+        let (insert_rows, delete_rows) = report_seed.map_or_else(
+            || delta_row_counts(&provider, &deltas),
+            |seed| Ok((seed.coalesced_insert_rows, seed.coalesced_delete_rows)),
+        )?;
         let cache_reused = session_runtime.is_some() || cached_store.is_some();
         let mut changed_relation_names = deltas.keys().cloned().collect::<Vec<_>>();
         changed_relation_names.sort();
@@ -9835,63 +9814,63 @@ fn buffers_gpu_set_equivalent(
     Ok(provider.device_row_count(&right_minus_left)? == 0)
 }
 
+fn delta_row_counts(
+    provider: &CudaKernelProvider,
+    deltas: &HashMap<String, RelationDelta>,
+) -> Result<(u64, u64)> {
+    let (mut inserts, mut deletes) = (0, 0);
+    for delta in deltas.values() {
+        if let Some(insert) = &delta.insert {
+            inserts += provider.validated_logical_row_count(insert)? as u64;
+        }
+        if let Some(delete) = &delta.delete {
+            deletes += provider.validated_logical_row_count(delete)? as u64;
+        }
+    }
+    Ok((inserts, deletes))
+}
+
 fn coalesce_relation_delta_batch_with_cancellation_capture(
     provider: &CudaKernelProvider,
     delta_batch: Vec<(String, RelationDelta)>,
     cancellation_capture_relations: &BTreeSet<String>,
 ) -> Result<PreparedRelationDeltaBatch> {
     let input_delta_count = delta_batch.len();
-    let mut pending_by_relation: HashMap<String, PendingRelationDelta> = HashMap::new();
+    let mut deltas = HashMap::new();
     let mut cancellations: HashMap<String, Vec<RelationDeltaCancellation>> = HashMap::new();
     let mut canceled_rows = 0u64;
 
     for (update_index, (name, delta)) in delta_batch.into_iter().enumerate() {
-        let capture_cancellations = cancellation_capture_relations.contains(&name);
-        let cancellation_relation = capture_cancellations.then(|| name.clone());
-        let mut update_cancellations = capture_cancellations.then(Vec::new);
-        let pending = pending_by_relation.entry(name).or_default();
-        if let Some(insert) = delta.insert {
-            merge_insert_delta(
-                provider,
-                pending,
-                insert,
-                &mut canceled_rows,
-                update_index,
-                update_cancellations.as_mut(),
-            )?;
+        let capture = cancellation_capture_relations.get(&name);
+        let mut trace = Vec::new();
+        let pending = deltas
+            .entry(name)
+            .or_insert_with(|| RelationDelta::new(None, None));
+        for (direction, incoming) in [
+            (RelationDeltaDirection::Insert, delta.insert),
+            (RelationDeltaDirection::Delete, delta.delete),
+        ] {
+            if let Some(buffer) = incoming {
+                canceled_rows += merge_relation_delta(
+                    provider,
+                    pending,
+                    buffer,
+                    direction,
+                    update_index,
+                    capture.map(|_| &mut trace),
+                )?;
+            }
         }
-        if let Some(delete) = delta.delete {
-            merge_delete_delta(
-                provider,
-                pending,
-                delete,
-                &mut canceled_rows,
-                update_index,
-                update_cancellations.as_mut(),
-            )?;
-        }
-        if let Some(mut captured) = update_cancellations.filter(|trace| !trace.is_empty()) {
+        if let Some(key) = capture.filter(|_| !trace.is_empty()) {
             cancellations
-                .entry(cancellation_relation.expect("capture relation must be retained"))
+                .entry(key.clone())
                 .or_default()
-                .append(&mut captured);
+                .append(&mut trace);
         }
     }
 
-    let mut deltas = HashMap::new();
-    let mut coalesced_insert_rows = 0u64;
-    let mut coalesced_delete_rows = 0u64;
-    for (name, pending) in pending_by_relation {
-        let insert = pending.insert.and_then(non_empty_buffer);
-        let delete = pending.delete.and_then(non_empty_buffer);
-        if insert.is_none() && delete.is_none() {
-            continue;
-        }
-        coalesced_insert_rows += insert.as_ref().map(buffer_rows).unwrap_or(0);
-        coalesced_delete_rows += delete.as_ref().map(buffer_rows).unwrap_or(0);
-        deltas.insert(name, RelationDelta::new(insert, delete));
-    }
-
+    deltas.retain(|_, delta| delta.insert.is_some() || delta.delete.is_some());
+    let (coalesced_insert_rows, coalesced_delete_rows) = delta_row_counts(provider, &deltas)?;
     let changed_relations = deltas.len();
     Ok(PreparedRelationDeltaBatch {
         deltas,
@@ -9906,115 +9885,49 @@ fn coalesce_relation_delta_batch_with_cancellation_capture(
     })
 }
 
-fn merge_insert_delta(
+// A pending side is present only while its logical set is nonempty. A device
+// difference can retain the entire input allocation even after full cancellation.
+fn merge_relation_delta(
     provider: &CudaKernelProvider,
-    pending: &mut PendingRelationDelta,
-    insert: CudaBuffer,
-    canceled_rows: &mut u64,
+    pending: &mut RelationDelta,
+    buffer: CudaBuffer,
+    direction: RelationDeltaDirection,
     update_index: usize,
-    cancellations: Option<&mut Vec<RelationDeltaCancellation>>,
-) -> Result<()> {
-    let mut incoming = provider.dedup_full_row(&insert)?;
-    if let Some(delete) = pending.delete.take().and_then(non_empty_buffer) {
-        let delete_before = buffer_rows(&delete);
-        let delete_after = provider.diff_full_row(&delete, &incoming)?;
-        let insert_after = provider.diff_full_row(&incoming, &delete)?;
-        *canceled_rows += delete_before.saturating_sub(buffer_rows(&delete_after));
-        capture_canceled_tuples(
-            provider,
-            &incoming,
-            &insert_after,
-            update_index,
-            RelationDeltaDirection::Insert,
-            cancellations,
-        )?;
-        pending.delete = non_empty_buffer(delete_after);
-        incoming = insert_after;
-    }
-    pending.insert = merge_optional_buffer(provider, pending.insert.take(), incoming)?;
-    Ok(())
-}
-
-fn merge_delete_delta(
-    provider: &CudaKernelProvider,
-    pending: &mut PendingRelationDelta,
-    delete: CudaBuffer,
-    canceled_rows: &mut u64,
-    update_index: usize,
-    cancellations: Option<&mut Vec<RelationDeltaCancellation>>,
-) -> Result<()> {
-    let mut incoming = provider.dedup_full_row(&delete)?;
-    if let Some(insert) = pending.insert.take().and_then(non_empty_buffer) {
-        let insert_before = buffer_rows(&insert);
-        let insert_after = provider.diff_full_row(&insert, &incoming)?;
-        let delete_after = provider.diff_full_row(&incoming, &insert)?;
-        *canceled_rows += insert_before.saturating_sub(buffer_rows(&insert_after));
-        capture_canceled_tuples(
-            provider,
-            &incoming,
-            &delete_after,
-            update_index,
-            RelationDeltaDirection::Delete,
-            cancellations,
-        )?;
-        pending.insert = non_empty_buffer(insert_after);
-        incoming = delete_after;
-    }
-    pending.delete = merge_optional_buffer(provider, pending.delete.take(), incoming)?;
-    Ok(())
-}
-
-fn capture_canceled_tuples(
-    provider: &CudaKernelProvider,
-    incoming: &CudaBuffer,
-    incoming_after_cancellation: &CudaBuffer,
-    update_index: usize,
-    incoming_direction: RelationDeltaDirection,
-    cancellations: Option<&mut Vec<RelationDeltaCancellation>>,
-) -> Result<()> {
-    let Some(cancellations) = cancellations else {
-        return Ok(());
+    trace: Option<&mut Vec<RelationDeltaCancellation>>,
+) -> Result<u64> {
+    let (same, opposite) = match direction {
+        RelationDeltaDirection::Insert => (&mut pending.insert, &mut pending.delete),
+        RelationDeltaDirection::Delete => (&mut pending.delete, &mut pending.insert),
     };
-    let intersection = provider.diff_full_row(incoming, incoming_after_cancellation)?;
-    if let Some(tuples) = non_empty_buffer(intersection) {
-        cancellations.push(RelationDeltaCancellation {
-            update_index,
-            incoming_direction,
-            tuples,
+    let mut incoming = provider.dedup_full_row(&buffer)?;
+    let mut canceled = 0;
+    if let Some(previous) = opposite.as_ref() {
+        let before = provider.validated_logical_row_count(previous)?;
+        let remaining = provider.diff_full_row(previous, &incoming)?;
+        let after = provider.validated_logical_row_count(&remaining)?;
+        canceled = before.checked_sub(after).ok_or_else(|| {
+            XlogError::Execution("Set difference increased the delta row count".into())
+        })?;
+        if canceled != 0 {
+            let survivors = provider.diff_full_row(&incoming, previous)?;
+            if let Some(trace) = trace {
+                trace.push(RelationDeltaCancellation {
+                    update_index,
+                    incoming_direction: direction,
+                    tuples: provider.diff_full_row(&incoming, &survivors)?,
+                });
+            }
+            *opposite = (after != 0).then_some(remaining);
+            incoming = survivors;
+        }
+    }
+    if provider.validated_logical_row_count(&incoming)? != 0 {
+        *same = Some(match same.take() {
+            Some(existing) => provider.union_gpu(&existing, &incoming)?,
+            None => incoming,
         });
     }
-    Ok(())
-}
-
-fn merge_optional_buffer(
-    provider: &CudaKernelProvider,
-    existing: Option<CudaBuffer>,
-    incoming: CudaBuffer,
-) -> Result<Option<CudaBuffer>> {
-    let Some(incoming) = non_empty_buffer(incoming) else {
-        return Ok(existing.and_then(non_empty_buffer));
-    };
-    match existing.and_then(non_empty_buffer) {
-        Some(existing) => provider
-            .union_gpu(&existing, &incoming)
-            .map(non_empty_buffer),
-        None => Ok(Some(incoming)),
-    }
-}
-
-fn non_empty_buffer(buffer: CudaBuffer) -> Option<CudaBuffer> {
-    if buffer.cached_row_count() == Some(0) || buffer.is_empty() {
-        None
-    } else {
-        Some(buffer)
-    }
-}
-
-fn buffer_rows(buffer: &CudaBuffer) -> u64 {
-    buffer
-        .cached_row_count()
-        .map(u64::from)
-        .unwrap_or_else(|| buffer.num_rows())
+    Ok(canceled as u64)
 }
 
 fn ensure_schema_type_compatible(expected: &Schema, actual: &Schema) -> Result<()> {
@@ -16678,6 +16591,64 @@ mod relation_delta_preparation_tests {
             RelationDeltaDirection::Insert
         );
         assert_eq!(sorted_u32(&provider, second_trace[0].tuples()), vec![7]);
+        Ok(())
+    }
+
+    #[test]
+    fn padded_difference_counts_reach_staged_and_in_place_delta_reports() -> Result<()> {
+        let Some(provider) = test_provider() else {
+            return Ok(());
+        };
+        let program = LogicProgram::compile("pred fact(u32).")?;
+        let mut store = program.create_relation_store(provider.clone())?;
+        store.put("fact", test_buffer(&provider, &[1, 2]));
+        let mut runtime = program.create_session_runtime(provider.clone(), &store, false)?;
+
+        let make_delta = || -> Result<HashMap<String, RelationDelta>> {
+            let difference = |rows: &[u32], removed| {
+                provider.diff_full_row(
+                    &test_buffer(&provider, rows),
+                    &test_buffer(&provider, &[removed]),
+                )
+            };
+            let insert = difference(&[3, 4, 5], 4)?;
+            let delete = difference(&[1, 2], 2)?;
+            assert_eq!((insert.num_rows(), delete.num_rows()), (3, 2));
+            assert_eq!(
+                (insert.cached_row_count(), delete.cached_row_count()),
+                (None, None)
+            );
+            Ok(HashMap::from([(
+                "fact".to_string(),
+                RelationDelta::new(Some(insert), Some(delete)),
+            )]))
+        };
+        let in_place = program.apply_relation_deltas_in_place_session_runtime(
+            &provider,
+            &mut runtime,
+            make_delta()?,
+        )?;
+        let mut cache = None;
+        let mut staged_runtime = None;
+        let staged = program
+            .prepare_relation_deltas_commit_with_session_runtime(
+                provider.clone(),
+                &mut store,
+                &mut cache,
+                &mut staged_runtime,
+                make_delta()?,
+            )?
+            .commit();
+        for report in [in_place, staged] {
+            assert_eq!((report.insert_rows, report.delete_rows), (2, 1));
+            assert_eq!(report_counts(&report), (1, 1, 2, 1, 0));
+        }
+        for relations in [&store, runtime.materialized_store()] {
+            assert_eq!(
+                sorted_u32(&provider, relations.get("fact").unwrap()),
+                vec![2, 3, 5]
+            );
+        }
         Ok(())
     }
 
