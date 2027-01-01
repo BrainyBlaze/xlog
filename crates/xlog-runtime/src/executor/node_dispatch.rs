@@ -467,6 +467,7 @@ impl Executor {
             RirNode::TensorMaskedJoin {
                 mask_name,
                 schema_size,
+                body_arities,
                 left_keys,
                 right_keys,
                 rel_index,
@@ -477,8 +478,8 @@ impl Executor {
             } => self.execute_tensor_masked_join(
                 mask_name,
                 *schema_size,
-                left_keys,
-                right_keys,
+                *body_arities,
+                [left_keys, right_keys],
                 rel_index,
                 head_rel_name,
                 *max_active_rules,
@@ -1208,8 +1209,8 @@ impl Executor {
         &mut self,
         mask_name: &str,
         schema_size: usize,
-        left_keys: &[usize],
-        right_keys: &[usize],
+        body_arities: [usize; 2],
+        body_keys: [&[usize]; 2],
         rel_index: &[(RelId, String)],
         head_rel_name: &str,
         max_active_rules: usize,
@@ -1241,11 +1242,9 @@ impl Executor {
             .copied()
             .map(ProjectExpr::Column)
             .collect();
-        let body = |index: u32, keys: &[usize]| {
+        let body = |index: u32, slot: usize| {
             let name = &rel_index[index as usize].1;
-            self.store
-                .get(name)
-                .filter(|buf| buf.arity() > 0 && keys.iter().all(|&key| key < buf.arity()))
+            self.masked_join_body(name, slot, body_arities[slot], body_keys[slot])
         };
         let mut entries = Vec::new();
         let active = self.visit_masked_rules(mask, max_active_rules, |(i, j, k), gate| {
@@ -1257,7 +1256,7 @@ impl Executor {
             if k != head_k {
                 return Ok(());
             }
-            let (Some(left), Some(right)) = (body(i, left_keys), body(j, right_keys)) else {
+            let (Some(left), Some(right)) = (body(i, 0)?, body(j, 1)?) else {
                 return Ok(());
             };
             // The head can reorder or repeat columns, or discard them all.
@@ -1265,8 +1264,8 @@ impl Executor {
                 let joined = self.provider.hash_join_v2(
                     left,
                     right,
-                    left_keys,
-                    right_keys,
+                    body_keys[0],
+                    body_keys[1],
                     CudaJoinType::Inner,
                 )?;
                 self.execute_project(&joined, &projection)?
@@ -1296,6 +1295,30 @@ impl Executor {
                 .record_op("TensorMaskedJoin", 0, active as u64, start, mem);
         }
         Ok(result)
+    }
+
+    fn masked_join_body(
+        &self,
+        name: &str,
+        slot: usize,
+        expected: usize,
+        keys: &[usize],
+    ) -> Result<Option<&CudaBuffer>> {
+        let Some(buffer) = self.store.get(name) else {
+            return Ok(None);
+        };
+        if buffer.arity() != expected {
+            return Err(XlogError::Execution(format!(
+                "TensorMaskedJoin body[{slot}] relation '{name}' has arity {}, expected {expected}",
+                buffer.arity()
+            )));
+        }
+        if keys.iter().any(|&key| key >= expected) {
+            return Err(XlogError::Execution(format!(
+                "TensorMaskedJoin body[{slot}] join key exceeds arity {expected}"
+            )));
+        }
+        Ok(Some(buffer))
     }
 
     fn visit_masked_rules(

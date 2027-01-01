@@ -576,8 +576,8 @@ fn resident_node_descriptor(
                 "multi_way_join;input_count={};slot_variables={slot_vars:?};output_{output};plan={plan:?};variable_order={var_order:?}", inputs.len()
             ))
         }
-        RirNode::TensorMaskedJoin { mask_name, schema_size, left_keys, right_keys, rel_index, head_rel_name, head_rel_id, max_active_rules, head_projection } => resident_text(scope, format_args!(
-            "tensor_masked_join;mask={mask_name:?};schema_size={schema_size};left_keys={left_keys:?};right_keys={right_keys:?};relation_index={rel_index:?};head_relation_name={head_rel_name:?};head_relation_id={};max_active_rules={max_active_rules};head_projection={head_projection:?}", head_rel_id.0
+        RirNode::TensorMaskedJoin { mask_name, schema_size, body_arities, left_keys, right_keys, rel_index, head_rel_name, head_rel_id, max_active_rules, head_projection } => resident_text(scope, format_args!(
+            "tensor_masked_join;mask={mask_name:?};schema_size={schema_size};body_arities={body_arities:?};left_keys={left_keys:?};right_keys={right_keys:?};relation_index={rel_index:?};head_relation_name={head_rel_name:?};head_relation_id={};max_active_rules={max_active_rules};head_projection={head_projection:?}", head_rel_id.0
         )),
     }
 }

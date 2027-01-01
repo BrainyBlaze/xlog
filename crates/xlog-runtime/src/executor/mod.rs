@@ -4038,6 +4038,7 @@ mod tests {
         let tensor = RirNode::TensorMaskedJoin {
             mask_name: "W".to_string(),
             schema_size: 1,
+            body_arities: [1, 1],
             left_keys: vec![0],
             right_keys: vec![0],
             rel_index: vec![(RelId(1), "left".to_string())],
