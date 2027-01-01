@@ -3307,7 +3307,12 @@ class CompiledIlpProgram:
     # ------------------------------------------------------------------
 
     def get_tagged_results(self) -> list[tuple[int, int, int, int]]:
-        """Return tagged ``(i, j, k, count)`` results from the last evaluation."""
+        """Return ``(i, j, k, count)`` for all heads in the last successful evaluation.
+
+        A single template counts its projected rows. When several active
+        templates contribute the same candidate, its count is the size of
+        their union. An overlapping fact earns credit for that candidate once.
+        """
         ...
 
     def fact_exists(self, relation: str, values: list[int]) -> bool:

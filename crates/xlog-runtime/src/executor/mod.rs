@@ -16,7 +16,7 @@ use xlog_ir::{CompareOp, ConstValue, Stratum};
 use xlog_ir::{ExecutionPlan, Expr, JoinType, ProjectExpr, RirNode};
 use xlog_stats::{StatsManager, StatsSnapshot};
 
-use crate::ilp_registry::{IlpRegistry, IlpTaggedResult};
+use crate::ilp_registry::{IlpPlanTags, IlpRegistry, IlpTaggedResult};
 use crate::profiler::{ExecutionStats, Profiler, WcojFallbackStats};
 use crate::RelationStore;
 
@@ -310,8 +310,10 @@ pub struct Executor {
     profiler: Profiler,
     /// ILP tensor mask registry
     ilp_registry: IlpRegistry,
-    /// Last ILP tagged result metadata
+    /// Published rule evidence. A failed plan leaves this intact.
     ilp_last_result: Option<IlpTaggedResult>,
+    /// Active only while a full plan is executing.
+    ilp_plan_tags: Option<IlpPlanTags>,
     /// Number of times the env-gated WCOJ triangle dispatch
     /// (`XLOG_USE_WCOJ_TRIANGLE_U32` / `RuntimeConfig::wcoj_triangle_dispatch`)
     /// produced a result and the executor installed it. Tests use this
@@ -502,6 +504,7 @@ impl Executor {
             profiler: Profiler::default(),
             ilp_registry: IlpRegistry::new(),
             ilp_last_result: None,
+            ilp_plan_tags: None,
             wcoj_triangle_dispatch_count: 0,
             wcoj_4cycle_dispatch_count: 0,
             chain_dispatch_count: 0,
@@ -633,7 +636,8 @@ impl Executor {
         &self.ilp_registry
     }
 
-    /// Get the last ILP tagged result.
+    /// Get the last successful plan's rule evidence, or the most recent
+    /// standalone masked join when executing individual nodes.
     pub fn ilp_last_result(&self) -> Option<&IlpTaggedResult> {
         self.ilp_last_result.as_ref()
     }
@@ -1637,7 +1641,12 @@ impl Executor {
         if owns_timer {
             self.eval_started_at = Some(std::time::Instant::now());
         }
+        let outer = self.ilp_plan_tags.replace(IlpPlanTags::default());
         let result = self.execute_plan_body(plan, clear_cse_caches);
+        let collected = std::mem::replace(&mut self.ilp_plan_tags, outer);
+        if result.is_ok() {
+            self.ilp_last_result = collected.and_then(IlpPlanTags::finish);
+        }
         if owns_timer {
             self.eval_started_at = None;
         }

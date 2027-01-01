@@ -409,6 +409,52 @@ def test_loss_parity_f64_reach():
     )
 
 
+def test_credit_combines_template_projections_once_per_candidate():
+    source = """
+    edge(1, 2). edge(2, 1). edge(2, 3).
+    learnable(A) :: reach(X, Y) :- b1(X, Z), b2(Z, Y).
+    learnable(B) :: reach(Y, X) :- b1(X, Z), b2(Z, Y).
+    """
+    prog = pyxlog.IlpProgramFactory.compile(source, device=0, memory_mb=512)
+    names = prog.ilp_relation_names()
+    n = prog.ilp_schema_size()
+    edge = names.index("edge")
+    entry = (edge, edge, names.index("reach"))
+    prog.set_candidate_map([entry])
+    mask = torch.zeros((n, n, n), device="cuda")
+    mask[entry] = 1.0
+    prog.set_rule_mask("A", mask.view(-1), mask.view(-1), n)
+    prog.evaluate()
+    assert prog.get_tagged_results() == [(*entry, 3)]
+    assert prog.tagged_entries_containing_fact("reach", [1, 3]) == [entry]
+    assert prog.tagged_entries_containing_fact("reach", [3, 1]) == []
+
+    # The projections overlap at (1,1) and (2,2). Each supplies one more fact.
+    prog.set_rule_mask("B", mask.view(-1), mask.view(-1), n)
+    prog.evaluate()
+    facts = [[1, 1], [1, 3], [2, 2], [3, 1], [9, 9]]
+    credits = [[entry], [entry], [entry], [entry], []]
+    assert sorted(prog.relation_facts("reach")) == facts[:-1]
+    assert prog.get_tagged_results() == [(*entry, 4)]
+    assert [prog.tagged_entries_containing_fact("reach", row) for row in facts] == credits
+    assert prog.batch_tagged_credit("reach", facts) == credits
+    device = prog.batch_tagged_credit_device("reach", facts)
+    offsets = torch.from_dlpack(device.fact_row_offsets).tolist()
+    assert offsets == [0, 1, 2, 3, 4, 4]
+    assert torch.from_dlpack(device.entry_indices)[:offsets[-1]].tolist() == [0] * 4
+
+    probs = torch.tensor([0.25], device="cuda", dtype=torch.float64)
+    loss, grad = prog.compute_ilp_loss_grad_gpu(
+        [("reach", [1, 1]), ("reach", [1, 3])], [("reach", [3, 1])], probs,
+    )
+    torch.testing.assert_close(torch.from_dlpack(loss).reshape(-1), -2 * probs.log() - (1 - probs).log())
+    torch.testing.assert_close(torch.from_dlpack(grad), -2 / probs + 1 / (1 - probs))
+
+    prog.reset_runtime()
+    assert prog.get_tagged_results() == []
+    assert prog.batch_tagged_credit("reach", facts) == [[] for _ in facts]
+
+
 def test_loss_parity_multi_candidate():
     """GPU loss/grad matches Python reference with multiple candidates."""
     prog = pyxlog.IlpProgramFactory.compile("""

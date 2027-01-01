@@ -2,7 +2,7 @@
 use std::sync::Arc;
 use xlog_core::{MemoryBudget, RuntimeConfig, XlogError};
 use xlog_cuda::{CudaBuffer, CudaKernelProvider, CudaProviderBuilder};
-use xlog_ir::{CompiledRule, RirNode};
+use xlog_ir::{CompiledRule, ExecutionPlan, RirNode};
 use xlog_logic::{parse_program, Compiler};
 use xlog_runtime::Executor;
 
@@ -17,18 +17,30 @@ fn setup() -> Option<Arc<CudaKernelProvider>> {
     }
 }
 
-fn program(provider: &Arc<CudaKernelProvider>, head: &str) -> (Executor, CompiledRule) {
-    let source = format!("pred edge(u32, u32).\nlearnable(W) :: {head} :- b1(X, Z), b2(Z, Y).");
+fn plan_with_edges(provider: &Arc<CudaKernelProvider>, rules: &str) -> (Executor, ExecutionPlan) {
+    let source = format!("pred edge(u32, u32).\n{rules}");
     let mut compiler = Compiler::new();
     let plan = compiler
         .compile_program(&parse_program(&source).unwrap())
         .unwrap();
-    let rule = plan
-        .rules_by_scc
-        .into_iter()
-        .flatten()
-        .find(|r| matches!(r.body, RirNode::TensorMaskedJoin { .. }))
-        .unwrap();
+    let mut executor = Executor::new(provider.clone());
+    for (name, id) in compiler.rel_ids() {
+        executor.register_relation(*id, name);
+    }
+    for (name, schema) in compiler.schemas() {
+        let buffer = if name == "edge" {
+            provider
+                .create_buffer_from_u32_columns(&[&[1, 2, 3], &[2, 3, 4]], schema.clone())
+                .unwrap()
+        } else {
+            provider.create_empty_buffer(schema.clone()).unwrap()
+        };
+        executor.store_mut().put(name, buffer);
+    }
+    (executor, plan)
+}
+
+fn select_edges(executor: &mut Executor, rule: &CompiledRule) -> u32 {
     let RirNode::TensorMaskedJoin {
         rel_index,
         mask_name,
@@ -38,24 +50,24 @@ fn program(provider: &Arc<CudaKernelProvider>, head: &str) -> (Executor, Compile
     else {
         unreachable!()
     };
-    let mut executor = Executor::new(provider.clone());
-    for (id, name) in rel_index {
-        executor.register_relation(*id, name);
-    }
-    let schema = |name| compiler.schemas().get(name).unwrap().clone();
-    let edges = provider
-        .create_buffer_from_u32_columns(&[&[1, 2, 3], &[2, 3, 4]], schema("edge"))
-        .unwrap();
-    executor.store_mut().put("edge", edges);
-    executor.store_mut().put(
-        "reach",
-        provider.create_empty_buffer(schema("reach")).unwrap(),
-    );
     let index = |name| rel_index.iter().position(|(_, n)| n == name).unwrap() as u32;
-    let entry = (index("edge"), index("edge"), index("reach"));
+    let entry = (index("edge"), index("edge"), index(&rule.head));
     executor
         .ilp_registry_mut()
         .insert_selected_mask(mask_name.clone(), *schema_size, &[entry]);
+    entry.2
+}
+
+fn program(provider: &Arc<CudaKernelProvider>, head: &str) -> (Executor, CompiledRule) {
+    let rules = format!("learnable(W) :: {head} :- b1(X, Z), b2(Z, Y).");
+    let (mut executor, plan) = plan_with_edges(provider, &rules);
+    let rule = plan
+        .rules_by_scc
+        .into_iter()
+        .flatten()
+        .find(|r| matches!(r.body, RirNode::TensorMaskedJoin { .. }))
+        .unwrap();
+    select_edges(&mut executor, &rule);
     (executor, rule)
 }
 
@@ -71,6 +83,96 @@ fn rows(provider: &CudaKernelProvider, buffer: &CudaBuffer) -> Vec<Vec<u32>> {
     }
     result.sort();
     result
+}
+
+#[test]
+fn plans_publish_all_masked_heads_only_after_success() {
+    let Some(provider) = setup() else { return };
+    let (mut executor, plan) = plan_with_edges(
+        &provider,
+        "learnable(A) :: first(X, Y) :- b1(X, Z), b2(Z, Y).
+         learnable(B) :: second(Y, X) :- b1(X, Z), b2(Z, Y).",
+    );
+    let rules: Vec<_> = plan
+        .strata
+        .iter()
+        .flat_map(|stratum| &stratum.sccs)
+        .flat_map(|id| &plan.rules_by_scc[*id as usize])
+        .filter(|rule| matches!(rule.body, RirNode::TensorMaskedJoin { .. }))
+        .collect();
+    let [first, second] = rules.as_slice() else {
+        panic!("expected two masked joins")
+    };
+    let heads = |executor: &Executor| {
+        executor
+            .ilp_last_result()
+            .unwrap()
+            .entries
+            .iter()
+            .map(|tag| tag.k)
+            .collect::<Vec<_>>()
+    };
+    let last = select_edges(&mut executor, second);
+    executor.execute_plan(&plan).unwrap();
+    assert_eq!(heads(&executor), [last]);
+
+    // The first join completes before the invalid second mask is discovered.
+    let early = select_edges(&mut executor, first);
+    let RirNode::TensorMaskedJoin { mask_name, .. } = &second.body else {
+        unreachable!()
+    };
+    executor
+        .ilp_registry_mut()
+        .insert_selected_mask(mask_name.clone(), 0, &[]);
+    assert!(matches!(executor.execute_plan(&plan),
+        Err(XlogError::Execution(message)) if message.contains(mask_name.as_str())));
+    assert_eq!(
+        rows(&provider, executor.store().get(&first.head).unwrap()).len(),
+        2
+    );
+    assert_eq!(heads(&executor), [last]);
+
+    select_edges(&mut executor, second);
+    executor.execute_plan_preserving_caches(&plan).unwrap();
+    assert_eq!(heads(&executor), [early, last]);
+    executor.ilp_registry_mut().clear();
+    select_edges(&mut executor, first);
+    executor.execute_plan(&plan).unwrap();
+    assert_eq!(heads(&executor), [early]);
+
+    // Standalone calls replace the previous evidence, including with no tags.
+    executor
+        .execute_non_recursive_scc(std::slice::from_ref(*second))
+        .unwrap();
+    assert!(heads(&executor).is_empty());
+}
+
+#[test]
+fn repeated_candidates_merge_projections_without_duplicate_credit() {
+    let Some(provider) = setup() else { return };
+    let (mut executor, plan) = plan_with_edges(
+        &provider,
+        "learnable(A) :: reach(X, Y) :- b1(X, Z), b2(Z, Y).
+         learnable(B) :: reach(Y, X) :- b1(X, Z), b2(Z, Y).
+         learnable(C) :: reach(X, Y) :- b1(X, Z), b2(Z, Y).",
+    );
+    for rule in plan.rules_by_scc.iter().flatten() {
+        if matches!(rule.body, RirNode::TensorMaskedJoin { .. }) {
+            select_edges(&mut executor, rule);
+        }
+    }
+    let expected = vec![vec![1, 3], vec![2, 4], vec![3, 1], vec![4, 2]];
+    for _ in 0..2 {
+        executor.execute_plan(&plan).unwrap();
+        let tags = &executor.ilp_last_result().unwrap().entries;
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].num_rows, 4);
+        assert_eq!(rows(&provider, tags[0].buffer.as_ref().unwrap()), expected);
+        assert_eq!(
+            rows(&provider, executor.store().get("reach").unwrap()),
+            expected
+        );
+    }
 }
 
 #[test]
