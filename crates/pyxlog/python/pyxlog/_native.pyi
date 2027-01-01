@@ -3634,7 +3634,7 @@ class _AssumptionResult(TypedDict):
     conflicts: int
 
 class DeviceMusResult:
-    """One owned query result. Only the device prefix of core is valid."""
+    """One owned query or batch. Check each status before taking its core prefix."""
 
     ERROR: ClassVar[int]
     MINIMAL: ClassVar[int]
@@ -3656,6 +3656,17 @@ class DeviceMusResult:
     def core(self) -> DeviceColumn: ...
     @property
     def core_len(self) -> DeviceColumn: ...
+
+class GpuMusBatch:
+    """Independent assumption rows on one CUDA provider. Sessions may repeat."""
+
+    def __init__(self, sessions: Sequence[GpuSatSession], *, capacity: int) -> None: ...
+    def extract_mus_device(
+        self, literals: Any, lengths: Any, *, max_conflicts: int = 0
+    ) -> DeviceMusResult:
+        """Submit flat signed int32 rows and one uint32 length per row on the GPU."""
+        ...
+    def host_transfer_stats(self) -> dict[str, int]: ...
 
 class GpuSatSession:
     """Upload a CNF once and reuse its GPU workspace for successive assumption sets.

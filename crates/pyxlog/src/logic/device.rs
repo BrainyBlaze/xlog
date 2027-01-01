@@ -14,7 +14,7 @@ use xlog_cuda::{
 use xlog_runtime::RelationStore;
 
 use crate::{
-    dlpack_capsule_from_tensor, take_dlpack_pointer_guarded, types, LogicRelationSession,
+    dlpack_capsule_from_tensor, dlpack_input_for_stream, types, LogicRelationSession,
     DLPACK_CUDA_LEGACY_DEFAULT_STREAM,
 };
 
@@ -280,29 +280,18 @@ fn input_tensor(
     stream: u64,
 ) -> PyResult<DlpackStreamTensor> {
     let native = item.cast::<DeviceColumn>().ok().map(|column| column.get());
-    let ptr = if let Some((column, index)) = native.and_then(|c| c.index.map(|i| (c, i))) {
-        let view = provider
-            .from_dlpack_table_with_schema(
-                Schema::new(vec![target.clone()]),
-                &column.table,
-                &[index],
-            )
-            .map_err(types::xlog_err)?;
-        provider
-            .to_dlpack_table(view)
-            .column_for_stream(0, stream)
-            .map_err(types::xlog_err)?
-            .into_raw()
-    } else {
-        let consumer = if stream == 0 {
-            DLPACK_CUDA_LEGACY_DEFAULT_STREAM
-        } else {
-            i64::try_from(stream).map_err(|_| PyValueError::new_err("Invalid CUDA stream"))?
-        };
-        take_dlpack_pointer_guarded(item, consumer, &|| Ok(()))?
+    let Some((column, index)) = native.and_then(|c| c.index.map(|i| (c, i))) else {
+        return dlpack_input_for_stream(item, stream);
     };
-    // SAFETY: each branch transfers one owner with producer writes ordered
-    // onto the provider stream. A raw capsule must already carry that order.
+    let view = provider
+        .from_dlpack_table_with_schema(Schema::new(vec![target.clone()]), &column.table, &[index])
+        .map_err(types::xlog_err)?;
+    let ptr = provider
+        .to_dlpack_table(view)
+        .column_for_stream(0, stream)
+        .map_err(types::xlog_err)?
+        .into_raw();
+    // SAFETY: the exported column transfers its owner and is ready on stream.
     Ok(unsafe { DlpackStreamTensor::from_raw(ptr, stream) })
 }
 

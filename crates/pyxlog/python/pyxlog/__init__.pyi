@@ -102,6 +102,7 @@ from pyxlog._native import (
     resolve_symbols as resolve_symbols,
     # GPU SAT and MaxSAT
     DeviceMusResult as DeviceMusResult,
+    GpuMusBatch as GpuMusBatch,
     GpuSatSession as GpuSatSession,
     solve_wcnf as solve_wcnf,
     solve_maxsat as solve_maxsat,

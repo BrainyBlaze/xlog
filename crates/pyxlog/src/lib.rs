@@ -431,6 +431,22 @@ pub(crate) fn dlpack_from_py_for_stream(
     dlpack_from_py_for_stream_guarded(obj, consumer_stream, &|| Ok(()))
 }
 
+/// Consume one Python input with its writes ordered onto a raw CUDA stream.
+fn dlpack_input_for_stream(
+    obj: &Bound<'_, PyAny>,
+    stream: u64,
+) -> PyResult<xlog_cuda::dlpack::DlpackStreamTensor> {
+    let consumer = if stream == 0 {
+        DLPACK_CUDA_LEGACY_DEFAULT_STREAM
+    } else {
+        i64::try_from(stream).map_err(|_| PyValueError::new_err("Invalid CUDA stream"))?
+    };
+    let ptr = take_dlpack_pointer_guarded(obj, consumer, &|| Ok(()))?;
+    // SAFETY: the capsule transfers one owner. A raw capsule must already
+    // have its writes ordered on the stream, as a protocol producer does.
+    Ok(unsafe { xlog_cuda::dlpack::DlpackStreamTensor::from_raw(ptr, stream) })
+}
+
 /// Read the producer's DLPack device declaration without Python conversions.
 /// Device kinds may be integer enums; the tuple and ordinal remain exact builtins.
 pub(crate) fn dlpack_device_pair(device: &Bound<'_, PyAny>) -> PyResult<(i32, i32)> {

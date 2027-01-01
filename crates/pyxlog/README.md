@@ -541,6 +541,49 @@ Compare `session.host_transfer_stats()` snapshots around submission and
 export to check provider counters for payloads, launch metadata, metadata
 reads and final observations. These counters exclude external framework work.
 
+### Batched assumption cores
+
+Use `GpuMusBatch` with sessions from one `GpuContext`. Repeat a session to try
+different hypotheses against the same immutable formula. Each row has its own
+search workspace. Preparing the batch retains the formulas and uploads the
+row descriptors once. Repeating the search submits all rows in one solver launch.
+
+```python
+import pyxlog
+import torch
+
+ctx = pyxlog.GpuContext()
+first = ctx.sat_session([[1]], num_vars=3)
+second = ctx.sat_session([[-2, -3]], num_vars=3)
+batch = pyxlog.GpuMusBatch([first, second, first], capacity=3)
+literals = torch.tensor([-1, 0, 0, 2, 3, 0, 1, 0, 0], dtype=torch.int32, device="cuda")
+lengths = torch.tensor([1, 2, 1], dtype=torch.uint32, device="cuda")
+result = batch.extract_mus_device(literals, lengths)
+cores = torch.from_dlpack(result.core).view(3, 3)
+sizes = torch.from_dlpack(result.core_len).long()
+status = torch.from_dlpack(result.status)
+proven = (status == result.MINIMAL) | (status == result.TRIMMED_WITHIN_BUDGET)
+valid = proven[:, None] & (torch.arange(3, device="cuda") < sizes[:, None])
+```
+
+For `B` sessions and capacity `K`, pass full, contiguous vectors of `B * K`
+signed literals and `B` lengths. The solver ignores padding beyond each
+length. A bad literal or length above `K` fails only its row. A short device
+count invalidates the whole batch. A nonzero `max_conflicts` limits each
+row separately across all its trials.
+
+The four report fields have `B` entries. The flat core has `B` rows of
+`max(1, K)` entries with zero padding. For positive `K`, pass `result.core`
+and `result.core_len` directly to a batch of the same shape to use the
+returned prefixes as hypotheses. An unproven row has no valid core. A row
+of length zero on the next call asks about the base formula alone. For
+`K = 0`, supply an empty literal vector and zero lengths.
+
+For both single and batched calls, keep the result while the solver uses
+foreign inputs. The result retains their DLPack owners so submission can return
+before device reads finish. Dropping the last owner can wait for those reads.
+Native XLOG inputs retain their device counts without a host read.
+
 ## Direct semantic transitions (`semantic-policy` feature)
 
 When built with `--features semantic-policy`, `pyxlog` exposes

@@ -2,7 +2,6 @@
 
 import pytest
 import pyxlog
-
 from conftest import skip_unless_pyxlog_cuda
 
 skip_unless_pyxlog_cuda()
@@ -267,3 +266,105 @@ def test_device_assumptions_reject_bad_storage_and_report_invalid_logical_values
     assert torch.from_dlpack(result.status).item() == pyxlog.DeviceMusResult.SAT
     assert torch.from_dlpack(result.error).item() == 0
     assert torch.from_dlpack(result.core_len).item() == 0
+
+
+def test_batch_preserves_independent_cores_and_reuses_gpu_prefixes_after_sessions_drop():
+    import torch
+
+    context = pyxlog.GpuContext(memory_mb=512)
+    unary = context.sat_session([[1]], num_vars=3)
+    binary = context.sat_session([[-2, -3]], num_vars=3)
+    hard = context.sat_session([[1, 2], [1, -2], [-1, 2], [-1, -2]], num_vars=3)
+    batch = pyxlog.GpuMusBatch([unary, binary, unary, hard, hard, unary], capacity=3)
+    del unary, binary, hard, context
+    result = pyxlog.DeviceMusResult
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        # The first and third rows share a formula. Unused values are invalid
+        # DIMACS literals to ensure every block observes its own prefix.
+        data = torch.tensor(
+            [[1, 0, 0], [2, 3, 0], [1, 0, 0], [0, 0, 0], [3, -3, 0], [2, 0, 0]],
+            dtype=torch.int32,
+            device="cuda",
+        ).flatten()
+        data[0] = -1
+        sizes = torch.tensor([1, 2, 1, 0, 2, 4], dtype=torch.uint32, device="cuda")
+        before = batch.host_transfer_stats()
+        first = batch.extract_mus_device(data, sizes, max_conflicts=1)
+        del data, sizes
+        second = batch.extract_mus_device(first.core, first.core_len)
+        status = torch.from_dlpack(first.status).clone()
+        errors = torch.from_dlpack(first.error)
+        conflicts = torch.from_dlpack(first.conflicts)
+        lengths = torch.from_dlpack(first.core_len)
+        cores = torch.from_dlpack(first.core).view(6, 3)
+        repeated = torch.from_dlpack(second.core).view(6, 3)
+        assert batch.host_transfer_stats() == before
+        del batch
+        assert status.tolist() == [
+            result.MINIMAL,
+            result.MINIMAL,
+            result.SAT,
+            result.BUDGET_EXHAUSTED,
+            result.TRIMMED_WITHIN_BUDGET,
+            result.ERROR,
+        ]
+        assert errors.tolist() == [0, 0, 0, 0, 0, result.INVALID_INPUT]
+        assert conflicts.dtype == torch.uint64 and conflicts.shape == (6,)
+        assert lengths.dtype == torch.uint32
+        assert lengths.tolist() == [1, 2, 0, 0, 2, 0]
+        assert cores[0].tolist() == [-1, 0, 0]
+        assert sorted(cores[1, :2].tolist()) == [2, 3]
+        assert cores[1, 2].item() == 0
+        assert cores[2:4].tolist() == [[0] * 3] * 2
+        assert sorted(cores[4, :2].tolist()) == [-3, 3]
+        assert cores[5].tolist() == [0, 0, 0]
+        assert torch.from_dlpack(second.status).tolist() == [
+            result.MINIMAL,
+            result.MINIMAL,
+            result.SAT,
+            result.MINIMAL,
+            result.MINIMAL,
+            result.SAT,
+        ]
+        assert torch.from_dlpack(second.core_len).tolist() == [1, 2, 0, 0, 0, 0]
+        assert repeated.data_ptr() != cores.data_ptr()
+        del first, second
+        assert repeated[0].tolist() == [-1, 0, 0]
+        assert sorted(repeated[1, :2].tolist()) == [2, 3]
+        assert repeated[1, 2].item() == 0
+        assert repeated[2:].tolist() == [[0] * 3] * 4
+
+
+def test_batch_requires_shared_formulas_full_columns_and_typed_lengths():
+    import torch
+
+    with pytest.raises(ValueError, match="at least one"):
+        pyxlog.GpuMusBatch([], capacity=1)
+    session = pyxlog.GpuSatSession([[1]], num_vars=2)
+    other = pyxlog.GpuSatSession([[2]], num_vars=2)
+    with pytest.raises(RuntimeError, match="memory manager"):
+        pyxlog.GpuMusBatch([session, other], capacity=1)
+    batch = pyxlog.GpuMusBatch([session], capacity=2)
+    data = torch.tensor([-1, 1], device="cuda", dtype=torch.int32)
+    sizes = torch.tensor([1], device="cuda", dtype=torch.uint32)
+    with pytest.raises(RuntimeError, match="u32"):
+        batch.extract_mus_device(data, sizes.long())
+    with pytest.raises(RuntimeError, match="expects"):
+        batch.extract_mus_device(data[:1], sizes)
+    with pytest.raises(RuntimeError, match="expects"):
+        batch.extract_mus_device(data, sizes.repeat(2))
+    valid = batch.extract_mus_device(data, sizes)
+    assert torch.from_dlpack(valid.core).tolist() == [-1, 0]
+    again = batch.extract_mus_device(valid.core, valid.core_len)
+    short = session.extract_mus_device(data)
+    failed = batch.extract_mus_device(short.core, sizes)
+    assert torch.from_dlpack(again.status).item() == valid.MINIMAL
+    assert torch.from_dlpack(failed.error).item() == valid.INVALID_INPUT
+
+    empty = pyxlog.GpuMusBatch([session, session], capacity=0)
+    sizes = torch.tensor([0, 1], device="cuda", dtype=torch.uint32)
+    result = empty.extract_mus_device(data[:0], sizes)
+    assert torch.from_dlpack(result.status).tolist() == [valid.SAT, valid.ERROR]
+    assert torch.from_dlpack(result.core).tolist() == [0, 0]
+    assert torch.from_dlpack(result.core_len).tolist() == [0, 0]

@@ -4,7 +4,7 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PySequence};
 use xlog_core::{ScalarType, Schema};
-use xlog_cuda::{CudaBuffer, CudaKernelProvider, DlpackManagedTensor};
+use xlog_cuda::{CudaBuffer, CudaKernelProvider};
 use xlog_prob::exact::GpuConfig;
 use xlog_solve::{
     GpuCdclAssumptionOutcome, GpuCdclConfig, GpuCdclSolver, GpuCdclWorkspace, GpuCnf, GpuDeviceMus,
@@ -13,13 +13,14 @@ use xlog_solve::{
 };
 
 use super::{
-    dlpack_from_py, gpu_config,
+    dlpack_input_for_stream, gpu_config,
     logic::{device_columns, DeviceColumn},
     provider_from_config, types, ProviderSource,
 };
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<GpuSatSession>()?;
+    m.add_class::<GpuMusBatch>()?;
     m.add_class::<DeviceMusResult>()?;
     m.add_function(wrap_pyfunction!(solve_wcnf, m)?)?;
     m.add_function(wrap_pyfunction!(solve_maxsat, m)?)
@@ -34,7 +35,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 pub(super) struct GpuSatSession {
     provider: Arc<CudaKernelProvider>,
     solver: GpuCdclSolver,
-    cnf: GpuCnf,
+    cnf: Arc<GpuCnf>,
     workspace: GpuCdclWorkspace,
     num_vars: u32,
 }
@@ -63,7 +64,7 @@ impl GpuSatSession {
             Ok(Self {
                 provider,
                 solver,
-                cnf,
+                cnf: Arc::new(cnf),
                 workspace,
                 num_vars,
             })
@@ -173,31 +174,18 @@ impl GpuSatSession {
         assumptions: &Bound<'_, PyAny>,
         max_conflicts: u32,
     ) -> PyResult<DeviceMusResult> {
-        enum Assumptions {
-            Column(CudaBuffer),
-            Tensor(DlpackManagedTensor),
-        }
-        let input = match assumptions.cast::<DeviceColumn>() {
-            Ok(column) => Assumptions::Column(column.get().retain_buffer()?),
-            Err(_) => Assumptions::Tensor(dlpack_from_py(assumptions)?),
-        };
+        let input = solver_input(&self.provider, assumptions)?;
         let result = py
             .detach(|| {
-                let buffer = match input {
-                    Assumptions::Column(buffer) => buffer,
-                    Assumptions::Tensor(tensor) => {
-                        self.provider.from_dlpack_tensors(vec![tensor])?
-                    }
-                };
                 self.solver.extract_mus_device_ws(
                     &mut self.workspace,
                     &self.cnf,
-                    &buffer,
+                    &input,
                     max_conflicts,
                 )
             })
             .map_err(types::xlog_err)?;
-        DeviceMusResult::wrap(py, &self.provider, result)
+        DeviceMusResult::wrap(py, &self.provider, result, input, None)
     }
 
     /// Cumulative provider counters shared with the owning context, including CNF upload.
@@ -206,15 +194,94 @@ impl GpuSatSession {
     }
 }
 
-/// CUDA tensors from one query. A later call never reuses their storage.
-/// Inspect status before using the valid prefix of core selected by core_len.
-#[pyclass(frozen, get_all, module = "pyxlog._native")]
+/// Independent searches over immutable CNFs from a shared CUDA provider.
+///
+/// Pass one GpuSatSession per row. Repeat a session to test different
+/// hypotheses on the same formula. The batch owns its search workspace
+/// and retains its formulas independently of the original sessions.
+#[pyclass(module = "pyxlog._native")]
+struct GpuMusBatch {
+    provider: Arc<CudaKernelProvider>,
+    batch: xlog_solve::GpuMusBatch,
+}
+
+#[pymethods]
+impl GpuMusBatch {
+    #[new]
+    #[pyo3(signature = (sessions, *, capacity))]
+    fn new(py: Python<'_>, sessions: Vec<Py<GpuSatSession>>, capacity: u32) -> PyResult<Self> {
+        let first = sessions
+            .first()
+            .ok_or_else(|| PyValueError::new_err("Expected at least one SAT session"))?
+            .try_borrow(py)?;
+        let formulas = sessions
+            .iter()
+            .map(|session| session.try_borrow(py).map(|s| s.cnf.clone()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let solver = &first.solver;
+        let batch = py
+            .detach(|| solver.prepare_mus_batch(&formulas, capacity))
+            .map_err(types::xlog_err)?;
+        Ok(Self {
+            provider: first.provider.clone(),
+            batch,
+        })
+    }
+
+    /// Submit flat int32 rows and one uint32 prefix length per row.
+    /// Each row has capacity entries and its own conflict budget. A zero
+    /// budget is unlimited. Check each status before consuming its core.
+    #[pyo3(signature = (literals, lengths, *, max_conflicts=0))]
+    fn extract_mus_device(
+        &mut self,
+        py: Python<'_>,
+        literals: &Bound<'_, PyAny>,
+        lengths: &Bound<'_, PyAny>,
+        max_conflicts: u32,
+    ) -> PyResult<DeviceMusResult> {
+        let data = solver_input(&self.provider, literals)?;
+        let counts = solver_input(&self.provider, lengths)?;
+        let result = py
+            .detach(|| self.batch.extract_mus_device(&data, &counts, max_conflicts))
+            .map_err(types::xlog_err)?;
+        DeviceMusResult::wrap(py, &self.provider, result, data, Some(counts))
+    }
+
+    /// Cumulative counters for the shared provider, including batch preparation.
+    fn host_transfer_stats(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        super::provider_transfer_stats(py, &self.provider)
+    }
+}
+
+fn solver_input(provider: &CudaKernelProvider, input: &Bound<'_, PyAny>) -> PyResult<CudaBuffer> {
+    if let Ok(column) = input.cast::<DeviceColumn>() {
+        return column.get().retain_buffer();
+    }
+    let stream = provider.device().inner().stream().cu_stream() as u64;
+    let tensor = dlpack_input_for_stream(input, stream)?;
+    input
+        .py()
+        .detach(move || provider.from_dlpack_tensors_for_stream(vec![tensor], stream))
+        .map_err(types::xlog_err)
+}
+
+/// Owned CUDA tensors from one solve or batch. A later call never reuses
+/// their storage. Only proven cores have a valid prefix of length core_len.
+#[pyclass(frozen, module = "pyxlog._native")]
 struct DeviceMusResult {
+    #[pyo3(get)]
     status: Py<DeviceColumn>,
+    #[pyo3(get)]
     error: Py<DeviceColumn>,
+    #[pyo3(get)]
     conflicts: Py<DeviceColumn>,
+    #[pyo3(get)]
     core: Py<DeviceColumn>,
+    #[pyo3(get)]
     core_len: Py<DeviceColumn>,
+    // Retiring a foreign pointer can wait for the solver on the host. Keep
+    // these owners until the caller releases the result, outside submission.
+    _foreign_inputs: Vec<CudaBuffer>,
 }
 
 #[pymethods]
@@ -240,50 +307,79 @@ impl DeviceMusResult {
 }
 
 impl DeviceMusResult {
-    fn wrap(py: Python<'_>, provider: &CudaKernelProvider, result: GpuDeviceMus) -> PyResult<Self> {
-        let capacity = result.core.len() as u64;
+    fn wrap(
+        py: Python<'_>,
+        provider: &CudaKernelProvider,
+        result: GpuDeviceMus,
+        literals: CudaBuffer,
+        lengths: Option<CudaBuffer>,
+    ) -> PyResult<Self> {
+        let fixed_count = |n: usize| {
+            let count = u32::try_from(n)
+                .map_err(|_| PyRuntimeError::new_err("Device result exceeds the row limit"))?;
+            let mut rows = provider.memory().alloc::<u32>(1).map_err(types::xlog_err)?;
+            provider
+                .device()
+                .inner()
+                .memset_u32_async(&mut rows, count)
+                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            Ok::<_, PyErr>(rows)
+        };
+        let rows = result.status.len();
+        let capacity = result.core.len();
+        let mut columns = vec![
+            result.status.into_bytes().into(),
+            result.error.into_bytes().into(),
+            result.conflicts.into_bytes().into(),
+        ];
+        let mut schema = vec![
+            ("status".into(), ScalarType::I32),
+            ("error".into(), ScalarType::I32),
+            ("conflicts".into(), ScalarType::U64),
+        ];
+
+        // A single core is a logical prefix. A batch always keeps its
+        // physical stride, with a separate length in every report row.
+        let core_rows = if lengths.is_some() {
+            columns.push(result.core_len.into_bytes().into());
+            schema.push(("core_len".into(), ScalarType::U32));
+            fixed_count(capacity)?
+        } else {
+            result.core_len
+        };
         let core = CudaBuffer::from_columns(
             vec![result.core.into_bytes().into()],
-            capacity,
-            result.core_len,
+            capacity as u64,
+            core_rows,
             Schema::new(vec![("literal".into(), ScalarType::I32)]),
         );
-        let (literals, core_len) = device_columns(py, provider, core)?;
-        let [core]: [_; 1] = literals
+        let report = CudaBuffer::from_columns(
+            columns,
+            rows as u64,
+            fixed_count(rows)?,
+            Schema::new(schema),
+        );
+        let (data, count) = device_columns(py, provider, core)?;
+        let [core]: [_; 1] = data
             .try_into()
             .map_err(|_| PyRuntimeError::new_err("Expected a single device core column"))?;
-
-        // All three scalars have a fixed shape, independent of the core length.
-        let mut rows = provider.memory().alloc::<u32>(1).map_err(types::xlog_err)?;
-        provider
-            .device()
-            .inner()
-            .memset_u32_async(&mut rows, 1)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        let report = CudaBuffer::from_columns(
-            vec![
-                result.status.into_bytes().into(),
-                result.error.into_bytes().into(),
-                result.conflicts.into_bytes().into(),
-            ],
-            1,
-            rows,
-            Schema::new(vec![
-                ("status".into(), ScalarType::I32),
-                ("error".into(), ScalarType::I32),
-                ("conflicts".into(), ScalarType::U64),
-            ]),
-        );
-        let (scalars, _) = device_columns(py, provider, report)?;
-        let [status, error, conflicts]: [_; 3] = scalars
+        let (mut fields, _) = device_columns(py, provider, report)?;
+        if lengths.is_none() {
+            fields.push(count);
+        }
+        let [status, error, conflicts, core_len]: [_; 4] = fields
             .try_into()
-            .map_err(|_| PyRuntimeError::new_err("Expected three device solver report columns"))?;
+            .map_err(|_| PyRuntimeError::new_err("Expected four device solver report fields"))?;
         Ok(Self {
             status,
             error,
             conflicts,
             core,
             core_len,
+            _foreign_inputs: std::iter::once(literals)
+                .chain(lengths)
+                .filter(|input| input.column(0).is_some_and(|c| c.is_external()))
+                .collect(),
         })
     }
 }
