@@ -1837,78 +1837,14 @@ impl super::CudaKernelProvider {
             .map(|m| m.device_view())
             .unwrap_or_else(|| d_mask.slice(..n as usize));
 
-        let d_prefix_sum = self.memory.alloc::<u32>(n as usize)?;
-        let mut d_block_sums = self.memory.alloc::<u32>(num_blocks as usize)?;
-
-        let phase1_fn = device
-            .get_func(SCAN_MODULE, scan_kernels::MULTIBLOCK_SCAN_PHASE1)
-            .ok_or_else(|| {
-                XlogError::Kernel("Failed to get multiblock_scan_phase1 kernel".to_string())
-            })?;
-
-        // SAFETY: multiblock_scan_phase1(const uint8_t* mask, uint32_t* prefix_sum, uint32_t* block_sums, uint32_t n)
-        unsafe {
-            phase1_fn.clone().launch(
-                LaunchConfig {
-                    grid_dim: (num_blocks, 1, 1),
-                    block_dim: (block_size, 1, 1),
-                    shared_mem_bytes: 0,
-                },
-                (&effective_mask, &d_prefix_sum, &d_block_sums, n),
-            )
-        }
-        .map_err(|e| XlogError::Kernel(format!("multiblock_scan_phase1 failed: {}", e)))?;
-
-        let mut scan_scratch = Vec::new();
-        if num_blocks > 1 {
-            let mut block_sums_view = d_block_sums.slice_mut(0..num_blocks as usize);
-            if let Err(err) = self.multiblock_scan_u32_view_inplace_async_keep_scratch(
-                &mut block_sums_view,
-                num_blocks,
-                &mut scan_scratch,
-            ) {
-                let _ = self.device.synchronize();
-                return Err(err);
-            }
-
-            let phase3_fn = match device.get_func(SCAN_MODULE, scan_kernels::MULTIBLOCK_SCAN_PHASE3)
-            {
-                Some(func) => func,
-                None => {
+        let (d_prefix_sum, d_out_count) =
+            match self.scan_mask_to_prefix_with_count(&effective_mask, n) {
+                Ok(scanned) => scanned,
+                Err(err) => {
                     let _ = self.device.synchronize();
-                    return Err(XlogError::Kernel(
-                        "Failed to get multiblock_scan_phase3 kernel".to_string(),
-                    ));
+                    return Err(err);
                 }
             };
-
-            // SAFETY: multiblock_scan_phase3(uint32_t* prefix_sum, const uint32_t* block_offsets, uint32_t n)
-            let launch_res = unsafe {
-                phase3_fn.clone().launch(
-                    LaunchConfig {
-                        grid_dim: (num_blocks, 1, 1),
-                        block_dim: (block_size, 1, 1),
-                        shared_mem_bytes: 0,
-                    },
-                    (&d_prefix_sum, &d_block_sums, n),
-                )
-            };
-            if let Err(e) = launch_res {
-                let _ = self.device.synchronize();
-                return Err(XlogError::Kernel(format!(
-                    "multiblock_scan_phase3 failed: {}",
-                    e
-                )));
-            }
-        }
-
-        let d_out_count = match self.capture_compact_count(&d_prefix_sum, &effective_mask, n) {
-            Ok(count) => count,
-            Err(err) => {
-                let _ = self.device.synchronize();
-                return Err(err);
-            }
-        };
         let mut compacted = self.compact_buffer_by_device_mask_device_count(
             input,
             &effective_mask,
@@ -1918,7 +1854,6 @@ impl super::CudaKernelProvider {
         if compacted.is_err() {
             let _ = self.device.synchronize();
         }
-        drop(scan_scratch);
         // Order-preserving subsequence compaction preserves strict ascending canonical order.
         if let Ok(buf) = compacted.as_mut() {
             if input.canonical_col0_strictly_ascending() {

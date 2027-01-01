@@ -1857,7 +1857,7 @@ impl super::CudaKernelProvider {
     /// Run the multi-block exclusive-scan pipeline on a u8 mask of length
     /// `n` and return the per-row prefix-sum buffer plus a device-resident
     /// scalar with the total number of marked rows.
-    fn scan_mask_to_prefix_with_count(
+    pub(super) fn scan_mask_to_prefix_with_count(
         &self,
         d_mask: &impl DeviceRead<u8>,
         n: u32,
@@ -1870,8 +1870,13 @@ impl super::CudaKernelProvider {
         let block_size = 256u32;
         let num_blocks = n.div_ceil(block_size);
 
-        let d_prefix_sum = self.memory.alloc::<u32>(n as usize)?;
-        let mut d_block_sums = self.memory.alloc::<u32>(num_blocks as usize)?;
+        let mut d_prefix_sum = self.memory.alloc::<u32>(n as usize)?;
+        let mut count = self.memory.alloc::<u32>(1)?;
+        // A single mask block already computes the complete count.
+        let mut block_sums = (num_blocks > 1)
+            .then(|| self.memory.alloc::<u32>(num_blocks as usize))
+            .transpose()?;
+        let totals = block_sums.as_mut().unwrap_or(&mut count);
 
         let phase1_fn = device
             .get_func(SCAN_MODULE, scan_kernels::MULTIBLOCK_SCAN_PHASE1)
@@ -1886,18 +1891,19 @@ impl super::CudaKernelProvider {
                     block_dim: (block_size, 1, 1),
                     shared_mem_bytes: 0,
                 },
-                (d_mask, &d_prefix_sum, &d_block_sums, n),
+                (d_mask, &mut d_prefix_sum, totals, n),
             )
         }
         .map_err(|e| XlogError::Kernel(format!("multiblock_scan_phase1 failed: {}", e)))?;
 
         let mut scan_scratch = Vec::new();
-        if num_blocks > 1 {
-            let mut block_sums_view = d_block_sums.slice_mut(0..num_blocks as usize);
+        if let Some(sums) = &mut block_sums {
+            let mut block_sums_view = sums.slice_mut(..);
             if let Err(err) = self.multiblock_scan_u32_view_inplace_async_keep_scratch(
                 &mut block_sums_view,
                 num_blocks,
                 &mut scan_scratch,
+                Some(&mut count),
             ) {
                 let _ = self.device.synchronize();
                 return Err(err);
@@ -1921,7 +1927,7 @@ impl super::CudaKernelProvider {
                         block_dim: (block_size, 1, 1),
                         shared_mem_bytes: 0,
                     },
-                    (&d_prefix_sum, &d_block_sums, n),
+                    (&mut d_prefix_sum, &*sums, n),
                 )
             };
             if let Err(e) = launch_res {
@@ -1932,13 +1938,12 @@ impl super::CudaKernelProvider {
                 )));
             }
         }
-        if !self.memory.uses_stream_ordered_async_mempool() {
+        if block_sums.is_some() && !self.memory.uses_stream_ordered_async_mempool() {
             self.device.synchronize()?;
         }
         drop(scan_scratch);
 
-        let d_out_count = self.capture_compact_count(&d_prefix_sum, d_mask, n)?;
-        Ok((d_prefix_sum, d_out_count))
+        Ok((d_prefix_sum, count))
     }
 
     // ============== Sort Methods ==============
@@ -2446,6 +2451,7 @@ impl super::CudaKernelProvider {
                         &mut digit_slice,
                         grid_size,
                         &mut scan_scratch,
+                        None,
                     ) {
                         let _ = self.device.synchronize();
                         return Err(err);
@@ -4426,6 +4432,7 @@ impl super::CudaKernelProvider {
                 &mut offsets_view,
                 num_buckets,
                 &mut scan_scratch,
+                None,
             ) {
                 let _ = self.device.synchronize();
                 return Err(err);
