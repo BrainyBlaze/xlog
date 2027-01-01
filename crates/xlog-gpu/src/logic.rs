@@ -5375,17 +5375,19 @@ impl LogicProgram {
             None
         };
         let (mut executor, mut prepared) = if let Some(mut owner) = cached {
+            // The cache owns these inputs exclusively. Its launch recorder also
+            // retains the allocations, so copy-on-write would change graph addresses.
+            // Re-insertion resets the entry version. Resident replay checks the
+            // store epoch and refreshes source snapshots before launch.
+            let store = owner.executor.store_mut();
             for (name, input) in resident_inputs {
-                let target = owner
-                    .executor
-                    .store_mut()
-                    .try_get_mut(&name)?
-                    .ok_or_else(|| {
-                        XlogError::Execution(format!(
-                            "resident source {name} disappeared before in-place replacement"
-                        ))
-                    })?;
-                resident_provider.overwrite_resident_source(target, &input)?;
+                let mut target = store.remove(&name).ok_or_else(|| {
+                    XlogError::Execution(format!(
+                        "resident source {name} disappeared before in-place replacement"
+                    ))
+                })?;
+                resident_provider.overwrite_resident_source(&mut target, &input)?;
+                store.put_owned(name, target);
             }
             owner
                 .prepared
@@ -13516,7 +13518,14 @@ mod tests {
                 let owner = cache.as_ref().expect("cached resident graph");
                 let source = owner.executor.store().get("input").expect("captured input");
                 assert!(source.canonical_full_row_set_certified());
-                assert!(!source.has_shared_storage());
+                assert_ne!(
+                    *source.columns()[0].device_ptr(),
+                    *caller.columns()[0].device_ptr()
+                );
+                assert_ne!(
+                    source.num_rows_device().device_ptr_value(),
+                    caller.num_rows_device().device_ptr_value()
+                );
                 (
                     *source.columns()[0].device_ptr(),
                     source.num_rows_device().device_ptr_value(),
@@ -13534,6 +13543,12 @@ mod tests {
             let next = provider.create_buffer_from_slice(&[4_u32, 3], schema)?;
             let second = evaluate(next)?;
             assert_eq!(addresses, captured_addresses());
+            let again = evaluate(provider.retain_buffer_shallow(&caller)?)?;
+            assert_eq!(addresses, captured_addresses());
+            assert_eq!(
+                provider.download_column::<u32>(&again.queries[0].buffer, 0)?,
+                [1, 2]
+            );
             assert_eq!(
                 provider.download_column::<u32>(&first.queries[0].buffer, 0)?,
                 [1, 2]
