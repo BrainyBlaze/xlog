@@ -3212,7 +3212,12 @@ class CompiledIlpProgram:
         mask_soft_flat: Any,
         schema_size: int,
     ) -> None:
-        """Set a dense rule mask (DLPack hard + soft flat tensors)."""
+        """Install flat F32 or F64 hard and soft masks with N³ entries each.
+
+        Hard values above 0.5 select rules. Priorities use descending IEEE
+        total order, then ascending flat index. Evaluation downloads selected
+        rule indices, so strict_zero_dtoh requires sparse device masks for training.
+        """
         ...
 
     def set_rule_mask_sparse(

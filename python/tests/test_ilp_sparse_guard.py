@@ -245,6 +245,42 @@ def test_strict_selected_device_public_api_rejects_duplicate_ids():
         )
 
 
+def test_strict_dense_selection_stops_before_reset_in_mixed_training():
+    source = SOURCE + "learnable(V) :: reach(Y, X) :- bL(X, Z), bR(Z, Y)."
+    prog = pyxlog.IlpProgramFactory.compile(source, device=0, memory_mb=512)
+    names = prog.ilp_relation_names()
+    edge, reach = names.index("edge"), names.index("reach")
+    n = len(names)
+    mask = torch.zeros(n ** 3, device="cuda", dtype=torch.float64)
+    mask[(edge * n + edge) * n + reach] = 1.0
+    prog.set_rule_mask("W", mask, mask, n)
+    prog.evaluate()
+    saved = prog.get_tagged_results()
+    assert saved == [(edge, edge, reach, 3)]
+    prog.set_strict_zero_dtoh(True)
+    with pytest.raises(RuntimeError, match="strict_zero_dtoh.*dense"):
+        prog.evaluate()
+
+    prog.set_candidate_map([(edge, edge, reach)])
+    probabilities = torch.tensor([0.75], device="cuda", dtype=torch.float64)
+    prog.set_rule_mask_sparse_selected_device(
+        "V", torch.tensor([0], device="cuda", dtype=torch.int32), probabilities,
+    )
+    prog.reset_host_transfer_stats()
+    with pytest.raises(RuntimeError, match="strict_zero_dtoh.*dense"):
+        prog.evaluate()
+    with pytest.raises(RuntimeError, match="strict_zero_dtoh.*dense"):
+        prog.compute_ilp_loss_grad_gpu(POS, NEG, probabilities)
+    with pytest.raises(RuntimeError, match="strict_zero_dtoh.*dense"):
+        prog.compute_ilp_loss_grad_gpu_relations(
+            {"reach": _u32_columns([1], [3])}, {}, probabilities,
+        )
+    assert prog.host_transfer_stats()["dtoh_calls"] == 0
+    prog.set_strict_zero_dtoh(False)
+    assert prog.get_tagged_results() == saved
+    assert sorted(prog.relation_facts("reach")) == [[1, 3], [2, 4], [3, 5]]
+
+
 def test_strict_selected_device_evaluate_is_hard_gated_in_strict_mode():
     prog = pyxlog.IlpProgramFactory.compile(SOURCE, device=0, memory_mb=512)
     rel_names = prog.ilp_relation_names()

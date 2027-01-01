@@ -48,6 +48,40 @@ def test_ilp_set_mask_and_evaluate():
     assert len(results) == 0  # No active rules, no results
 
 
+@pytest.mark.parametrize("hard_dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("soft_dtype", [torch.float32, torch.float64])
+def test_dense_rule_mask_preserves_precision_and_rejects_invalid_replacements(
+    hard_dtype, soft_dtype,
+):
+    source = """
+        edge(1, 2). edge(2, 3).
+        learnable(W) :: reach(X, Y) :- b1(X, Z), b2(Z, Y).
+    """
+    prog = pyxlog.IlpProgramFactory.compile(source, device=0, memory_mb=512)
+    names = prog.ilp_relation_names()
+    n = len(names)
+    edge, reach = names.index("edge"), names.index("reach")
+    active = (edge * n + edge) * n + reach
+    hard = torch.zeros(n ** 3, device="cuda", dtype=hard_dtype)
+    hard[active] = 0.5 + torch.finfo(hard_dtype).eps
+    soft = hard.to(soft_dtype)
+    prog.set_rule_mask("W", hard, soft, n)
+
+    zeros = torch.zeros_like(hard)
+    for left, right, reason in [
+        (zeros[:-1], soft, "hard mask has"),
+        (zeros, torch.cat([soft, soft[:1]]), "soft mask has"),
+        (zeros.int(), soft, "hard mask requires"),
+        (zeros, soft.long(), "soft mask requires"),
+    ]:
+        with pytest.raises(ValueError, match=reason):
+            prog.set_rule_mask("W", left, right, n)
+
+    prog.evaluate()
+    assert prog.relation_facts("reach") == [[1, 3]]
+    assert prog.get_tagged_results() == [(edge, edge, reach, 1)]
+
+
 def test_ilp_gradient_flow():
     """Test that gradients flow through the ILP mask (RFC T4.1).
 

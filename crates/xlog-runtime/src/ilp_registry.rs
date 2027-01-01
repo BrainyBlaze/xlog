@@ -270,6 +270,13 @@ impl IlpRegistry {
         self.masks.get(name)
     }
 
+    /// Dense selection returns rule indices to the host before execution.
+    pub fn has_dense_mask(&self) -> bool {
+        self.masks
+            .values()
+            .any(|mask| matches!(mask, IlpMask::Dense { .. }))
+    }
+
     /// Returns true if any registered mask uses the sparse-device representation.
     pub fn has_sparse_device_mask(&self) -> bool {
         self.masks
