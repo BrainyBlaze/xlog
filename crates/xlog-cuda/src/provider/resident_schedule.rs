@@ -7874,6 +7874,14 @@ mod tests {
         let control = provider
             .prepare_resident_convergence_control()
             .expect("primitive control");
+        // The primitive reference captures directly, outside the executor's module preload.
+        provider
+            .ensure_modules_loaded(&[
+                "xlog_resident_relational",
+                "xlog_resident_filter_project",
+                super::MODULE,
+            ])
+            .expect("preload kernels for primitive and compact graph capture");
         let primitive_stream = provider
             .device()
             .inner()
