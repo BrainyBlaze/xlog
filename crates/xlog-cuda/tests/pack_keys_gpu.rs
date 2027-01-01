@@ -189,22 +189,27 @@ fn pack_csr_on_stream_covers_unsorted_canonical_padded_empty_and_oob_without_d2h
         .expect("acquire non-default pooled stream");
     assert_ne!(stream_id, StreamId::DEFAULT);
 
+    let sync_and_read_u32_prefix =
+        |slice: &xlog_cuda::memory::TrackedCudaSlice<u32>, len: usize| -> Vec<u32> {
+            runtime
+                .stream_pool()
+                .resolve(stream_id)
+                .expect("resolve stream")
+                .synchronize()
+                .expect("sync stream");
+            let mut host = vec![0u32; len];
+            if !host.is_empty() {
+                let prefix = slice.slice(..len);
+                provider
+                    .device()
+                    .inner()
+                    .dtoh_sync_copy_into(&prefix, &mut host)
+                    .expect("dtoh u32");
+            }
+            host
+        };
     let sync_and_read_u32 = |slice: &xlog_cuda::memory::TrackedCudaSlice<u32>| -> Vec<u32> {
-        runtime
-            .stream_pool()
-            .resolve(stream_id)
-            .expect("resolve stream")
-            .synchronize()
-            .expect("sync stream");
-        let mut host = vec![0u32; slice.len()];
-        if !host.is_empty() {
-            provider
-                .device()
-                .inner()
-                .dtoh_sync_copy_into(slice, &mut host)
-                .expect("dtoh u32");
-        }
-        host
+        sync_and_read_u32_prefix(slice, slice.len())
     };
     let sync_and_read_f32 = |slice: &xlog_cuda::memory::TrackedCudaSlice<f32>| -> Vec<f32> {
         runtime
@@ -357,7 +362,10 @@ fn pack_csr_on_stream_covers_unsorted_canonical_padded_empty_and_oob_without_d2h
     assert_eq!(sync_and_read_u32(csr_3.d_num_edges()), vec![3]);
     assert_eq!(sync_and_read_u32(csr_3.d_row_out_of_bounds()), vec![0]);
     assert_eq!(sync_and_read_u32(csr_3.row_offsets()), vec![0, 1, 3, 3]);
-    assert_eq!(&sync_and_read_u32(csr_3.col_indices())[..3], &[7, 1, 4]);
+    assert_eq!(
+        sync_and_read_u32_prefix(csr_3.col_indices(), 3),
+        vec![7, 1, 4]
+    );
 
     // 4. Empty buffer (zero capacity) produces all-zero row_offsets without error or D2H.
     let empty_buf = provider
