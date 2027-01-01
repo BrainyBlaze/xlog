@@ -3874,7 +3874,17 @@ mod tests {
         );
         assert_eq!(provider.host_transfer_stats().dtoh_calls, 0);
         assert_eq!(provider.untracked_metadata_dtoh_count(), 0);
-        assert_eq!(provider.memory().alloc_count(), 2);
+        assert_eq!(provider.memory().alloc_count(), 0);
+        assert_eq!(result.cached_row_count(), None);
+        assert_eq!(
+            result.column(0).unwrap().device_ptr(),
+            cold_set.column(0).unwrap().device_ptr()
+        );
+        assert_eq!(
+            result.num_rows_device().device_ptr(),
+            cold_set.num_rows_device().device_ptr()
+        );
+        drop(cold_set);
         assert!(result.canonical_full_row_set_certified());
         assert_eq!(read_buffer_u32(&provider, &result, 0), vec![1, 2, 3]);
     }

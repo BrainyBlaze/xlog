@@ -1497,6 +1497,11 @@ extern "C" __global__ void resident_schedule_execute(
                 }
                 slot.generation = generation_metadata[region.generation_offset + index];
                 if ((slot.flags & kSourceSlot) != 0) {
+                    // A scan can expose a source count without visiting any rows.
+                    // Keep resetting later outputs even if this source is invalid.
+                    if (status->code == kRunning) {
+                        bounded_rows(slot.relation, status, region.op_id);
+                    }
                     slot.flags |= kDefinedSlot;
                 } else if ((slot.flags & kPermanentSlot) != 0) {
                     slot.flags |= kDefinedSlot;

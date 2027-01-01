@@ -1134,9 +1134,8 @@ impl super::CudaKernelProvider {
         if possible_non_empty.is_empty() {
             return self.create_empty_buffer(schema);
         }
-        // Known-empty inputs cannot affect a union. If the only remaining
-        // buffer carries a uniqueness proof, cloning it is exact even when
-        // its row-count cache is cold, so neither D2H nor re-dedup is needed.
+        // A single certified input is already the union. Retain its owned columns
+        // and count without reading the length. External columns require a copy.
         if schema.arity() > 0
             && possible_non_empty.len() == 1
             && possible_non_empty[0].canonical_full_row_set_certified()
