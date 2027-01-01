@@ -1,5 +1,6 @@
 // kernels/sort.cu
 #include <cstdint>
+#include "column_copy.cuh"
 #include "totalorder.cuh"
 #include "warp_primitives.cuh"
 
@@ -329,34 +330,16 @@ extern "C" __global__ void apply_permutation_u32(
     }
 }
 
-/** Apply permutation to reorder byte arrays of any element size */
+/** Gather rows from each column using the same index array. */
 extern "C" __global__ void apply_permutation_bytes(
-    const uint8_t* __restrict__ input,
-    uint8_t* __restrict__ output,
+    const __grid_constant__ ColumnCopies columns,
     const uint32_t* __restrict__ permutation,
     const uint32_t* __restrict__ num_rows_device,
-    uint32_t row_cap,
-    uint32_t elem_size
+    uint32_t row_cap
 ) {
-    uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
-    uint32_t actual = num_rows_device[0];
-    if (actual > row_cap) {
-        actual = row_cap;
-    }
-    if (gid < actual) {
-        uint32_t src_idx = permutation[gid];
-        // 64-bit byte offsets to avoid 32-bit wrap past 4 GiB columns.
-        if (elem_size == 8u && (((uintptr_t)input | (uintptr_t)output) & 7u) == 0u) {
-            ((uint64_t*)output)[gid] = ((const uint64_t*)input)[src_idx];
-        } else if (elem_size == 4u && (((uintptr_t)input | (uintptr_t)output) & 3u) == 0u) {
-            ((uint32_t*)output)[gid] = ((const uint32_t*)input)[src_idx];
-        } else {
-            const uint64_t dst = (uint64_t)gid * elem_size;
-            const uint64_t src = (uint64_t)src_idx * elem_size;
-            for (uint32_t b = 0; b < elem_size; b++) {
-                output[dst + b] = input[src + b];
-            }
-        }
+    const uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid < row_cap && gid < num_rows_device[0]) {
+        columns.copy(static_cast<uint64_t>(permutation[gid]), static_cast<uint64_t>(gid));
     }
 }
 

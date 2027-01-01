@@ -3943,6 +3943,106 @@ fn provider_compact_recorded_short_mask_ignores_capacity_slack() {
 }
 
 #[test]
+fn recorded_sort_and_masks_preserve_wide_mixed_rows() {
+    let _guard = recorder_test_lock();
+    use xlog_core::{ScalarType, Schema};
+    use xlog_cuda::{memory::DeviceRead, CompareOp};
+
+    provider_fixture!(64 * 1024 * 1024, provider, device, memory, runtime, pool);
+    let stream = pool.acquire().unwrap();
+    assert_ne!(stream, StreamId::DEFAULT);
+    let handle = pool.resolve(stream).unwrap();
+
+    // A partial thread block, two full column groups and a one-column tail.
+    const LIVE: usize = 257;
+    const CAP: usize = LIVE + 3;
+    let mut fields = Vec::new();
+    let mut data = Vec::new();
+    for col in 0..33usize {
+        let (ty, bytes): (ScalarType, Vec<u8>) = match col % 3 {
+            0 => (
+                ScalarType::U32,
+                (0..CAP)
+                    .flat_map(|r| {
+                        let key = LIVE.saturating_sub(r) + col * CAP;
+                        (key as u32).to_le_bytes()
+                    })
+                    .collect(),
+            ),
+            1 => (
+                ScalarType::Bool,
+                (0..CAP).map(|r| u8::from((r + col) % 5 == 0)).collect(),
+            ),
+            _ => (
+                ScalarType::U64,
+                (0..CAP)
+                    .flat_map(|r| (u64::MAX - (r + col * CAP) as u64).to_le_bytes())
+                    .collect(),
+            ),
+        };
+        fields.push((format!("payload{col}"), ty));
+        data.push(bytes);
+    }
+    let slices = data.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    let mut input = provider
+        .create_buffer_from_slices(&slices, Schema::new(fields))
+        .unwrap();
+    device
+        .inner()
+        .htod_sync_copy_into(&[LIVE as u32], input.num_rows_device_mut())
+        .unwrap();
+    let mask = (0..LIVE).map(|r| u8::from(r % 3 == 1)).collect::<Vec<_>>();
+    let mut device_mask = provider.memory().alloc::<u8>(mask.len()).unwrap();
+    provider
+        .htod_sync_copy_into_tracked(&mask, &mut device_mask)
+        .unwrap();
+    let before = provider.host_launch_metadata_transfer_stats();
+    let compact = provider
+        .compact_buffer_by_device_mask_counted_recorded(&input, &device_mask, stream)
+        .unwrap();
+    drop(device_mask);
+    let filtered = provider
+        .filter_fused_scan_recorded(&input, 0, 130u32, CompareOp::Lt, stream)
+        .unwrap();
+    let sorted = provider.sort_recorded(&input, &[0], stream).unwrap();
+    drop(input);
+    handle.synchronize().unwrap();
+    let after = provider.host_launch_metadata_transfer_stats();
+    assert_eq!(before.htod_calls, after.htod_calls);
+    assert_eq!(before.htod_bytes, after.htod_bytes);
+
+    for (result, rows) in [
+        (
+            compact,
+            (0..LIVE).filter(|&r| mask[r] != 0).collect::<Vec<_>>(),
+        ),
+        (filtered, (0..LIVE).filter(|&r| LIVE - r < 130).collect()),
+        (sorted, (0..LIVE).rev().collect()),
+    ] {
+        assert_eq!(result.arity(), data.len());
+        assert_eq!(result.num_rows(), CAP as u64);
+        assert_eq!(provider.device_row_count(&result).unwrap(), rows.len());
+        for (index, bytes) in data.iter().enumerate() {
+            let width = bytes.len() / CAP;
+            let expected = rows
+                .iter()
+                .flat_map(|&r| &bytes[r * width..(r + 1) * width])
+                .copied()
+                .collect::<Vec<_>>();
+            let source = result.columns()[index]
+                .device_view()
+                .slice(..expected.len());
+            let mut observed = vec![0; expected.len()];
+            device
+                .inner()
+                .dtoh_sync_copy_into_slice(&source, &mut observed)
+                .unwrap();
+            assert_eq!(observed, expected, "column {index}");
+        }
+    }
+}
+
+#[test]
 fn provider_fused_filter_recorded_reports_zero_and_mixed_counts() {
     let _recorder_test_guard = recorder_test_lock();
     use xlog_core::{ScalarType, Schema};

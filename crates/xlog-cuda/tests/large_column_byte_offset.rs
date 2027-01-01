@@ -10,21 +10,14 @@
 //! status 0, and a different wrong answer on every launch; nothing on stderr
 //! distinguished a correct run from a broken one.
 //!
-//! This test pins the READ side, which is deterministic: every surviving row
-//! comes from beyond the 4 GiB mark, so a wrapped read returns values from the
-//! start of the column instead. No two threads write the same output row, so
-//! there is no race to make the failure intermittent -- the assertion either
-//! holds or it does not.
-//!
-//! Cost: one 4 GiB device column plus its mask and prefix sum, roughly 7 GB of
-//! device memory and the same again on the host. That is the floor rather than a
-//! choice: the defect is defined by a buffer crossing 4 GiB and cannot be
-//! reproduced below it. On a device that cannot hold it the test skips and says
-//! so -- unless `XLOG_REQUIRE_CUDA=1`, which turns every skip here into a
-//! failure.
+//! The mask and bounded join select rows past the boundary. Distinct low
+//! rows turn a wrapped read into a deterministic mismatch. The join uses a
+//! 4 GiB key and an 8 GiB payload on the device with two host probes. The
+//! mask case uses a 4 GiB payload plus mask and prefix storage. Set
+//! `XLOG_REQUIRE_CUDA=1` to fail on unavailable hardware or allocation skips.
 
 use xlog_core::{MemoryBudget, ScalarType, Schema};
-use xlog_cuda::{CudaKernelProvider, CudaProviderBuilder};
+use xlog_cuda::{CudaBuffer, CudaKernelProvider, CudaProviderBuilder};
 
 /// 2^29 rows of `u64` is exactly 4 GiB. Every row above this index addresses
 /// past the 2^32-byte mark, which is the whole point of the fixture.
@@ -104,4 +97,78 @@ fn compaction_reads_past_four_gibibytes() {
         "compaction read through a wrapped 32-bit byte offset: the surviving rows \
          were taken from the start of the column instead of from past the 4 GiB mark"
     );
+}
+
+#[test]
+fn join_gathers_both_word_widths_past_four_gibibytes() {
+    let require = std::env::var("XLOG_REQUIRE_CUDA").as_deref() == Ok("1");
+    let Some(provider) = large_budget_provider() else {
+        assert!(
+            !require,
+            "XLOG_REQUIRE_CUDA=1 but no CUDA provider was available"
+        );
+        eprintln!("Skipping: no CUDA device");
+        return;
+    };
+
+    // The right side occupies just over 12 GiB on the device. Only two
+    // sorted probes and their matches need to cross the host boundary.
+    const HIGH: usize = 2 * BOUNDARY_ROWS;
+    const ROWS: usize = HIGH + 2;
+    let (Ok(mut keys), Ok(mut values)) = (
+        provider.memory().alloc::<u32>(ROWS),
+        provider.memory().alloc::<u64>(ROWS),
+    ) else {
+        assert!(
+            !require,
+            "XLOG_REQUIRE_CUDA=1 but the join columns would not allocate"
+        );
+        eprintln!("Skipping: device cannot hold the 12 GiB join input");
+        return;
+    };
+    provider.init_indices(&mut keys, ROWS as u32).unwrap();
+    // A wrapped byte offset for either payload lands on row 1.
+    provider
+        .device()
+        .inner()
+        .memset_zeros_async(&mut values)
+        .unwrap();
+    let probes = [(BOUNDARY_ROWS + 1) as u32, (HIGH + 1) as u32];
+    let payloads = [1u64 << 63, u64::MAX];
+    for (&row, &value) in probes.iter().zip(&payloads) {
+        let start = row as usize;
+        provider
+            .htod_sync_copy_into_tracked(&[value], &mut values.slice_mut(start..start + 1))
+            .unwrap();
+    }
+
+    let mut count = provider.memory().alloc::<u32>(1).unwrap();
+    provider
+        .htod_sync_copy_into_tracked(&[ROWS as u32], &mut count)
+        .unwrap();
+    let right = CudaBuffer::from_columns(
+        vec![keys.into_bytes().into(), values.into_bytes().into()],
+        ROWS as u64,
+        count,
+        Schema::new(vec![
+            ("key".into(), ScalarType::U32),
+            ("value".into(), ScalarType::U64),
+        ]),
+    );
+    let left = provider
+        .create_buffer_from_slice::<u32>(
+            &probes,
+            Schema::new(vec![("probe".into(), ScalarType::U32)]),
+        )
+        .unwrap();
+    let joined = provider
+        .sort_merge_join_v2_inner_u32_1key_bounded(&left, &right, 0, 0, probes.len())
+        .unwrap();
+    let left_keys = provider.download_column::<u32>(&joined, 0).unwrap();
+    let right_keys = provider.download_column::<u32>(&joined, 1).unwrap();
+    let values = provider.download_column::<u64>(&joined, 2).unwrap();
+    assert_eq!(left_keys, right_keys);
+    let mut pairs: Vec<_> = right_keys.into_iter().zip(values).collect();
+    pairs.sort_unstable();
+    assert_eq!(pairs, [(probes[0], payloads[0]), (probes[1], payloads[1])]);
 }

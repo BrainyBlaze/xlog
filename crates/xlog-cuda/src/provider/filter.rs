@@ -6,6 +6,7 @@
 use crate::{DeviceRepr, DeviceSlice, KernelScalar, LaunchAsync, LaunchConfig};
 use xlog_core::{Result, ScalarType, XlogError};
 
+use super::relational::{ColumnCopies, CopySource};
 use super::{filter_kernels, scan_kernels, FILTER_MODULE, SCAN_MODULE};
 use crate::device_runtime::StreamId;
 use crate::launch::LaunchRecorder;
@@ -158,8 +159,8 @@ impl super::CudaKernelProvider {
     ///      into `d_prefix_sum`.
     ///   3. `capture_compact_count` — writes `d_out_count` for
     ///      the masked total.
-    ///   4. Per-input-column `compact_bytes_by_mask` on the
-    ///      same `launch_stream`, including an all-zero mask.
+    ///   4. Compact groups of columns on the same stream, including
+    ///      when the mask is all zero.
     ///   5. Commit the complete chain, then read `d_out_count`
     ///      through its published dependency to obtain `output_rows`.
     ///
@@ -262,33 +263,17 @@ impl super::CudaKernelProvider {
         let mut d_block_sums = self.memory.alloc::<u32>(num_blocks as usize)?;
         let mut d_out_count = self.memory.alloc::<u32>(1)?;
 
-        let mut dst_cols: Vec<TrackedCudaSlice<u8>> = Vec::with_capacity(input.columns.len());
-        for col_idx in 0..input.columns.len() {
-            let elem_size = input
-                .schema
-                .column_type(col_idx)
-                .map(|t| t.size_bytes())
-                .unwrap_or(4);
-            let output_bytes = (row_cap as usize) * elem_size;
-            dst_cols.push(self.memory.alloc::<u8>(output_bytes)?);
-        }
+        let mut new_columns =
+            self.allocate_copy_columns(input, num_rows, CopySource::MaskedPrefix(num_rows))?;
 
         let mut scan_scratch = self.multiblock_scan_u32_scratch_for_len(num_blocks)?;
         let mut rec = LaunchRecorder::new_strict(launch_stream);
         rec.read(input.num_rows_device());
-        for col_idx in 0..input.columns.len() {
-            let src_col = input
-                .column(col_idx)
-                .ok_or_else(|| XlogError::Kernel(format!("Column {} not found", col_idx)))?;
-            rec.read_column(src_col);
-        }
+        ColumnCopies::record(&mut rec, input, &new_columns);
         rec.write(&d_mask);
         rec.write(&d_prefix_sum);
         rec.write(&d_block_sums);
         rec.write(&d_out_count);
-        for dst_col in &dst_cols {
-            rec.write(dst_col);
-        }
         for level in scan_scratch.levels() {
             rec.read_write(level);
         }
@@ -386,48 +371,13 @@ impl super::CudaKernelProvider {
                 XlogError::Kernel(format!("capture_compact_count (on_stream) failed: {}", e))
             })?;
 
-            // Step 4: compact every column on this stream. The kernel writes
-            // only rows whose mask is nonzero, including an all-zero result.
-            let compact_fn = device
-                .get_func(FILTER_MODULE, filter_kernels::COMPACT_BYTES_BY_MASK)
-                .ok_or_else(|| {
-                    XlogError::Kernel("compact_bytes_by_mask kernel not found".to_string())
-                })?;
-            let cfg = LaunchConfig {
-                grid_dim: (num_blocks, 1, 1),
-                block_dim: (block_size, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            for (col_idx, dst_col) in dst_cols.iter().enumerate() {
-                let src_col = input
-                    .column(col_idx)
-                    .ok_or_else(|| XlogError::Kernel(format!("Column {} not found", col_idx)))?;
-                let elem_size = input
-                    .schema
-                    .column_type(col_idx)
-                    .map(|t| t.size_bytes())
-                    .unwrap_or(4) as u32;
-                // SAFETY: compact_bytes_by_mask(input, mask, prefix_sum, n, elem_size, output)
-                unsafe {
-                    compact_fn.clone().launch_in(
-                        stream,
-                        cfg,
-                        (
-                            src_col,
-                            &d_mask,
-                            &d_prefix_sum,
-                            num_rows,
-                            elem_size,
-                            dst_col,
-                        ),
-                    )
-                }
-                .map_err(|e| {
-                    XlogError::Kernel(format!("compact_bytes_by_mask (on_stream) failed: {}", e))
-                })?;
-            }
-
-            Ok(())
+            self.launch_compaction(
+                input,
+                &mut new_columns,
+                &d_mask.device_view(),
+                &d_prefix_sum.device_view(),
+                Some(stream),
+            )
         };
         // SAFETY: the callback uses the preflighted stream and only buffers
         // owned by this recorder; it completes before their borrows end.
@@ -445,7 +395,6 @@ impl super::CudaKernelProvider {
         // metadata read admits its default-stream read dependency.
         let output_rows = self.dtoh_scalar_untracked(&d_out_count, 0)?;
 
-        let new_columns: Vec<CudaColumn> = dst_cols.into_iter().map(|s| s.into()).collect();
         Ok(CudaBuffer::from_columns_with_host_count(
             new_columns,
             row_cap,
@@ -1377,7 +1326,7 @@ impl super::CudaKernelProvider {
     /// `mask_clamp_rows` → `multiblock_scan_phase1` →
     /// `multiblock_scan_u32_inplace_on_stream` (recursive,
     /// only when `num_blocks > 1`) → `multiblock_scan_phase3` →
-    /// `capture_compact_count` → per-column `compact_bytes_by_mask`.
+    /// `capture_compact_count` → `compact_bytes_by_mask` in column groups.
     /// **Every kernel runs on the same explicit `launch_stream`
     /// via `launch_on_stream`**. After commit publishes the complete chain,
     /// the separate host scalar read of `d_out_count` waits on that dependency.
@@ -1482,35 +1431,18 @@ impl super::CudaKernelProvider {
         let mut d_block_sums = self.memory.alloc::<u32>(num_blocks as usize)?;
         let mut d_out_count = self.memory.alloc::<u32>(1)?;
 
-        let mut dst_cols: Vec<TrackedCudaSlice<u8>> = Vec::with_capacity(input.columns.len());
-        for col_idx in 0..input.columns.len() {
-            let elem_size = input
-                .schema
-                .column_type(col_idx)
-                .map(|t| t.size_bytes())
-                .unwrap_or(4);
-            let output_bytes = (row_cap as usize) * elem_size;
-            dst_cols.push(self.memory.alloc::<u8>(output_bytes)?);
-        }
+        let mut new_columns = self.allocate_copy_columns(input, n, CopySource::MaskedPrefix(n))?;
 
         // Build recorder, record reads BEFORE preflight.
         let mut scan_scratch = self.multiblock_scan_u32_scratch_for_len(num_blocks)?;
         let mut rec = LaunchRecorder::new_strict(launch_stream);
         rec.read(d_mask);
         rec.read(input.num_rows_device());
-        for col_idx in 0..input.columns.len() {
-            let src_col = input
-                .column(col_idx)
-                .ok_or_else(|| XlogError::Kernel(format!("Column {} not found", col_idx)))?;
-            rec.read_column(src_col);
-        }
+        ColumnCopies::record(&mut rec, input, &new_columns);
         rec.write(&d_mask_clamped);
         rec.write(&d_prefix_sum);
         rec.write(&d_block_sums);
         rec.write(&d_out_count);
-        for dst_col in &dst_cols {
-            rec.write(dst_col);
-        }
         for level in scan_scratch.levels() {
             rec.read_write(level);
         }
@@ -1626,54 +1558,15 @@ impl super::CudaKernelProvider {
                 XlogError::Kernel(format!("capture_compact_count (on_stream) failed: {}", e))
             })?;
 
-            // Step 5: compact every column with the clamped capacity-domain
-            // mask. An all-zero mask writes nothing; slack rows stay excluded.
-            let compact_fn = device
-                .get_func(FILTER_MODULE, filter_kernels::COMPACT_BYTES_BY_MASK)
-                .ok_or_else(|| {
-                    XlogError::Kernel("compact_bytes_by_mask kernel not found".to_string())
-                })?;
-            let grid_size = n.div_ceil(block_size);
-            let cfg = LaunchConfig {
-                grid_dim: (grid_size, 1, 1),
-                block_dim: (block_size, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            for (col_idx, dst_col) in dst_cols.iter().enumerate() {
-                let src_col = input
-                    .column(col_idx)
-                    .ok_or_else(|| XlogError::Kernel(format!("Column {} not found", col_idx)))?;
-                let elem_size = input
-                    .schema
-                    .column_type(col_idx)
-                    .map(|t| t.size_bytes())
-                    .unwrap_or(4) as u32;
-                // SAFETY: compact_bytes_by_mask(input, mask, prefix_sum, n, elem_size, output)
-                //
-                // Same domain rule as capture_compact_count:
-                // compact over the row-capacity-sized clamped
-                // mask so rows >= logical_count are never
-                // materialized from valid-looking slack.
-                unsafe {
-                    compact_fn.clone().launch_in(
-                        stream,
-                        cfg,
-                        (
-                            src_col,
-                            &d_mask_clamped,
-                            &d_prefix_sum,
-                            n,
-                            elem_size,
-                            dst_col,
-                        ),
-                    )
-                }
-                .map_err(|e| {
-                    XlogError::Kernel(format!("compact_bytes_by_mask (on_stream) failed: {}", e))
-                })?;
-            }
-
-            Ok(())
+            // The caller's mask may cover only the live prefix. The clamped
+            // mask covers the full capacity and excludes all padding.
+            self.launch_compaction(
+                input,
+                &mut new_columns,
+                &d_mask_clamped.device_view(),
+                &d_prefix_sum.device_view(),
+                Some(stream),
+            )
         };
         // SAFETY: the callback uses the preflighted stream and only buffers
         // owned by this recorder; it completes before their borrows end.
@@ -1692,7 +1585,6 @@ impl super::CudaKernelProvider {
         // metadata read admits its default-stream read dependency.
         let output_rows = self.dtoh_scalar_untracked(&d_out_count, 0)?;
 
-        let new_columns: Vec<CudaColumn> = dst_cols.into_iter().map(|s| s.into()).collect();
         Ok(CudaBuffer::from_columns_with_host_count(
             new_columns,
             row_cap,
@@ -1836,6 +1728,38 @@ impl super::CudaKernelProvider {
         self.compact_masked_prefix(input, d_mask, d_prefix_sum, d_out_count, Some(rows))
     }
 
+    fn launch_compaction(
+        &self,
+        input: &CudaBuffer,
+        output: &mut [CudaColumn],
+        mask: &DeviceMemoryView<u8>,
+        prefix: &DeviceMemoryView<u32>,
+        enqueue: Option<&crate::launch::CudaEnqueue<'_>>,
+    ) -> Result<()> {
+        let n = Self::compact_mask_span(input, mask.len(), prefix.len())?;
+        if n == 0 || output.is_empty() {
+            return Ok(());
+        }
+        let kernel = self
+            .device
+            .inner()
+            .get_func(FILTER_MODULE, filter_kernels::COMPACT_BYTES_BY_MASK)
+            .ok_or_else(|| XlogError::Kernel("compact_bytes_by_mask kernel not found".into()))?;
+        ColumnCopies::for_each_group(input, output, n, |config, columns| {
+            let args = (columns, mask, prefix, n);
+            // SAFETY: prefix is the exclusive scan of this mask. Every
+            // selected rank fits the allocated destination. Recorded calls
+            // retain the columns, mask and prefix on the admitted stream.
+            unsafe {
+                match enqueue {
+                    Some(stream) => kernel.clone().launch_in(stream, config, args),
+                    None => kernel.clone().launch(config, args),
+                }
+            }
+            .map_err(|e| XlogError::Kernel(format!("compact_bytes_by_mask failed: {e}")))
+        })
+    }
+
     fn compact_mask_span(input: &CudaBuffer, mask_len: usize, prefix_len: usize) -> Result<u32> {
         let span = u32::try_from(mask_len).map_err(|_| {
             XlogError::Kernel(format!("Compaction mask length {mask_len} exceeds u32"))
@@ -1866,22 +1790,6 @@ impl super::CudaKernelProvider {
         if n == 0 {
             return self.create_empty_buffer(input.schema.clone());
         }
-        let device = self.device.inner();
-
-        let compact_fn = device
-            .get_func(FILTER_MODULE, filter_kernels::COMPACT_BYTES_BY_MASK)
-            .ok_or_else(|| {
-                XlogError::Kernel("compact_bytes_by_mask kernel not found".to_string())
-            })?;
-
-        let block_size = 256u32;
-        let grid_size = n.div_ceil(block_size);
-        let config = LaunchConfig {
-            grid_dim: (grid_size, 1, 1),
-            block_dim: (block_size, 1, 1),
-            shared_mem_bytes: 0,
-        };
-
         let row_cap = u64::from(n);
         if known_output_rows == Some(n)
             && input.cached_row_count() == Some(n)
@@ -1890,40 +1798,18 @@ impl super::CudaKernelProvider {
             return self.retain_buffer_shallow(input);
         }
 
-        let mut new_columns = Vec::with_capacity(input.arity());
-        for (index, src_col) in input.columns().iter().enumerate() {
-            let elem_size = input
-                .schema
-                .column_type(index)
-                .ok_or_else(|| XlogError::Kernel(format!("Missing column type at {index}")))?
-                .size_bytes();
-            let mut dst_col = self.memory.alloc::<u8>(n as usize * elem_size)?;
-            if known_output_rows.is_none() {
-                // A fixed-capacity consumer can observe the entire allocation.
-                // The gather only writes the prefix of surviving rows.
-                device
-                    .memset_zeros_async(&mut dst_col)
+        let mut new_columns = self.allocate_copy_columns(input, n, CopySource::MaskedPrefix(n))?;
+        if known_output_rows.is_none() {
+            // Fixed-capacity views expose the padding beyond the live prefix.
+            for dst in &mut new_columns {
+                self.device
+                    .inner()
+                    .memset_zeros_async(dst)
                     .map_err(|e| XlogError::Kernel(format!("Zero compacted column: {e}")))?;
             }
-            if known_output_rows != Some(0) {
-                // SAFETY: mask and prefix cover n rows. The compacted rank
-                // of every selected row is below the allocated n elements.
-                unsafe {
-                    compact_fn.clone().launch(
-                        config,
-                        (
-                            src_col,
-                            d_mask,
-                            d_prefix_sum,
-                            n,
-                            elem_size as u32,
-                            &mut dst_col,
-                        ),
-                    )
-                }
-                .map_err(|e| XlogError::Kernel(format!("compact_bytes_by_mask failed: {e}")))?;
-            }
-            new_columns.push(dst_col.into());
+        }
+        if known_output_rows != Some(0) {
+            self.launch_compaction(input, &mut new_columns, d_mask, d_prefix_sum, None)?;
         }
 
         if !(self.memory.uses_stream_ordered_async_mempool() && input.has_only_owned_columns()) {
@@ -1945,55 +1831,14 @@ impl super::CudaKernelProvider {
         d_prefix_sum: &impl DeviceRead<u32>,
         output_count: u64,
     ) -> Result<CudaBuffer> {
-        let d_mask = &d_mask.device_view();
-        let d_prefix_sum = &d_prefix_sum.device_view();
-        let n = input.num_rows() as u32;
-        let device = self.device.inner();
-
-        // Get compact kernel
-        let compact_fn = device
-            .get_func(FILTER_MODULE, filter_kernels::COMPACT_BYTES_BY_MASK)
-            .ok_or_else(|| {
-                XlogError::Kernel("compact_bytes_by_mask kernel not found".to_string())
-            })?;
-
-        let block_size = 256u32;
-        let grid_size = n.div_ceil(block_size);
-        let config = LaunchConfig {
-            grid_dim: (grid_size, 1, 1),
-            block_dim: (block_size, 1, 1),
-            shared_mem_bytes: 0,
-        };
-
-        // Compact each column
-        let mut new_columns = Vec::with_capacity(input.columns.len());
-        for col_idx in 0..input.columns.len() {
-            let src_col = input
-                .column(col_idx)
-                .ok_or_else(|| XlogError::Kernel(format!("Column {} not found", col_idx)))?;
-
-            let elem_size = input
-                .schema
-                .column_type(col_idx)
-                .map(|t| t.size_bytes())
-                .unwrap_or(4) as u32;
-
-            let output_bytes = (output_count as usize) * (elem_size as usize);
-            let dst_col = self.memory.alloc::<u8>(output_bytes)?;
-
-            // SAFETY: Kernel signature matches:
-            // compact_bytes_by_mask(input, mask, prefix_sum, num_rows, elem_size, output)
-            // SAFETY: kernel arguments match the PTX signature; device buffers were allocated with sufficient size
-            unsafe {
-                compact_fn.clone().launch(
-                    config,
-                    (src_col, d_mask, d_prefix_sum, n, elem_size, &dst_col),
-                )
-            }
-            .map_err(|e| XlogError::Kernel(format!("compact_bytes_by_mask failed: {}", e)))?;
-
-            new_columns.push(dst_col.into());
-        }
+        let mask = d_mask.device_view();
+        let prefix = d_prefix_sum.device_view();
+        let n = Self::compact_mask_span(input, mask.len(), prefix.len())?;
+        let rows = u32::try_from(output_count)
+            .map_err(|_| XlogError::Kernel("Compaction output exceeds u32".into()))?;
+        let mut new_columns =
+            self.allocate_copy_columns(input, rows, CopySource::MaskedPrefix(n))?;
+        self.launch_compaction(input, &mut new_columns, &mask, &prefix, None)?;
 
         self.device.synchronize()?;
 

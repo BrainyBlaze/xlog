@@ -1,5 +1,6 @@
 // kernels/filter.cu
 #include <cstdint>
+#include "column_copy.cuh"
 #include "totalorder.cuh"
 
 /**
@@ -801,36 +802,16 @@ extern "C" __global__ void compact_f64_by_mask(
     }
 }
 
-/**
- * Compact bytes by mask (for any element size).
- * @param input Input data
- * @param mask Filter mask
- * @param prefix_sum Exclusive prefix sum of mask
- * @param num_rows Number of rows
- * @param elem_size Bytes per element
- * @param output Output data (compacted)
- */
+/** Compact a group of columns with a common mask and exclusive prefix sum. */
 extern "C" __global__ void compact_bytes_by_mask(
-    const uint8_t* __restrict__ input,
+    const __grid_constant__ ColumnCopies columns,
     const uint8_t* __restrict__ mask,
     const uint32_t* __restrict__ prefix_sum,
-    uint32_t num_rows,
-    uint32_t elem_size,
-    uint8_t* __restrict__ output
+    uint32_t num_rows
 ) {
-    uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (gid >= num_rows) return;
-
-    if (mask[gid]) {
-        uint32_t out_idx = prefix_sum[gid];
-        // 64-bit byte offsets -- see the same note in sort.cu's
-        // apply_permutation_bytes. `index * elem_size` is a byte count and
-        // wraps at 2^32, which for a 4-byte column is 2^30 rows.
-        const uint64_t dst = (uint64_t)out_idx * elem_size;
-        const uint64_t src = (uint64_t)gid * elem_size;
-        for (uint32_t b = 0; b < elem_size; b++) {
-            output[dst + b] = input[src + b];
-        }
+    const uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid < num_rows && mask[gid]) {
+        columns.copy(static_cast<uint64_t>(gid), static_cast<uint64_t>(prefix_sum[gid]));
     }
 }
 
