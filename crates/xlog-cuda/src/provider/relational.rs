@@ -65,6 +65,68 @@ fn scalar_type_code_dedup(ty: ScalarType) -> u8 {
     }
 }
 
+// Launch arguments carry one group of keys. Arbitrary widths use successive
+// groups on the same stream, without staging any device pointer tables.
+const SORT_COLUMNS_PER_GROUP: usize = 16;
+
+#[derive(Default)]
+#[repr(C)]
+struct SortColumns {
+    data: [u64; SORT_COLUMNS_PER_GROUP],
+    widths: [u8; SORT_COLUMNS_PER_GROUP],
+    types: [u8; SORT_COLUMNS_PER_GROUP],
+}
+
+const _: () = {
+    assert!(size_of::<SortColumns>() == 160);
+    assert!(align_of::<SortColumns>() == 8);
+    assert!(std::mem::offset_of!(SortColumns, widths) == 128);
+    assert!(std::mem::offset_of!(SortColumns, types) == 144);
+};
+
+impl crate::cuda_compat::KernelParamStorage for SortColumns {
+    fn as_kernel_param(&self) -> *mut c_void {
+        std::ptr::from_ref(self).cast_mut().cast()
+    }
+}
+
+impl crate::cuda_compat::IntoKernelParamStorage for SortColumns {
+    type Storage = Self;
+
+    fn into_kernel_param_storage(self) -> Self {
+        self
+    }
+}
+
+impl SortColumns {
+    fn group(input: &CudaBuffer, keys: &[usize]) -> Result<Self> {
+        let mut group = Self::default();
+        for (slot, &key) in keys.iter().enumerate() {
+            let column = input
+                .column(key)
+                .ok_or_else(|| XlogError::Kernel(format!("Sort column {key} missing")))?;
+            let ty = input
+                .schema()
+                .column_type(key)
+                .ok_or_else(|| XlogError::Kernel(format!("Sort column {key} type missing")))?;
+            let bytes = usize::try_from(input.num_rows())
+                .ok()
+                .and_then(|n| n.checked_mul(ty.size_bytes()))
+                .ok_or_else(|| XlogError::Kernel("Sort column byte size overflow".into()))?;
+            if column.num_bytes() != bytes {
+                return Err(XlogError::Kernel(format!(
+                    "Sort column {key} has {} bytes but expected {bytes}",
+                    column.num_bytes()
+                )));
+            }
+            group.data[slot] = *column.device_ptr();
+            group.widths[slot] = ty.size_bytes() as u8;
+            group.types[slot] = scalar_type_code_dedup(ty);
+        }
+        Ok(group)
+    }
+}
+
 // Keep the common case within one launch. Wider rows reuse the search
 // interval for the preceding prefix instead of uploading pointer arrays.
 const DIFF_COLUMNS_PER_GROUP: usize = 16;
@@ -1549,121 +1611,33 @@ impl super::CudaKernelProvider {
             return Ok(result);
         }
 
-        // Step 1: typed multi-column sort. Float columns use total-order
-        // normalization; signed integers use sign-flipped unsigned compare.
-        // Relations up to `SMALL_FULL_ROW_SORT_MAX_ROWS` sort in a single
-        // shared-memory block rather than dispatching multi-pass radix sort.
-        let (mut sorted, mut sort_meta_write) = if row_count <= SMALL_FULL_ROW_SORT_MAX_ROWS {
-            self.small_sort_full_row_deterministic(input, row_count)?
-        } else {
-            let all_cols: Vec<usize> = (0..arity).collect();
-            (self.sort(input, &all_cols)?, None)
-        };
-
-        // Step 2: bytewise adjacent-equality mask on the sorted buffer.
-        let n = self.device_row_count(&sorted)? as u32;
-        if n <= 1 {
-            if let Some(mut write) = sort_meta_write.take() {
-                write.resolve().map_err(|e| {
-                    XlogError::Kernel(format!("small full-row sort metadata resolve: {}", e))
-                })?;
+        let all_cols: Vec<usize> = (0..arity).collect();
+        let mut sorted = if row_count <= SMALL_FULL_ROW_SORT_MAX_ROWS {
+            let indices = self.small_sort_indices(input, &all_cols, row_count as u32)?;
+            self.small_full_row_sort_invocations
+                .fetch_add(1, Ordering::Relaxed);
+            // Full-row dedup knows the live length and can discard padding.
+            let gathered = self.gather_buffer_by_indices(input, &indices, row_count as u32);
+            if gathered.is_err() {
+                self.device.synchronize()?;
             }
-            sorted.certify_canonical_full_row_set();
-            return Ok(sorted);
-        }
-
-        let device = self.device.inner();
-        let mut col_ptrs_host: Vec<u64> = Vec::with_capacity(arity);
-        let mut col_sizes_host: Vec<u32> = Vec::with_capacity(arity);
-        for col_idx in 0..arity {
-            let col = sorted
-                .column(col_idx)
-                .ok_or_else(|| XlogError::Kernel(format!("Sorted column {} not found", col_idx)))?;
-            let ty = sorted.schema().column_type(col_idx).ok_or_else(|| {
-                XlogError::Kernel(format!("Sorted column {} type missing", col_idx))
-            })?;
-            col_ptrs_host.push(*col.device_ptr());
-            col_sizes_host.push(ty.size_bytes() as u32);
-        }
-
-        let ptr_bytes = arity * std::mem::size_of::<u64>();
-        let size_bytes = arity * std::mem::size_of::<u32>();
-        let mut meta_host = Vec::with_capacity(ptr_bytes + size_bytes);
-        for &ptr in &col_ptrs_host {
-            meta_host.extend_from_slice(&ptr.to_le_bytes());
-        }
-        for &sz in &col_sizes_host {
-            meta_host.extend_from_slice(&sz.to_le_bytes());
-        }
-        let mut d_meta = self.memory.alloc::<u8>(meta_host.len())?;
-        let mut dedup_meta_write = self
-            .htod_launch_metadata_async_copy_into(&meta_host, &mut d_meta)
-            .map_err(|e| XlogError::Kernel(format!("dedup_full_row_gpu metadata upload: {}", e)))?;
-        let d_col_ptrs = d_meta.slice(0..ptr_bytes);
-        let d_col_sizes = d_meta.slice(ptr_bytes..meta_host.len());
-
-        let block_size = 256u32;
-        let grid = n.div_ceil(block_size);
-        let cfg = LaunchConfig {
-            grid_dim: (grid, 1, 1),
-            block_dim: (block_size, 1, 1),
-            shared_mem_bytes: 0,
+            gathered?
+        } else {
+            self.sort(input, &all_cols)?
         };
 
+        let n = self.device_row_count(&sorted)? as u32;
         let d_unique_mask = self.memory.alloc::<u8>(n as usize)?;
-        let mark_fn = device
-            .get_func(DEDUP_MODULE, dedup_kernels::MARK_UNIQUE_FULL_ROW_BYTEWISE)
-            .ok_or_else(|| {
-                XlogError::Kernel("mark_unique_full_row_bytewise kernel not found".to_string())
-            })?;
-
-        // SAFETY: kernel signature matches:
-        //   mark_unique_full_row_bytewise(col_ptrs, col_sizes, num_cols,
-        //                                 num_rows_device, row_cap, unique_mask)
-        unsafe {
-            mark_fn.clone().launch(
-                cfg,
-                (
-                    &d_col_ptrs,
-                    &d_col_sizes,
-                    arity as u32,
-                    sorted.num_rows_device(),
-                    n,
-                    &d_unique_mask,
-                ),
-            )
+        let scanned = self
+            .mark_unique_columns(&sorted, &all_cols, n, &d_unique_mask, None)
+            .and_then(|()| self.scan_mask_to_prefix_with_count(&d_unique_mask, n));
+        if scanned.is_err() {
+            self.device.synchronize()?;
         }
-        .map_err(|e| {
-            XlogError::Kernel(format!(
-                "mark_unique_full_row_bytewise launch failed: {}",
-                e
-            ))
-        })?;
+        let (d_prefix_sum, d_out_count) = scanned?;
 
-        // Step 3: exclusive prefix scan over the mask on the same FIFO stream.
-        let (d_prefix_sum, d_out_count) =
-            match self.scan_mask_to_prefix_with_count(&d_unique_mask, n) {
-                Ok(scanned) => scanned,
-                Err(err) => {
-                    let _ = self.device.synchronize();
-                    return Err(err);
-                }
-            };
-
-        // Step 4: read unique count once (the single FIFO stream sync for the
-        // entire sort + mark_unique + scan pipeline), then recycle both async
-        // metadata pinned slabs immediately with zero extra wait. If every sorted
-        // row is already unique and `sorted` has tight row capacity, certify and
-        // return `sorted` directly without compacting.
+        // Read the count once to avoid compacting an already unique, tight result.
         let unique_rows = self.dtoh_scalar_untracked(&d_out_count, 0)?;
-        if let Some(mut write) = sort_meta_write.take() {
-            write.resolve().map_err(|e| {
-                XlogError::Kernel(format!("small full-row sort metadata resolve: {}", e))
-            })?;
-        }
-        dedup_meta_write.resolve().map_err(|e| {
-            XlogError::Kernel(format!("dedup_full_row_gpu metadata resolve: {}", e))
-        })?;
         if unique_rows == n
             && sorted.cached_row_count() == Some(n)
             && sorted.num_rows() == u64::from(n)
@@ -1683,249 +1657,119 @@ impl super::CudaKernelProvider {
         Ok(result)
     }
 
-    fn small_sort_full_row_deterministic(
+    /// Each stable pass refines the ordering from less significant keys.
+    /// The caller keeps all columns alive through the final gather.
+    fn small_sort_indices(
         &self,
         input: &CudaBuffer,
-        row_count: usize,
-    ) -> Result<(CudaBuffer, Option<crate::device::RetainedDeviceWrite<u8>>)> {
-        if row_count > SMALL_FULL_ROW_SORT_MAX_ROWS {
-            return Err(XlogError::Kernel(format!(
-                "small full-row sort supports at most {} rows, got {}",
-                SMALL_FULL_ROW_SORT_MAX_ROWS, row_count
-            )));
-        }
-        if row_count == 0 {
-            return Ok((self.create_empty_buffer(input.schema().clone())?, None));
-        }
-        if row_count == 1 {
-            return Ok((self.retain_buffer_shallow(input)?, None));
-        }
-
-        let arity = input.arity();
-        let device = self.device.inner();
-        let mut col_ptrs_host: Vec<u64> = Vec::with_capacity(arity);
-        let mut col_sizes_host: Vec<u32> = Vec::with_capacity(arity);
-        let mut col_types_host: Vec<u8> = Vec::with_capacity(arity);
-        for col_idx in 0..arity {
-            let col = input.column(col_idx).ok_or_else(|| {
-                XlogError::Kernel(format!("small full-row sort: column {} missing", col_idx))
-            })?;
-            let ty = input.schema().column_type(col_idx).ok_or_else(|| {
-                XlogError::Kernel(format!(
-                    "small full-row sort: column {} type missing",
-                    col_idx
-                ))
-            })?;
-            let elem_size = ty.size_bytes();
-            let expected_bytes_u64 =
-                input
-                    .num_rows()
-                    .checked_mul(elem_size as u64)
-                    .ok_or_else(|| {
-                        XlogError::Kernel(
-                            "small full-row sort: column byte-size overflow".to_string(),
-                        )
-                    })?;
-            let expected_bytes = usize::try_from(expected_bytes_u64).map_err(|_| {
-                XlogError::Kernel(format!(
-                    "small full-row sort: expected byte size {} exceeds usize::MAX",
-                    expected_bytes_u64
-                ))
-            })?;
-            if col.num_bytes() != expected_bytes {
-                return Err(XlogError::Kernel(format!(
-                    "small full-row sort: column {} has {} bytes but expected {}",
-                    col_idx,
-                    col.num_bytes(),
-                    expected_bytes
-                )));
-            }
-            col_ptrs_host.push(*col.device_ptr());
-            col_sizes_host.push(elem_size as u32);
-            col_types_host.push(scalar_type_code_dedup(ty));
-        }
-
-        let ptr_bytes = arity * std::mem::size_of::<u64>();
-        let size_bytes = arity * std::mem::size_of::<u32>();
-        let mut meta_host = Vec::with_capacity(ptr_bytes + size_bytes + arity);
-        for &ptr in &col_ptrs_host {
-            meta_host.extend_from_slice(&ptr.to_le_bytes());
-        }
-        for &sz in &col_sizes_host {
-            meta_host.extend_from_slice(&sz.to_le_bytes());
-        }
-        meta_host.extend_from_slice(&col_types_host);
-        let mut d_meta = self.memory.alloc::<u8>(meta_host.len())?;
-        let meta_write = self
-            .htod_launch_metadata_async_copy_into(&meta_host, &mut d_meta)
-            .map_err(|e| {
-                XlogError::Kernel(format!("small full-row sort metadata upload: {}", e))
-            })?;
-        let d_col_ptrs = d_meta.slice(0..ptr_bytes);
-        let d_col_sizes = d_meta.slice(ptr_bytes..ptr_bytes + size_bytes);
-        let d_col_types = d_meta.slice(ptr_bytes + size_bytes..meta_host.len());
-
-        let mut d_indices = self.memory.alloc::<u32>(row_count)?;
-        let sort_fn = device
+        keys: &[usize],
+        rows: u32,
+    ) -> Result<TrackedCudaSlice<u32>> {
+        debug_assert!(
+            !keys.is_empty() && (2..=SMALL_FULL_ROW_SORT_MAX_ROWS).contains(&(rows as usize))
+        );
+        let kernel = self
+            .device
+            .inner()
             .get_func(
                 DEDUP_MODULE,
                 dedup_kernels::SMALL_SORT_FULL_ROW_INDICES_TYPED,
             )
             .ok_or_else(|| {
-                XlogError::Kernel("small_sort_full_row_indices_typed kernel not found".to_string())
+                XlogError::Kernel("small_sort_full_row_indices_typed kernel not found".into())
             })?;
         let cfg = LaunchConfig {
             grid_dim: (1, 1, 1),
-            block_dim: (small_sort_block_dim(row_count), 1, 1),
+            block_dim: (small_sort_block_dim(rows as usize), 1, 1),
             shared_mem_bytes: 0,
         };
-
-        // SAFETY: kernel signature matches:
-        //   small_sort_full_row_indices_typed(col_ptrs, col_sizes, col_types,
-        //       num_cols, num_rows_device, row_cap, out_indices)
-        unsafe {
-            sort_fn.clone().launch(
-                cfg,
-                (
-                    &d_col_ptrs,
-                    &d_col_sizes,
-                    &d_col_types,
-                    arity as u32,
-                    input.num_rows_device(),
-                    row_count as u32,
-                    &mut d_indices,
-                ),
-            )
+        let mut indices = self.memory.alloc::<u32>(rows as usize)?;
+        let passes = keys.chunks(SORT_COLUMNS_PER_GROUP).rev().enumerate();
+        for (pass, group) in passes {
+            let launched = SortColumns::group(input, group).and_then(|columns| {
+                // SAFETY: SortColumns matches dedup.cu by value. Only later
+                // passes read the permutation written on this same stream.
+                unsafe {
+                    kernel.clone().launch(
+                        cfg,
+                        (
+                            columns,
+                            group.len() as u32,
+                            u32::from(pass != 0),
+                            input.num_rows_device(),
+                            rows,
+                            &mut indices,
+                        ),
+                    )
+                }
+                .map_err(|e| {
+                    XlogError::Kernel(format!(
+                        "small_sort_full_row_indices_typed launch failed: {e}"
+                    ))
+                })
+            });
+            if let Err(error) = launched {
+                // An earlier group may still be reading imported keys.
+                self.device.synchronize()?;
+                return Err(error);
+            }
         }
-        .map_err(|e| {
-            XlogError::Kernel(format!(
-                "small_sort_full_row_indices_typed launch failed: {}",
-                e
-            ))
-        })?;
-        self.small_full_row_sort_invocations
-            .fetch_add(1, Ordering::Relaxed);
-
-        let gathered = self.gather_buffer_by_indices(input, &d_indices, row_count as u32);
-        if gathered.is_err() {
-            let _ = self.device.synchronize();
-        }
-        Ok((gathered?, Some(meta_write)))
+        Ok(indices)
     }
 
-    /// Stable single-block GPU sort by an arbitrary subset of key columns for
-    /// buffers up to `SMALL_FULL_ROW_SORT_MAX_ROWS` rows.
-    ///
-    /// Reuses `small_sort_full_row_indices_typed` (whose row-index tie-breaker
-    /// guarantees stability) and applies the resulting permutation via
-    /// `apply_permutation_gpu`, avoiding multi-pass radix-sort launches without
-    /// downloading the device row count.
-    fn small_sort_by_key_cols(&self, input: &CudaBuffer, key_cols: &[usize]) -> Result<CudaBuffer> {
-        let row_cap = input.num_rows() as u32;
-        if (row_cap as usize) > SMALL_FULL_ROW_SORT_MAX_ROWS {
-            return Err(XlogError::Kernel(format!(
-                "small key sort supports at most {} rows, got {}",
-                SMALL_FULL_ROW_SORT_MAX_ROWS, row_cap
-            )));
-        }
-        if row_cap == 0 {
-            return self.create_empty_buffer(input.schema().clone());
-        }
-        if row_cap == 1 {
-            return self.clone_buffer(input);
-        }
-
-        let num_keys = key_cols.len();
-        let device = self.device.inner();
-        let mut col_ptrs_host: Vec<u64> = Vec::with_capacity(num_keys);
-        let mut col_sizes_host: Vec<u32> = Vec::with_capacity(num_keys);
-        let mut col_types_host: Vec<u8> = Vec::with_capacity(num_keys);
-        for &col_idx in key_cols {
-            let col = input.column(col_idx).ok_or_else(|| {
-                XlogError::Kernel(format!("small key sort: column {} missing", col_idx))
-            })?;
-            let ty = input.schema().column_type(col_idx).ok_or_else(|| {
-                XlogError::Kernel(format!("small key sort: column {} type missing", col_idx))
-            })?;
-            let elem_size = ty.size_bytes();
-            let expected_bytes_u64 =
-                input
-                    .num_rows()
-                    .checked_mul(elem_size as u64)
-                    .ok_or_else(|| {
-                        XlogError::Kernel("small key sort: column byte-size overflow".to_string())
-                    })?;
-            let expected_bytes = usize::try_from(expected_bytes_u64).map_err(|_| {
-                XlogError::Kernel(format!(
-                    "small key sort: expected byte size {} exceeds usize::MAX",
-                    expected_bytes_u64
-                ))
-            })?;
-            if col.num_bytes() != expected_bytes {
-                return Err(XlogError::Kernel(format!(
-                    "small key sort: column {} has {} bytes but expected {}",
-                    col_idx,
-                    col.num_bytes(),
-                    expected_bytes
-                )));
-            }
-            col_ptrs_host.push(*col.device_ptr());
-            col_sizes_host.push(elem_size as u32);
-            col_types_host.push(scalar_type_code_dedup(ty));
-        }
-
-        let mut d_col_ptrs = self.memory.alloc::<u64>(num_keys)?;
-        let mut d_col_sizes = self.memory.alloc::<u32>(num_keys)?;
-        let mut d_col_types = self.memory.alloc::<u8>(num_keys)?;
-        self.htod_launch_metadata_sync_copy_into(&col_ptrs_host, &mut d_col_ptrs)
-            .map_err(|e| XlogError::Kernel(format!("small key sort ptr upload: {}", e)))?;
-        self.htod_launch_metadata_sync_copy_into(&col_sizes_host, &mut d_col_sizes)
-            .map_err(|e| XlogError::Kernel(format!("small key sort size upload: {}", e)))?;
-        self.htod_launch_metadata_sync_copy_into(&col_types_host, &mut d_col_types)
-            .map_err(|e| XlogError::Kernel(format!("small key sort type upload: {}", e)))?;
-
-        let mut d_indices = self.memory.alloc::<u32>(row_cap as usize)?;
-        let sort_fn = device
-            .get_func(
-                DEDUP_MODULE,
-                dedup_kernels::SMALL_SORT_FULL_ROW_INDICES_TYPED,
-            )
+    /// The first group initializes the mask. Later groups can only add
+    /// boundaries between adjacent rows that differ in their key bytes.
+    fn mark_unique_columns(
+        &self,
+        sorted: &CudaBuffer,
+        keys: &[usize],
+        rows: u32,
+        mask: &TrackedCudaSlice<u8>,
+        enqueue: Option<&crate::launch::CudaEnqueue<'_>>,
+    ) -> Result<()> {
+        let kernel = self
+            .device
+            .inner()
+            .get_func(DEDUP_MODULE, dedup_kernels::MARK_UNIQUE_FULL_ROW_BYTEWISE)
             .ok_or_else(|| {
-                XlogError::Kernel("small_sort_full_row_indices_typed kernel not found".to_string())
+                XlogError::Kernel("mark_unique_full_row_bytewise kernel not found".into())
             })?;
         let cfg = LaunchConfig {
-            grid_dim: (1, 1, 1),
-            block_dim: (small_sort_block_dim(row_cap as usize), 1, 1),
+            grid_dim: (rows.div_ceil(256), 1, 1),
+            block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
-
-        // SAFETY: kernel signature matches:
-        //   small_sort_full_row_indices_typed(col_ptrs, col_sizes, col_types,
-        //       num_cols, num_rows_device, row_cap, out_indices)
-        unsafe {
-            sort_fn.clone().launch(
-                cfg,
-                (
-                    &d_col_ptrs,
-                    &d_col_sizes,
-                    &d_col_types,
-                    num_keys as u32,
-                    input.num_rows_device(),
-                    row_cap,
-                    &mut d_indices,
-                ),
-            )
+        for (pass, group) in keys.chunks(SORT_COLUMNS_PER_GROUP).enumerate() {
+            let columns = SortColumns::group(sorted, group)?;
+            let args = (
+                columns,
+                group.len() as u32,
+                u32::from(pass != 0),
+                sorted.num_rows_device(),
+                rows,
+                mask,
+            );
+            // SAFETY: the caller holds the sorted columns and mask throughout
+            // all launches. A recorded chain uses only its admitted stream.
+            unsafe {
+                match enqueue {
+                    Some(stream) => kernel.clone().launch_in(stream, cfg, args),
+                    None => kernel.clone().launch(cfg, args),
+                }
+            }
+            .map_err(|e| {
+                XlogError::Kernel(format!("mark_unique_full_row_bytewise launch failed: {e}"))
+            })?;
         }
-        .map_err(|e| {
-            XlogError::Kernel(format!(
-                "small_sort_full_row_indices_typed launch failed: {}",
-                e
-            ))
-        })?;
+        Ok(())
+    }
 
-        let permuted = self.apply_permutation_gpu(input, &d_indices);
+    // Subset sorts preserve capacity and the device-only logical count.
+    fn small_sort_by_key_cols(&self, input: &CudaBuffer, key_cols: &[usize]) -> Result<CudaBuffer> {
+        let indices = self.small_sort_indices(input, key_cols, input.num_rows() as u32)?;
+        let permuted = self.apply_permutation_gpu(input, &indices);
         if permuted.is_err() {
-            let _ = self.device.synchronize();
+            self.device.synchronize()?;
         }
         permuted
     }
@@ -7421,89 +7265,24 @@ impl super::CudaKernelProvider {
             return Ok(sorted);
         }
 
-        // Step 2: bytewise adjacent-equality mask. Allocate
-        // d_col_ptrs / d_col_sizes / d_unique_mask up front
-        // before the recorder. col_ptrs/sizes are populated
-        // synchronously as launch metadata (ordered before the
-        // launch_stream kernel sees them).
-        let device = self.device.inner();
-        let mut col_ptrs_host: Vec<u64> = Vec::with_capacity(arity);
-        let mut col_sizes_host: Vec<u32> = Vec::with_capacity(arity);
-        for col_idx in 0..arity {
-            let c = sorted
-                .column(col_idx)
-                .ok_or_else(|| XlogError::Kernel(format!("Sorted column {} not found", col_idx)))?;
-            let ty = sorted.schema().column_type(col_idx).ok_or_else(|| {
-                XlogError::Kernel(format!("Sorted column {} type missing", col_idx))
-            })?;
-            col_ptrs_host.push(*c.device_ptr());
-            col_sizes_host.push(ty.size_bytes() as u32);
-        }
-        let mut d_col_ptrs = self.memory.alloc::<u64>(arity)?;
-        let mut d_col_sizes = self.memory.alloc::<u32>(arity)?;
-        self.htod_launch_metadata_sync_copy_into(&col_ptrs_host, &mut d_col_ptrs)
-            .map_err(|e| {
-                XlogError::Kernel(format!("dedup_full_row_recorded col ptr upload: {}", e))
-            })?;
-        self.htod_launch_metadata_sync_copy_into(&col_sizes_host, &mut d_col_sizes)
-            .map_err(|e| {
-                XlogError::Kernel(format!("dedup_full_row_recorded col size upload: {}", e))
-            })?;
         let d_unique_mask = self.memory.alloc::<u8>(n as usize)?;
-
         let mut rec = LaunchRecorder::new_strict(launch_stream);
-        for col_idx in 0..arity {
-            let c = sorted
-                .column(col_idx)
-                .ok_or_else(|| XlogError::Kernel(format!("Sorted column {} not found", col_idx)))?;
-            rec.read_column(c);
+        for col in sorted.columns() {
+            rec.read_column(col);
         }
         rec.read(sorted.num_rows_device());
-        rec.write(&d_col_ptrs);
-        rec.write(&d_col_sizes);
-        rec.write(&d_unique_mask);
+        if arity > SORT_COLUMNS_PER_GROUP {
+            rec.read_write(&d_unique_mask);
+        } else {
+            rec.write(&d_unique_mask);
+        }
         rec.preflight(runtime).map_err(|e| {
             XlogError::Kernel(format!(
-                "dedup_full_row_recorded: mark_unique preflight failed: {}",
-                e
+                "dedup_full_row_recorded: mark_unique preflight failed: {e}"
             ))
         })?;
-
-        let block_size = 256u32;
-        let grid = n.div_ceil(block_size);
-        let cfg = LaunchConfig {
-            grid_dim: (grid, 1, 1),
-            block_dim: (block_size, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let mark_fn = device
-            .get_func(DEDUP_MODULE, dedup_kernels::MARK_UNIQUE_FULL_ROW_BYTEWISE)
-            .ok_or_else(|| {
-                XlogError::Kernel("mark_unique_full_row_bytewise kernel not found".to_string())
-            })?;
-        // SAFETY: mark_unique_full_row_bytewise(col_ptrs, col_sizes,
-        // num_cols, num_rows_device, row_cap, unique_mask)
-        let enqueue = |enqueue: &crate::launch::CudaEnqueue<'_>| -> Result<()> {
-            unsafe {
-                mark_fn.clone().launch_in(
-                    enqueue,
-                    cfg,
-                    (
-                        &d_col_ptrs,
-                        &d_col_sizes,
-                        arity as u32,
-                        sorted.num_rows_device(),
-                        n,
-                        &d_unique_mask,
-                    ),
-                )
-            }
-            .map_err(|e| {
-                XlogError::Kernel(format!(
-                    "mark_unique_full_row_bytewise (on_stream) failed: {}",
-                    e
-                ))
-            })
+        let enqueue = |stream: &crate::launch::CudaEnqueue<'_>| {
+            self.mark_unique_columns(&sorted, &all_cols, n, &d_unique_mask, Some(stream))
         };
         // SAFETY: preflight retained every accessed allocation for this exact stream.
         let rec = unsafe { rec.enqueue_prepared_with(&cu_stream, enqueue) }
