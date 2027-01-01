@@ -281,6 +281,29 @@ pub(crate) fn enforce_call_memory_limit(
     Ok(())
 }
 
+pub(crate) fn provider_transfer_stats(
+    py: Python<'_>,
+    provider: &CudaKernelProvider,
+) -> PyResult<Py<PyDict>> {
+    let stats = provider.host_transfer_stats();
+    let launch = provider.host_launch_metadata_transfer_stats();
+    let receipts = provider.final_observation_transfer_stats();
+    let dict = PyDict::new(py);
+    dict.set_item("dtoh_calls", stats.dtoh_calls)?;
+    dict.set_item("dtoh_bytes", stats.dtoh_bytes)?;
+    dict.set_item("htod_calls", stats.htod_calls)?;
+    dict.set_item("htod_bytes", stats.htod_bytes)?;
+    dict.set_item(
+        "metadata_dtoh_calls",
+        provider.untracked_metadata_dtoh_count(),
+    )?;
+    dict.set_item("launch_htod_calls", launch.htod_calls)?;
+    dict.set_item("launch_htod_bytes", launch.htod_bytes)?;
+    dict.set_item("observation_dtoh_calls", receipts.dtoh_calls)?;
+    dict.set_item("observation_dtoh_bytes", receipts.dtoh_bytes)?;
+    Ok(dict.unbind())
+}
+
 pub(crate) fn provider_memory_stats(
     py: Python<'_>,
     provider: &Arc<CudaKernelProvider>,
@@ -1284,8 +1307,7 @@ pub struct IlpProgramFactory;
 
 #[pyclass]
 pub struct CompiledIlpProgram {
-    pub(crate) base_source: String,
-    pub(crate) _learnable_source: String,
+    pub(crate) source: String,
     pub(crate) ast: AstProgram,
     pub(crate) executor: Executor,
     pub(crate) provider: Arc<CudaKernelProvider>,

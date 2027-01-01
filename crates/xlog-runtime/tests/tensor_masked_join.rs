@@ -325,6 +325,52 @@ fn device_selection_preserves_id_priority_without_using_padding() {
 }
 
 #[test]
+fn masked_join_rejects_mismatched_body_arities_before_install() {
+    let Some(provider) = setup() else { return };
+    let (mut executor, rule) = program(&provider, "reach(X,Y,Z)");
+    let RirNode::TensorMaskedJoin {
+        schema_size,
+        mask_name,
+        rel_index,
+        ..
+    } = &rule.body
+    else {
+        unreachable!()
+    };
+    let index = |name| rel_index.iter().position(|(_, n)| n == name).unwrap() as u32;
+    let edge = index("edge");
+    let reach = index("reach");
+    let schema = executor.store().get("reach").unwrap().schema().clone();
+    let prior = provider
+        .create_buffer_from_u32_columns(&[&[1], &[2], &[99]], schema)
+        .unwrap();
+    executor.store_mut().put("reach", prior);
+    let version = executor.store().version("reach");
+    for (slot, invalid) in [(0, (reach, edge, reach)), (1, (edge, reach, reach))] {
+        // A valid earlier entry must not partially install the head.
+        executor.ilp_registry_mut().insert_selected_mask(
+            mask_name.clone(),
+            *schema_size,
+            &[(edge, edge, reach), invalid],
+        );
+        let error = executor
+            .execute_non_recursive_scc(std::slice::from_ref(&rule))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains(&format!(
+                "body[{slot}] relation 'reach' has arity 3, expected 2"
+            )),
+            "{error}"
+        );
+        assert_eq!(executor.store().version("reach"), version);
+        assert_eq!(
+            rows(&provider, executor.store().get("reach").unwrap()),
+            vec![vec![1, 2, 99]]
+        );
+    }
+}
+
+#[test]
 fn rejects_masks_from_a_different_relation_catalog_without_installing() {
     let Some(provider) = setup() else { return };
     let (mut executor, rule) = program(&provider, "reach(X,Y)");

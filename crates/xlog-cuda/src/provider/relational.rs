@@ -59,6 +59,88 @@ fn scalar_type_code_dedup(ty: ScalarType) -> u8 {
     }
 }
 
+// Keep the common case within one launch. Wider rows reuse the search
+// interval for the preceding prefix instead of uploading pointer arrays.
+const DIFF_COLUMNS_PER_GROUP: usize = 16;
+
+#[derive(Default)]
+#[repr(C)]
+struct DiffColumns {
+    left: [u64; DIFF_COLUMNS_PER_GROUP],
+    right: [u64; DIFF_COLUMNS_PER_GROUP],
+    widths: [u8; DIFF_COLUMNS_PER_GROUP],
+    types: [u8; DIFF_COLUMNS_PER_GROUP],
+}
+
+const _: () = {
+    assert!(size_of::<DiffColumns>() == 288);
+    assert!(align_of::<DiffColumns>() == 8);
+};
+
+impl crate::cuda_compat::KernelParamStorage for DiffColumns {
+    fn as_kernel_param(&self) -> *mut c_void {
+        std::ptr::from_ref(self).cast_mut().cast()
+    }
+}
+
+impl crate::cuda_compat::IntoKernelParamStorage for DiffColumns {
+    type Storage = Self;
+
+    fn into_kernel_param_storage(self) -> Self {
+        self
+    }
+}
+
+struct DiffSide<'a> {
+    rows: &'a CudaBuffer,
+    span: u32,
+}
+
+impl<'a> DiffSide<'a> {
+    fn new(rows: &'a CudaBuffer) -> Result<Self> {
+        // With a cold cache, size work by capacity. Both probes still consult
+        // the device count, including for a zero-column relation.
+        let span = rows
+            .cached_row_count()
+            .map(u64::from)
+            .unwrap_or(rows.num_rows());
+        if span > rows.num_rows() || span > u64::from(u32::MAX) {
+            return Err(XlogError::Kernel(format!(
+                "Invalid difference span {span} for capacity {}",
+                rows.num_rows()
+            )));
+        }
+        for (index, column) in rows.columns().iter().enumerate() {
+            let width = rows.schema().columns[index].1.size_bytes();
+            if column.len() < span as usize * width {
+                return Err(XlogError::Kernel(format!(
+                    "Difference column {index} is too short for {span} rows"
+                )));
+            }
+        }
+        let span = if rows.arity() == 0 { span.min(1) } else { span };
+        Ok(Self {
+            rows,
+            span: span as u32,
+        })
+    }
+}
+
+impl DiffColumns {
+    fn group(a: &CudaBuffer, b: &CudaBuffer, start: usize) -> Self {
+        let mut group = Self::default();
+        let end = a.arity().min(start + DIFF_COLUMNS_PER_GROUP);
+        for (slot, index) in (start..end).enumerate() {
+            let ty = a.schema().columns[index].1;
+            group.left[slot] = *a.columns()[index].device_ptr();
+            group.right[slot] = *b.columns()[index].device_ptr();
+            group.widths[slot] = ty.size_bytes() as u8;
+            group.types[slot] = scalar_type_code_dedup(ty);
+        }
+        group
+    }
+}
+
 impl super::CudaKernelProvider {
     /// Perform a hash join between two buffers
     ///
@@ -1106,40 +1188,16 @@ impl super::CudaKernelProvider {
         self.buffer_from_columns(result_columns, total_rows as u64, schema)
     }
 
-    /// Set difference (a - b) with deterministic set semantics.
+    /// Set difference (a - b) in canonical full-row order.
     ///
-    /// Single-column `u32` buffers use a GPU sorted-diff fast path. General
-    /// multi-column buffers use a byte-exact host set fallback after GPU dedup;
-    /// the hash anti-join implementation is intentionally not used for Datalog
-    /// delta subtraction because its unordered parallel probe path can leak
-    /// nondeterminism into recursive fixed-point convergence.
-    ///
-    /// # Arguments
-    /// * `a` - Source buffer
-    /// * `b` - Buffer to subtract
-    ///
-    /// # Returns
-    /// A buffer containing elements in a but not in b, sorted and deduped
+    /// Certified sets use their device lengths directly. For other inputs,
+    /// validation, sorting and deduplication can observe logical lengths.
+    /// Use the returned buffer's device count for its valid prefix.
     ///
     /// # Errors
-    /// Returns `XlogError::Kernel` if schemas don't match or operation fails
+    /// Returns an error for incompatible column types, malformed storage or
+    /// a failed sort, allocation or CUDA operation.
     pub fn diff_gpu(&self, a: &CudaBuffer, b: &CudaBuffer) -> Result<CudaBuffer> {
-        let num_a = self.device_row_count(a)?;
-        let num_b = self.device_row_count(b)?;
-        if num_a > u32::MAX as usize || num_b > u32::MAX as usize {
-            return Err(XlogError::Kernel(format!(
-                "Diff supports at most {} rows per side (a={}, b={})",
-                u32::MAX,
-                num_a,
-                num_b
-            )));
-        }
-
-        if num_a == 0 {
-            return self.create_empty_buffer(a.schema().clone());
-        }
-
-        // Verify schemas have compatible types (ignore column names for Datalog negation)
         if !self.schemas_type_compatible(a.schema(), b.schema()) {
             return Err(XlogError::Kernel(format!(
                 "Diff requires compatible schemas: {:?} vs {:?}",
@@ -1147,380 +1205,178 @@ impl super::CudaKernelProvider {
                 b.schema()
             )));
         }
-
-        if a.arity() == 0 {
-            // 0-arity set difference: {()} - empty = {()}, {()} - {()} = empty.
-            if num_b == 0 {
-                return self.buffer_from_columns(Vec::new(), 1, a.schema().clone());
-            }
+        let unary = a.arity() == 1 && a.schema().column_type(0) == Some(ScalarType::U32);
+        let owned_a = self.prepare_diff_side(a, unary)?;
+        let left = DiffSide::new(owned_a.as_ref().unwrap_or(a))?;
+        if left.span == 0 {
             return self.create_empty_buffer(a.schema().clone());
         }
-
-        let col_type = a
-            .schema()
-            .column_type(0)
-            .ok_or_else(|| XlogError::Kernel("No columns".to_string()))?;
-
-        // Keep the single-column U32 fast path; all other cases use the
-        // deterministic byte-exact set-difference fallback.
-        if a.arity() == 1 && matches!(col_type, ScalarType::U32) && num_b != 0 {
-            return self.diff_gpu_u32(a, b);
-        }
-
-        self.diff_via_deterministic_set(a, b)
-    }
-
-    /// U32-optimized diff using GPU sort
-    fn diff_gpu_u32(&self, a: &CudaBuffer, b: &CudaBuffer) -> Result<CudaBuffer> {
-        // For multi-column U32 buffers, use deterministic set difference on all columns.
-        if a.arity() != 1 {
-            return self.diff_via_deterministic_set(a, b);
-        }
-
-        // Step 1: Reuse certified canonical sets directly; otherwise sort and
-        // dedup on-device.
-        let owned_a = if a.canonical_full_row_set_certified() {
-            None
-        } else {
-            let sorted_a = self.sort(a, &[0])?;
-            Some(self.dedup_sorted(&sorted_a, &[0])?)
-        };
-        let deduped_a = owned_a.as_ref().unwrap_or(a);
-
-        let owned_b = if b.canonical_full_row_set_certified() {
-            None
-        } else {
-            let sorted_b = self.sort(b, &[0])?;
-            Some(self.dedup_sorted(&sorted_b, &[0])?)
-        };
-        let deduped_b = owned_b.as_ref().unwrap_or(b);
-
-        let num_a = self.device_row_count(deduped_a)?;
-        let num_b = self.device_row_count(deduped_b)?;
-        if num_a > u32::MAX as usize || num_b > u32::MAX as usize {
-            return Err(XlogError::Kernel(format!(
-                "Diff supports at most {} rows per side (a={}, b={})",
-                u32::MAX,
-                num_a,
-                num_b
-            )));
-        }
-
-        if num_a == 0 {
+        let owned_b = self.prepare_diff_side(b, unary)?;
+        let right = DiffSide::new(owned_b.as_ref().unwrap_or(b))?;
+        if a.arity() == 0 && right.rows.cached_row_count().is_some_and(|n| n != 0) {
             return self.create_empty_buffer(a.schema().clone());
         }
-
-        let num_a = num_a as u32;
-        let num_b = num_b as u32;
-
-        // Step 2: Mark elements in a not in b using sorted_diff_mark kernel
-        let diff_mark_fn = self
-            .device
-            .inner()
-            .get_func(SET_OPS_MODULE, set_ops_kernels::SORTED_DIFF_MARK)
-            .ok_or_else(|| XlogError::Kernel("sorted_diff_mark kernel not found".to_string()))?;
-
-        // Get column data as u32 views
-        let a_col = deduped_a
-            .column(0)
-            .ok_or_else(|| XlogError::Kernel("A column 0 not found".to_string()))?;
-        let b_col = deduped_b
-            .column(0)
-            .ok_or_else(|| XlogError::Kernel("B column 0 not found".to_string()))?;
-
-        let a_view = self.column_as_u32_view(a_col, num_a as usize)?;
-        let b_view = self.column_as_u32_view(b_col, num_b as usize)?;
-
-        // Allocate mask for diff marking
-        let diff_mask = self.memory.alloc::<u8>(num_a as usize)?;
-
-        // Launch diff mark kernel
-        let block_size = 256u32;
-        let grid_size = num_a.div_ceil(block_size);
-        let config = LaunchConfig {
-            grid_dim: (grid_size, 1, 1),
-            block_dim: (block_size, 1, 1),
-            shared_mem_bytes: 0,
-        };
-
-        // SAFETY: Kernel signature matches:
-        // sorted_diff_mark(a, a_len_device, a_cap, b, b_len_device, b_cap, in_diff)
-        // SAFETY: kernel arguments match the PTX signature; device buffers were allocated with sufficient size
-        unsafe {
-            diff_mark_fn.clone().launch(
-                config,
-                (
-                    &a_view,
-                    deduped_a.num_rows_device(),
-                    num_a,
-                    &b_view,
-                    deduped_b.num_rows_device(),
-                    num_b,
-                    &diff_mask,
-                ),
-            )
-        }
-        .map_err(|e| XlogError::Kernel(format!("sorted_diff_mark failed: {}", e)))?;
-
-        // Compute prefix sum of diff mask on GPU.
-        let device = self.device.inner();
-        let num_blocks = grid_size;
-        let d_prefix_sum = self.memory.alloc::<u32>(num_a as usize)?;
-        let mut d_block_sums = self.memory.alloc::<u32>(num_blocks as usize)?;
-
-        let phase1_fn = device
-            .get_func(SCAN_MODULE, scan_kernels::MULTIBLOCK_SCAN_PHASE1)
-            .ok_or_else(|| {
-                XlogError::Kernel("Failed to get multiblock_scan_phase1 kernel".to_string())
-            })?;
-
-        // SAFETY: multiblock_scan_phase1(const uint8_t* mask, uint32_t* prefix_sum, uint32_t* block_sums, uint32_t n)
-        unsafe {
-            phase1_fn.clone().launch(
-                LaunchConfig {
-                    grid_dim: (num_blocks, 1, 1),
-                    block_dim: (block_size, 1, 1),
-                    shared_mem_bytes: 0,
-                },
-                (&diff_mask, &d_prefix_sum, &d_block_sums, num_a),
-            )
-        }
-        .map_err(|e| XlogError::Kernel(format!("multiblock_scan_phase1 failed: {}", e)))?;
-
-        let mut scan_scratch = Vec::new();
-        if num_blocks > 1 {
-            let mut block_sums_view = d_block_sums.slice_mut(0..num_blocks as usize);
-            if let Err(err) = self.multiblock_scan_u32_view_inplace_async_keep_scratch(
-                &mut block_sums_view,
-                num_blocks,
-                &mut scan_scratch,
-            ) {
-                let _ = self.device.synchronize();
-                return Err(err);
-            }
-
-            let phase3_fn = match device.get_func(SCAN_MODULE, scan_kernels::MULTIBLOCK_SCAN_PHASE3)
-            {
-                Some(func) => func,
-                None => {
-                    let _ = self.device.synchronize();
-                    return Err(XlogError::Kernel(
-                        "Failed to get multiblock_scan_phase3 kernel".to_string(),
-                    ));
-                }
-            };
-
-            // SAFETY: multiblock_scan_phase3(uint32_t* prefix_sum, const uint32_t* block_offsets, uint32_t n)
-            let launch_res = unsafe {
-                phase3_fn.clone().launch(
-                    LaunchConfig {
-                        grid_dim: (num_blocks, 1, 1),
-                        block_dim: (block_size, 1, 1),
-                        shared_mem_bytes: 0,
-                    },
-                    (&d_prefix_sum, &d_block_sums, num_a),
-                )
-            };
-            if let Err(e) = launch_res {
-                let _ = self.device.synchronize();
-                return Err(XlogError::Kernel(format!(
-                    "multiblock_scan_phase3 failed: {}",
-                    e
-                )));
-            }
-        }
-
-        if !(self.memory.uses_stream_ordered_async_mempool()
-            && deduped_a.has_only_owned_columns()
-            && deduped_b.has_only_owned_columns())
+        if right.span == 0
+            && left.rows.canonical_full_row_set_certified()
+            && left.rows.cached_row_count() == Some(left.span)
+            && left.rows.num_rows() == u64::from(left.span)
         {
-            self.device.synchronize()?;
-        }
-        drop(scan_scratch);
-
-        let d_out_count = self.capture_compact_count(&d_prefix_sum, &diff_mask, num_a)?;
-        let mut result = self.compact_buffer_by_device_mask_device_count(
-            deduped_a,
-            &diff_mask,
-            &d_prefix_sum,
-            d_out_count,
-        )?;
-        result.certify_canonical_full_row_set();
-        Ok(result)
-    }
-
-    /// General-arity deterministic full-row set difference (a \ b) on the GPU.
-    ///
-    /// Pipeline:
-    ///   1. Dedup both sides to set semantics (`a` and `b` may carry
-    ///      duplicates from upstream union/concat steps).
-    ///   2. Sort `b` by all columns using the typed multi-column sort.
-    ///   3. Per-row binary search of each `a` row against sorted `b` using
-    ///      the same typed comparator — `mark_diff_full_row_typed_sorted`.
-    ///   4. Multi-block exclusive scan on the keep mask.
-    ///   5. Column-wise gather via the existing
-    ///      `compact_buffer_by_device_mask_device_count` helper.
-    ///
-    /// The typed comparator agrees with the multi-column sort's order
-    /// convention (signed-int sign-flip; float total-order normalization),
-    /// so the binary search converges. Equality under the typed comparator
-    /// is bytewise equality, which is the same set semantics used by the
-    /// host-side `BTreeSet<Vec<u8>>` fallback this method replaces.
-    ///
-    /// Recursive Datalog evaluation relies on stable delta subtraction for
-    /// fixpoint convergence. This path deliberately avoids the GPU hash
-    /// anti-join (whose unordered parallel probe path can leak
-    /// nondeterminism into recursive fixed-point convergence).
-    fn diff_via_deterministic_set(&self, a: &CudaBuffer, b: &CudaBuffer) -> Result<CudaBuffer> {
-        // Step 1: dedup both inputs to set semantics. Borrow already-certified
-        // canonical sets directly to avoid redundant sorts and copies; otherwise
-        // route through `dedup_full_row_deterministic` regardless of arity so
-        // the dedup step and the diff-probe typed comparator agree on equality
-        // even for single-column float buffers.
-        let owned_a = if a.canonical_full_row_set_certified() {
-            None
-        } else {
-            Some(self.dedup_full_row_deterministic(a)?)
-        };
-        let deduped_a = owned_a.as_ref().unwrap_or(a);
-
-        let owned_b = if b.canonical_full_row_set_certified() {
-            None
-        } else {
-            Some(self.dedup_full_row_deterministic(b)?)
-        };
-        let sorted_b = owned_b.as_ref().unwrap_or(b);
-
-        let a_rows = self.device_row_count(deduped_a)? as u32;
-        let b_rows = self.device_row_count(sorted_b)? as u32;
-        if a_rows == 0 {
-            return self.create_empty_buffer(a.schema().clone());
-        }
-        if b_rows == 0 {
             return match owned_a {
-                Some(buf) => Ok(buf),
+                Some(buffer) => Ok(buffer),
                 None => self.clone_buffer(a),
             };
         }
-        let arity = deduped_a.arity();
-        if arity == 0 {
-            // 0-arity: {()} - {()} = empty.
-            return self.create_empty_buffer(a.schema().clone());
-        }
+        self.diff_canonical_sets(&left, &right, unary)
+    }
 
-        // Step 2: both inputs are now certified sorted unique under the same
-        // typed comparator the diff probe uses — no extra sort is needed.
-
-        // Step 3: build the typed per-column descriptor arrays for the
-        // diff kernel — ptrs and sizes per column for both a and b, plus
-        // the type code per column (used by the typed comparator).
-        let schema = deduped_a.schema().clone();
-        let device = self.device.inner();
-
-        let mut a_col_ptrs: Vec<u64> = Vec::with_capacity(arity);
-        let mut b_col_ptrs: Vec<u64> = Vec::with_capacity(arity);
-        let mut col_sizes: Vec<u32> = Vec::with_capacity(arity);
-        let mut col_types: Vec<u8> = Vec::with_capacity(arity);
-        for col_idx in 0..arity {
-            let a_col = deduped_a.column(col_idx).ok_or_else(|| {
-                XlogError::Kernel(format!("diff_full_row: a column {} missing", col_idx))
-            })?;
-            let b_col = sorted_b.column(col_idx).ok_or_else(|| {
-                XlogError::Kernel(format!("diff_full_row: b column {} missing", col_idx))
-            })?;
-            let ty = schema.column_type(col_idx).ok_or_else(|| {
-                XlogError::Kernel(format!("diff_full_row: column {} type missing", col_idx))
-            })?;
-            a_col_ptrs.push(*a_col.device_ptr());
-            b_col_ptrs.push(*b_col.device_ptr());
-            col_sizes.push(ty.size_bytes() as u32);
-            col_types.push(scalar_type_code_dedup(ty));
-        }
-
-        let ptr_bytes = arity * std::mem::size_of::<u64>();
-        let size_bytes = arity * std::mem::size_of::<u32>();
-        let mut meta_host = Vec::with_capacity(ptr_bytes * 2 + size_bytes + arity);
-        for &ptr in &a_col_ptrs {
-            meta_host.extend_from_slice(&ptr.to_le_bytes());
-        }
-        for &ptr in &b_col_ptrs {
-            meta_host.extend_from_slice(&ptr.to_le_bytes());
-        }
-        for &sz in &col_sizes {
-            meta_host.extend_from_slice(&sz.to_le_bytes());
-        }
-        meta_host.extend_from_slice(&col_types);
-        let mut d_meta = self.memory.alloc::<u8>(meta_host.len())?;
-        let mut meta_write = self
-            .htod_launch_metadata_async_copy_into(&meta_host, &mut d_meta)
-            .map_err(|e| XlogError::Kernel(format!("diff_full_row metadata upload: {}", e)))?;
-        let d_a_ptrs = d_meta.slice(0..ptr_bytes);
-        let d_b_ptrs = d_meta.slice(ptr_bytes..ptr_bytes * 2);
-        let d_sizes = d_meta.slice(ptr_bytes * 2..ptr_bytes * 2 + size_bytes);
-        let d_types = d_meta.slice(ptr_bytes * 2 + size_bytes..meta_host.len());
-
-        let block_size = 256u32;
-        let grid = a_rows.div_ceil(block_size);
-        let cfg = LaunchConfig {
-            grid_dim: (grid, 1, 1),
-            block_dim: (block_size, 1, 1),
+    fn diff_canonical_sets(
+        &self,
+        left: &DiffSide<'_>,
+        right: &DiffSide<'_>,
+        unary: bool,
+    ) -> Result<CudaBuffer> {
+        let n = left.span;
+        let mut mask = self.memory.alloc::<u8>(n as usize)?;
+        let config = LaunchConfig {
+            grid_dim: (n.div_ceil(256), 1, 1),
+            block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
-
-        let d_keep_mask = self.memory.alloc::<u8>(a_rows as usize)?;
-        let diff_fn = device
-            .get_func(DEDUP_MODULE, dedup_kernels::MARK_DIFF_FULL_ROW_TYPED_SORTED)
-            .ok_or_else(|| {
-                XlogError::Kernel("mark_diff_full_row_typed_sorted kernel not found".to_string())
-            })?;
-        // SAFETY: kernel signature matches:
-        //   mark_diff_full_row_typed_sorted(a_col_ptrs, b_col_ptrs, col_sizes,
-        //       col_types, num_cols, num_a_device, num_b, a_cap, keep_mask)
-        unsafe {
-            diff_fn.clone().launch(
-                cfg,
-                (
-                    &d_a_ptrs,
-                    &d_b_ptrs,
-                    &d_sizes,
-                    &d_types,
-                    arity as u32,
-                    deduped_a.num_rows_device(),
-                    b_rows,
-                    a_rows,
-                    &d_keep_mask,
-                ),
-            )
+        let marked = if unary && right.span > 0 {
+            self.mark_diff_u32(left, right, config, &mut mask)
+        } else {
+            self.mark_diff_typed(left, right, config, &mut mask)
+        };
+        // The scan fences non-stream-ordered storage. External owners need a
+        // fence before their borrowed column addresses can go out of scope.
+        let scanned = marked.and_then(|()| self.scan_mask_to_prefix_with_count(&mask, n));
+        if scanned.is_err() || !right.rows.has_only_owned_columns() {
+            self.device.synchronize()?;
         }
-        .map_err(|e| XlogError::Kernel(format!("mark_diff_full_row_typed_sorted launch: {}", e)))?;
-
-        // Step 4 + 5: scan + column-wise gather of kept a rows. The compaction's
-        // `dtoh_scalar_untracked` syncs the FIFO stream before `d_meta` drops;
-        // resolve `meta_write` afterwards to recycle its pinned slab with zero wait.
-        let (d_prefix_sum, d_out_count) =
-            match self.scan_mask_to_prefix_with_count(&d_keep_mask, a_rows) {
-                Ok(scanned) => scanned,
-                Err(err) => {
-                    let _ = self.device.synchronize();
-                    return Err(err);
-                }
-            };
-
-        let mut result = self.compact_buffer_by_device_mask_device_count(
-            deduped_a,
-            &d_keep_mask,
-            &d_prefix_sum,
-            d_out_count,
-        )?;
-        meta_write
-            .resolve()
-            .map_err(|e| XlogError::Kernel(format!("diff_full_row metadata resolve: {}", e)))?;
-        if deduped_a.canonical_col0_strictly_ascending() {
+        let (prefix, count) = scanned?;
+        let compacted = self.compact_masked_prefix(left.rows, &mask, &prefix, count, None);
+        if compacted.is_err() {
+            // An allocation can fail after earlier columns have been enqueued.
+            self.device.synchronize()?;
+        }
+        let mut result = compacted?;
+        if left.rows.canonical_col0_strictly_ascending() {
             result.certify_canonical_col0_strictly_ascending();
         } else {
             result.certify_canonical_full_row_set();
         }
         Ok(result)
+    }
+
+    fn prepare_diff_side(&self, input: &CudaBuffer, unary: bool) -> Result<Option<CudaBuffer>> {
+        if input.num_rows_device().len() != 1 {
+            return Err(XlogError::Kernel(
+                "Difference requires a scalar row count".into(),
+            ));
+        }
+        if input.canonical_full_row_set_certified() {
+            return Ok(None);
+        }
+        self.validated_logical_row_count(input)?;
+        if input.arity() == 0 {
+            return Ok(None);
+        }
+        if unary {
+            let sorted = self.sort(input, &[0])?;
+            return self.dedup_sorted(&sorted, &[0]).map(Some);
+        }
+        self.dedup_full_row_deterministic(input).map(Some)
+    }
+
+    fn mark_diff_u32(
+        &self,
+        a: &DiffSide<'_>,
+        b: &DiffSide<'_>,
+        config: LaunchConfig,
+        mask: &mut TrackedCudaSlice<u8>,
+    ) -> Result<()> {
+        let kernel = self
+            .device
+            .inner()
+            .get_func(SET_OPS_MODULE, set_ops_kernels::SORTED_DIFF_MARK)
+            .ok_or_else(|| XlogError::Kernel("sorted_diff_mark kernel not found".into()))?;
+        let left = self.column_as_u32_view(&a.rows.columns()[0], a.span as usize)?;
+        let right = self.column_as_u32_view(&b.rows.columns()[0], b.span as usize)?;
+        // SAFETY: sorted_diff_mark clamps both device counts to their checked
+        // spans and writes exactly a.span bytes to the mask.
+        unsafe {
+            kernel.clone().launch(
+                config,
+                (
+                    &left,
+                    a.rows.num_rows_device(),
+                    a.span,
+                    &right,
+                    b.rows.num_rows_device(),
+                    b.span,
+                    mask,
+                ),
+            )
+        }
+        .map_err(|e| XlogError::Kernel(format!("sorted_diff_mark failed: {e}")))
+    }
+
+    fn mark_diff_typed(
+        &self,
+        a: &DiffSide<'_>,
+        b: &DiffSide<'_>,
+        config: LaunchConfig,
+        mask: &mut TrackedCudaSlice<u8>,
+    ) -> Result<()> {
+        let kernel = self
+            .device
+            .inner()
+            .get_func(DEDUP_MODULE, dedup_kernels::MARK_DIFF_FULL_ROW_TYPED_SORTED)
+            .ok_or_else(|| {
+                XlogError::Kernel("mark_diff_full_row_typed_sorted kernel not found".into())
+            })?;
+        let arity = a.rows.arity();
+        let width = u32::try_from(arity)
+            .map_err(|_| XlogError::Kernel("Difference arity exceeds u32".into()))?;
+        let ranges = (arity > DIFF_COLUMNS_PER_GROUP)
+            .then(|| self.memory.alloc::<u64>(a.span as usize))
+            .transpose()?;
+        let range_ptr = ranges.as_ref().map_or(0, |slice| *slice.device_ptr());
+        // A nullary row still has one probe, with an empty comparison key.
+        let launches = (0..arity.max(1))
+            .step_by(DIFF_COLUMNS_PER_GROUP)
+            .try_for_each(|start| {
+                let columns = DiffColumns::group(a.rows, b.rows, start);
+                // SAFETY: DiffColumns matches dedup.cu by value. Both sets and
+                // their counts stay live through the probes. Successive groups
+                // share one stream and one (lo, hi) pair per left row. A single
+                // group never dereferences range_ptr.
+                unsafe {
+                    kernel.clone().launch(
+                        config,
+                        (
+                            columns,
+                            start as u32,
+                            width,
+                            a.rows.num_rows_device(),
+                            a.span,
+                            b.rows.num_rows_device(),
+                            b.span,
+                            range_ptr,
+                            &mut *mask,
+                        ),
+                    )
+                }
+                .map_err(|e| {
+                    XlogError::Kernel(format!("mark_diff_full_row_typed_sorted failed: {e}"))
+                })
+            });
+        if ranges.is_some()
+            && (launches.is_err() || !self.memory.uses_stream_ordered_async_mempool())
+        {
+            self.device.synchronize()?;
+        }
+        launches
     }
 
     /// Public deterministic full-row dedup with totalOrder-bytewise
@@ -1810,12 +1666,12 @@ impl super::CudaKernelProvider {
             return Ok(sorted);
         }
 
-        let mut result = self.compact_buffer_by_device_mask_device_count_known(
+        let mut result = self.compact_masked_prefix(
             &sorted,
             &d_unique_mask,
             &d_prefix_sum,
             d_out_count,
-            Some(u64::from(unique_rows)),
+            Some(unique_rows),
         )?;
         result.certify_canonical_full_row_set();
         Ok(result)
@@ -2070,8 +1926,7 @@ impl super::CudaKernelProvider {
 
     /// Run the multi-block exclusive-scan pipeline on a u8 mask of length
     /// `n` and return the per-row prefix-sum buffer plus a device-resident
-    /// scalar with the total number of marked rows. Mirrors the helper
-    /// pattern already used by `diff_gpu_u32` and `dedup_sorted`.
+    /// scalar with the total number of marked rows.
     fn scan_mask_to_prefix_with_count(
         &self,
         d_mask: &impl DeviceRead<u8>,

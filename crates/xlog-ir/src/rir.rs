@@ -517,8 +517,11 @@ pub enum RirNode {
     TensorMaskedJoin {
         /// Name of the mask tensor registered in the runtime.
         mask_name: String,
-        /// Arity of the relation schema participating in the tensorized join.
+        /// Size of each mask axis, including all catalogued relations.
         schema_size: usize,
+        /// Declared widths of the left and right body atoms. The right
+        /// columns in `head_projection` start after the entire left atom.
+        body_arities: [usize; 2],
         /// Left-side join key columns within the body schema.
         left_keys: Vec<usize>,
         /// Right-side join key columns within the body schema.

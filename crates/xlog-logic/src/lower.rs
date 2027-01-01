@@ -2644,41 +2644,23 @@ impl Lowerer {
                 rule.body.len()
             )));
         }
-        for (idx, lit) in rule.body.iter().enumerate() {
-            match lit {
-                BodyLiteral::Positive(_) => {}
-                _ => {
-                    return Err(allocations.compilation_error(format_args!(
-                        "learnable rule '{}' body[{}]: only positive atoms allowed",
-                        rule.mask_name, idx
-                    )));
-                }
-            }
-        }
+        let mut atom = |idx: usize| match &rule.body[idx] {
+            BodyLiteral::Positive(atom) => Ok(atom),
+            _ => Err(allocations.compilation_error(format_args!(
+                "learnable rule '{}' body[{}]: only positive atoms allowed",
+                rule.mask_name, idx
+            ))),
+        };
+        let left_atom = atom(0)?;
+        let right_atom = atom(1)?;
+        let left_arity = left_atom.terms.len();
+        let right_arity = right_atom.terms.len();
 
         // Sort by RelId for deterministic tensor dimension mapping.
         allocations.vector::<(RelId, String)>(self.rel_ids.len())?;
         for name in self.rel_ids.keys() {
             allocations.acquire(name.len() as u64)?;
         }
-        allocations.vector::<usize>(
-            rule.body[0]
-                .atom()
-                .unwrap()
-                .terms
-                .len()
-                .checked_mul(rule.body[1].atom().unwrap().terms.len())
-                .ok_or_else(|| XlogError::allocation_extent_overflow("learnable join keys"))?,
-        )?;
-        allocations.vector::<usize>(
-            rule.body[0]
-                .atom()
-                .unwrap()
-                .terms
-                .len()
-                .checked_mul(rule.body[1].atom().unwrap().terms.len())
-                .ok_or_else(|| XlogError::allocation_extent_overflow("learnable join keys"))?,
-        )?;
         let mut rel_index: Vec<(RelId, String)> = self
             .rel_ids()
             .iter()
@@ -2688,37 +2670,24 @@ impl Lowerer {
         let schema_size = rel_index.len();
 
         let (left_keys, right_keys) =
-            self.extract_template_join_keys(&rule.body[0], &rule.body[1], allocations)?;
+            Self::extract_template_join_keys(left_atom, right_atom, allocations)?;
 
         allocations.acquire(rule.head.predicate.len() as u64)?;
         let head_rel_name = rule.head.predicate.clone();
         // Allocate lazily because head-only predicates may not have a RelId yet.
         let head_rel_id = self.get_or_create_rel_id_with_owner(&head_rel_name, allocations)?;
 
-        // Compute head projection: map head variables to join result columns.
-        // Join result layout: [left_col_0..left_col_n, right_col_0..right_col_m].
-        let left_atom = rule.body[0].atom().unwrap();
-        let right_atom = rule.body[1].atom().unwrap();
-        let left_arity = left_atom.terms.len();
-
-        // Build variable -> first-occurrence column mapping over joined result
+        // Project each head variable from its first occurrence in the joined
+        // row. The right atom follows all left columns, including unused ones.
         let mut var_to_col: HashMap<String, usize> = HashMap::new();
-        for (i, term) in left_atom.terms.iter().enumerate() {
+        let columns = left_atom.terms.iter().chain(&right_atom.terms);
+        for (i, term) in columns.enumerate() {
             if let Some(name) = term.variable_name() {
                 allocations.acquire(name.len() as u64)?;
                 if !var_to_col.contains_key(name) && var_to_col.len() == var_to_col.capacity() {
                     allocations.hash::<String, usize>(var_to_col.len() + 1)?;
                 }
                 var_to_col.entry(name.to_string()).or_insert(i);
-            }
-        }
-        for (i, term) in right_atom.terms.iter().enumerate() {
-            if let Some(name) = term.variable_name() {
-                allocations.acquire(name.len() as u64)?;
-                if !var_to_col.contains_key(name) && var_to_col.len() == var_to_col.capacity() {
-                    allocations.hash::<String, usize>(var_to_col.len() + 1)?;
-                }
-                var_to_col.entry(name.to_string()).or_insert(left_arity + i);
             }
         }
 
@@ -2773,6 +2742,7 @@ impl Lowerer {
         Ok(RirNode::TensorMaskedJoin {
             mask_name: rule.mask_name.clone(),
             schema_size,
+            body_arities: [left_arity, right_arity],
             left_keys,
             right_keys,
             rel_index,
@@ -2786,17 +2756,17 @@ impl Lowerer {
     /// Extract join keys from two body literals' shared variables.
     /// For `b1(X, Z), b2(Z, Y)`, the shared variable Z gives left_keys=[1], right_keys=[0].
     fn extract_template_join_keys(
-        &self,
-        left: &BodyLiteral,
-        right: &BodyLiteral,
+        left_atom: &Atom,
+        right_atom: &Atom,
         allocations: &mut LoweringAllocations<'_, '_>,
     ) -> Result<(Vec<usize>, Vec<usize>)> {
-        let left_atom = left.atom().ok_or_else(|| {
-            allocations.compilation_error(format_args!("Learnable body[0] is not an atom"))
-        })?;
-        let right_atom = right.atom().ok_or_else(|| {
-            allocations.compilation_error(format_args!("Learnable body[1] is not an atom"))
-        })?;
+        let key_capacity = left_atom
+            .terms
+            .len()
+            .checked_mul(right_atom.terms.len())
+            .ok_or_else(|| XlogError::allocation_extent_overflow("learnable join keys"))?;
+        allocations.vector::<usize>(key_capacity)?;
+        allocations.vector::<usize>(key_capacity)?;
 
         let mut left_keys = Vec::new();
         let mut right_keys = Vec::new();

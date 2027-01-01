@@ -1817,6 +1817,9 @@ class DeviceRelation:
 
     Only rows below the logical count are valid. Repeated imports of one
     column share its storage. The exported storage is isolated from the session.
+    Pass the table directly to logic inputs in the same GpuContext to preserve
+    the count, including for a zero-column relation. Native column sequences
+    use the live prefix. Plain DLPack tensors use their full declared shape.
     """
 
     @property
@@ -1925,6 +1928,9 @@ class GpuContext:
     def sat_session(
         self, clauses: Sequence[Sequence[int]], *, num_vars: Optional[int] = None
     ) -> GpuSatSession: ...
+    def host_transfer_stats(self) -> dict[str, int]:
+        """Shared payload, metadata, kernel launch and observation counters."""
+        ...
     def memory_stats(self) -> dict[str, Any]: ...
 
 class LogicProgram:
@@ -1962,7 +1968,9 @@ class CompiledLogicProgram:
         """Evaluate the program, optionally supplying DLPack input relations and
         fail-closed execution quotas.
 
-        *dlpack_inputs* maps relation name → sequence of DLPack column capsules.
+        *dlpack_inputs* maps each relation name to a DeviceRelation from the
+        same GpuContext or to a sequence of CUDA columns. Native tables and
+        columns validate their current device count before evaluation.
         Optional execution quotas enforce per-call memory, fixpoint iteration,
         per-relation tuple, total live-store tuple, and host-boundary wall-clock
         time limits. Returns a :class:`LogicEvalResult` containing one
@@ -1989,14 +1997,14 @@ class CompiledLogicProgram:
     def evaluate_conditioned(
         self,
         prob_source: str,
-        dlpack_inputs: Optional[dict[str, Sequence[Any]]] = None,
+        dlpack_inputs: Optional[dict[str, Union[DeviceRelation, Sequence[Any]]]] = None,
         memory_mb: Optional[int] = None,
     ) -> EpistemicEvalResult:
         """Run this epistemic program and condition an exact query on what it knows.
 
         Optional ``dlpack_inputs`` supplies caller-side CUDA input relations to the
         epistemic program before computing the accepted world view, using the same
-        ``{relation_name: [col_tensor, ...]}`` format as :meth:`evaluate`. When
+        table or column sequence format as :meth:`evaluate`. When
         omitted, only facts declared in this program's own source feed the world view.
         If no world view is accepted, this method raises ``RuntimeError`` fail-closed
         rather than falling back to the unconditioned prior. Call
@@ -2007,7 +2015,7 @@ class CompiledLogicProgram:
     def prepare_conditioned(
         self,
         prob_source: str,
-        dlpack_inputs: Optional[dict[str, Sequence[Any]]] = None,
+        dlpack_inputs: Optional[dict[str, Union[DeviceRelation, Sequence[Any]]]] = None,
         memory_mb: Optional[int] = None,
     ) -> CompiledConditionedProgram:
         """Compile accepted evidence and an exact probabilistic circuit once.
@@ -2020,7 +2028,7 @@ class CompiledLogicProgram:
         ...
 
     def epistemic_evidence(
-        self, dlpack_inputs: Optional[dict[str, Sequence[Any]]] = None
+        self, dlpack_inputs: Optional[dict[str, Union[DeviceRelation, Sequence[Any]]]] = None
     ) -> EpistemicEvidence:
         """Run this epistemic program and report what its world view accepted.
 
@@ -2077,6 +2085,10 @@ class LogicRelationSession:
     Failed delta preparation leaves base rows and evidence unchanged. Ordinary
     plans can discard a consumed cache and rebuild it on the next evaluate().
     WFS deltas recompute both bounds before replacing the previous snapshot.
+    Column arguments accept a DeviceRelation from the same GpuContext or a
+    sequence of CUDA columns. Finish external writes before use. Validating
+    a native table reads its scalar count. Replacements and native inserts
+    detach stored rows from the caller's writable allocations.
     """
 
     def fork_cow(self) -> LogicRelationSession:
@@ -2088,7 +2100,7 @@ class LogicRelationSession:
         ...
 
     def put_relation(self, name: str, dlpack_columns: Any) -> None:
-        """Snapshot DLPack columns into a persistent session relation."""
+        """Snapshot a native table or sequence of CUDA columns into the session."""
         ...
 
     def put_relation_rows(self, name: str, rows: Sequence[Sequence[str]]) -> None:
@@ -2153,8 +2165,9 @@ class LogicRelationSession:
         """Compute the upper bound minus the lower bound on CUDA without consuming the snapshot.
 
         Only the prefix selected by row_count is valid. The result owns its
-        storage independently of the session. Computing the difference can
-        read scalar counts. Exporting the columns leaves row_count on CUDA.
+        storage independently of the session. The difference keeps counts
+        on CUDA for certified sorted sets. Sorting other inputs can read
+        scalar counts. Exporting the columns leaves row_count on CUDA.
         """
         ...
 
@@ -2221,7 +2234,7 @@ class LogicRelationSession:
         """Apply a batch of relation deltas with device-side coalescing.
 
         Each update dictionary contains ``name`` plus optional
-        ``insert_columns`` and ``delete_columns`` DLPack column sequences. The
+        ``insert_columns`` and ``delete_columns`` tables or column sequences. The
         dictionaries reject unknown keys. A fully canceled batch is a no-op and
         emits no callback or generation increment. Returned stats include ``input_delta_count``,
         ``coalesced_insert_rows``, ``coalesced_delete_rows``, and
@@ -3124,6 +3137,14 @@ class IlpProgramFactory:
     """Factory for compiling ILP programs."""
 
     @staticmethod
+    def replace_learnable_rule(source: str, mask_name: str, rule: str) -> str:
+        """Substitute one named learnable declaration, preserving surrounding text.
+
+        Raises ValueError for invalid source syntax or a missing or ambiguous mask.
+        """
+        ...
+
+    @staticmethod
     def compile(
         source: str,
         device: int = 0,
@@ -3399,12 +3420,18 @@ class CompiledIlpProgram:
     ) -> list[dict[str, Any]]:
         """Return valid candidate dicts for *mask_name*.
 
+        Relations with a known schema are eligible only in positions whose
+        template arity they match. IDs follow catalog order after pruning.
         Each dict has keys ``{id, i, j, k, left_name, right_name, head_name}``.
         """
         ...
 
     def commit_induced_rule(self, rule_source: str) -> None:
-        """Append *rule_source* to the base program and recompile."""
+        """Remove templates, append the rule and evaluate on the existing provider.
+
+        On success, uploaded relations persist and candidate IDs, masks and
+        tags are reset. On failure, the previous program remains usable.
+        """
         ...
 
     def induce_exact_native(

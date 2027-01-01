@@ -181,10 +181,12 @@ valid = torch.arange(rows.capacity, device=values.device) < count.long()
 
 Only entries selected by `valid` represent rows. For a predicate with no
 columns, the count alone distinguishes an empty set from one empty tuple.
-Two-valued predicates return a typed empty relation. Computing the difference
-can read scalar counts and upload kernel metadata. Exporting columns and the
-count through DLPack performs no host read. Use `take_device_bounds` to take
-ownership of both existing bounds instead of computing a difference.
+Two-valued predicates return a typed empty relation. When both bounds are
+certified sorted sets, the difference uses their CUDA counts and passes
+column descriptors as kernel arguments. The output capacity can exceed its
+logical count. Sorting other inputs may read scalar counts. Exporting the
+columns and count through DLPack performs no host read. Use
+`take_device_bounds` to take ownership of both existing bounds.
 
 A changed WFS batch recomputes both bounds before commit. A rejected
 batch preserves the base inputs and the previous WFS snapshot. Use
@@ -282,10 +284,12 @@ the current evaluated snapshot.
 
 For an isolated measurement, subtract two readings of
 `session.untracked_metadata_dtoh_count()` to count provider metadata reads.
-`host_transfer_stats()` reports tracked payload transfers separately.
-Sessions of one compiled program share a provider. Its counters exclude
-copies issued directly through CUDA. Use a device trace for end-to-end
-transfer claims.
+`session.host_transfer_stats()` reports tracked payload transfers separately.
+`context.host_transfer_stats()` also reports metadata reads, launch metadata
+uploads and final observation reads. These counters cover all sessions on
+the provider, including SAT. Measure with other users of that context idle.
+Direct CUDA copies can bypass the counters. Use a device trace for
+end-to-end transfer claims.
 
 ## Forking a session
 
@@ -354,6 +358,82 @@ the call raises `BufferError` and leaves the snapshot in place. Pass
 may synchronize the device. Consumer writes to the returned columns or counts
 cannot change later evaluations or other branches. Keep the counts intact to
 preserve the prefix lengths. Evaluation itself may read GPU metadata.
+
+### Reusing a table as logic input
+
+Programs compiled by the same `GpuContext` can pass a `DeviceRelation`
+directly to `evaluate`, session replacements, or relation deltas. The input
+uses the current logical row count. Passing the table also preserves the
+truth value of a relation that has zero columns.
+
+```python
+context = pyxlog.GpuContext(memory_mb=512)
+source = context.compile_logic("""
+    #pragma epistemic_mode = faeel
+    pred edge(u32, u32, u32).
+    pred cyc(u32, u32).
+    cyc(K, X) :- edge(K, X, Y), not know cyc(K, Y).
+    ?- cyc(K, X).
+""").session()
+source.put_relation_rows("edge", [["7", "1", "2"], ["7", "2", "1"], ["19", "2", "1"]])
+source.evaluate()
+rows = source.undefined_buffer("cyc")
+target = context.compile_logic("pred uncertain(u32, u32). ?- uncertain(K, X).")
+result = target.evaluate(dlpack_inputs={"uncertain": rows})
+assert result.queries[0].num_rows == 2
+```
+
+Pass `rows.columns` to keep every column or select and reorder individual
+columns in a sequence. Columns from one table share a count. A sequence of
+ordinary DLPack tensors uses their supplied shapes, including any padding in
+a full-capacity PyTorch view. When mixing native columns with other tensors,
+each native column supplies its live length and all lengths must agree.
+
+Finish external writes before the call and leave the input unchanged until
+it returns. The native view shares the CUDA allocations. Python validates the
+writable count against capacity with a scalar device-to-host read for a shared
+table, or one per independent native column in a mixed sequence. Persistent
+replacements and native insertions take a private device copy so subsequent
+writes cannot change stored facts. A different provider, invalid count or
+incompatible column type raises `RuntimeError` before updating the session.
+
+### Independent positive and negative evidence
+
+The lower bound is a subset of the upper bound. That gives three
+well-founded states per key. To represent all four Belnap states,
+store support and opposition in two independent relations. Enumerate
+the keys of interest in `domain` so a key can have neither sign.
+Here `S` selects a scenario and `X` selects a key.
+
+```python
+context = pyxlog.GpuContext()
+program = context.compile_logic("""
+pred domain(u32, u32).
+pred support(u32, u32).
+pred opposition(u32, u32).
+pred state(u32, u32, u32).
+state(S, X, 0) :- domain(S, X), not support(S, X), not opposition(S, X).
+state(S, X, 1) :- domain(S, X), support(S, X), not opposition(S, X).
+state(S, X, 2) :- domain(S, X), not support(S, X), opposition(S, X).
+state(S, X, 3) :- domain(S, X), support(S, X), opposition(S, X).
+?- state(S, X, V).
+""")
+session = program.session()
+session.put_relation_rows("domain", [["0", str(k)] for k in range(4)])
+session.put_relation_rows("support", [["0", "1"], ["0", "3"]])
+session.put_relation_rows("opposition", [["0", "2"], ["0", "3"]])
+session.evaluate()
+before = context.host_transfer_stats()
+states = session.take_device_bounds(["state"])["state"].lower
+codes = torch.from_dlpack(states.columns[2])
+count = torch.from_dlpack(states.row_count)
+assert context.host_transfer_stats() == before
+```
+
+Within the valid prefix, code 0 means neither, 1 support alone, 2
+opposition alone and 3 both. Use the first two columns to match codes
+to keys. Both signs can change in one `apply_relation_delta_batch`
+on a fork. The parent keeps its original evidence.
 
 ## Repeated SAT queries and minimal conflicts
 
