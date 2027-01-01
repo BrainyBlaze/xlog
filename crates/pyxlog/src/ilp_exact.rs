@@ -26,6 +26,7 @@ use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyT
 
 use xlog_core::{RelId, ScalarType, Schema};
 use xlog_cuda::device_runtime::StreamId;
+use xlog_cuda::dlpack::DlpackStreamTensor;
 use xlog_cuda::launch::LaunchRecorder;
 use xlog_cuda::memory::TrackedCudaSlice;
 use xlog_cuda::{CudaBuffer, CudaKernelProvider};
@@ -947,181 +948,6 @@ pub(crate) fn extract_f64_column(
     Ok(out)
 }
 
-fn parse_weighted_relations(
-    relations: &Bound<'_, PyAny>,
-    provider: &mut LazyProvider<'_>,
-    label: &str,
-) -> PyResult<(Vec<String>, Vec<WeightedPairRelation>)> {
-    let iter = relations.try_iter().map_err(|_| {
-        PyValueError::new_err(format!(
-            "{label}: relations must be a sequence of (name, arg0, arg1, prob) or (name, rows)"
-        ))
-    })?;
-    let mut names = Vec::new();
-    let mut parsed = Vec::new();
-    for (rel_idx, entry_res) in iter.enumerate() {
-        let entry = entry_res?;
-        let items: Vec<Bound<'_, PyAny>> = entry
-            .try_iter()
-            .map_err(|_| {
-                PyValueError::new_err(format!(
-                    "{label}: relations[{rel_idx}] must be a 4-tuple (name, arg0, arg1, prob) or 2-tuple (name, rows)"
-                ))
-            })?
-            .collect::<PyResult<Vec<_>>>()?;
-        let name: String = items
-            .first()
-            .ok_or_else(|| {
-                PyValueError::new_err(format!("{label}: relations[{rel_idx}] is empty"))
-            })?
-            .extract()
-            .map_err(|_| {
-                PyValueError::new_err(format!(
-                    "{label}: relations[{rel_idx}] name must be a string"
-                ))
-            })?;
-        if names.iter().any(|existing| existing == &name) {
-            return Err(PyValueError::new_err(format!(
-                "{label}: duplicate relation name {name:?}"
-            )));
-        }
-        let facts = match items.len() {
-            4 => {
-                let a0 = extract_u64_column(&items[1], provider, &format!("{label}[{name}].arg0"))?;
-                let a1 = extract_u64_column(&items[2], provider, &format!("{label}[{name}].arg1"))?;
-                let p = extract_f64_column(&items[3], provider, &format!("{label}[{name}].prob"))?;
-                if a0.len() != a1.len() || a0.len() != p.len() {
-                    return Err(PyValueError::new_err(format!(
-                        "{label}: relation {name:?} column lengths mismatch (arg0={}, arg1={}, prob={})",
-                        a0.len(),
-                        a1.len(),
-                        p.len()
-                    )));
-                }
-                a0.into_iter()
-                    .zip(a1)
-                    .zip(p)
-                    .map(|((x, y), prob)| WeightedPairFact::new(x, y, prob))
-                    .collect()
-            }
-            2 => {
-                let rows_iter = items[1].try_iter().map_err(|_| {
-                    PyValueError::new_err(format!(
-                        "{label}: relation {name:?} rows must be a sequence of (arg0, arg1, prob)"
-                    ))
-                })?;
-                let mut rows = Vec::new();
-                for (row_idx, row_res) in rows_iter.enumerate() {
-                    let (x, y, prob): (u64, u64, f64) = row_res?.extract().map_err(|_| {
-                        PyValueError::new_err(format!(
-                            "{label}: relation {name:?} row {row_idx} must be (u64, u64, float)"
-                        ))
-                    })?;
-                    rows.push(WeightedPairFact::new(x, y, prob));
-                }
-                rows
-            }
-            other => {
-                return Err(PyValueError::new_err(format!(
-                    "{label}: relations[{rel_idx}] expected 2 or 4 items, got {other}"
-                )));
-            }
-        };
-        names.push(name);
-        parsed.push(WeightedPairRelation {
-            rel_id: RelId(rel_idx as u32),
-            facts,
-        });
-    }
-    Ok((names, parsed))
-}
-
-fn parse_labeled_queries(
-    queries: &Bound<'_, PyAny>,
-    provider: &mut LazyProvider<'_>,
-    label: &str,
-) -> PyResult<Vec<LabeledPairQuery>> {
-    if let Ok(tuple) = queries.cast::<PyTuple>() {
-        if tuple.len() == 3 {
-            let first = tuple.get_item(0)?;
-            let is_columnar = first.hasattr("__dlpack__")? || !is_scalar_py_number(&first);
-            if is_columnar {
-                let a0 = extract_u64_column(&first, provider, &format!("{label}.arg0"))?;
-                let a1 =
-                    extract_u64_column(&tuple.get_item(1)?, provider, &format!("{label}.arg1"))?;
-                let y =
-                    extract_f64_column(&tuple.get_item(2)?, provider, &format!("{label}.label"))?;
-                if a0.len() != a1.len() || a0.len() != y.len() {
-                    return Err(PyValueError::new_err(format!(
-                        "{label}: columnar query lengths mismatch (arg0={}, arg1={}, label={})",
-                        a0.len(),
-                        a1.len(),
-                        y.len()
-                    )));
-                }
-                return Ok(a0
-                    .into_iter()
-                    .zip(a1)
-                    .zip(y)
-                    .map(|((x, z), lbl)| LabeledPairQuery::new(x, z, lbl))
-                    .collect());
-            }
-        }
-    }
-    let iter = queries.try_iter().map_err(|_| {
-        PyValueError::new_err(format!(
-            "{label}: queries must be (arg0_col, arg1_col, label_col) or sequence of (arg0, arg1, label)"
-        ))
-    })?;
-    let mut out = Vec::new();
-    for (idx, row_res) in iter.enumerate() {
-        let (x, y, lbl): (u64, u64, f64) = row_res?.extract().map_err(|_| {
-            PyValueError::new_err(format!("{label}: query[{idx}] must be (u64, u64, float)"))
-        })?;
-        out.push(LabeledPairQuery::new(x, y, lbl));
-    }
-    Ok(out)
-}
-
-fn parse_query_pairs(
-    query_pairs: &Bound<'_, PyAny>,
-    provider: &mut LazyProvider<'_>,
-    label: &str,
-) -> PyResult<Vec<(u64, u64)>> {
-    if let Ok(tuple) = query_pairs.cast::<PyTuple>() {
-        if tuple.len() == 2 {
-            let first = tuple.get_item(0)?;
-            let is_columnar = first.hasattr("__dlpack__")? || !is_scalar_py_number(&first);
-            if is_columnar {
-                let a0 = extract_u64_column(&first, provider, &format!("{label}.arg0"))?;
-                let a1 =
-                    extract_u64_column(&tuple.get_item(1)?, provider, &format!("{label}.arg1"))?;
-                if a0.len() != a1.len() {
-                    return Err(PyValueError::new_err(format!(
-                        "{label}: columnar query_pairs lengths mismatch (arg0={}, arg1={})",
-                        a0.len(),
-                        a1.len()
-                    )));
-                }
-                return Ok(a0.into_iter().zip(a1).collect());
-            }
-        }
-    }
-    let iter = query_pairs.try_iter().map_err(|_| {
-        PyValueError::new_err(format!(
-            "{label}: query_pairs must be (arg0_col, arg1_col) or sequence of (arg0, arg1)"
-        ))
-    })?;
-    let mut out = Vec::new();
-    for (idx, row_res) in iter.enumerate() {
-        let (x, y): (u64, u64) = row_res?.extract().map_err(|_| {
-            PyValueError::new_err(format!("{label}: query_pairs[{idx}] must be (u64, u64)"))
-        })?;
-        out.push((x, y));
-    }
-    Ok(out)
-}
-
 fn parse_soft_topology_str(raw: &str, label: &str) -> PyResult<SoftRuleTopology> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "chain" => Ok(SoftRuleTopology::Chain),
@@ -1264,8 +1090,10 @@ fn evaluate_soft_ensemble_and_grads_impl<'py>(
 ) -> PyResult<Py<PyAny>> {
     let label = "evaluate_soft_ensemble_and_grads";
     let parsed_semantics = parse_soft_ilp_semantics(semantics, beta)?;
-    let (rel_names, parsed_relations) = parse_weighted_relations(relations, provider, label)?;
-    let parsed_queries = parse_labeled_queries(queries, provider, label)?;
+    let raw_rels = collect_raw_relations(relations, label)?;
+    let (rel_names, parsed_relations) = parse_raw_relations_host(&raw_rels, provider, label)?;
+    let raw_queries = classify_raw_labeled_queries(queries)?;
+    let parsed_queries = parse_raw_labeled_queries_host(&raw_queries, provider, label)?;
     let parsed_rules = parse_soft_rules(rules, &rel_names, label)?;
     let parsed_logits = extract_f64_column(rule_logits, provider, &format!("{label}.rule_logits"))?;
     let ensemble = SoftRuleEnsemble {
@@ -1456,41 +1284,284 @@ fn is_dlpack_object(obj: &Bound<'_, PyAny>) -> PyResult<bool> {
     obj.hasattr("__dlpack__")
 }
 
-fn tuple_cols_are_dlpack(obj: &Bound<'_, PyAny>, expected_len: usize) -> PyResult<bool> {
-    let Ok(tuple) = obj.cast::<PyTuple>() else {
-        return Ok(false);
-    };
-    if tuple.len() != expected_len {
-        return Ok(false);
-    }
-    for i in 0..expected_len {
-        if !is_dlpack_object(&tuple.get_item(i)?)? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+enum RawRelationPayload<'py> {
+    Columns([Bound<'py, PyAny>; 3]),
+    Rows(Bound<'py, PyAny>),
 }
 
-fn relations_are_dlpack(relations: &Bound<'_, PyAny>) -> PyResult<bool> {
-    let Ok(iter) = relations.try_iter() else {
-        return Ok(false);
-    };
-    for entry_res in iter {
+struct RawRelationEntry<'py> {
+    name: String,
+    payload: RawRelationPayload<'py>,
+}
+
+enum RawPairsInput<'py> {
+    Columns([Bound<'py, PyAny>; 2]),
+    Rows(Bound<'py, PyAny>),
+}
+
+enum RawLabeledQueriesInput<'py> {
+    Columns([Bound<'py, PyAny>; 3]),
+    Rows(Bound<'py, PyAny>),
+}
+
+fn collect_raw_relations<'py>(
+    relations: &Bound<'py, PyAny>,
+    label: &str,
+) -> PyResult<Vec<RawRelationEntry<'py>>> {
+    let iter = relations.try_iter().map_err(|_| {
+        PyValueError::new_err(format!(
+            "{label}: relations must be a sequence of (name, arg0, arg1, prob) or (name, rows)"
+        ))
+    })?;
+    let mut out: Vec<RawRelationEntry<'py>> = Vec::new();
+    for (rel_idx, entry_res) in iter.enumerate() {
         let entry = entry_res?;
-        let Ok(entry_iter) = entry.try_iter() else {
-            return Ok(false);
-        };
-        let items: Vec<Bound<'_, PyAny>> = entry_iter.collect::<PyResult<Vec<_>>>()?;
-        if items.len() != 4 {
-            return Ok(false);
+        let mut items: Vec<Bound<'py, PyAny>> = entry
+            .try_iter()
+            .map_err(|_| {
+                PyValueError::new_err(format!(
+                    "{label}: relations[{rel_idx}] must be a 4-tuple (name, arg0, arg1, prob) or 2-tuple (name, rows)"
+                ))
+            })?
+            .collect::<PyResult<Vec<_>>>()?;
+        if items.is_empty() {
+            return Err(PyValueError::new_err(format!(
+                "{label}: relations[{rel_idx}] is empty"
+            )));
         }
-        for col in &items[1..4] {
-            if !is_dlpack_object(col)? {
-                return Ok(false);
+        let name: String = items.remove(0).extract().map_err(|_| {
+            PyValueError::new_err(format!(
+                "{label}: relations[{rel_idx}] name must be a string"
+            ))
+        })?;
+        if out.iter().any(|existing| existing.name == name) {
+            return Err(PyValueError::new_err(format!(
+                "{label}: duplicate relation name {name:?}"
+            )));
+        }
+        let payload = match items.len() {
+            3 => {
+                let mut it = items.into_iter();
+                RawRelationPayload::Columns([
+                    it.next().expect("col 0"),
+                    it.next().expect("col 1"),
+                    it.next().expect("col 2"),
+                ])
+            }
+            1 => RawRelationPayload::Rows(items.into_iter().next().expect("rows")),
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "{label}: relations[{rel_idx}] expected 2 or 4 items, got {}",
+                    other + 1
+                )));
+            }
+        };
+        out.push(RawRelationEntry { name, payload });
+    }
+    Ok(out)
+}
+
+fn classify_raw_pairs<'py>(obj: &Bound<'py, PyAny>) -> PyResult<RawPairsInput<'py>> {
+    if let Ok(tuple) = obj.cast::<PyTuple>() {
+        if tuple.len() == 2 {
+            let first = tuple.get_item(0)?;
+            if is_dlpack_object(&first)? || !is_scalar_py_number(&first) {
+                return Ok(RawPairsInput::Columns([first, tuple.get_item(1)?]));
             }
         }
     }
-    Ok(true)
+    Ok(RawPairsInput::Rows(obj.clone()))
+}
+
+fn classify_raw_labeled_queries<'py>(
+    obj: &Bound<'py, PyAny>,
+) -> PyResult<RawLabeledQueriesInput<'py>> {
+    if let Ok(tuple) = obj.cast::<PyTuple>() {
+        if tuple.len() == 3 {
+            let first = tuple.get_item(0)?;
+            if is_dlpack_object(&first)? || !is_scalar_py_number(&first) {
+                return Ok(RawLabeledQueriesInput::Columns([
+                    first,
+                    tuple.get_item(1)?,
+                    tuple.get_item(2)?,
+                ]));
+            }
+        }
+    }
+    Ok(RawLabeledQueriesInput::Rows(obj.clone()))
+}
+
+fn any_raw_relation_has_dlpack(raw: &[RawRelationEntry<'_>]) -> PyResult<bool> {
+    for entry in raw {
+        if let RawRelationPayload::Columns(cols) = &entry.payload {
+            for col in cols {
+                if is_dlpack_object(col)? {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn raw_pairs_has_dlpack(raw: &RawPairsInput<'_>) -> PyResult<bool> {
+    match raw {
+        RawPairsInput::Columns([c0, c1]) => Ok(is_dlpack_object(c0)? || is_dlpack_object(c1)?),
+        RawPairsInput::Rows(_) => Ok(false),
+    }
+}
+
+fn raw_labeled_queries_has_dlpack(raw: &RawLabeledQueriesInput<'_>) -> PyResult<bool> {
+    match raw {
+        RawLabeledQueriesInput::Columns([c0, c1, c2]) => {
+            Ok(is_dlpack_object(c0)? || is_dlpack_object(c1)? || is_dlpack_object(c2)?)
+        }
+        RawLabeledQueriesInput::Rows(_) => Ok(false),
+    }
+}
+
+fn parse_raw_relations_host(
+    raw: &[RawRelationEntry<'_>],
+    provider: &mut LazyProvider<'_>,
+    label: &str,
+) -> PyResult<(Vec<String>, Vec<WeightedPairRelation>)> {
+    let mut names = Vec::with_capacity(raw.len());
+    let mut parsed = Vec::with_capacity(raw.len());
+    for (rel_idx, entry) in raw.iter().enumerate() {
+        let name = &entry.name;
+        let facts = match &entry.payload {
+            RawRelationPayload::Columns([c0, c1, c2]) => {
+                let a0 = extract_u64_column(c0, provider, &format!("{label}[{name}].arg0"))?;
+                let a1 = extract_u64_column(c1, provider, &format!("{label}[{name}].arg1"))?;
+                let p = extract_f64_column(c2, provider, &format!("{label}[{name}].prob"))?;
+                if a0.len() != a1.len() || a0.len() != p.len() {
+                    return Err(PyValueError::new_err(format!(
+                        "{label}: relation {name:?} column lengths mismatch (arg0={}, arg1={}, prob={})",
+                        a0.len(),
+                        a1.len(),
+                        p.len()
+                    )));
+                }
+                a0.into_iter()
+                    .zip(a1)
+                    .zip(p)
+                    .map(|((x, y), prob)| WeightedPairFact::new(x, y, prob))
+                    .collect()
+            }
+            RawRelationPayload::Rows(rows_obj) => {
+                parse_weighted_relation_rows(rows_obj, name, label)?
+            }
+        };
+        names.push(name.clone());
+        parsed.push(WeightedPairRelation {
+            rel_id: RelId(rel_idx as u32),
+            facts,
+        });
+    }
+    Ok((names, parsed))
+}
+
+fn parse_weighted_relation_rows(
+    rows_obj: &Bound<'_, PyAny>,
+    name: &str,
+    label: &str,
+) -> PyResult<Vec<WeightedPairFact>> {
+    let rows_iter = rows_obj.try_iter().map_err(|_| {
+        PyValueError::new_err(format!(
+            "{label}: relation {name:?} rows must be a sequence of (arg0, arg1, prob)"
+        ))
+    })?;
+    let mut rows = Vec::new();
+    for (row_idx, row_res) in rows_iter.enumerate() {
+        let (x, y, prob): (u64, u64, f64) = row_res?.extract().map_err(|_| {
+            PyValueError::new_err(format!(
+                "{label}: relation {name:?} row {row_idx} must be (u64, u64, float)"
+            ))
+        })?;
+        rows.push(WeightedPairFact::new(x, y, prob));
+    }
+    Ok(rows)
+}
+
+fn parse_raw_pairs_host(
+    raw: &RawPairsInput<'_>,
+    provider: &mut LazyProvider<'_>,
+    label: &str,
+) -> PyResult<Vec<(u64, u64)>> {
+    match raw {
+        RawPairsInput::Columns([c0, c1]) => {
+            let a0 = extract_u64_column(c0, provider, &format!("{label}.arg0"))?;
+            let a1 = extract_u64_column(c1, provider, &format!("{label}.arg1"))?;
+            if a0.len() != a1.len() {
+                return Err(PyValueError::new_err(format!(
+                    "{label}: columnar query_pairs lengths mismatch (arg0={}, arg1={})",
+                    a0.len(),
+                    a1.len()
+                )));
+            }
+            Ok(a0.into_iter().zip(a1).collect())
+        }
+        RawPairsInput::Rows(obj) => {
+            let iter = obj.try_iter().map_err(|_| {
+                PyValueError::new_err(format!(
+                    "{label}: query_pairs must be (arg0_col, arg1_col) or sequence of (arg0, arg1)"
+                ))
+            })?;
+            let mut out = Vec::new();
+            for (idx, row_res) in iter.enumerate() {
+                let (x, y): (u64, u64) = row_res?.extract().map_err(|_| {
+                    PyValueError::new_err(format!("{label}: query_pairs[{idx}] must be (u64, u64)"))
+                })?;
+                out.push((x, y));
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn parse_raw_labeled_queries_host(
+    raw: &RawLabeledQueriesInput<'_>,
+    provider: &mut LazyProvider<'_>,
+    label: &str,
+) -> PyResult<Vec<LabeledPairQuery>> {
+    match raw {
+        RawLabeledQueriesInput::Columns([c0, c1, c2]) => {
+            let a0 = extract_u64_column(c0, provider, &format!("{label}.arg0"))?;
+            let a1 = extract_u64_column(c1, provider, &format!("{label}.arg1"))?;
+            let y = extract_f64_column(c2, provider, &format!("{label}.label"))?;
+            if a0.len() != a1.len() || a0.len() != y.len() {
+                return Err(PyValueError::new_err(format!(
+                    "{label}: columnar query lengths mismatch (arg0={}, arg1={}, label={})",
+                    a0.len(),
+                    a1.len(),
+                    y.len()
+                )));
+            }
+            Ok(a0
+                .into_iter()
+                .zip(a1)
+                .zip(y)
+                .map(|((x, z), lbl)| LabeledPairQuery::new(x, z, lbl))
+                .collect())
+        }
+        RawLabeledQueriesInput::Rows(obj) => {
+            let iter = obj.try_iter().map_err(|_| {
+                PyValueError::new_err(format!(
+                    "{label}: queries must be (arg0_col, arg1_col, label_col) or sequence of (arg0, arg1, label)"
+                ))
+            })?;
+            let mut out = Vec::new();
+            for (idx, row_res) in iter.enumerate() {
+                let (x, y, lbl): (u64, u64, f64) = row_res?.extract().map_err(|_| {
+                    PyValueError::new_err(format!(
+                        "{label}: query[{idx}] must be (u64, u64, float)"
+                    ))
+                })?;
+                out.push(LabeledPairQuery::new(x, y, lbl));
+            }
+            Ok(out)
+        }
+    }
 }
 
 fn weighted_pair_schema() -> Schema {
@@ -1512,59 +1583,197 @@ fn f64_column_schema() -> Schema {
     Schema::new(vec![("col0".to_string(), ScalarType::F64)])
 }
 
-fn import_weighted_relations_gpu(
+fn dlpack_stream_tensor_from_py(
     prov: &CudaKernelProvider,
-    relations: &Bound<'_, PyAny>,
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<DlpackStreamTensor> {
+    let stream = prov.device().inner().stream().cu_stream() as u64;
+    let consumer = if stream == 0 {
+        crate::DLPACK_CUDA_LEGACY_DEFAULT_STREAM
+    } else {
+        i64::try_from(stream).map_err(|_| PyValueError::new_err("Invalid CUDA stream"))?
+    };
+    let ptr = crate::take_dlpack_pointer_guarded(obj, consumer, &|| Ok(()))?;
+    // SAFETY: take_dlpack_pointer_guarded transferred one owner with producer writes
+    // ordered onto `stream` (or a raw capsule already ready for `stream`).
+    Ok(unsafe { DlpackStreamTensor::from_raw(ptr, stream) })
+}
+
+fn import_dlpack_buffer_for_stream(
+    prov: &CudaKernelProvider,
+    schema: Schema,
+    objs: &[&Bound<'_, PyAny>],
+) -> PyResult<CudaBuffer> {
+    let stream = prov.device().inner().stream().cu_stream() as u64;
+    let mut tensors = Vec::with_capacity(objs.len());
+    for obj in objs {
+        tensors.push(dlpack_stream_tensor_from_py(prov, obj)?);
+    }
+    prov.from_dlpack_tensors_with_schema_for_stream(schema, tensors, stream)
+        .map_err(types::xlog_err)
+}
+
+fn upload_host_relation_gpu(
+    prov: &CudaKernelProvider,
+    facts: &[WeightedPairFact],
+) -> PyResult<CudaBuffer> {
+    let schema = weighted_pair_schema();
+    if facts.is_empty() {
+        return prov.create_empty_buffer(schema).map_err(types::xlog_err);
+    }
+    let mut col0 = Vec::with_capacity(facts.len() * 8);
+    let mut col1 = Vec::with_capacity(facts.len() * 8);
+    let mut col2 = Vec::with_capacity(facts.len() * 8);
+    for fact in facts {
+        col0.extend_from_slice(&fact.arg0.to_le_bytes());
+        col1.extend_from_slice(&fact.arg1.to_le_bytes());
+        col2.extend_from_slice(&fact.prob.to_le_bytes());
+    }
+    prov.create_buffer_from_slices(&[&col0, &col1, &col2], schema)
+        .map_err(types::xlog_err)
+}
+
+fn import_raw_relations_gpu(
+    prov: &CudaKernelProvider,
+    raw: &[RawRelationEntry<'_>],
     label: &str,
 ) -> PyResult<(Vec<String>, Vec<CudaBuffer>)> {
-    let iter = relations.try_iter().map_err(|_| {
-        PyValueError::new_err(format!(
-            "{label}: relations must be a sequence of (name, arg0, arg1, prob)"
-        ))
-    })?;
     let schema = weighted_pair_schema();
-    let mut names = Vec::new();
-    let mut bufs = Vec::new();
-    for (rel_idx, entry_res) in iter.enumerate() {
-        let entry = entry_res?;
-        let items: Vec<Bound<'_, PyAny>> = entry
-            .try_iter()
-            .map_err(|_| {
-                PyValueError::new_err(format!(
-                    "{label}: relations[{rel_idx}] must be (name, arg0, arg1, prob)"
-                ))
-            })?
-            .collect::<PyResult<Vec<_>>>()?;
-        if items.len() != 4 {
-            return Err(PyValueError::new_err(format!(
-                "{label}: relations[{rel_idx}] expected 4 items (name, arg0, arg1, prob), got {}",
-                items.len()
-            )));
-        }
-        let name: String = items[0].extract().map_err(|_| {
-            PyValueError::new_err(format!(
-                "{label}: relations[{rel_idx}] name must be a string"
-            ))
-        })?;
-        if names.iter().any(|existing| existing == &name) {
-            return Err(PyValueError::new_err(format!(
-                "{label}: duplicate relation name {name:?}"
-            )));
-        }
-        let buf = prov
-            .from_dlpack_tensors_with_schema(
-                schema.clone(),
-                vec![
-                    dlpack_from_py(&items[1])?,
-                    dlpack_from_py(&items[2])?,
-                    dlpack_from_py(&items[3])?,
-                ],
-            )
-            .map_err(types::xlog_err)?;
-        names.push(name);
+    let mut names = Vec::with_capacity(raw.len());
+    let mut bufs = Vec::with_capacity(raw.len());
+    let mut lazy = LazyProvider::Borrowed(prov);
+    for entry in raw {
+        let name = &entry.name;
+        let buf = match &entry.payload {
+            RawRelationPayload::Columns([c0, c1, c2]) => {
+                let flags = [
+                    is_dlpack_object(c0)?,
+                    is_dlpack_object(c1)?,
+                    is_dlpack_object(c2)?,
+                ];
+                if flags.iter().all(|&f| f) {
+                    import_dlpack_buffer_for_stream(prov, schema.clone(), &[c0, c1, c2])?
+                } else if flags.iter().all(|&f| !f) {
+                    let a0 = extract_u64_column(c0, &mut lazy, &format!("{label}[{name}].arg0"))?;
+                    let a1 = extract_u64_column(c1, &mut lazy, &format!("{label}[{name}].arg1"))?;
+                    let p = extract_f64_column(c2, &mut lazy, &format!("{label}[{name}].prob"))?;
+                    if a0.len() != a1.len() || a0.len() != p.len() {
+                        return Err(PyValueError::new_err(format!(
+                            "{label}: relation {name:?} column lengths mismatch (arg0={}, arg1={}, prob={})",
+                            a0.len(),
+                            a1.len(),
+                            p.len()
+                        )));
+                    }
+                    let facts: Vec<WeightedPairFact> = a0
+                        .into_iter()
+                        .zip(a1)
+                        .zip(p)
+                        .map(|((x, y), prob)| WeightedPairFact::new(x, y, prob))
+                        .collect();
+                    upload_host_relation_gpu(prov, &facts)?
+                } else {
+                    return Err(PyValueError::new_err(format!(
+                        "{label}: relation {name:?} cannot mix DLPack tensors and host sequences across columns"
+                    )));
+                }
+            }
+            RawRelationPayload::Rows(rows_obj) => {
+                let facts = parse_weighted_relation_rows(rows_obj, name, label)?;
+                upload_host_relation_gpu(prov, &facts)?
+            }
+        };
+        names.push(name.clone());
         bufs.push(buf);
     }
     Ok((names, bufs))
+}
+
+fn import_raw_pairs_gpu(
+    prov: &CudaKernelProvider,
+    raw: &RawPairsInput<'_>,
+    label: &str,
+) -> PyResult<CudaBuffer> {
+    match raw {
+        RawPairsInput::Columns([c0, c1]) => {
+            let d0 = is_dlpack_object(c0)?;
+            let d1 = is_dlpack_object(c1)?;
+            if d0 && d1 {
+                import_dlpack_buffer_for_stream(prov, u64_pair_schema(), &[c0, c1])
+            } else if !d0 && !d1 {
+                let mut lazy = LazyProvider::Borrowed(prov);
+                let pairs = parse_raw_pairs_host(raw, &mut lazy, label)?;
+                upload_host_pairs_gpu(prov, &pairs)
+            } else {
+                Err(PyValueError::new_err(format!(
+                    "{label}: query_pairs cannot mix a DLPack tensor with a host sequence"
+                )))
+            }
+        }
+        RawPairsInput::Rows(_) => {
+            let mut lazy = LazyProvider::Borrowed(prov);
+            let pairs = parse_raw_pairs_host(raw, &mut lazy, label)?;
+            upload_host_pairs_gpu(prov, &pairs)
+        }
+    }
+}
+
+fn import_raw_labeled_queries_gpu(
+    prov: &CudaKernelProvider,
+    raw: &RawLabeledQueriesInput<'_>,
+    label: &str,
+) -> PyResult<(CudaBuffer, TrackedCudaSlice<f64>)> {
+    match raw {
+        RawLabeledQueriesInput::Columns([c0, c1, c2]) => {
+            let d0 = is_dlpack_object(c0)?;
+            let d1 = is_dlpack_object(c1)?;
+            let q_buf = if d0 && d1 {
+                import_dlpack_buffer_for_stream(prov, u64_pair_schema(), &[c0, c1])?
+            } else if !d0 && !d1 {
+                let mut lazy = LazyProvider::Borrowed(prov);
+                let a0 = extract_u64_column(c0, &mut lazy, &format!("{label}.arg0"))?;
+                let a1 = extract_u64_column(c1, &mut lazy, &format!("{label}.arg1"))?;
+                if a0.len() != a1.len() {
+                    return Err(PyValueError::new_err(format!(
+                        "{label}: columnar query lengths mismatch (arg0={}, arg1={})",
+                        a0.len(),
+                        a1.len()
+                    )));
+                }
+                let pairs: Vec<(u64, u64)> = a0.into_iter().zip(a1).collect();
+                upload_host_pairs_gpu(prov, &pairs)?
+            } else {
+                return Err(PyValueError::new_err(format!(
+                    "{label}: query pair columns cannot mix a DLPack tensor with a host sequence"
+                )));
+            };
+            let labels = import_f64_input_gpu(prov, c2, &format!("{label}.label"))?;
+            Ok((q_buf, labels))
+        }
+        RawLabeledQueriesInput::Rows(_) => {
+            let mut lazy = LazyProvider::Borrowed(prov);
+            let queries = parse_raw_labeled_queries_host(raw, &mut lazy, label)?;
+            let pairs: Vec<(u64, u64)> = queries.iter().map(|q| (q.arg0, q.arg1)).collect();
+            let labels_host: Vec<f64> = queries.iter().map(|q| q.label).collect();
+            Ok((
+                upload_host_pairs_gpu(prov, &pairs)?,
+                upload_host_f64_slice_gpu(prov, &labels_host)?,
+            ))
+        }
+    }
+}
+
+fn import_f64_input_gpu(
+    prov: &CudaKernelProvider,
+    obj: &Bound<'_, PyAny>,
+    label: &str,
+) -> PyResult<TrackedCudaSlice<f64>> {
+    if is_dlpack_object(obj)? {
+        return import_f64_dlpack_to_tracked_slice(prov, obj, label);
+    }
+    let mut lazy = LazyProvider::Borrowed(prov);
+    let host = extract_f64_column(obj, &mut lazy, label)?;
+    upload_host_f64_slice_gpu(prov, &host)
 }
 
 fn import_f64_dlpack_to_tracked_slice(
@@ -1572,9 +1781,7 @@ fn import_f64_dlpack_to_tracked_slice(
     obj: &Bound<'_, PyAny>,
     label: &str,
 ) -> PyResult<TrackedCudaSlice<f64>> {
-    let buf = prov
-        .from_dlpack_tensors_with_schema(f64_column_schema(), vec![dlpack_from_py(obj)?])
-        .map_err(types::xlog_err)?;
+    let buf = import_dlpack_buffer_for_stream(prov, f64_column_schema(), &[obj])?;
     let len = usize::try_from(buf.num_rows())
         .map_err(|_| PyValueError::new_err(format!("{label}: tensor length overflows usize")))?;
     let dst = prov.memory().alloc::<f64>(len).map_err(types::xlog_err)?;
@@ -1614,36 +1821,6 @@ fn import_f64_dlpack_to_tracked_slice(
     Ok(dst)
 }
 
-fn upload_host_relations_gpu(
-    prov: &CudaKernelProvider,
-    relations: &[WeightedPairRelation],
-) -> PyResult<Vec<CudaBuffer>> {
-    let schema = weighted_pair_schema();
-    let mut out = Vec::with_capacity(relations.len());
-    for rel in relations {
-        if rel.facts.is_empty() {
-            out.push(
-                prov.create_empty_buffer(schema.clone())
-                    .map_err(types::xlog_err)?,
-            );
-            continue;
-        }
-        let mut col0 = Vec::with_capacity(rel.facts.len() * 8);
-        let mut col1 = Vec::with_capacity(rel.facts.len() * 8);
-        let mut col2 = Vec::with_capacity(rel.facts.len() * 8);
-        for fact in &rel.facts {
-            col0.extend_from_slice(&fact.arg0.to_le_bytes());
-            col1.extend_from_slice(&fact.arg1.to_le_bytes());
-            col2.extend_from_slice(&fact.prob.to_le_bytes());
-        }
-        out.push(
-            prov.create_buffer_from_slices(&[&col0, &col1, &col2], schema.clone())
-                .map_err(types::xlog_err)?,
-        );
-    }
-    Ok(out)
-}
-
 fn upload_host_pairs_gpu(prov: &CudaKernelProvider, pairs: &[(u64, u64)]) -> PyResult<CudaBuffer> {
     let schema = u64_pair_schema();
     if pairs.is_empty() {
@@ -1674,33 +1851,38 @@ fn upload_host_f64_slice_gpu(
     Ok(dst)
 }
 
-fn export_f64_slice_as_dlpack_capsule<'py>(
-    py: Python<'py>,
+fn f64_slice_to_buffer(
     prov: &CudaKernelProvider,
     slice: TrackedCudaSlice<f64>,
-) -> PyResult<Py<PyAny>> {
+) -> PyResult<CudaBuffer> {
     let len = slice.len();
-    let host_count = u32::try_from(len).map_err(|_| {
-        PyValueError::new_err(format!("DLPack output length {len} exceeds u32::MAX"))
-    })?;
+    let host_count = u32::try_from(len)
+        .map_err(|_| PyValueError::new_err(format!("GPU output length {len} exceeds u32::MAX")))?;
     let mut d_num_rows = prov.memory().alloc::<u32>(1).map_err(types::xlog_err)?;
-    prov.htod_sync_copy_into_tracked(&[host_count], &mut d_num_rows)
-        .map_err(types::xlog_err)?;
-    let buf = CudaBuffer::from_columns_with_host_count(
+    prov.device()
+        .inner()
+        .memset_u32_async(&mut d_num_rows, host_count)
+        .map_err(|e| PyValueError::new_err(format!("GPU output count fill failed: {e}")))?;
+    Ok(CudaBuffer::from_columns_with_host_count(
         vec![slice.into_bytes().into()],
         len as u64,
         d_num_rows,
         f64_column_schema(),
         host_count,
-    );
-    let tensor = prov
-        .to_dlpack_table(buf)
-        .column_for_stream(0, 0)
-        .map_err(types::xlog_err)?;
-    dlpack_capsule_from_tensor(py, tensor)
+    ))
 }
 
-fn export_fact_grad_slices_as_dlpack_dict<'py>(
+fn export_f64_slice_as_device_column<'py>(
+    py: Python<'py>,
+    prov: &CudaKernelProvider,
+    slice: TrackedCudaSlice<f64>,
+) -> PyResult<Py<PyAny>> {
+    let buf = f64_slice_to_buffer(prov, slice)?;
+    let (mut cols, _) = crate::logic::device_columns(py, prov, buf)?;
+    Ok(cols.swap_remove(0).into_any())
+}
+
+fn export_fact_grad_slices_as_device_columns<'py>(
     py: Python<'py>,
     prov: &CudaKernelProvider,
     rel_names: &[String],
@@ -1761,80 +1943,47 @@ fn export_fact_grad_slices_as_dlpack_dict<'py>(
     }
     let out = PyDict::new(py);
     for (name, (_, dst)) in rel_names.iter().zip(slices) {
-        let cap = export_f64_slice_as_dlpack_capsule(py, prov, dst)?;
-        out.set_item(name, cap)?;
+        let col = export_f64_slice_as_device_column(py, prov, dst)?;
+        out.set_item(name, col)?;
     }
     Ok(out)
 }
 
 fn download_f64_slice(
     prov: &CudaKernelProvider,
-    slice: &TrackedCudaSlice<f64>,
+    slice: TrackedCudaSlice<f64>,
 ) -> PyResult<Vec<f64>> {
-    let mut host = vec![0.0f64; slice.len()];
-    if !slice.is_empty() {
-        prov.device()
-            .inner()
-            .dtoh_sync_copy_into(slice, &mut host)
-            .map_err(|e| PyValueError::new_err(format!("GPU output D2H failed: {e}")))?;
+    if slice.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(host)
+    let buf = f64_slice_to_buffer(prov, slice)?;
+    prov.download_column::<f64>(&buf, 0)
+        .map_err(types::xlog_err)
 }
 
 fn evaluate_soft_ensemble_vjp_gpu_path<'py>(
     py: Python<'py>,
     prov: &CudaKernelProvider,
-    inputs: SoftVjpPyInputs<'_, 'py>,
+    raw_rels: &[RawRelationEntry<'py>],
+    raw_pairs: &RawPairsInput<'py>,
+    inputs: &SoftVjpPyInputs<'_, 'py>,
     opts: &SoftVjpPyOptions,
     parsed_semantics: SoftLogicSemantics,
-    all_dlpack: bool,
 ) -> PyResult<Py<PyAny>> {
     const LABEL: &str = "evaluate_soft_ensemble_vjp";
-    let (rel_names, cand_bufs, queries_buf, d_logits, d_upstream, parsed_rules) = if all_dlpack {
-        let (names, bufs) = import_weighted_relations_gpu(prov, inputs.relations, LABEL)?;
-        let q_tuple = inputs.query_pairs.cast::<PyTuple>()?;
-        let q_buf = prov
-            .from_dlpack_tensors_with_schema(
-                u64_pair_schema(),
-                vec![
-                    dlpack_from_py(&q_tuple.get_item(0)?)?,
-                    dlpack_from_py(&q_tuple.get_item(1)?)?,
-                ],
-            )
-            .map_err(types::xlog_err)?;
-        let rules = parse_soft_rules(inputs.rules, &names, LABEL)?;
-        let logits = import_f64_dlpack_to_tracked_slice(
-            prov,
-            inputs.rule_logits,
-            "evaluate_soft_ensemble_vjp.rule_logits",
-        )?;
-        let upstream = import_f64_dlpack_to_tracked_slice(
-            prov,
-            inputs.upstream_grad_pred,
-            "evaluate_soft_ensemble_vjp.upstream_grad_pred",
-        )?;
-        (names, bufs, q_buf, logits, upstream, rules)
-    } else {
-        let mut lazy = LazyProvider::Borrowed(prov);
-        let (names, rels) = parse_weighted_relations(inputs.relations, &mut lazy, LABEL)?;
-        let pairs = parse_query_pairs(inputs.query_pairs, &mut lazy, LABEL)?;
-        let rules = parse_soft_rules(inputs.rules, &names, LABEL)?;
-        let logits_host = extract_f64_column(
-            inputs.rule_logits,
-            &mut lazy,
-            "evaluate_soft_ensemble_vjp.rule_logits",
-        )?;
-        let upstream_host = extract_f64_column(
-            inputs.upstream_grad_pred,
-            &mut lazy,
-            "evaluate_soft_ensemble_vjp.upstream_grad_pred",
-        )?;
-        let bufs = upload_host_relations_gpu(prov, &rels)?;
-        let q_buf = upload_host_pairs_gpu(prov, &pairs)?;
-        let logits = upload_host_f64_slice_gpu(prov, &logits_host)?;
-        let upstream = upload_host_f64_slice_gpu(prov, &upstream_host)?;
-        (names, bufs, q_buf, logits, upstream, rules)
-    };
+    let (rel_names, cand_bufs) = import_raw_relations_gpu(prov, raw_rels, LABEL)?;
+    let queries_buf = import_raw_pairs_gpu(prov, raw_pairs, LABEL)?;
+    let parsed_rules = parse_soft_rules(inputs.rules, &rel_names, LABEL)?;
+    let d_logits = import_f64_input_gpu(
+        prov,
+        inputs.rule_logits,
+        "evaluate_soft_ensemble_vjp.rule_logits",
+    )?;
+    let d_upstream = import_f64_input_gpu(
+        prov,
+        inputs.upstream_grad_pred,
+        "evaluate_soft_ensemble_vjp.upstream_grad_pred",
+    )?;
 
     let cand_refs: Vec<&CudaBuffer> = cand_bufs.iter().collect();
     let dev_out = py
@@ -1856,7 +2005,7 @@ fn evaluate_soft_ensemble_vjp_gpu_path<'py>(
 
     let d = PyDict::new(py);
     if opts.return_dlpack_outputs {
-        let grad_fact_dict = export_fact_grad_slices_as_dlpack_dict(
+        let grad_fact_dict = export_fact_grad_slices_as_device_columns(
             py,
             prov,
             &rel_names,
@@ -1865,26 +2014,26 @@ fn evaluate_soft_ensemble_vjp_gpu_path<'py>(
         )?;
         d.set_item(
             "predictions",
-            export_f64_slice_as_dlpack_capsule(py, prov, dev_out.predictions)?,
+            export_f64_slice_as_device_column(py, prov, dev_out.predictions)?,
         )?;
         d.set_item(
             "rule_weights",
-            export_f64_slice_as_dlpack_capsule(py, prov, dev_out.rule_weights)?,
+            export_f64_slice_as_device_column(py, prov, dev_out.rule_weights)?,
         )?;
         d.set_item(
             "grad_rule_weights",
-            export_f64_slice_as_dlpack_capsule(py, prov, dev_out.grad_rule_weights)?,
+            export_f64_slice_as_device_column(py, prov, dev_out.grad_rule_weights)?,
         )?;
         d.set_item(
             "grad_rule_logits",
-            export_f64_slice_as_dlpack_capsule(py, prov, dev_out.grad_rule_logits)?,
+            export_f64_slice_as_device_column(py, prov, dev_out.grad_rule_logits)?,
         )?;
         d.set_item("grad_fact_probs", grad_fact_dict)?;
         return Ok(d.into());
     }
 
     let grad_fact_dict = if opts.return_dlpack_grads {
-        export_fact_grad_slices_as_dlpack_dict(
+        export_fact_grad_slices_as_device_columns(
             py,
             prov,
             &rel_names,
@@ -1892,8 +2041,7 @@ fn evaluate_soft_ensemble_vjp_gpu_path<'py>(
             &dev_out.relation_offsets,
         )?
     } else {
-        prov.device().synchronize().map_err(types::xlog_err)?;
-        let flat = download_f64_slice(prov, &dev_out.grad_fact_probs)?;
+        let flat = download_f64_slice(prov, dev_out.grad_fact_probs)?;
         let out = PyDict::new(py);
         for (i, name) in rel_names.iter().enumerate() {
             let start = dev_out.relation_offsets[i] as usize;
@@ -1902,22 +2050,21 @@ fn evaluate_soft_ensemble_vjp_gpu_path<'py>(
         }
         out
     };
-    prov.device().synchronize().map_err(types::xlog_err)?;
     d.set_item(
         "predictions",
-        download_f64_slice(prov, &dev_out.predictions)?,
+        download_f64_slice(prov, dev_out.predictions)?,
     )?;
     d.set_item(
         "rule_weights",
-        download_f64_slice(prov, &dev_out.rule_weights)?,
+        download_f64_slice(prov, dev_out.rule_weights)?,
     )?;
     d.set_item(
         "grad_rule_weights",
-        download_f64_slice(prov, &dev_out.grad_rule_weights)?,
+        download_f64_slice(prov, dev_out.grad_rule_weights)?,
     )?;
     d.set_item(
         "grad_rule_logits",
-        download_f64_slice(prov, &dev_out.grad_rule_logits)?,
+        download_f64_slice(prov, dev_out.grad_rule_logits)?,
     )?;
     d.set_item("grad_fact_probs", grad_fact_dict)?;
     Ok(d.into())
@@ -1932,30 +2079,32 @@ fn evaluate_soft_ensemble_vjp_impl<'py>(
     const LABEL: &str = "evaluate_soft_ensemble_vjp";
     let parsed_semantics = parse_soft_ilp_semantics(&opts.semantics, opts.beta)?;
     let backend = parse_soft_backend(&opts.backend, opts.return_dlpack_outputs, LABEL)?;
-    let all_dlpack = relations_are_dlpack(inputs.relations)?
-        && tuple_cols_are_dlpack(inputs.query_pairs, 2)?
-        && is_dlpack_object(inputs.rule_logits)?
-        && is_dlpack_object(inputs.upstream_grad_pred)?;
+    let raw_rels = collect_raw_relations(inputs.relations, LABEL)?;
+    let raw_pairs = classify_raw_pairs(inputs.query_pairs)?;
+    let has_any_dlpack = any_raw_relation_has_dlpack(&raw_rels)?
+        || raw_pairs_has_dlpack(&raw_pairs)?
+        || is_dlpack_object(inputs.rule_logits)?
+        || is_dlpack_object(inputs.upstream_grad_pred)?;
     let use_gpu = match backend {
         SoftExecutionBackend::Gpu => true,
         SoftExecutionBackend::Cpu => false,
-        SoftExecutionBackend::Auto => opts.return_dlpack_outputs || all_dlpack,
+        SoftExecutionBackend::Auto => opts.return_dlpack_outputs || has_any_dlpack,
     };
     if use_gpu {
         let prov = provider.get_or_init()?;
         return evaluate_soft_ensemble_vjp_gpu_path(
             py,
             prov,
-            inputs,
+            &raw_rels,
+            &raw_pairs,
+            &inputs,
             opts,
             parsed_semantics,
-            all_dlpack,
         );
     }
 
-    let (rel_names, parsed_relations) =
-        parse_weighted_relations(inputs.relations, provider, LABEL)?;
-    let parsed_pairs = parse_query_pairs(inputs.query_pairs, provider, LABEL)?;
+    let (rel_names, parsed_relations) = parse_raw_relations_host(&raw_rels, provider, LABEL)?;
+    let parsed_pairs = parse_raw_pairs_host(&raw_pairs, provider, LABEL)?;
     let parsed_rules = parse_soft_rules(inputs.rules, &rel_names, LABEL)?;
     let parsed_logits = extract_f64_column(
         inputs.rule_logits,
@@ -2003,69 +2152,31 @@ fn evaluate_soft_ensemble_vjp_impl<'py>(
 fn fit_soft_rule_ensemble_gpu_path<'py>(
     py: Python<'py>,
     prov: &CudaKernelProvider,
-    inputs: SoftFitPyInputs<'_, 'py>,
+    raw_rels: &[RawRelationEntry<'py>],
+    raw_queries: &RawLabeledQueriesInput<'py>,
+    inputs: &SoftFitPyInputs<'_, 'py>,
     opts: &SoftFitPyOptions,
     config: SoftEnsembleTrainConfig,
-    all_dlpack: bool,
 ) -> PyResult<Py<PyAny>> {
     const LABEL: &str = "fit_soft_rule_ensemble";
-    let (cand_bufs, queries_buf, d_labels, d_init_logits, parsed_rules) = if all_dlpack {
-        let (names, bufs) = import_weighted_relations_gpu(prov, inputs.relations, LABEL)?;
-        let q_tuple = inputs.queries.cast::<PyTuple>()?;
-        let q_buf = prov
-            .from_dlpack_tensors_with_schema(
-                u64_pair_schema(),
-                vec![
-                    dlpack_from_py(&q_tuple.get_item(0)?)?,
-                    dlpack_from_py(&q_tuple.get_item(1)?)?,
-                ],
-            )
-            .map_err(types::xlog_err)?;
-        let labels = import_f64_dlpack_to_tracked_slice(
-            prov,
-            &q_tuple.get_item(2)?,
-            "fit_soft_rule_ensemble.labels",
-        )?;
-        let rules = parse_soft_rules(inputs.rules, &names, LABEL)?;
-        let init_logits = match inputs.initial_logits {
-            Some(obj) => import_f64_dlpack_to_tracked_slice(
-                prov,
-                obj,
-                "fit_soft_rule_ensemble.initial_logits",
-            )?,
-            None => {
-                let mut z = prov
-                    .memory()
-                    .alloc::<f64>(rules.len())
-                    .map_err(types::xlog_err)?;
-                if !z.is_empty() {
-                    prov.device()
-                        .inner()
-                        .memset_zeros_async(&mut z)
-                        .map_err(|e| PyValueError::new_err(format!("{LABEL}: zero logits: {e}")))?;
-                }
-                z
+    let (names, cand_bufs) = import_raw_relations_gpu(prov, raw_rels, LABEL)?;
+    let (queries_buf, d_labels) = import_raw_labeled_queries_gpu(prov, raw_queries, LABEL)?;
+    let parsed_rules = parse_soft_rules(inputs.rules, &names, LABEL)?;
+    let d_init_logits = match inputs.initial_logits {
+        Some(obj) => import_f64_input_gpu(prov, obj, "fit_soft_rule_ensemble.initial_logits")?,
+        None => {
+            let mut z = prov
+                .memory()
+                .alloc::<f64>(parsed_rules.len())
+                .map_err(types::xlog_err)?;
+            if !z.is_empty() {
+                prov.device()
+                    .inner()
+                    .memset_zeros_async(&mut z)
+                    .map_err(|e| PyValueError::new_err(format!("{LABEL}: zero logits: {e}")))?;
             }
-        };
-        (bufs, q_buf, labels, init_logits, rules)
-    } else {
-        let mut lazy = LazyProvider::Borrowed(prov);
-        let (names, rels) = parse_weighted_relations(inputs.relations, &mut lazy, LABEL)?;
-        let queries = parse_labeled_queries(inputs.queries, &mut lazy, LABEL)?;
-        let rules = parse_soft_rules(inputs.rules, &names, LABEL)?;
-        let init_host = match inputs.initial_logits {
-            Some(obj) => {
-                extract_f64_column(obj, &mut lazy, "fit_soft_rule_ensemble.initial_logits")?
-            }
-            None => vec![0.0f64; rules.len()],
-        };
-        let pairs: Vec<(u64, u64)> = queries.iter().map(|q| (q.arg0, q.arg1)).collect();
-        let labels_host: Vec<f64> = queries.iter().map(|q| q.label).collect();
-        let bufs = upload_host_relations_gpu(prov, &rels)?;
-        let q_buf = upload_host_pairs_gpu(prov, &pairs)?;
-        let labels = upload_host_f64_slice_gpu(prov, &labels_host)?;
-        let init_logits = upload_host_f64_slice_gpu(prov, &init_host)?;
-        (bufs, q_buf, labels, init_logits, rules)
+            z
+        }
     };
 
     let cand_refs: Vec<&CudaBuffer> = cand_bufs.iter().collect();
@@ -2089,35 +2200,34 @@ fn fit_soft_rule_ensemble_gpu_path<'py>(
     if opts.return_dlpack_outputs {
         d.set_item(
             "initial_loss",
-            export_f64_slice_as_dlpack_capsule(py, prov, dev_out.initial_loss)?,
+            export_f64_slice_as_device_column(py, prov, dev_out.initial_loss)?,
         )?;
         d.set_item(
             "final_loss",
-            export_f64_slice_as_dlpack_capsule(py, prov, dev_out.final_loss)?,
+            export_f64_slice_as_device_column(py, prov, dev_out.final_loss)?,
         )?;
         d.set_item(
             "rule_logits",
-            export_f64_slice_as_dlpack_capsule(py, prov, dev_out.rule_logits)?,
+            export_f64_slice_as_device_column(py, prov, dev_out.rule_logits)?,
         )?;
         d.set_item(
             "rule_weights",
-            export_f64_slice_as_dlpack_capsule(py, prov, dev_out.rule_weights)?,
+            export_f64_slice_as_device_column(py, prov, dev_out.rule_weights)?,
         )?;
         return Ok(d.into());
     }
 
-    prov.device().synchronize().map_err(types::xlog_err)?;
-    let init_loss = download_f64_slice(prov, &dev_out.initial_loss)?;
-    let final_loss = download_f64_slice(prov, &dev_out.final_loss)?;
+    let init_loss = download_f64_slice(prov, dev_out.initial_loss)?;
+    let final_loss = download_f64_slice(prov, dev_out.final_loss)?;
     d.set_item("initial_loss", init_loss[0])?;
     d.set_item("final_loss", final_loss[0])?;
     d.set_item(
         "rule_logits",
-        download_f64_slice(prov, &dev_out.rule_logits)?,
+        download_f64_slice(prov, dev_out.rule_logits)?,
     )?;
     d.set_item(
         "rule_weights",
-        download_f64_slice(prov, &dev_out.rule_weights)?,
+        download_f64_slice(prov, dev_out.rule_weights)?,
     )?;
     Ok(d.into())
 }
@@ -2137,25 +2247,34 @@ fn fit_soft_rule_ensemble_impl<'py>(
         steps: opts.steps,
         l1_penalty: opts.l1_penalty,
     };
-    let all_dlpack = relations_are_dlpack(inputs.relations)?
-        && tuple_cols_are_dlpack(inputs.queries, 3)?
-        && match inputs.initial_logits {
+    let raw_rels = collect_raw_relations(inputs.relations, LABEL)?;
+    let raw_queries = classify_raw_labeled_queries(inputs.queries)?;
+    let has_any_dlpack = any_raw_relation_has_dlpack(&raw_rels)?
+        || raw_labeled_queries_has_dlpack(&raw_queries)?
+        || match inputs.initial_logits {
             Some(obj) => is_dlpack_object(obj)?,
-            None => true,
+            None => false,
         };
     let use_gpu = match backend {
         SoftExecutionBackend::Gpu => true,
         SoftExecutionBackend::Cpu => false,
-        SoftExecutionBackend::Auto => opts.return_dlpack_outputs || all_dlpack,
+        SoftExecutionBackend::Auto => opts.return_dlpack_outputs || has_any_dlpack,
     };
     if use_gpu {
         let prov = provider.get_or_init()?;
-        return fit_soft_rule_ensemble_gpu_path(py, prov, inputs, opts, config, all_dlpack);
+        return fit_soft_rule_ensemble_gpu_path(
+            py,
+            prov,
+            &raw_rels,
+            &raw_queries,
+            &inputs,
+            opts,
+            config,
+        );
     }
 
-    let (rel_names, parsed_relations) =
-        parse_weighted_relations(inputs.relations, provider, LABEL)?;
-    let parsed_queries = parse_labeled_queries(inputs.queries, provider, LABEL)?;
+    let (rel_names, parsed_relations) = parse_raw_relations_host(&raw_rels, provider, LABEL)?;
+    let parsed_queries = parse_raw_labeled_queries_host(&raw_queries, provider, LABEL)?;
     let parsed_rules = parse_soft_rules(inputs.rules, &rel_names, LABEL)?;
     let parsed_initial = inputs
         .initial_logits
