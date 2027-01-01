@@ -1307,17 +1307,13 @@ pub struct IlpProgramFactory;
 
 #[pyclass]
 pub struct CompiledIlpProgram {
-    pub(crate) base_source: String,
-    pub(crate) _learnable_source: String,
+    pub(crate) source: String,
     pub(crate) ast: AstProgram,
     pub(crate) executor: Executor,
     pub(crate) provider: Arc<CudaKernelProvider>,
     pub(crate) plan: ExecutionPlan,
     pub(crate) rel_index: Vec<(RelId, String)>,
     pub(crate) schemas: HashMap<String, Schema>,
-    pub(crate) left_keys: Vec<usize>,
-    pub(crate) right_keys: Vec<usize>,
-    pub(crate) head_projection: Vec<usize>,
     pub(crate) compiled_schema_size: usize,
     pub(crate) head_rel_name: String,
     pub(crate) max_active_rules: usize,

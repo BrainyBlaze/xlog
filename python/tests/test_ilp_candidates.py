@@ -67,6 +67,43 @@ def test_valid_candidates_nonrecursive_prunes_head_in_body():
             f"Recursive candidate not pruned: {c}"
 
 
+@pytest.mark.parametrize(
+    ("body", "left", "right"),
+    [
+        ("bL(X,Z), bR(Z,Y)", "edge", "edge"),
+        ("bL(X,Z,T), bR(Z,Y)", "extended", "edge"),
+        ("bL(X,Z), bR(Z,Y,T)", "edge", "extended"),
+    ],
+)
+def test_candidate_ids_respect_each_body_arity(body, left, right):
+    source = f"""
+        edge(1,2). edge(2,3).
+        extended(1,2,99). extended(2,3,98).
+        narrow(2).
+        pred empty_wide(u32,u32,u32,u32).
+        learnable(W) :: reach(X,Y) :- {body}.
+    """
+    prog = pyxlog.IlpProgramFactory.compile(source, device=0, memory_mb=512)
+    candidates = prog.valid_candidates("W")
+    assert [c["id"] for c in candidates] == list(range(len(candidates)))
+    triples = [(c["k"], c["i"], c["j"]) for c in candidates]
+    assert triples == sorted(set(triples))
+    known = {"edge", "extended", "narrow", "empty_wide"}
+    assert {c["left_name"] for c in candidates} & known == {left}
+    assert {c["right_name"] for c in candidates} & known == {right}
+    (selected,) = (
+        c for c in candidates if c["left_name"] == left and c["right_name"] == right
+    )
+    prog.set_rule_mask_sparse_selected(
+        "W", [selected["id"]], torch.ones(1, device="cuda", dtype=torch.float64)
+    )
+    prog.evaluate()
+    assert prog.relation_facts("reach") == [[1, 3]]
+    assert prog.get_tagged_results() == [
+        (selected["i"], selected["j"], selected["k"], 1)
+    ]
+
+
 def test_valid_candidates_ids_contiguous():
     """IDs are 0..C-1 with no gaps."""
     prog = pyxlog.IlpProgramFactory.compile(SOURCE, device=0, memory_mb=512)

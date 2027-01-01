@@ -896,12 +896,18 @@ fn test_union_many_gpu_single_certified_set_avoids_metadata_read_and_rededup() {
         "cached set reuse must stay on device"
     );
     assert_eq!(provider.untracked_metadata_dtoh_count(), 0);
+    assert_eq!(provider.memory().alloc_count(), 0);
     assert_eq!(
-        provider.memory().alloc_count(),
-        (set.arity() + 1) as u64,
-        "the fast path should only clone columns and the device row count"
+        *result.column(0).unwrap().device_ptr(),
+        *set.column(0).unwrap().device_ptr()
     );
+    assert_eq!(
+        *result.num_rows_device().device_ptr(),
+        *set.num_rows_device().device_ptr()
+    );
+    assert_eq!(result.cached_row_count(), set.cached_row_count());
     assert!(result.canonical_full_row_set_certified());
+    drop((set, empty, bag));
     assert_eq!(
         provider.download_column::<u32>(&result, 0).unwrap(),
         vec![1, 2, 3]

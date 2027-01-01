@@ -60,8 +60,10 @@ def train_and_promote(
     discovered = train_result.discovered_rule
 
     # Compile trial program with discovered rule committed
-    trial_source = _commit_rule(source, mask_name, discovered)
     try:
+        trial_source = pyxlog.IlpProgramFactory.replace_learnable_rule(
+            source, mask_name, discovered
+        )
         trial = pyxlog.IlpProgramFactory.compile(
             trial_source, device=config.device, memory_mb=config.memory_mb,
         )
@@ -387,8 +389,10 @@ def _scan_ambiguity(
         if rule_str == winning_rule:
             continue
 
-        trial_source = _commit_rule(source, mask_name, rule_str)
         try:
+            trial_source = pyxlog.IlpProgramFactory.replace_learnable_rule(
+                source, mask_name, rule_str
+            )
             # Variant of `prog`: compiled on the program's existing CUDA
             # provider instead of standing up a new one. The budget is shared,
             # so release the previous candidate's program first.
@@ -406,16 +410,3 @@ def _scan_ambiguity(
             continue
 
     return alternatives
-
-
-def _commit_rule(source: str, mask_name: str, rule: str) -> str:
-    """Replace the learnable declaration with the discovered rule."""
-    lines = source.splitlines()
-    result = []
-    for line in lines:
-        stripped = line.strip()
-        if stripped.startswith(f"learnable({mask_name})"):
-            result.append(f"    {rule}")
-        else:
-            result.append(line)
-    return "\n".join(result)
