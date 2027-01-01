@@ -3243,7 +3243,6 @@ mod tests {
         assert_send_sync::<crate::SemanticHypergraph>();
         assert_send_sync::<crate::SemanticTransitionSession>();
         assert_send_sync::<crate::SemanticPublishedLease>();
-        assert_send_sync::<crate::SemanticTensorContentWitness>();
     }
     use cudarc::driver::DevicePtrMut;
 

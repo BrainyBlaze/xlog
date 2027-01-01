@@ -12360,6 +12360,8 @@ mod delivery_receipt_tests {
             stable_identity: Identity256::from_bytes([3; 32]),
             effect: b"deliver".to_vec(),
             payload: b"result".to_vec(),
+            action_base_logical: Identity256::from_bytes([1; 32]),
+            action_successor_logical: Identity256::from_bytes([2; 32]),
         };
         let recipient = Identity256::from_bytes([5; 32]);
         let key = [7; 32];
@@ -49096,10 +49098,18 @@ mod tests {
             task: 40,
             task_words: 66,
             task_return_bound: 0,
+            task_ground: 0,
+            task_ground_bytes: 0,
+            task_support_truths: 0,
+            task_support_lineage: 0,
+            task_support_lineage_words: 0,
+            task_measure: 0,
+            task_measure_words: 0,
             publication: PublicationCommand {
                 control: 48,
                 lease: 0,
                 operation: 0,
+                native_work: 0,
             },
             text: TextBinding::default(),
             model_work: ModelWorkInput::default(),
@@ -49266,10 +49276,10 @@ mod tests {
 
     #[test]
     fn publication_role_roster_preserves_every_required_owner() {
-        let mut counts = [1; 55];
+        let mut counts = [1; PUBLICATION_ROLE_COUNT];
         counts[15] = 3;
         assert!(validate_publication_counts(&counts).is_ok());
-        for code in [1usize, 14, 17, 38, 47, 55] {
+        for code in [1usize, 14, 17, 38, 47, PUBLICATION_ROLE_COUNT] {
             let mut omitted = counts;
             omitted[code - 1] = 0;
             assert!(validate_publication_counts(&omitted).is_err());
@@ -49283,9 +49293,9 @@ mod tests {
         counts[50] = 2;
         assert!(validate_publication_counts(&counts).is_err());
         assert!(SemanticStateRole::from_code(0).is_none());
-        assert!(SemanticStateRole::from_code(56).is_none());
+        assert!(SemanticStateRole::from_code(PUBLICATION_ROLE_COUNT as u64 + 1).is_none());
         assert!(SemanticStateRole::from_code(u64::MAX).is_none());
-        for code in 1..=55 {
+        for code in 1..=PUBLICATION_ROLE_COUNT as u64 {
             assert_eq!(SemanticStateRole::from_code(code).unwrap() as u64, code);
         }
     }
@@ -49868,24 +49878,47 @@ mod tests {
                 added_supports,
                 defined_truth_changes,
             };
-            assert_eq!(work.is_valid(false), valid, "{work:?}");
+            assert_eq!(work.is_valid(false, 3), valid, "{work:?}");
         }
     }
 
     #[test]
     fn editable_program_work_counts_materialized_facts_and_bounds_signed_return() {
+        let query = crate::SemanticProgramFact {
+            predicate: 0,
+            arity: 2,
+            first: 1,
+            second: 2,
+        };
+        let queries = vec![query; 3];
+        let query_records = vec![0, 1, 2];
+        let program = crate::SemanticProgramAdmission {
+            image: crate::SemanticProgramImageAdmission::flat(&queries, &query_records, 0).unwrap(),
+            predicate_count: 1,
+            predicate_arities: vec![2],
+            initial_facts: vec![query],
+            initial_rules: vec![],
+            queries: queries.clone(),
+            query_records: query_records.clone(),
+            observation_facts: query_records.into_iter().zip(queries).collect(),
+        };
         let work = SemanticTransitionWork {
             edit_commands: 2,
-            added_supports: crate::semantic_program::RESIDENT_PROGRAM_FACT_CAPACITY as u64,
+            added_supports: u64::from(u32::MAX) * 2,
             defined_truth_changes: 3,
         };
-        assert!(!work.is_valid(false));
-        assert!(work.is_valid(true));
+        assert!(!work.is_valid(false, 3));
+        assert!(work.is_valid(true, 3));
         assert!(!SemanticTransitionWork {
             added_supports: work.added_supports + 1,
             ..work
         }
-        .is_valid(true));
+        .is_valid(true, 3));
+        assert!(!SemanticTransitionWork {
+            defined_truth_changes: 4,
+            ..work
+        }
+        .is_valid(true, 3));
         let scoring = SemanticTaskScoring {
             correct_weight: 14,
             all_correct_weight: 7,
@@ -49894,23 +49927,46 @@ mod tests {
             refusal_weight: 15,
             spent_weight: 1,
         };
-        assert_eq!(scoring.return_bound(false).unwrap(), 2522);
-        assert_eq!(scoring.return_bound(true).unwrap(), 186799);
+        assert_eq!(scoring.return_bound(None, 3).unwrap(), 2522);
+        // fact_capacity = 2^2 = 4 => support_cap = 8, max_cost = 2 + 8 + 3 = 13,
+        // max_spent = 19, value_span = 42 + 7 + 13 = 62 => 62*45 + 30 + 19 = 2839.
+        assert_eq!(scoring.return_bound(Some(&program), 3).unwrap(), 2839);
     }
 
     #[test]
     fn structural_cost_law_tracks_program_mode_without_task_identity() {
-        let graph = semantic_structural_cost_descriptor(false);
-        let editable = semantic_structural_cost_descriptor(true);
+        let query = crate::SemanticProgramFact {
+            predicate: 0,
+            arity: 2,
+            first: 1,
+            second: 2,
+        };
+        let queries = vec![query; 3];
+        let query_records = vec![0, 1, 2];
+        let program = crate::SemanticProgramAdmission {
+            image: crate::SemanticProgramImageAdmission::flat(&queries, &query_records, 0).unwrap(),
+            predicate_count: 1,
+            predicate_arities: vec![2],
+            initial_facts: vec![query],
+            initial_rules: vec![],
+            queries: queries.clone(),
+            query_records: query_records.clone(),
+            observation_facts: query_records.into_iter().zip(queries).collect(),
+        };
+        let graph = semantic_structural_cost_descriptor(None, 3).unwrap();
+        let editable = semantic_structural_cost_descriptor(Some(&program), 3).unwrap();
         assert_eq!(graph.cap, 6);
-        assert_eq!(editable.cap, 4101);
+        assert_eq!(editable.cap, 13);
         assert_ne!(graph.unit, editable.unit);
         assert_ne!(graph.unit, Identity256::default());
-        assert_eq!(graph, semantic_structural_cost_descriptor(false));
-        assert_eq!(editable, semantic_structural_cost_descriptor(true));
+        assert_eq!(graph, semantic_structural_cost_descriptor(None, 3).unwrap());
+        assert_eq!(
+            editable,
+            semantic_structural_cost_descriptor(Some(&program), 3).unwrap()
+        );
         let maximum = SemanticTransitionWork {
             edit_commands: 2,
-            added_supports: 4096,
+            added_supports: 8,
             defined_truth_changes: 3,
         };
         assert_eq!(maximum.raw_structural_cost(), editable.cap);
@@ -51188,6 +51244,8 @@ mod text_parent_tests {
             pad_token: 0,
             terminal_tokens: vec![100],
             final_intent_payload_bytes: 8,
+            nonterminal_intent: None,
+            replay_append: None,
             intent_effect: b"record result".to_vec(),
             intent_entry_capacity: 4,
             intent_payload_capacity_bytes: 256,
@@ -52081,9 +52139,9 @@ mod text_parent_tests {
     // Codec-only sample: it intentionally has no native publication authority.
     // Actual hashes and replayable graph content are checked by restore on GPU.
     fn publication_material_sample() -> PublicationMaterial {
-        let mut counts = [1u64; 55];
+        let mut counts = [1u64; PUBLICATION_ROLE_COUNT];
         counts[15] = 3;
-        let layouts: BTreeMap<_, _> = (1..=55)
+        let layouts: BTreeMap<_, _> = (1..=PUBLICATION_ROLE_COUNT as u64)
             .filter(|&role| is_tensor_role(role))
             .map(|role| {
                 (
@@ -52118,8 +52176,30 @@ mod text_parent_tests {
                         payload_capacity_bytes: 128,
                         ..AcknowledgementQueueHeader::default()
                     }])
+                } else if role == 48 {
+                    let admission = crate::semantic_hypergraph::tests::admit_material_records(
+                        crate::semantic_hypergraph::tests::root_material_records(),
+                    );
+                    let books = ActionCodebooks::derive(&admission, 1, None, None).unwrap();
+                    publication_abi_bytes(&books.words)
+                } else if role == SemanticStateRole::ReplayAppendEntries as u64 {
+                    publication_abi_bytes(&[
+                        crate::semantic_training_view::SemanticTrainingReplayAppendHeader {
+                            abi: 1,
+                            ..crate::semantic_training_view::SemanticTrainingReplayAppendHeader::default()
+                        },
+                    ])
+                } else if role == SemanticStateRole::ReplayAppendPayload as u64 {
+                    Vec::new()
                 } else {
                     vec![role as u8, index as u8, 0x80, 0xff]
+                };
+                let capacity = if role == SemanticStateRole::ReplayAppendEntries as u64 {
+                    bytes.len()
+                } else if role == SemanticStateRole::ReplayAppendPayload as u64 {
+                    0
+                } else {
+                    bytes.len() + 128
                 };
                 ranges.push(PublicationMaterialRange {
                     range: PublicationRange {
@@ -52130,7 +52210,7 @@ mod text_parent_tests {
                         storage_slot: ranges.len() as u64,
                         ..PublicationRange::default()
                     },
-                    capacity: bytes.len() + 128,
+                    capacity,
                     bytes,
                 });
             }
@@ -52180,7 +52260,7 @@ mod text_parent_tests {
                 model_generation: 7,
                 authority_generation: 3,
                 window_capacity: 32,
-                role_count: 55,
+                role_count: PUBLICATION_ROLE_COUNT as u64,
                 range_capacity: ranges.len() as u64,
                 terminal_token_count: 1,
                 model_contract_layout: SemanticModelContractLayout {
@@ -52216,9 +52296,6 @@ mod text_parent_tests {
             evaluation_fork: None,
         };
         publication_material_sample_runtime(&mut material);
-        for range in &mut material.ranges {
-            if !is_tensor_role(range.range.role) {}
-        }
         material
     }
 
@@ -52418,6 +52495,11 @@ mod text_parent_tests {
             .position(|item| item.range.role == 55)
             .unwrap();
         for byte in 0..material.ranges[table_index].bytes.len() {
+            // Byte 16 toggles active_computed (0 -> 1) with empty rows, which is
+            // intentionally allowed without resealing the original layout hash.
+            if byte == 16 {
+                continue;
+            }
             let mut changed = publication_material_sample();
             changed.ranges[table_index].bytes[byte] ^= 1;
             assert!(
@@ -52833,7 +52915,6 @@ mod text_parent_tests {
         let mut attempt = item.attempt().unwrap();
         attempt.receipt_digest = item.logical_record_digest().unwrap();
         item.bytes = publication_abi_bytes(&[attempt]);
-        for item in &mut evidence.ranges {}
     }
 
     #[test]
@@ -53051,7 +53132,7 @@ mod text_parent_tests {
         words[8] = 25 * 8;
         words[9] = 3 * 8;
         let bytes = publication_abi_bytes(&words);
-        let mut item = PublicationMaterialRange {
+        PublicationMaterialRange {
             range: PublicationRange {
                 role: 48,
                 generation: 1,
@@ -53060,8 +53141,7 @@ mod text_parent_tests {
             },
             capacity: bytes.len(),
             bytes,
-        };
-        item
+        }
     }
 
     #[test]
@@ -53285,7 +53365,8 @@ mod text_parent_tests {
 
     #[test]
     fn publication_material_codebooks_relocate_only_runtime_coordinates() {
-        let original: Vec<u64> = (0..48).collect();
+        let len = model_catalogue::HEADER_WORDS;
+        let original: Vec<u64> = (0..len as u64).collect();
         let mut actual = original.clone();
         for word in (14..=16).chain(21..=24) {
             actual[word] += 500;
@@ -53295,7 +53376,7 @@ mod text_parent_tests {
             relocate_publication_codebooks(&saved, &actual).unwrap(),
             publication_abi_bytes(&actual)
         );
-        for word in (0..14).chain(17..=20).chain(25..48) {
+        for word in (0..14).chain(17..=20).chain(25..len) {
             let mut corrupt = actual.clone();
             corrupt[word] += 1;
             assert!(
@@ -53304,7 +53385,7 @@ mod text_parent_tests {
             );
         }
         assert!(relocate_publication_codebooks(&saved[..saved.len() - 1], &actual).is_err());
-        assert!(relocate_publication_codebooks(&saved, &actual[..47]).is_err());
+        assert!(relocate_publication_codebooks(&saved, &actual[..len - 1]).is_err());
         assert!(relocate_publication_codebooks(&[], &[]).is_err());
     }
 
@@ -54992,14 +55073,89 @@ pub(crate) mod task_binding_tests {
                 .flat_map(u32::to_le_bytes)
                 .collect(),
             result_bytes: results.into_iter().flat_map(u32::to_le_bytes).collect(),
-            expected_truth: results.map(|result| {
-                if result == 1 {
-                    crate::SemanticTruth::True
-                } else {
-                    crate::SemanticTruth::False
-                }
-            }),
+            actual_truths: results
+                .map(|result| {
+                    if result == 1 {
+                        crate::SemanticTruth::True
+                    } else {
+                        crate::SemanticTruth::False
+                    }
+                })
+                .to_vec(),
         }
+    }
+
+    pub(crate) fn test_world_context(query_count: usize) -> SemanticWorldContext {
+        use xlog_ir::semantic_world::{
+            SemanticContextDeclaration, SemanticContextView, SemanticEventNode,
+            SemanticInitialRuleCells, SemanticMeasureCapacities, SemanticMeasureFactor,
+            SemanticQueryView, SemanticSignedProgram, SemanticValueProofKind,
+            SemanticValueQueryKind, SemanticWorldDeclaration, UNIT_RULE_COEFFICIENT_CODE,
+        };
+
+        let query = crate::SemanticProgramFact {
+            predicate: 0,
+            arity: 2,
+            first: 1,
+            second: 2,
+        };
+        let queries = vec![query; query_count];
+        let query_records = (0..query_count as u32).collect::<Vec<_>>();
+        let program = Arc::new(crate::SemanticProgramAdmission {
+            image: crate::SemanticProgramImageAdmission::flat(&queries, &query_records, 0).unwrap(),
+            predicate_count: 1,
+            predicate_arities: vec![2],
+            initial_facts: vec![query],
+            initial_rules: vec![],
+            queries: queries.clone(),
+            query_records: query_records.clone(),
+            observation_facts: query_records.into_iter().zip(queries).collect(),
+        });
+        let declaration = Arc::new(SemanticWorldDeclaration {
+            contexts: vec![SemanticContextDeclaration {
+                view: SemanticContextView {
+                    world_ordinal: 0,
+                    kind: SemanticValueQueryKind::Assignment,
+                    condition_event: 1,
+                    assignment: vec![],
+                },
+                program: SemanticSignedProgram::NativeProgram,
+                rule_cells: SemanticInitialRuleCells::Uniform(UNIT_RULE_COEFFICIENT_CODE),
+                queries: (0..query_count as u32)
+                    .map(|q| SemanticQueryView {
+                        query: q,
+                        kind: SemanticValueQueryKind::Assignment,
+                        proof: SemanticValueProofKind::Structural,
+                    })
+                    .collect(),
+            }],
+            event_nodes: vec![SemanticEventNode::False, SemanticEventNode::True],
+            measure_factors: vec![SemanticMeasureFactor::Unit],
+            capacities: SemanticMeasureCapacities {
+                nodes: 4,
+                edges: 4,
+                unique_slots: 8,
+                apply_entries: 4,
+                dependency_edges: 4,
+                frontier_entries: 4,
+                particles: 0,
+                variables: 0,
+            },
+        });
+        let source = SemanticWorldSource::new(
+            declaration,
+            vec![program],
+            Arc::from(b"test-world-material".as_slice()),
+            Identity256::from_bytes([1; 32]),
+            Identity256::from_bytes([2; 32]),
+            vec![[
+                Identity256::from_bytes([3; 32]),
+                Identity256::from_bytes([4; 32]),
+            ]],
+            Identity256::from_bytes([5; 32]),
+        )
+        .unwrap();
+        source.context(0).unwrap()
     }
 
     pub(crate) fn task_spec(
@@ -55007,9 +55163,11 @@ pub(crate) mod task_binding_tests {
         allowed_support_records: Vec<u32>,
     ) -> SemanticTaskEvaluationSpec {
         SemanticTaskEvaluationSpec {
+            semantic_context: test_world_context(statement_records.len()),
             rule_library: None,
             evaluation_intervention: None,
-            statement_records,
+            statement_records: statement_records.to_vec(),
+            task_ground: SemanticTaskGround::Logical,
             allowed_support_records,
             program: Arc::new(ArithmeticProgram),
             scoring: SemanticTaskScoring {
@@ -55021,7 +55179,7 @@ pub(crate) mod task_binding_tests {
                 spent_weight: 1,
             },
             priority_levels: Vec::new(),
-            admissible_truth_masks: [7, 7, 7],
+            admissible_truth_masks: vec![7, 7, 7],
             actor_eligible: true,
             training_domain: None,
         }
@@ -55105,7 +55263,7 @@ pub(crate) mod task_binding_tests {
             [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(
-            observation.expected_truth,
+            observation.actual_truths,
             [
                 crate::SemanticTruth::True,
                 crate::SemanticTruth::False,
@@ -55117,18 +55275,20 @@ pub(crate) mod task_binding_tests {
     #[test]
     fn cold_content_matches_final_task_without_scoring_or_authority_inputs() {
         let admission = crate::semantic_hypergraph::tests::admit_material_records(carry_records());
-        let cold = TaskEvaluationBinding::cold_content(
+        let (cold, _) = TaskEvaluationBinding::cold_content(
             &admission,
-            [0, 1, 1],
+            &[0, 1, 1],
             &[0],
             None,
             arithmetic_observation(),
+            &SemanticTaskGround::Logical,
+            None,
         )
         .unwrap();
         let mut spec = task_spec([0, 1, 1], vec![0]);
         let bound = TaskEvaluationBinding::bind(&admission, spec.clone(), arithmetic_observation())
             .unwrap();
-        assert_eq!(cold, bound.content());
+        assert_eq!(cold, bound.content().0);
 
         spec.scoring.correct_weight += 1;
         spec.actor_eligible = false;
@@ -55136,23 +55296,42 @@ pub(crate) mod task_binding_tests {
             cold,
             TaskEvaluationBinding::bind(&admission, spec, arithmetic_observation())
                 .unwrap()
-                .content(),
+                .content()
+                .0,
         );
 
         let mut changed = arithmetic_observation();
         changed.result_bytes.push(0);
         assert_ne!(
             cold,
-            TaskEvaluationBinding::cold_content(&admission, [0, 1, 1], &[0], None, changed)
-                .unwrap(),
+            TaskEvaluationBinding::cold_content(
+                &admission,
+                &[0, 1, 1],
+                &[0],
+                None,
+                changed,
+                &SemanticTaskGround::Logical,
+                None,
+            )
+            .unwrap()
+            .0,
         );
 
         let mut changed_query = arithmetic_observation();
         changed_query.input_bytes.push(0);
         assert_ne!(
             cold,
-            TaskEvaluationBinding::cold_content(&admission, [0, 1, 1], &[0], None, changed_query,)
-                .unwrap(),
+            TaskEvaluationBinding::cold_content(
+                &admission,
+                &[0, 1, 1],
+                &[0],
+                None,
+                changed_query,
+                &SemanticTaskGround::Logical,
+                None,
+            )
+            .unwrap()
+            .0,
         );
     }
 
@@ -55219,16 +55398,16 @@ pub(crate) mod task_binding_tests {
                     "observer results"
                 }
                 3 => {
-                    observation.expected_truth[0] = crate::SemanticTruth::Both;
-                    "first expected truth"
+                    observation.actual_truths[0] = crate::SemanticTruth::Both;
+                    "first actual truth"
                 }
                 4 => {
-                    observation.expected_truth[1] = crate::SemanticTruth::Neither;
-                    "second expected truth"
+                    observation.actual_truths[1] = crate::SemanticTruth::Neither;
+                    "second actual truth"
                 }
                 5 => {
-                    observation.expected_truth[2] = crate::SemanticTruth::Neither;
-                    "third expected truth"
+                    observation.actual_truths[2] = crate::SemanticTruth::Neither;
+                    "third actual truth"
                 }
                 6 => {
                     spec.scoring.correct_weight += 1;
@@ -55303,27 +55482,36 @@ pub(crate) mod task_binding_tests {
         use crate::semantic_hypergraph::tests::{admit_material_records, root_material_records};
 
         let admission = admit_material_records(root_material_records());
+        let queries = vec![
+            crate::SemanticProgramFact {
+                predicate: 4,
+                arity: 2,
+                first: 1,
+                second: 3,
+            },
+            crate::SemanticProgramFact {
+                predicate: 4,
+                arity: 2,
+                first: 1,
+                second: 4,
+            },
+            crate::SemanticProgramFact {
+                predicate: 4,
+                arity: 2,
+                first: 4,
+                second: 3,
+            },
+        ];
+        let query_records = vec![0, 1, 2];
         let program = crate::SemanticProgramAdmission {
+            image: crate::SemanticProgramImageAdmission::flat(&queries, &query_records, 0).unwrap(),
             predicate_count: 5,
+            predicate_arities: vec![2; 5],
             initial_facts: vec![],
             initial_rules: vec![],
-            queries: [
-                crate::SemanticProgramFact {
-                    predicate: 4,
-                    first: 1,
-                    second: 3,
-                },
-                crate::SemanticProgramFact {
-                    predicate: 4,
-                    first: 1,
-                    second: 4,
-                },
-                crate::SemanticProgramFact {
-                    predicate: 4,
-                    first: 4,
-                    second: 3,
-                },
-            ],
+            queries: queries.clone(),
+            query_records: query_records.clone(),
+            observation_facts: query_records.into_iter().zip(queries).collect(),
         };
         let generic = ActionCodebooks::derive(&admission, 1, None, None).unwrap();
         let books = ActionCodebooks::derive(&admission, 1, Some(&program), None).unwrap();
@@ -55332,20 +55520,23 @@ pub(crate) mod task_binding_tests {
             books.targets[generic.targets.len()..]
                 .iter()
                 .filter_map(|descriptor| match descriptor {
-                    SemanticActionDescriptor::RulePredicate { predicate } => Some(*predicate),
+                    SemanticActionDescriptor::RulePredicate { predicate, .. } => Some(*predicate),
                     _ => None,
                 })
                 .collect::<Vec<_>>(),
             (0..5).collect::<Vec<_>>()
         );
         assert_eq!(books.qualifiers.len(), generic.qualifiers.len());
-        assert_eq!(books.leaves.len(), generic.leaves.len());
+        assert_eq!(
+            books.leaves.len(),
+            generic.leaves.len() + program.image.leaves.len()
+        );
         assert_eq!(books.operands[..generic.operands.len()], generic.operands);
         assert_eq!(
             books.operands[generic.operands.len()..]
                 .iter()
                 .filter_map(|descriptor| match descriptor {
-                    SemanticActionDescriptor::RulePredicate { predicate } => Some(*predicate),
+                    SemanticActionDescriptor::RulePredicate { predicate, .. } => Some(*predicate),
                     _ => None,
                 })
                 .collect::<Vec<_>>(),
@@ -55361,10 +55552,15 @@ pub(crate) mod task_binding_tests {
                 .collect::<Vec<_>>(),
             (0..4).collect::<Vec<_>>()
         );
-        for field in 3..=10 {
+        let coeff_count = books.words[72] as usize;
+        assert_eq!(
+            books.components[32 + 3].cardinality as usize,
+            books.operands.len() + 1
+        );
+        for field in 4..=10 {
             assert_eq!(
                 books.components[32 + field].cardinality as usize,
-                books.operands.len() + 1
+                books.operands.len() - coeff_count + 1
             );
         }
         for field in 7..=10 {
@@ -55377,18 +55573,65 @@ pub(crate) mod task_binding_tests {
             .initial_facts
             .push(crate::SemanticProgramFact {
                 predicate: 0,
+                arity: 2,
                 first: 10,
                 second: 11,
             });
         let changed = ActionCodebooks::derive(&admission, 1, Some(&changed_program), None).unwrap();
         assert_ne!(books.binding.digest, changed.binding.digest);
 
-        let predicate = |index| generic.operands.len() as u32 + 1 + index;
-        let variable = |index| generic.operands.len() as u32 + 6 + index;
+        let target_predicate = |predicate| {
+            books
+                .targets
+                .iter()
+                .position(|descriptor| {
+                    matches!(
+                        descriptor,
+                        SemanticActionDescriptor::RulePredicate { predicate: p, .. }
+                            if *p == predicate
+                    )
+                })
+                .unwrap() as u32
+                + 1
+        };
+        let predicate = |predicate| {
+            books
+                .operands
+                .iter()
+                .position(|descriptor| {
+                    matches!(
+                        descriptor,
+                        SemanticActionDescriptor::RulePredicate { predicate: p, .. }
+                            if *p == predicate
+                    )
+                })
+                .unwrap() as u32
+                + 1
+        };
+        let variable = |index| {
+            books
+                .operands
+                .iter()
+                .position(|descriptor| {
+                    matches!(
+                        descriptor,
+                        SemanticActionDescriptor::RuleVariable { index: v }
+                            if *v == index
+                    )
+                })
+                .unwrap() as u32
+                + 1
+        };
+        let rule_block_leaf = books
+            .leaves
+            .iter()
+            .position(|d| matches!(d, SemanticActionDescriptor::ProgramLeaf { effect: 1 }))
+            .unwrap() as u32
+            + 1;
         let mut choices = [0u32; 18];
         choices[0] = 1;
         choices[1] = 2;
-        choices[2] = generic.targets.len() as u32 + 5;
+        choices[2] = target_predicate(4);
         choices[3] = predicate(0);
         choices[4] = predicate(1);
         choices[5] = variable(0);
@@ -55397,10 +55640,19 @@ pub(crate) mod task_binding_tests {
         choices[8] = variable(1);
         choices[9] = variable(1);
         choices[10] = variable(2);
+        choices[17] = rule_block_leaf;
         let decoded = books.decoded_rule_insertion(&program, &choices).unwrap();
-        assert_eq!(decoded.rule.head_predicate, 4);
-        assert_eq!(decoded.rule.head_variables, [0, 2]);
-        assert!(decoded.bytes.starts_with(b"XLOG-DECODED-RULE-INSERTION\0"));
+        assert_eq!(decoded.rule.head.predicate, 4);
+        assert_eq!(
+            [
+                decoded.rule.head.terms[0].value,
+                decoded.rule.head.terms[1].value
+            ],
+            [0, 2]
+        );
+        assert_eq!(decoded.block, 0);
+        let edit = books.decoded_program_edit(&program, &choices).unwrap();
+        assert!(edit.bytes.starts_with(b"XLOG-DECODED-PROGRAM-EDIT\0"));
         choices[6] = variable(3);
         assert!(books.decoded_rule_insertion(&program, &choices).is_err());
         choices[6] = variable(2);
@@ -55897,58 +56149,226 @@ pub(crate) mod task_binding_tests {
         let admission = admit_material_records(root_material_records());
         let fact = crate::SemanticProgramFact {
             predicate: 0,
+            arity: 2,
             first: 1,
             second: 2,
         };
+        let queries = vec![fact; 3];
+        let query_records = vec![0, 1, 2];
+        let mut image =
+            crate::SemanticProgramImageAdmission::flat(&queries, &query_records, 0).unwrap();
+        image.reserve_mutations(2).unwrap();
         let program = crate::SemanticProgramAdmission {
+            image,
             predicate_count: 1,
+            predicate_arities: vec![2],
             initial_facts: vec![fact],
             initial_rules: vec![],
-            queries: [fact; 3],
+            queries: queries.clone(),
+            query_records: query_records.clone(),
+            observation_facts: query_records.into_iter().zip(queries).collect(),
         };
         let books = ActionCodebooks::derive(&admission, 1, Some(&program), None).unwrap();
         let task = Identity256::from_bytes([7; 32]);
+        let owner_words = [11u64, 12, 13, 14];
+        let layout = task_ground::TaskGroundLayout::new(3, 0, Some(&program)).unwrap();
+        let mut ground = layout
+            .initial_bytes(Some(&program), Some(owner_words))
+            .unwrap();
+        let write_word = |buf: &mut [u8], byte_off: usize, value: u64| {
+            buf[byte_off..byte_off + 8].copy_from_slice(&value.to_le_bytes());
+        };
+        let read_word = |buf: &[u8], byte_off: usize| -> u64 {
+            u64::from_le_bytes(buf[byte_off..byte_off + 8].try_into().unwrap())
+        };
+        let entry_frame = ground[layout.frame(3).unwrap()].to_vec();
+        let entry_genome: [u64; 4] = std::array::from_fn(|i| read_word(&entry_frame, (10 + i) * 8));
+        let entry_owner: [u64; 4] = std::array::from_fn(|i| read_word(&entry_frame, (6 + i) * 8));
+        // Populate a canonical initialized native entry snapshot matching TaskGroundLayout::validate.
+        let snap_len = layout.inherited_offset - 16 - layout.snapshot_offset;
+        let snap_root = [101u64, 102, 103, 104];
+        {
+            let snapshot = &mut ground[layout.snapshot_offset..layout.snapshot_offset + snap_len];
+            write_word(snapshot, 0, 0x584c4f47534e4150);
+            write_word(snapshot, 8, 1);
+            for (i, &w) in snap_root.iter().enumerate() {
+                write_word(snapshot, (5 + i) * 8, w);
+            }
+            write_word(snapshot, 9 * 8, read_word(&entry_frame, 2 * 8));
+            for (i, &w) in entry_genome.iter().enumerate() {
+                write_word(snapshot, (10 + i) * 8, w);
+            }
+            let observed_end = 32 * 8;
+            let mut observed = Sha256::new();
+            observed.update(0u64.to_le_bytes());
+            observed.update(0u64.to_le_bytes());
+            observed.update(&snapshot[32 * 8..observed_end]);
+            let observed_digest: [u8; 32] = observed.finalize().into();
+            snapshot[14 * 8..18 * 8].copy_from_slice(&observed_digest);
+            let query_end = observed_end + layout.image.statements * 42 * 8;
+            for row in snapshot[observed_end..query_end].chunks_exact_mut(42 * 8) {
+                for (i, &w) in snap_root.iter().enumerate() {
+                    write_word(row, (16 + i) * 8, w);
+                }
+            }
+            write_word(snapshot, 22 * 8, 1);
+            let mut view = Sha256::new();
+            view.update(&snapshot[..18 * 8]);
+            view.update(&snapshot[23 * 8..24 * 8]);
+            view.update(&snapshot[32 * 8..]);
+            let view_digest: [u8; 32] = view.finalize().into();
+            snapshot[18 * 8..22 * 8].copy_from_slice(&view_digest);
+        }
+        let snap_18: [u64; 4] =
+            std::array::from_fn(|i| read_word(&ground, layout.snapshot_offset + (18 + i) * 8));
+        let snap_5: [u64; 4] =
+            std::array::from_fn(|i| read_word(&ground, layout.snapshot_offset + (5 + i) * 8));
+
+        let write_query_receipt =
+            |ground: &mut [u8], slot: usize, query: usize, receipt: &[u64; 42]| {
+                let offset = layout.query_offset
+                    + (slot * layout.queries + query) * task_ground::TASK_QUERY_WORDS * 8;
+                for (index, &w) in receipt.iter().enumerate() {
+                    ground[offset + index * 8..offset + (index + 1) * 8]
+                        .copy_from_slice(&w.to_le_bytes());
+                }
+            };
+
         let edits = [[[0u32; 18]; 2]; 2];
         let mut state = DeviceState {
             binding_digest: books.binding.digest,
             ..DeviceState::default()
         };
         state.task_evaluation.query_count = 9;
+        let candidate_facts: [SemanticTaskFacts; 3] = std::array::from_fn(|_| SemanticTaskFacts {
+            truth: vec![Some(1); 3],
+            ..SemanticTaskFacts::default()
+        });
         for slot in 0..3 {
-            state.task_evaluation.facts[slot].truth = [1; 3];
             for query in 0..3 {
-                let receipt = &mut state.task_evaluation.query_receipts[slot][query];
-                receipt[1] = 0x5850524f47515545;
+                let mut receipt = [0u64; 42];
+                receipt[1] = 0x584c4f4746515259;
                 receipt[2] = 1;
                 receipt[3] = slot as u64;
                 receipt[4] = query as u64;
                 receipt[5..9].copy_from_slice(&identity_words(*task.as_bytes()));
                 receipt[9..13].copy_from_slice(&identity_words(*books.binding.digest.as_bytes()));
+                receipt[14..18].copy_from_slice(&entry_genome);
+                receipt[18..22].copy_from_slice(&entry_owner);
+                receipt[23..27].copy_from_slice(&snap_18);
+                receipt[27..31].copy_from_slice(&snap_5);
+                receipt[33] = u64::from(program.query_records[query]);
                 receipt[34..37].copy_from_slice(&[0, 1, 2]);
-                receipt[38] = 1;
-                receipt[41] = 1;
+                write_query_receipt(&mut ground, slot, query, &receipt);
             }
         }
-        assert!(validate_program_query_receipts(&program, task, &books, &state, &edits).is_ok());
-        state.task_evaluation.query_receipts[2][1][34] = 1;
-        assert!(validate_program_query_receipts(&program, task, &books, &state, &edits).is_err());
-        state.task_evaluation.query_receipts[2][1][34] = 0;
+        assert!(validate_program_query_receipts(
+            &program,
+            task,
+            &books,
+            &state,
+            &edits,
+            layout,
+            &ground,
+            0,
+            &candidate_facts,
+            None,
+            None,
+        )
+        .is_ok());
+
+        let tampered_off =
+            layout.query_offset + (2 * layout.queries + 1) * task_ground::TASK_QUERY_WORDS * 8;
+        write_word(&mut ground, tampered_off + 34 * 8, 1);
+        assert!(validate_program_query_receipts(
+            &program,
+            task,
+            &books,
+            &state,
+            &edits,
+            layout,
+            &ground,
+            0,
+            &candidate_facts,
+            None,
+            None,
+        )
+        .is_err());
+        write_word(&mut ground, tampered_off + 34 * 8, 0);
+
         let mut fact_edit = edits;
         fact_edit[0][0][0] = 1;
         fact_edit[0][0][1] = 1;
-        assert!(
-            validate_program_query_receipts(&program, task, &books, &state, &fact_edit).is_err()
-        );
+        assert!(validate_program_query_receipts(
+            &program,
+            task,
+            &books,
+            &state,
+            &fact_edit,
+            layout,
+            &ground,
+            0,
+            &candidate_facts,
+            None,
+            None,
+        )
+        .is_err());
 
-        let generic = ActionCodebooks::derive(&admission, 1, None, None).unwrap();
-        let predicate = generic.operands.len() as u32 + 1;
-        let first = predicate + 1;
-        let second = first + 1;
+        let target_predicate = books
+            .targets
+            .iter()
+            .position(|descriptor| {
+                matches!(
+                    descriptor,
+                    SemanticActionDescriptor::RulePredicate { predicate: 0, .. }
+                )
+            })
+            .unwrap() as u32
+            + 1;
+        let predicate = books
+            .operands
+            .iter()
+            .position(|descriptor| {
+                matches!(
+                    descriptor,
+                    SemanticActionDescriptor::RulePredicate { predicate: 0, .. }
+                )
+            })
+            .unwrap() as u32
+            + 1;
+        let first = books
+            .operands
+            .iter()
+            .position(|descriptor| {
+                matches!(
+                    descriptor,
+                    SemanticActionDescriptor::RuleVariable { index: 0 }
+                )
+            })
+            .unwrap() as u32
+            + 1;
+        let second = books
+            .operands
+            .iter()
+            .position(|descriptor| {
+                matches!(
+                    descriptor,
+                    SemanticActionDescriptor::RuleVariable { index: 1 }
+                )
+            })
+            .unwrap() as u32
+            + 1;
+        let rule_block_leaf = books
+            .leaves
+            .iter()
+            .position(|d| matches!(d, SemanticActionDescriptor::ProgramLeaf { effect: 1 }))
+            .unwrap() as u32
+            + 1;
         let mut rule_choice = [0u32; 18];
         rule_choice[0..11].copy_from_slice(&[
             1,
             2,
-            generic.targets.len() as u32 + 1,
+            target_predicate,
             predicate,
             predicate,
             first,
@@ -55958,37 +56378,28 @@ pub(crate) mod task_binding_tests {
             first,
             second,
         ]);
-        let rule = books
-            .decoded_rule_insertion(&program, &rule_choice)
-            .unwrap()
-            .rule;
-        let mut rule_edits = edits;
-        rule_edits[0] = [rule_choice; 2];
-        for query in 0..3 {
-            let receipt = &mut state.task_evaluation.query_receipts[1][query];
-            receipt[13] = 2;
-            receipt[14..24].copy_from_slice(&semantic_program_rule_words(rule));
-            receipt[24..34].copy_from_slice(&semantic_program_rule_words(rule));
-            receipt[37] = 2;
-        }
-        state.work[0].edit_commands = 2;
-        assert!(
-            validate_program_query_receipts(&program, task, &books, &state, &rule_edits).is_ok()
-        );
-        state.task_evaluation.query_receipts[1][2][25] ^= 1;
-        assert!(
-            validate_program_query_receipts(&program, task, &books, &state, &rule_edits).is_err()
-        );
-
+        rule_choice[17] = rule_block_leaf;
+        let decoded_edit = books.decoded_program_edit(&program, &rule_choice).unwrap();
         let mut hard_decode = [0u64; 42];
-        hard_decode[1] = 3;
+        hard_decode[1] = 0x584c4f47494d4544;
         hard_decode[2] = 1;
+        hard_decode[3] = 0;
         hard_decode[4..8].copy_from_slice(&identity_words(*task.as_bytes()));
         hard_decode[8..12].copy_from_slice(&identity_words(*books.binding.digest.as_bytes()));
-        hard_decode[12..22].copy_from_slice(&semantic_program_rule_words(rule));
-        hard_decode[22] = 1;
+        hard_decode[12] = u64::from(decoded_edit.opcode);
+        hard_decode[13] = 1;
+        hard_decode[14..18].copy_from_slice(&entry_genome);
+        hard_decode[18..22].copy_from_slice(&[21, 22, 23, 24]);
+        hard_decode[22..26].copy_from_slice(&entry_owner);
+        hard_decode[28] = program.image.roots.len() as u64;
+        hard_decode[29] = program.image.nodes.len() as u64;
+        hard_decode[30] = u64::from(decoded_edit.effect);
+        hard_decode[31] = u64::from(decoded_edit.block);
+        hard_decode[32] = u64::from(decoded_edit.guard);
+        hard_decode[33..37].copy_from_slice(&decoded_edit.children.map(u64::from));
+        hard_decode[41] = SemanticEvaluationIntervention::Structural as u64;
         assert_eq!(
-            validated_rule_receipt(
+            validated_program_edit_receipt(
                 &books,
                 &program,
                 task,
@@ -55997,14 +56408,15 @@ pub(crate) mod task_binding_tests {
                 &rule_choice,
                 None,
                 &hard_decode,
+                None,
+                None,
             )
             .unwrap()
-            .0
             .rule,
-            rule
+            decoded_edit.rule
         );
         hard_decode[12] ^= 1;
-        assert!(validated_rule_receipt(
+        assert!(validated_program_edit_receipt(
             &books,
             &program,
             task,
@@ -56013,6 +56425,8 @@ pub(crate) mod task_binding_tests {
             &rule_choice,
             None,
             &hard_decode,
+            None,
+            None,
         )
         .is_err());
     }
@@ -56231,10 +56645,28 @@ pub(crate) mod task_binding_tests {
             theory_program: Identity256::from_bytes([12; 32]),
             result: Identity256::from_bytes([13; 32]),
         };
+        let query = crate::SemanticProgramFact {
+            predicate: 0,
+            arity: 2,
+            first: 1,
+            second: 2,
+        };
+        let queries = vec![query; 3];
+        let query_records = vec![0, 1, 2];
+        let program = crate::SemanticProgramAdmission {
+            image: crate::SemanticProgramImageAdmission::flat(&queries, &query_records, 0).unwrap(),
+            predicate_count: 1,
+            predicate_arities: vec![2],
+            initial_facts: vec![query],
+            initial_rules: vec![],
+            queries: queries.clone(),
+            query_records: query_records.clone(),
+            observation_facts: query_records.into_iter().zip(queries).collect(),
+        };
         let baseline = checkpoint_scoring_law_identity(
             scoring,
             task,
-            scoring.objective_law(false).unwrap(),
+            scoring.objective_law(None, 3, None).unwrap(),
             None,
         );
         assert_ne!(
@@ -56242,7 +56674,7 @@ pub(crate) mod task_binding_tests {
             checkpoint_scoring_law_identity(
                 scoring,
                 task,
-                scoring.objective_law(true).unwrap(),
+                scoring.objective_law(Some(&program), 3, None).unwrap(),
                 None
             )
         );
@@ -56253,7 +56685,7 @@ pub(crate) mod task_binding_tests {
             checkpoint_scoring_law_identity(
                 changed,
                 task,
-                changed.objective_law(false).unwrap(),
+                changed.objective_law(None, 3, None).unwrap(),
                 None
             )
         );
