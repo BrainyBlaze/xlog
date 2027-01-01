@@ -2824,17 +2824,6 @@ impl CudaDeviceInner {
         Ok(original)
     }
 
-    /// Enqueue an asynchronous host-to-device copy from a plain host slice `&[T]`
-    /// into `dst` without a pre-copy stream sync. The returned `RetainedDeviceWrite`
-    /// keeps the pooled pinned staging buffer alive until resolved or dropped.
-    pub(crate) fn htod_async_copy_into_slice<T: DeviceRepr, Dst: DeviceWrite<T>>(
-        &self,
-        src: &[T],
-        dst: &mut Dst,
-    ) -> ResourceResult<RetainedDeviceWrite<T>> {
-        self.htod_async_copy_into_slice_on_stream(&self.stream, src, dst)
-    }
-
     /// Copy a plain host slice `&[T]` into `dst` on `stream` and wait for DMA completion.
     pub fn htod_sync_copy_into_slice_on_stream<T: DeviceRepr, Dst: DeviceWrite<T>>(
         &self,
