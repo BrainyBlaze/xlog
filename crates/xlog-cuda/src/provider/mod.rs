@@ -48,7 +48,7 @@ mod wcoj;
 mod wcoj_metadata;
 mod wcoj_project;
 
-pub use csr::DeviceCsrMatrix;
+pub use csr::{DeviceBatchedCsrMatrix, DeviceCsrMatrix};
 pub use fj::{FjNode, FjPlan, FjSubAtom};
 pub use fj_delta::{FjDeltaCols, FJ_DELTA_MAX_DOMAIN};
 pub use ilp_exact::{
@@ -887,6 +887,10 @@ pub mod pack_kernels {
     pub const COMPARE_PACKED_KEYS: &str = "compare_packed_keys";
     /// Pack CSR row offsets from ascending-sorted u32 row indices with device logical count
     pub const PACK_CSR_ROW_OFFSETS_U32: &str = "pack_csr_row_offsets_u32";
+    /// Pack block-diagonal batched CSR row offsets from sorted (batch, row) u32 pairs
+    pub const PACK_BATCHED_CSR_ROW_OFFSETS_U32: &str = "pack_batched_csr_row_offsets_u32";
+    /// Scatter FP32 edge-weight gradients from packed CSR order back to input edge order
+    pub const SCATTER_CSR_WEIGHTS_VJP_F32: &str = "scatter_csr_weights_vjp_f32";
     /// Pack u8 bools into Arrow bitmap bytes
     pub const PACK_BOOLS_TO_BITMAP: &str = "pack_bools_to_bitmap";
 }
