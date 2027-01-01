@@ -231,29 +231,33 @@ def test_ilp_schema_size_mismatch_rejected():
         prog.set_rule_mask("W", flat, flat, n + 1)
 
 
-def test_ilp_projected_credit_path():
-    """tagged_entries_containing_fact must use head_projection on join output."""
-    source = """
+@pytest.mark.parametrize(
+    ("head", "expected"),
+    [
+        ("X, Y", [[1, 3], [2, 4]]),
+        ("Y, X, X, Y", [[3, 1, 1, 3], [4, 2, 2, 4]]),
+        ("Y, X, X, Y, Z", [[3, 1, 1, 3, 2], [4, 2, 2, 4, 3]]),
+        ("", [[]]),
+    ],
+)
+def test_ilp_projected_credit_path(head, expected):
+    source = f"""
         edge(1, 2). edge(2, 3). edge(3, 4).
-        learnable(W_mask) :: reach(X, Y) :- body1(X, Z), body2(Z, Y).
+        learnable(W_mask) :: reach({head}) :- body1(X, Z), body2(Z, Y).
     """
     prog = pyxlog.IlpProgramFactory.compile(source, device=0, memory_mb=512)
     n = prog.ilp_schema_size()
-    rel_names = prog.ilp_relation_names()
-
-    # Build a mask that maps body1→edge, body2→edge (should derive reach(1,3) etc.)
-    edge_idx = rel_names.index("edge")
-    M_hard = torch.zeros((n, n, n), device='cuda')
-    M_soft = torch.zeros((n, n, n), device='cuda')
-    M_hard[edge_idx, edge_idx, rel_names.index("reach")] = 1.0
-    M_soft[edge_idx, edge_idx, rel_names.index("reach")] = 1.0
-
-    prog.set_rule_mask("W_mask",
-                        M_hard.contiguous().view(-1),
-                        M_soft.contiguous().view(-1), n)
+    names = prog.ilp_relation_names()
+    edge = names.index("edge")
+    entry = (edge, edge, names.index("reach"))
+    mask = torch.zeros((n, n, n), device="cuda")
+    mask[entry] = 1.0
+    prog.set_rule_mask("W_mask", mask.view(-1), mask.view(-1), n)
     prog.evaluate()
 
-    # The credit path should find (1,3) via projected columns, not raw join
-    contributing = prog.tagged_entries_containing_fact("reach", [1, 3])
-    assert len(contributing) > 0, \
-        "Projected credit path should find reach(1,3) from edge⋈edge"
+    assert sorted(prog.relation_facts("reach")) == expected
+    # Two join rows can project to one nullary fact.
+    assert prog.get_tagged_results() == [(*entry, 2)]
+    for fact in expected:
+        assert prog.tagged_entries_containing_fact("reach", fact) == [entry]
+    assert prog.tagged_entries_containing_fact("reach", [1, 2, 2, 3]) == []

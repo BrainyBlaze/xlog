@@ -70,6 +70,25 @@ def _compile_reach_with_uploaded_relation():
     return prog
 
 
+def test_tagged_credit_uses_saved_projection_until_the_next_evaluation():
+    prog = _compile_reach_with_uploaded_relation()
+    edge, reach = _edge_edge_reach_candidate(prog)
+    expected = [(edge, edge, reach)]
+    assert prog.tagged_entries_containing_fact("reach", [1, 3]) == expected
+    prog.put_relation(
+        "edge",
+        [
+            torch.tensor([5, 6], device="cuda", dtype=torch.int32),
+            torch.tensor([6, 7], device="cuda", dtype=torch.int32),
+        ],
+    )
+    assert prog.tagged_entries_containing_fact("reach", [1, 3]) == expected
+    assert prog.tagged_entries_containing_fact("reach", [5, 7]) == []
+    prog.evaluate()
+    assert prog.tagged_entries_containing_fact("reach", [1, 3]) == []
+    assert prog.tagged_entries_containing_fact("reach", [5, 7]) == expected
+
+
 def test_set_candidate_map_basic():
     """set_candidate_map succeeds with valid triples."""
     prog = _compile_reach()

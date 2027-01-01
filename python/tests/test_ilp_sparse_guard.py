@@ -172,6 +172,42 @@ def test_strict_selected_device_mask_is_stored_as_runtime_sparse_device_variant(
     assert prog.debug_ilp_mask_kind("W") == "sparse_device"
 
 
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64, torch.uint32, torch.uint64])
+def test_device_mask_limits_the_ordered_selection_after_validating_all_ids(dtype):
+    # Every candidate yields a distinct fact. The first candidate in the
+    # catalog comes last in this request, just outside the rule budget.
+    source = "\n".join(f"pred r{i}(u32, u32). r{i}({i}, 18)." for i in range(17))
+    source += """
+    pred via(u32, u32).
+    via(18, 19).
+    learnable(W) :: reach(X, Y) :- bL(X, Z), bR(Z, Y).
+    """
+    prog = pyxlog.IlpProgramFactory.compile(source, device=0, memory_mb=512, max_active_rules=16)
+    names = prog.ilp_relation_names()
+    right, head = names.index("via"), names.index("reach")
+    candidates = [(names.index(f"r{i}"), right, head) for i in range(17)]
+    prog.set_candidate_map(candidates)
+    soft = torch.ones(17, dtype=torch.float32, device="cuda")
+
+    def select(ids):
+        selected = torch.tensor(ids, dtype=dtype, device="cuda")
+        prog.set_rule_mask_sparse_selected_device("W", selected, soft)
+
+    order = list(reversed(range(17)))
+    select(order)
+    for tail, reason in [(16, "duplicate"), (17, "out of range")]:
+        with pytest.raises(ValueError, match=reason):
+            select([*order[:-1], tail])
+    prog.evaluate()
+    assert sorted(prog.relation_facts("reach")) == [[i, 19] for i in range(1, 17)]
+    assert sorted(prog.get_tagged_results()) == sorted((*entry, 1) for entry in candidates[1:])
+
+    select(list(range(17)))
+    prog.evaluate()
+    assert sorted(prog.relation_facts("reach")) == [[i, 19] for i in range(16)]
+    assert sorted(prog.get_tagged_results()) == sorted((*entry, 1) for entry in candidates[:16])
+
+
 def test_strict_selected_device_public_api_rejects_out_of_range_ids():
     prog = pyxlog.IlpProgramFactory.compile(SOURCE, device=0, memory_mb=512)
     rel_names = prog.ilp_relation_names()

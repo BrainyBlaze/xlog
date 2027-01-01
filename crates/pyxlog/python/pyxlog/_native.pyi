@@ -3220,8 +3220,9 @@ class CompiledIlpProgram:
     ) -> None:
         """Device-resident variant of :meth:`set_rule_mask_sparse_selected`.
 
-        Candidate IDs stay on the GPU; Rust resolves them against the candidate
-        order from :meth:`set_candidate_map`.
+        Candidate IDs stay on the GPU. All IDs must be unique and in range
+        for :meth:`set_candidate_map`. Only the first ``max_active_rules``
+        IDs in the request can contribute, regardless of catalog order.
         """
         ...
 
@@ -3324,7 +3325,11 @@ class CompiledIlpProgram:
         relation: str,
         values: list[int],
     ) -> list[tuple[int, int, int]]:
-        """Return ``(i, j, k)`` tagged entries whose result contains the specified fact."""
+        """Return triples whose saved projection from the last evaluation contains the fact.
+
+        A new body upload takes effect for credit queries on the next evaluation.
+        A fact with a different width from the projected head has no matches.
+        """
         ...
 
     def batch_fact_membership(

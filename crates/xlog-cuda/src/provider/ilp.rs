@@ -51,13 +51,26 @@ impl super::CudaKernelProvider {
             .ok_or_else(|| XlogError::Kernel("device column cast is invalid".into()))
     }
 
+    /// Mark every selected candidate in an owned CUDA flag vector.
     pub fn build_selected_id_mask(
         &self,
         ids_buf: &CudaBuffer,
         candidate_count: usize,
     ) -> Result<CudaBuffer> {
-        let selected_len = usize::try_from(ids_buf.num_rows())
-            .map_err(|_| XlogError::Kernel("selected id row count overflow".to_string()))?;
+        self.build_selected_id_mask_prefix(ids_buf, candidate_count, usize::MAX)
+    }
+
+    /// Mark up to `limit` IDs in request order. The returned
+    /// vector owns one CUDA flag per candidate and does not retain the IDs.
+    /// Validate the complete input with [`Self::validate_selected_ids`] first
+    /// when the IDs come from an external caller.
+    pub fn build_selected_id_mask_prefix(
+        &self,
+        ids_buf: &CudaBuffer,
+        candidate_count: usize,
+        limit: usize,
+    ) -> Result<CudaBuffer> {
+        let selected_len = self.validated_logical_row_count(ids_buf)?.min(limit);
         let candidate_count_u32 = u32::try_from(candidate_count).map_err(|_| {
             XlogError::Kernel(format!(
                 "candidate count {} exceeds u32::MAX for strict sparse mask",
@@ -85,152 +98,57 @@ impl super::CudaKernelProvider {
             let ids_col = ids_buf
                 .column(0)
                 .ok_or_else(|| XlogError::Kernel("selected id buffer has no column".to_string()))?;
-            match ids_buf.schema().column_type(0).ok_or_else(|| {
+            let kernel_name = match ids_buf.schema().column_type(0).ok_or_else(|| {
                 XlogError::Kernel("selected id buffer has no schema type".to_string())
             })? {
                 ScalarType::U32 | ScalarType::Symbol => {
-                    let ids_view = self.column_as_u32_view(ids_col, selected_len)?;
-                    let func = self
-                        .device
-                        .inner()
-                        .get_func(ILP_MODULE, ilp_kernels::ILP_MARK_SELECTED_IDS_U32)
-                        .ok_or_else(|| {
-                            XlogError::Kernel(
-                                "ilp_mark_selected_ids_u32 kernel not found".to_string(),
-                            )
-                        })?;
-                    // SAFETY: kernel arguments match the PTX signature; device buffers were allocated with sufficient size
-                    unsafe {
-                        func.clone().launch(
-                            LaunchConfig {
-                                grid_dim: (grid_size, 1, 1),
-                                block_dim: (block_size, 1, 1),
-                                shared_mem_bytes: 0,
-                            },
-                            (
-                                &ids_view,
-                                selected_len_u32,
-                                candidate_count_u32,
-                                &mut active_flags,
-                            ),
-                        )
-                    }
-                    .map_err(|e| {
-                        XlogError::Kernel(format!(
-                            "strict sparse selected-id scatter failed: {}",
-                            e
-                        ))
-                    })?;
+                    self.column_as_u32_view(ids_col, selected_len)?;
+                    ilp_kernels::ILP_MARK_SELECTED_IDS_U32
                 }
                 ScalarType::I32 => {
-                    let ids_view = self.ilp_i32_view(ids_col, selected_len)?;
-                    let func = self
-                        .device
-                        .inner()
-                        .get_func(ILP_MODULE, ilp_kernels::ILP_MARK_SELECTED_IDS_I32)
-                        .ok_or_else(|| {
-                            XlogError::Kernel(
-                                "ilp_mark_selected_ids_i32 kernel not found".to_string(),
-                            )
-                        })?;
-                    // SAFETY: kernel arguments match the PTX signature; device buffers were allocated with sufficient size
-                    unsafe {
-                        func.clone().launch(
-                            LaunchConfig {
-                                grid_dim: (grid_size, 1, 1),
-                                block_dim: (block_size, 1, 1),
-                                shared_mem_bytes: 0,
-                            },
-                            (
-                                &ids_view,
-                                selected_len_u32,
-                                candidate_count_u32,
-                                &mut active_flags,
-                            ),
-                        )
-                    }
-                    .map_err(|e| {
-                        XlogError::Kernel(format!(
-                            "strict sparse selected-id scatter failed: {}",
-                            e
-                        ))
-                    })?;
+                    self.ilp_i32_view(ids_col, selected_len)?;
+                    ilp_kernels::ILP_MARK_SELECTED_IDS_I32
                 }
                 ScalarType::I64 => {
-                    let ids_view = self.ilp_i64_view(ids_col, selected_len)?;
-                    let func = self
-                        .device
-                        .inner()
-                        .get_func(ILP_MODULE, ilp_kernels::ILP_MARK_SELECTED_IDS_I64)
-                        .ok_or_else(|| {
-                            XlogError::Kernel(
-                                "ilp_mark_selected_ids_i64 kernel not found".to_string(),
-                            )
-                        })?;
-                    // SAFETY: kernel arguments match the PTX signature; device buffers were allocated with sufficient size
-                    unsafe {
-                        func.clone().launch(
-                            LaunchConfig {
-                                grid_dim: (grid_size, 1, 1),
-                                block_dim: (block_size, 1, 1),
-                                shared_mem_bytes: 0,
-                            },
-                            (
-                                &ids_view,
-                                selected_len_u32,
-                                candidate_count_u32,
-                                &mut active_flags,
-                            ),
-                        )
-                    }
-                    .map_err(|e| {
-                        XlogError::Kernel(format!(
-                            "strict sparse selected-id scatter failed: {}",
-                            e
-                        ))
-                    })?;
+                    self.ilp_i64_view(ids_col, selected_len)?;
+                    ilp_kernels::ILP_MARK_SELECTED_IDS_I64
                 }
                 ScalarType::U64 => {
-                    let ids_view = self.column_as_u64_view(ids_col, selected_len)?;
-                    let func = self
-                        .device
-                        .inner()
-                        .get_func(ILP_MODULE, ilp_kernels::ILP_MARK_SELECTED_IDS_U64)
-                        .ok_or_else(|| {
-                            XlogError::Kernel(
-                                "ilp_mark_selected_ids_u64 kernel not found".to_string(),
-                            )
-                        })?;
-                    // SAFETY: kernel arguments match the PTX signature; device buffers were allocated with sufficient size
-                    unsafe {
-                        func.clone().launch(
-                            LaunchConfig {
-                                grid_dim: (grid_size, 1, 1),
-                                block_dim: (block_size, 1, 1),
-                                shared_mem_bytes: 0,
-                            },
-                            (
-                                &ids_view,
-                                selected_len_u32,
-                                candidate_count_u32,
-                                &mut active_flags,
-                            ),
-                        )
-                    }
-                    .map_err(|e| {
-                        XlogError::Kernel(format!(
-                            "strict sparse selected-id scatter failed: {}",
-                            e
-                        ))
-                    })?;
+                    self.column_as_u64_view(ids_col, selected_len)?;
+                    ilp_kernels::ILP_MARK_SELECTED_IDS_U64
                 }
                 other => {
                     return Err(XlogError::Kernel(format!(
-                        "selected candidate ids must be I32/I64/U32/U64, got {:?}",
-                        other
+                        "selected candidate ids must be I32/I64/U32/U64, got {other:?}"
                     )));
                 }
+            };
+            let func = self
+                .device
+                .inner()
+                .get_func(ILP_MODULE, kernel_name)
+                .ok_or_else(|| XlogError::Kernel(format!("{kernel_name} kernel not found")))?;
+            // SAFETY: the typed views above check alignment and byte length
+            // at the column's base address. Each kernel reads only that prefix
+            // and bounds its flag writes by candidate_count_u32.
+            unsafe {
+                func.clone().launch(
+                    LaunchConfig {
+                        grid_dim: (grid_size, 1, 1),
+                        block_dim: (block_size, 1, 1),
+                        shared_mem_bytes: 0,
+                    },
+                    (
+                        ids_col,
+                        selected_len_u32,
+                        candidate_count_u32,
+                        &mut active_flags,
+                    ),
+                )
             }
+            .map_err(|e| {
+                XlogError::Kernel(format!("strict sparse selected-id scatter failed: {e}"))
+            })?;
 
             self.device
                 .synchronize()
