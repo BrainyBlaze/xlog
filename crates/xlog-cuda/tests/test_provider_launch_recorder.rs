@@ -979,6 +979,60 @@ fn provider_sort_recorded_keeps_logical_row_count_with_capacity_slack() {
     assert_eq!(observed_vals, vec![10, 20, 30]);
 }
 
+#[test]
+fn recorded_dedup_combines_wide_marks_on_the_admitted_stream() {
+    let _guard = recorder_test_lock();
+    use xlog_core::{ScalarType, Schema};
+
+    provider_fixture!(64 * 1024 * 1024, provider, device, memory, runtime, pool);
+    let stream = pool.acquire().expect("acquire launch stream");
+    let handle = pool.resolve(stream).expect("resolve launch stream");
+    let rows = [(2u32, 3u32), (1, 3), (2, 1), (2, 3), (1, 1), (2, 1), (0, 0)];
+    let fields = (0..17)
+        .map(|i| (format!("key{i}"), ScalarType::U32))
+        .collect();
+    let data = (0..17)
+        .map(|i| {
+            rows.iter()
+                .flat_map(|&(head, tail)| {
+                    match i {
+                        0 => head,
+                        16 => tail,
+                        _ => 0,
+                    }
+                    .to_le_bytes()
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let slices = data.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    let schema = Schema::new(fields);
+    for live in [0u32, 1, 2, 6] {
+        let mut input = provider
+            .create_buffer_from_slices(&slices, schema.clone())
+            .unwrap();
+        device
+            .inner()
+            .htod_sync_copy_into(&[live], input.num_rows_device_mut())
+            .unwrap();
+        let before = provider.host_launch_metadata_transfer_stats();
+        let result = provider.dedup_full_row_recorded(&input, stream).unwrap();
+        drop(input);
+        handle.synchronize().unwrap();
+        let after = provider.host_launch_metadata_transfer_stats();
+        assert_eq!(before.htod_calls, after.htod_calls);
+        assert_eq!(before.htod_bytes, after.htod_bytes);
+        let mut expected = rows[..live as usize].to_vec();
+        expected.sort_unstable();
+        expected.dedup();
+        let head = provider.download_column::<u32>(&result, 0).unwrap();
+        let tail = provider.download_column::<u32>(&result, 16).unwrap();
+        assert_eq!(head.len(), expected.len());
+        assert_eq!(tail.len(), expected.len());
+        assert_eq!(head.into_iter().zip(tail).collect::<Vec<_>>(), expected);
+    }
+}
+
 /// Slice #5 dedup: drop+reuse test for `dedup_full_row_recorded`.
 /// Composes `sort_recorded` (typed sort on launch_stream) →
 /// on-stream `mark_unique_full_row_bytewise` → recorded

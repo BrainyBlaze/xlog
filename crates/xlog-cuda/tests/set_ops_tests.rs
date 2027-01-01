@@ -214,6 +214,128 @@ fn difference_of_nullary_sets_uses_device_truth() {
     }
 }
 
+fn wide_rows(provider: &CudaKernelProvider, rows: &[(u64, i32, u32)], live: usize) -> CudaBuffer {
+    assert!(live <= rows.len());
+    let mut fields = Vec::new();
+    let mut bytes = Vec::new();
+    for index in 0..33 {
+        let (ty, data): (ScalarType, Vec<u8>) = match index {
+            0 => (
+                ScalarType::U64,
+                rows.iter().flat_map(|r| r.0.to_le_bytes()).collect(),
+            ),
+            16 => (
+                ScalarType::I32,
+                rows.iter().flat_map(|r| r.1.to_le_bytes()).collect(),
+            ),
+            32 => (
+                ScalarType::F32,
+                rows.iter().flat_map(|r| r.2.to_le_bytes()).collect(),
+            ),
+            _ => (ScalarType::Bool, vec![1; rows.len()]),
+        };
+        fields.push((format!("key{index}"), ty));
+        bytes.push(data);
+    }
+    let slices = bytes.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    let mut buf = provider
+        .create_buffer_from_slices(&slices, Schema::new(fields))
+        .unwrap();
+    let n = live as u32;
+    provider
+        .device()
+        .inner()
+        .htod_sync_copy_into(&[n], buf.num_rows_device_mut())
+        .unwrap();
+    buf
+}
+
+#[test]
+fn wide_key_sort_is_stable_across_column_groups_without_uploads() {
+    let Some(provider) = setup_provider() else {
+        return;
+    };
+    // Column zero is the payload. Ties in the first group must retain
+    // the order established by the float key, including signed zeros.
+    let bits = [
+        0,
+        (-0.0f32).to_bits(),
+        0x7fc0_0002,
+        0x7fc0_0001,
+        (-2f32).to_bits(),
+    ];
+    let rows = (0..4096)
+        .map(|i| (4096 - i as u64, (i % 7) as i32 - 3, bits[i % bits.len()]))
+        .collect::<Vec<_>>();
+    let keys = (1..=32).collect::<Vec<_>>();
+    for live in [0, 1, 17, 4093, 4096] {
+        let input = wide_rows(&provider, &rows, live);
+        let before = provider.host_launch_metadata_transfer_stats();
+        let sorted = provider.sort(&input, &keys).unwrap();
+        let after = provider.host_launch_metadata_transfer_stats();
+        assert_eq!(before.htod_calls, after.htod_calls);
+        assert_eq!(before.htod_bytes, after.htod_bytes);
+        let mut expected = rows[..live].to_vec();
+        expected.sort_by(|a, b| {
+            a.1.cmp(&b.1)
+                .then_with(|| f32::from_bits(a.2).total_cmp(&f32::from_bits(b.2)))
+        });
+        assert_eq!(
+            provider.download_column::<u64>(&sorted, 0).unwrap(),
+            expected.iter().map(|r| r.0).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn wide_dedup_merges_first_middle_and_last_column_marks_without_uploads() {
+    let Some(provider) = setup_provider() else {
+        return;
+    };
+    let neg_zero = (-0.0f32).to_bits();
+    let nan = 0x7fc0_0001;
+    let high = 1u64 << 48;
+    let rows = [
+        (high, 0, 0),
+        (0, 0, 0),
+        (0, 0, nan),
+        (0, 0, neg_zero),
+        (0, -1, neg_zero),
+        (0, 0, nan + 1),
+        (0, 0, nan),
+        (high, 0, 0),
+        (0, 0, neg_zero),
+        (0, -1, neg_zero),
+        (0, 0, 0),
+        (0, 0, nan + 1),
+        (0, -2, 0),
+    ];
+    for live in [0, 1, 2, 6, 12] {
+        let input = wide_rows(&provider, &rows, live);
+        let before = provider.host_launch_metadata_transfer_stats();
+        let result = provider.dedup_full_row(&input).unwrap();
+        let after = provider.host_launch_metadata_transfer_stats();
+        assert_eq!(before.htod_calls, after.htod_calls);
+        assert_eq!(before.htod_bytes, after.htod_bytes);
+        let mut expected = rows[..live].to_vec();
+        expected.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then(a.1.cmp(&b.1))
+                .then_with(|| f32::from_bits(a.2).total_cmp(&f32::from_bits(b.2)))
+        });
+        expected.dedup();
+        let a = provider.download_column::<u64>(&result, 0).unwrap();
+        let b = provider.download_column::<i32>(&result, 16).unwrap();
+        let c = provider.download_column::<f32>(&result, 32).unwrap();
+        assert_eq!(a.len(), expected.len());
+        assert_eq!(b.len(), expected.len());
+        assert_eq!(c.len(), expected.len());
+        for (i, &row) in expected.iter().enumerate() {
+            assert_eq!((a[i], b[i], c[i].to_bits()), row);
+        }
+    }
+}
+
 #[test]
 fn wide_difference_restricts_each_search_to_the_matching_prefix() {
     let Some(provider) = setup_provider() else {
@@ -221,37 +343,7 @@ fn wide_difference_restricts_each_search_to_the_matching_prefix() {
     };
     // Equal prefixes extend over two groups. Each side ends with one padded key.
     let make = |rows: &[(u64, i32, u32)]| {
-        let mut fields = Vec::new();
-        let mut bytes = Vec::new();
-        for index in 0..33 {
-            let (ty, data): (ScalarType, Vec<u8>) = match index {
-                0 => (
-                    ScalarType::U64,
-                    rows.iter().flat_map(|r| r.0.to_le_bytes()).collect(),
-                ),
-                16 => (
-                    ScalarType::I32,
-                    rows.iter().flat_map(|r| r.1.to_le_bytes()).collect(),
-                ),
-                32 => (
-                    ScalarType::F32,
-                    rows.iter().flat_map(|r| r.2.to_le_bytes()).collect(),
-                ),
-                _ => (ScalarType::Bool, vec![1; rows.len()]),
-            };
-            fields.push((format!("key{index}"), ty));
-            bytes.push(data);
-        }
-        let slices = bytes.iter().map(Vec::as_slice).collect::<Vec<_>>();
-        let mut buf = provider
-            .create_buffer_from_slices(&slices, Schema::new(fields))
-            .unwrap();
-        let n = rows.len() as u32 - 1;
-        provider
-            .device()
-            .inner()
-            .htod_sync_copy_into(&[n], buf.num_rows_device_mut())
-            .unwrap();
+        let mut buf = wide_rows(&provider, rows, rows.len() - 1);
         buf.certify_canonical_full_row_set();
         buf
     };

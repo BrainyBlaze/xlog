@@ -1,6 +1,7 @@
 // XLOG GPU Deduplication Kernels
 // Sort-based deduplication with prefix sum compaction
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include "totalorder.cuh"
@@ -277,35 +278,30 @@ extern "C" __global__ void compact_rows(
     }
 }
 
-// Mark unique rows on a sorted multi-column buffer using BYTEWISE per-column
-// equality. This matches the deterministic Datalog set semantics enforced by
-// the host fallback `BTreeSet<Vec<u8>>`: two rows collapse iff their raw
-// column bytes are identical. For floats, this matches IEEE-754 totalOrder
-// equality under the project's f32_to_ordered_u32 / f64_to_ordered_u64
-// normalization (see kernels/sort.cu) — distinct bit patterns map to
-// distinct ordered keys, so bytewise equality on the post-sort buffer is
-// equivalent to total-order equality. +0.0 vs -0.0 stay distinct under this
-// rule; two NaNs collapse iff bit-identical.
-//
-// Caller is responsible for sorting the buffer with the multi-column sort
-// (which uses total-order normalization for floats) BEFORE invoking this
-// kernel. Row 0 is always unique. unique_mask[i] is u8 0/1.
+constexpr uint32_t SORT_COLUMNS_PER_GROUP = 16;
+struct SortColumns {
+    const uint8_t* data[SORT_COLUMNS_PER_GROUP];
+    uint8_t widths[SORT_COLUMNS_PER_GROUP];
+    uint8_t types[SORT_COLUMNS_PER_GROUP];
+};
+static_assert(sizeof(SortColumns) == 160 && alignof(SortColumns) == 8,
+              "SortColumns must match the Rust launch layout");
+static_assert(offsetof(SortColumns, widths) == 128 && offsetof(SortColumns, types) == 144,
+              "SortColumns field offsets must match Rust");
+
+// Mark a boundary if any column differs from the preceding sorted row.
+// Compare raw bytes so distinct NaN payloads and signed zeros survive.
 extern "C" __global__ void mark_unique_full_row_bytewise(
-    const uint64_t* __restrict__ col_ptrs,
-    const uint32_t* __restrict__ col_sizes,
+    const __grid_constant__ SortColumns columns,
     uint32_t num_cols,
+    uint32_t extend,
     const uint32_t* __restrict__ num_rows_device,
     uint32_t row_cap,
     uint8_t* __restrict__ unique_mask
 ) {
     uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
     if (row >= row_cap) return;
-
-    uint32_t num_rows = *num_rows_device;
-    if (num_rows > row_cap) {
-        num_rows = row_cap;
-    }
-    if (row >= num_rows) {
+    if (row >= *num_rows_device) {
         unique_mask[row] = 0;
         return;
     }
@@ -313,22 +309,20 @@ extern "C" __global__ void mark_unique_full_row_bytewise(
         unique_mask[0] = 1;
         return;
     }
-
-    bool is_dup = true;
-    for (uint32_t c = 0; c < num_cols && is_dup; c++) {
-        const uint8_t* col = (const uint8_t*)(uintptr_t)col_ptrs[c];
-        uint32_t sz = col_sizes[c];
-        const uint8_t* prev = col + (uint64_t)(row - 1) * sz;
-        const uint8_t* curr = col + (uint64_t)row * sz;
-        for (uint32_t i = 0; i < sz; i++) {
+    // A previous launch on this stream already compared the prefix.
+    if (extend && unique_mask[row]) return;
+    for (uint32_t c = 0; c < num_cols; ++c) {
+        uint32_t width = columns.widths[c];
+        const uint8_t* curr = columns.data[c] + (uint64_t)row * width;
+        const uint8_t* prev = curr - width;
+        for (uint32_t i = 0; i < width; ++i) {
             if (prev[i] != curr[i]) {
-                is_dup = false;
-                break;
+                unique_mask[row] = 1;
+                return;
             }
         }
     }
-
-    unique_mask[row] = is_dup ? 0 : 1;
+    unique_mask[row] = 0;
 }
 
 // Per-column typed compare matching the order convention of the project's
@@ -406,52 +400,65 @@ __device__ __forceinline__ int32_t xlog_typed_cmp_cell(
     return 0;
 }
 
-__device__ __forceinline__ int32_t xlog_typed_cmp_row(
-    const uint64_t* __restrict__ col_ptrs,
-    const uint32_t* __restrict__ col_sizes,
-    const uint8_t* __restrict__ col_types,
-    uint32_t num_cols,
-    uint32_t lhs_row,
-    uint32_t rhs_row
-) {
-    for (uint32_t c = 0; c < num_cols; c++) {
-        const uint8_t* col = (const uint8_t*)(uintptr_t)col_ptrs[c];
-        uint32_t sz = col_sizes[c];
-        const uint8_t* lhs = col + (uint64_t)lhs_row * sz;
-        const uint8_t* rhs = col + (uint64_t)rhs_row * sz;
-        int32_t cmp = xlog_typed_cmp_cell(lhs, rhs, col_types[c]);
-        if (cmp != 0) return cmp;
-    }
-    if (lhs_row < rhs_row) return -1;
-    if (lhs_row > rhs_row) return 1;
-    return 0;
-}
-
+// Positions refer to the order from the preceding (less significant)
+// group. Break ties by position, never by the original row of a later pass.
 __device__ __forceinline__ int32_t xlog_small_sort_cmp_index(
     uint32_t lhs,
     uint32_t rhs,
-    const uint64_t* __restrict__ col_ptrs,
-    const uint32_t* __restrict__ col_sizes,
-    const uint8_t* __restrict__ col_types,
-    uint32_t num_cols
+    const SortColumns& columns,
+    uint32_t num_cols,
+    const uint32_t* previous
 ) {
     const uint32_t sentinel = 0xffffffffu;
-    if (lhs == sentinel && rhs == sentinel) return 0;
+    if (lhs == rhs) return 0;
     if (lhs == sentinel) return 1;
     if (rhs == sentinel) return -1;
-    return xlog_typed_cmp_row(col_ptrs, col_sizes, col_types, num_cols, lhs, rhs);
+
+    const uint32_t left = previous ? previous[lhs] : lhs;
+    const uint32_t right = previous ? previous[rhs] : rhs;
+    for (uint32_t c = 0; c < num_cols; ++c) {
+        const uint8_t* col = columns.data[c];
+        uint32_t width = columns.widths[c];
+        int32_t cmp = xlog_typed_cmp_cell(col + (uint64_t)left * width,
+                                          col + (uint64_t)right * width, columns.types[c]);
+        if (cmp != 0) return cmp;
+    }
+    return lhs < rhs ? -1 : 1;
 }
 
-// Sort a small full-row relation by typed lexicographic order and return the
-// row permutation. Supports up to 4096 rows in a single block (16 KiB shared
-// memory) using exact power-of-two bitonic sorting with disjoint pair updates,
-// replacing the multi-pass radix sort for small/medium tables of any arity and
-// scalar types.
+// Every thread executes every stage. Pairs are disjoint within a stage.
+__device__ __forceinline__ void xlog_bitonic_sort_positions(
+    uint32_t* indices, uint32_t n_pad, const SortColumns& columns,
+    uint32_t num_cols, const uint32_t* previous
+) {
+    uint32_t half_pad = n_pad >> 1;
+    for (uint32_t k = 2u; k <= n_pad; k <<= 1) {
+        for (uint32_t j = k >> 1; j > 0u; j >>= 1) {
+            uint32_t low_mask = j - 1u;
+            for (uint32_t pair_idx = threadIdx.x; pair_idx < half_pad; pair_idx += blockDim.x) {
+                uint32_t a = ((pair_idx & ~low_mask) << 1) | (pair_idx & low_mask);
+                uint32_t b = a | j;
+                bool ascending = ((a & k) == 0u);
+                uint32_t lhs = indices[a];
+                uint32_t rhs = indices[b];
+                int32_t cmp = xlog_small_sort_cmp_index(
+                    lhs, rhs, columns, num_cols, previous);
+                bool swap = ascending ? (cmp > 0) : (cmp < 0);
+                if (swap) {
+                    indices[a] = rhs;
+                    indices[b] = lhs;
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+// One block sorts the positions in each group using 16 KiB of shared memory.
 extern "C" __global__ __launch_bounds__(1024, 1) void small_sort_full_row_indices_typed(
-    const uint64_t* __restrict__ col_ptrs,
-    const uint32_t* __restrict__ col_sizes,
-    const uint8_t* __restrict__ col_types,
+    const __grid_constant__ SortColumns columns,
     uint32_t num_cols,
+    uint32_t extend,
     const uint32_t* __restrict__ num_rows_device,
     uint32_t row_cap,
     uint32_t* __restrict__ out_indices
@@ -465,7 +472,7 @@ extern "C" __global__ __launch_bounds__(1024, 1) void small_sort_full_row_indice
     if (n > 4096u) n = 4096u;
 
     uint32_t n_pad = 2u;
-    while (n_pad < n && n_pad < 4096u) {
+    while (n_pad < n) {
         n_pad <<= 1;
     }
 
@@ -474,28 +481,17 @@ extern "C" __global__ __launch_bounds__(1024, 1) void small_sort_full_row_indice
     }
     __syncthreads();
 
-    uint32_t half_pad = n_pad >> 1;
-    for (uint32_t k = 2u; k <= n_pad; k <<= 1) {
-        for (uint32_t j = k >> 1; j > 0u; j >>= 1) {
-            uint32_t low_mask = j - 1u;
-            for (uint32_t pair_idx = tid; pair_idx < half_pad; pair_idx += bdim) {
-                uint32_t a = ((pair_idx & ~low_mask) << 1) | (pair_idx & low_mask);
-                uint32_t b = a | j;
-                bool ascending = ((a & k) == 0u);
-                uint32_t lhs = indices[a];
-                uint32_t rhs = indices[b];
-                int32_t cmp = xlog_small_sort_cmp_index(
-                    lhs, rhs, col_ptrs, col_sizes, col_types, num_cols);
-                bool swap = ascending ? (cmp > 0) : (cmp < 0);
-                if (swap) {
-                    indices[a] = rhs;
-                    indices[b] = lhs;
-                }
-            }
-            __syncthreads();
-        }
-    }
+    xlog_bitonic_sort_positions(indices, n_pad, columns, num_cols,
+                                extend ? out_indices : nullptr);
 
+    if (extend) {
+        // The launch flag is uniform. Resolve every position before any
+        // thread overwrites the preceding permutation in global memory.
+        for (uint32_t idx = tid; idx < n; idx += bdim) {
+            indices[idx] = out_indices[indices[idx]];
+        }
+        __syncthreads();
+    }
     for (uint32_t idx = tid; idx < n; idx += bdim) {
         out_indices[idx] = indices[idx];
     }
