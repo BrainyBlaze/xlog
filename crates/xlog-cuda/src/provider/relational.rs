@@ -35,6 +35,12 @@ const XLOG_TY_BOOL: u8 = 6;
 const XLOG_TY_SYMBOL: u8 = 7;
 const SMALL_FULL_ROW_SORT_MAX_ROWS: usize = 4096;
 
+/// Validated input to the dense rule selection kernel.
+struct DenseRuleMask {
+    values: crate::memory::DeviceMemoryView<u8>,
+    width: u32,
+}
+
 #[inline]
 pub(super) fn small_sort_block_dim(row_count: usize) -> u32 {
     (row_count.max(2).next_power_of_two() / 2).clamp(32, 1024) as u32
@@ -6648,8 +6654,57 @@ impl super::CudaKernelProvider {
         ))
     }
 
-    /// Extract active (i,j,k) rule indices from a flattened N×N×N mask.
-    /// Returns up to `max_active` entries sorted by soft-mask priority.
+    /// Check both flattened rule masks before replacing an installed selection.
+    pub fn validate_dense_rule_masks(
+        &self,
+        hard: &CudaBuffer,
+        soft: &CudaBuffer,
+        n: usize,
+    ) -> Result<()> {
+        self.dense_rule_masks(hard, soft, n).map(drop)
+    }
+
+    fn dense_rule_masks(
+        &self,
+        hard: &CudaBuffer,
+        soft: &CudaBuffer,
+        n: usize,
+    ) -> Result<(u32, DenseRuleMask, DenseRuleMask)> {
+        let total = n
+            .checked_pow(3)
+            .and_then(|cells| u32::try_from(cells).ok())
+            .ok_or_else(|| XlogError::Kernel(format!("ILP mask size {n}³ exceeds u32")))?;
+        let input = |mask: &CudaBuffer, name: &str| -> Result<DenseRuleMask> {
+            let [(_, ty @ (ScalarType::F32 | ScalarType::F64))] = mask.schema().columns.as_slice()
+            else {
+                return Err(XlogError::Kernel(format!(
+                    "ILP {name} mask requires one F32 or F64 column"
+                )));
+            };
+            let rows = self.validated_logical_row_count(mask)?;
+            if rows != total as usize {
+                return Err(XlogError::Kernel(format!(
+                    "ILP {name} mask has {rows} rows, expected {total} for N={n}"
+                )));
+            }
+            let width = ty.size_bytes();
+            let column = &mask.columns[0];
+            if rows > 0 && !(*column.device_ptr() as usize).is_multiple_of(width) {
+                return Err(XlogError::Kernel(format!(
+                    "ILP {name} mask is not aligned for {ty:?}"
+                )));
+            }
+            Ok(DenseRuleMask {
+                values: self.column_bytes_view(column, rows * width)?,
+                width: width as u32,
+            })
+        };
+        Ok((total, input(hard, "hard")?, input(soft, "soft")?))
+    }
+
+    /// Select hard-mask entries above 0.5 in descending soft priority (IEEE
+    /// total order), breaking ties by ascending flat index. Only the active
+    /// count and the selected prefix of indices are downloaded.
     pub fn extract_active_rule_indices(
         &self,
         mask_hard: &CudaBuffer,
@@ -6657,110 +6712,80 @@ impl super::CudaKernelProvider {
         n: usize,
         max_active: usize,
     ) -> Result<Vec<(u32, u32, u32)>> {
-        let total = n * n * n;
-        let block_size = 256usize;
-        let grid_size = total.div_ceil(block_size);
+        let (total, hard, soft) = self.dense_rule_masks(mask_hard, mask_soft, n)?;
+        if total == 0 || max_active == 0 {
+            return Ok(Vec::new());
+        }
 
-        let mut out_i = self.memory().alloc::<u32>(total)?;
-        let mut out_j = self.memory().alloc::<u32>(total)?;
-        let mut out_k = self.memory().alloc::<u32>(total)?;
-        let mut out_p = self.memory().alloc::<f32>(total)?;
-        let mut count = self.memory().alloc::<u32>(1)?;
-
-        self.htod_launch_metadata_sync_copy_into(&[0u32], &mut count)
-            .map_err(|e| XlogError::Kernel(format!("ILP htod count: {}", e)))?;
-
-        let hard_col = mask_hard
-            .column(0)
-            .ok_or_else(|| XlogError::Kernel("ILP hard mask has no column".into()))?;
-        let soft_col = mask_soft
-            .column(0)
-            .ok_or_else(|| XlogError::Kernel("ILP soft mask has no column".into()))?;
-
+        let mut ids = self.memory.alloc::<u8>(total as usize * size_of::<u32>())?;
+        let mut ranks = self
+            .memory
+            .alloc::<u8>(total as usize * soft.width as usize)?;
+        let mut count = self.upload_device_row_count(0)?;
         let kernel = self
             .device()
             .inner()
             .get_func(ILP_MODULE, ilp_kernels::EXTRACT_NONZERO_INDICES)
             .ok_or_else(|| XlogError::Kernel("extract_nonzero_indices kernel not found".into()))?;
-
-        let hard_bytes = total * std::mem::size_of::<f32>();
-        let soft_bytes = total * std::mem::size_of::<f32>();
-        let hard_view = self.column_bytes_view(hard_col, hard_bytes)?;
-        let soft_view = self.column_bytes_view(soft_col, soft_bytes)?;
-
-        // SAFETY: kernel arguments match the PTX signature; device buffers were allocated with sufficient size
+        // SAFETY: Each validated mask covers total aligned elements. A lane can
+        // reserve at most one slot, holding a flat u32 and a key of soft.width bytes.
         unsafe {
             kernel
-                .clone()
                 .launch(
-                    cudarc::driver::LaunchConfig {
-                        grid_dim: (grid_size as u32, 1, 1),
-                        block_dim: (block_size as u32, 1, 1),
-                        shared_mem_bytes: 0,
-                    },
+                    LaunchConfig::for_num_elems(total),
                     (
-                        &hard_view, &soft_view, n as u32, &mut out_i, &mut out_j, &mut out_k,
-                        &mut out_p, &mut count,
+                        &hard.values,
+                        &soft.values,
+                        total,
+                        hard.width,
+                        soft.width,
+                        &mut ids,
+                        &mut ranks,
+                        &mut count,
                     ),
                 )
-                .map_err(|e| {
-                    XlogError::Kernel(format!("Failed to launch extract_nonzero_indices: {}", e))
-                })?;
+                .map_err(|e| XlogError::Kernel(format!("extract_nonzero_indices failed: {e}")))?;
         }
 
-        let mut count_host = [0u32];
-        self.device()
-            .inner()
-            .dtoh_sync_copy_into(&count, &mut count_host)
-            .map_err(|e| XlogError::Kernel(format!("ILP dtoh count: {}", e)))?;
-        let active_count = count_host[0] as usize;
-
-        if active_count == 0 {
+        let active = self.dtoh_scalar_untracked(&count, 0)?;
+        if active == 0 {
             return Ok(Vec::new());
         }
-
-        let mut i_host = vec![0u32; active_count];
-        let mut j_host = vec![0u32; active_count];
-        let mut k_host = vec![0u32; active_count];
-        let mut p_host = vec![0f32; active_count];
-
-        let out_i_view = out_i
-            .try_slice(0..active_count)
-            .ok_or_else(|| XlogError::Kernel("ILP slice i out of bounds".into()))?;
-        let out_j_view = out_j
-            .try_slice(0..active_count)
-            .ok_or_else(|| XlogError::Kernel("ILP slice j out of bounds".into()))?;
-        let out_k_view = out_k
-            .try_slice(0..active_count)
-            .ok_or_else(|| XlogError::Kernel("ILP slice k out of bounds".into()))?;
-        let out_p_view = out_p
-            .try_slice(0..active_count)
-            .ok_or_else(|| XlogError::Kernel("ILP slice p out of bounds".into()))?;
-
-        self.device()
-            .inner()
-            .dtoh_sync_copy_into(&out_i_view, &mut i_host)
-            .map_err(|e| XlogError::Kernel(format!("ILP dtoh i: {}", e)))?;
-        self.device()
-            .inner()
-            .dtoh_sync_copy_into(&out_j_view, &mut j_host)
-            .map_err(|e| XlogError::Kernel(format!("ILP dtoh j: {}", e)))?;
-        self.device()
-            .inner()
-            .dtoh_sync_copy_into(&out_k_view, &mut k_host)
-            .map_err(|e| XlogError::Kernel(format!("ILP dtoh k: {}", e)))?;
-        self.device()
-            .inner()
-            .dtoh_sync_copy_into(&out_p_view, &mut p_host)
-            .map_err(|e| XlogError::Kernel(format!("ILP dtoh p: {}", e)))?;
-
-        let mut indices: Vec<(f32, u32, u32, u32)> = (0..active_count)
-            .map(|idx| (p_host[idx], i_host[idx], j_host[idx], k_host[idx]))
-            .collect();
-        indices.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-        indices.truncate(max_active);
-
-        Ok(indices.into_iter().map(|(_, i, j, k)| (i, j, k)).collect())
+        let prefix = |data: TrackedCudaSlice<u8>, width: usize| {
+            data.try_owned_subslice::<u8>(0..active as usize * width)
+                .map(CudaColumn::Owned)
+                .ok_or_else(|| XlogError::Kernel("ILP active prefix exceeds mask capacity".into()))
+        };
+        let rank_type = if soft.width == 8 {
+            ScalarType::U64
+        } else {
+            ScalarType::U32
+        };
+        let schema = Schema::new(vec![
+            ("rank".into(), rank_type),
+            ("index".into(), ScalarType::U32),
+        ]);
+        let entries = CudaBuffer::from_columns_with_host_count(
+            vec![
+                prefix(ranks, soft.width as usize)?,
+                prefix(ids, size_of::<u32>())?,
+            ],
+            u64::from(active),
+            count,
+            schema,
+            active,
+        );
+        let ordered = if active > 1 {
+            self.sort(&entries, &[0, 1])?
+        } else {
+            entries
+        };
+        let selected = self.download_column_prefix::<u32>(&ordered, 1, max_active)?;
+        let n = n as u32;
+        Ok(selected
+            .into_iter()
+            .map(|id| (id / (n * n), (id / n) % n, id % n))
+            .collect())
     }
 
     // ============== Recorded sort + dedup_full_row ==============

@@ -888,7 +888,7 @@ impl CompiledIlpProgram {
         }
 
         if self.strict_zero_dtoh && self.executor.ilp_registry().has_sparse_device_mask() {
-            self.evaluate_ilp_plan(py)?;
+            self.evaluate_ilp_plan(py, true)?;
         }
 
         // Get ILP tagged result
@@ -1144,7 +1144,7 @@ impl CompiledIlpProgram {
         is_positive_host.extend(std::iter::repeat_n(0u8, num_neg as usize));
 
         if self.strict_zero_dtoh && self.executor.ilp_registry().has_sparse_device_mask() {
-            self.evaluate_ilp_plan(py)?;
+            self.evaluate_ilp_plan(py, true)?;
         }
 
         let tagged = self
@@ -1330,6 +1330,9 @@ impl CompiledIlpProgram {
             .provider
             .from_dlpack_tensors(vec![soft_dmt])
             .map_err(types::xlog_err)?;
+        self.provider
+            .validate_dense_rule_masks(&hard_buf, &soft_buf, schema_size)
+            .map_err(types::val_err)?;
 
         self.executor
             .ilp_registry_mut()
@@ -1582,13 +1585,7 @@ impl CompiledIlpProgram {
     }
 
     pub fn evaluate(&mut self, py: Python<'_>) -> PyResult<()> {
-        if self.strict_zero_dtoh && self.executor.ilp_registry().has_sparse_device_mask() {
-            return Err(PyRuntimeError::new_err(
-                "SparseDevice evaluate() is incompatible with strict_zero_dtoh; \
-use train_only(..., strict_gpu_native=True) or export an explicit compatibility mask first",
-            ));
-        }
-        self.evaluate_ilp_plan(py)
+        self.evaluate_ilp_plan(py, false)
     }
 
     /// Reset mutable runtime state for ILP attempt reuse.
@@ -2359,7 +2356,20 @@ impl CompiledIlpProgram {
         Ok(groups)
     }
 
-    fn evaluate_ilp_plan(&mut self, py: Python<'_>) -> PyResult<()> {
+    fn evaluate_ilp_plan(&mut self, py: Python<'_>, for_training: bool) -> PyResult<()> {
+        if self.strict_zero_dtoh {
+            let masks = self.executor.ilp_registry();
+            if masks.has_dense_mask() {
+                return Err(PyRuntimeError::new_err(
+                    "strict_zero_dtoh forbids downloading dense rule indices. Use sparse device masks for training",
+                ));
+            }
+            if !for_training && masks.has_sparse_device_mask() {
+                return Err(PyRuntimeError::new_err(
+                    "SparseDevice evaluate() is incompatible with strict_zero_dtoh. Use train_only(..., strict_gpu_native=True) or export an explicit compatibility mask first",
+                ));
+            }
+        }
         let result: xlog_core::Result<xlog_cuda::CudaBuffer> = py.detach(|| {
             self.executor.reset_for_mc();
             load_ilp_relations(

@@ -5,11 +5,12 @@ use common::setup_provider;
 use xlog_core::{ScalarType, Schema};
 use xlog_cuda::CudaKernelProvider;
 
-fn make_mask_buffer(provider: &CudaKernelProvider, data: &[f32]) -> xlog_cuda::CudaBuffer {
-    let schema = Schema::new(vec![("c0".to_string(), ScalarType::F32)]);
-    provider
-        .create_buffer_from_slices(&[bytemuck::cast_slice(data)], schema)
-        .expect("create mask buffer")
+fn make_mask_buffer<T: xlog_cuda::type_seam::GpuScalar>(
+    provider: &CudaKernelProvider,
+    data: &[T],
+) -> xlog_cuda::CudaBuffer {
+    let schema = Schema::new(vec![("value".to_string(), T::allowed_scalar_types()[0])]);
+    provider.create_buffer_from_slice(data, schema).unwrap()
 }
 
 #[test]
@@ -41,7 +42,6 @@ fn test_extract_nonzero_3x3x3_single_active() {
 
 #[test]
 fn test_extract_nonzero_budget_cap_top_priority() {
-    // RFC T2.3: 50 non-zeros, max=10 → top 10 by soft-mask priority.
     // We use N=4 (64 total) with 50 active, cap at 10, and verify the
     // returned entries are exactly the 10 with highest soft-mask values.
     let Some(provider) = setup_provider() else {
@@ -108,7 +108,6 @@ fn test_extract_nonzero_empty_mask() {
     assert!(result.is_empty());
 }
 
-// T2.4: ILP module loads successfully
 #[test]
 fn test_ilp_module_loads() {
     let Some(provider) = setup_provider() else {
@@ -126,7 +125,6 @@ fn test_ilp_module_loads() {
     );
 }
 
-// T2.2: Multi-element extraction
 #[test]
 fn test_extract_nonzero_multiple_active() {
     let Some(provider) = setup_provider() else {
@@ -162,4 +160,125 @@ fn test_extract_nonzero_multiple_active() {
     assert_eq!(result[0], (0, 1, 2));
     assert_eq!(result[1], (2, 2, 0));
     assert_eq!(result[2], (1, 0, 1));
+}
+
+#[test]
+fn dense_rule_priorities_preserve_both_input_types() {
+    let Some(provider) = setup_provider() else {
+        return;
+    };
+    let close = 0.5_f64 + 2.0_f64.powi(-31);
+    assert_eq!(close as f32, 0.5);
+    let hard64 = make_mask_buffer(&provider, &[0.0, 0.5, close, 1.0, 0.0, 1.0, 1.0, 1.0]);
+    let hard32 = make_mask_buffer(&provider, &[0.0_f32, 0.5, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0]);
+    let soft64 = make_mask_buffer(&provider, &[4.0, 3.0, 0.5, close, 2.0, -0.0, 0.0, 0.0]);
+    let soft32 = make_mask_buffer(&provider, &[4.0_f32, 3.0, 0.5, 0.75, 2.0, -0.0, 0.0, 0.0]);
+    for hard in [&hard32, &hard64] {
+        for soft in [&soft32, &soft64] {
+            let selected = provider
+                .extract_active_rule_indices(hard, soft, 2, 8)
+                .unwrap();
+            assert_eq!(
+                selected,
+                [(0, 1, 1), (0, 1, 0), (1, 1, 0), (1, 1, 1), (1, 0, 1)]
+            );
+        }
+    }
+}
+
+#[test]
+fn dense_rule_budget_downloads_only_the_ordered_prefix() {
+    let Some(provider) = setup_provider() else {
+        return;
+    };
+    // Exercise radix sort with equal priorities spanning many thread blocks.
+    let n = 17_usize;
+    let cells = n.pow(3);
+    let hard = make_mask_buffer(&provider, &vec![1.0_f32; cells]);
+    let mut scores = vec![0.5_f64; cells];
+    scores[cells - 1] += f64::EPSILON;
+    let soft = make_mask_buffer(&provider, &scores);
+    provider.reset_host_transfer_stats();
+    for _ in 0..2 {
+        let selected = provider
+            .extract_active_rule_indices(&hard, &soft, n, 4)
+            .unwrap();
+        assert_eq!(selected, [(16, 16, 16), (0, 0, 0), (0, 0, 1), (0, 0, 2)]);
+    }
+    let stats = provider.host_transfer_stats();
+    assert_eq!(stats.dtoh_calls, 2);
+    assert_eq!(stats.dtoh_bytes, 2 * 4 * 4);
+
+    provider.enable_strict_deterministic_d2h();
+    let result = provider.extract_active_rule_indices(&hard, &soft, n, 1);
+    provider.disable_strict_deterministic_d2h();
+    assert!(
+        matches!(result, Err(xlog_core::XlogError::Execution(message))
+        if message.contains("deterministic D2H gate"))
+    );
+}
+
+#[test]
+fn dense_rule_masks_validate_live_rows_and_ignore_padding() {
+    let Some(provider) = setup_provider() else {
+        return;
+    };
+    let mut padded = make_mask_buffer(&provider, &[1.0_f64; 9]);
+    let valid = make_mask_buffer(&provider, &[1.0_f32; 8]);
+    let invalid_type = make_mask_buffer(&provider, &[1_u32; 8]);
+    let short = make_mask_buffer(&provider, &[1.0_f64; 7]);
+    let floats = [1.0_f32; 8];
+    let column = bytemuck::cast_slice(&floats);
+    let wide = provider
+        .create_buffer_from_slices(
+            &[column, column],
+            Schema::new(vec![
+                ("a".into(), ScalarType::F32),
+                ("b".into(), ScalarType::F32),
+            ]),
+        )
+        .unwrap();
+    for invalid in [&invalid_type, &short, &padded, &wide] {
+        assert!(provider
+            .extract_active_rule_indices(invalid, &valid, 2, 1)
+            .is_err());
+        assert!(provider
+            .extract_active_rule_indices(&valid, invalid, 2, 0)
+            .is_err());
+    }
+    for n in [1626, usize::MAX] {
+        let error = provider
+            .extract_active_rule_indices(&valid, &valid, n, 1)
+            .unwrap_err();
+        assert!(error.to_string().contains("exceeds u32"));
+    }
+    provider
+        .device()
+        .inner()
+        .htod_sync_copy_into(&[8_u32], padded.num_rows_device_mut())
+        .unwrap();
+    let selected = provider
+        .extract_active_rule_indices(&padded, &padded, 2, 9)
+        .unwrap();
+    assert_eq!(selected.len(), 8);
+    assert_eq!(selected[7], (1, 1, 1));
+    provider
+        .device()
+        .inner()
+        .htod_sync_copy_into(&[10_u32], padded.num_rows_device_mut())
+        .unwrap();
+    assert!(provider
+        .extract_active_rule_indices(&padded, &valid, 2, 8)
+        .is_err());
+    let empty = provider
+        .create_empty_buffer(valid.schema().clone())
+        .unwrap();
+    assert!(provider
+        .extract_active_rule_indices(&empty, &empty, 0, 1)
+        .unwrap()
+        .is_empty());
+    assert!(provider
+        .extract_active_rule_indices(&valid, &valid, 2, 0)
+        .unwrap()
+        .is_empty());
 }
