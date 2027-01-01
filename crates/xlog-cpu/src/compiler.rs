@@ -9,6 +9,7 @@ use xlog_logic::ast::{
     Atom, BodyLiteral, CompOp, Comparison, Constraint, EpistemicLiteral, EpistemicMode,
     EpistemicOp, PredColumn, PredDecl, Program, Rule, Term, TypeRef,
 };
+use xlog_logic::epistemic::is_arity_qualified;
 use xlog_logic::{normalize_program_for_execution, parse_program, Compiler};
 use xlog_provenance::{index_provenance_rules, ProvenanceHead, ScalarValue, Tuple};
 
@@ -143,6 +144,10 @@ impl CpuProgram {
     }
 
     /// Return the schema map for all declared and inferred user predicates.
+    ///
+    /// A predicate used at multiple arities has one key per signature, for
+    /// example `edge/1` and `edge/2`. Use these exact keys for session reads,
+    /// updates and explanations. A single-arity predicate keeps its bare name.
     pub fn schemas(&self) -> &HashMap<String, Schema> {
         &self.schemas
     }
@@ -194,6 +199,7 @@ fn compile_normalized_program(program: Program) -> Result<CpuProgram> {
     }
 
     let has_epistemic_modals = program_has_epistemic(&program);
+    let program = xlog_logic::epistemic::qualified_execution_source(&program)?.unwrap_or(program);
 
     // Step 1: Infer authoritative schemas across all predicates via a monotone
     // shadow copy compiled by `xlog_logic::Compiler` (same technique as `xlog-gpu`).
@@ -445,25 +451,42 @@ fn infer_global_schemas(program: &Program) -> Result<HashMap<String, Schema>> {
     // temporary monotone shadow copy so `xlog_logic::Compiler` infers authoritative
     // schemas for every declared and derived predicate (even across WFS cycles).
     let mut shadow = program.clone();
-    shadow.constraints.clear();
-    shadow.queries.clear();
-    shadow.authored_constraint_source_bound = Some(0);
-    for rule in &mut shadow.rules {
-        for lit in &mut rule.body {
-            match lit {
-                BodyLiteral::Negated(atom) => {
-                    *lit = BodyLiteral::Positive(atom.clone());
-                }
-                BodyLiteral::Epistemic(epi) => {
-                    *lit = BodyLiteral::Positive(epi.atom.clone());
-                }
-                _ => {}
+    // A selector may be the only reference to one of the overloaded arities.
+    // Keep its type evidence without declaring unrelated unknown predicates.
+    let qualified = |atom: &Atom| is_arity_qualified(&atom.predicate);
+    shadow.queries.retain(|q| qualified(&q.atom));
+    shadow
+        .constraints
+        .retain(|c| c.body.iter().filter_map(BodyLiteral::atom).any(qualified));
+    for body in shadow
+        .rules
+        .iter_mut()
+        .map(|r| &mut r.body)
+        .chain(shadow.constraints.iter_mut().map(|c| &mut c.body))
+    {
+        for literal in body {
+            if let BodyLiteral::Negated(atom)
+            | BodyLiteral::Epistemic(EpistemicLiteral { atom, .. }) = literal
+            {
+                *literal = BodyLiteral::Positive(atom.clone());
             }
         }
     }
     let mut compiler = Compiler::new();
     compiler.infer_schemas_prepared(&shadow)?;
     let mut schemas = compiler.schemas().clone();
+    if !shadow.constraints.is_empty() {
+        let rule_names = program
+            .rules
+            .iter()
+            .flat_map(|r| {
+                std::iter::once(&r.head).chain(r.body.iter().filter_map(BodyLiteral::atom))
+            })
+            .map(|a| a.predicate.as_str())
+            .chain(program.predicates.iter().map(|decl| decl.name.as_str()))
+            .collect::<HashSet<_>>();
+        schemas.retain(|key, _| is_arity_qualified(key) || rule_names.contains(key.as_str()));
+    }
 
     // Ensure every explicitly declared predicate has a schema even if unused in rules.
     for decl in &program.predicates {

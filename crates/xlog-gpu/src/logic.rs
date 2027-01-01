@@ -18,7 +18,7 @@ use xlog_logic::ast::{PredColumn, PredDecl, TypeRef};
 use xlog_logic::compile::{constraint_witness_variables, CompilationAllocationScope};
 use xlog_logic::epistemic::{
     compile_epistemic_gpu_execution, compile_epistemic_gpu_split_execution,
-    epistemic_extensional_multi_arity_predicates, prepare_epistemic_program,
+    epistemic_extensional_multi_arity_predicates, is_arity_qualified, prepare_epistemic_program,
     reduce_epistemic_program_to_ordinary,
     reduce_epistemic_program_to_ordinary_for_stratified_schema_from_plan,
     try_plan_stratified_epistemic_program, try_prepare_g91_compatibility_reduction,
@@ -3029,18 +3029,20 @@ impl LogicProgram {
             )?
         } else {
             let mut compiler = Compiler::new();
-            let plan = match qualify_same_name_multi_arity_program_core(&normalized, scope)? {
-                Some(qualified) => compile_prepared_with_scope(&mut compiler, &qualified, scope)?,
-                None => compile_prepared_with_scope(&mut compiler, &normalized, scope)?,
-            };
+            let provenance_source_program = qualified_execution_source(&normalized, scope)?;
+            let plan = compile_prepared_with_scope(
+                &mut compiler,
+                provenance_source_program.as_ref().unwrap_or(&normalized),
+                scope,
+            )?;
             let mut schemas = clone_compilation_schemas(compiler.schemas(), scope)?;
-            augment_same_name_multi_arity_schemas_core(&normalized, &mut schemas, scope)?;
+            augment_qualified_schemas(provenance_source_program.as_ref(), &mut schemas, scope)?;
             acquire_compilation(scope, std::mem::size_of::<ExecutionPlan>() as u64)?;
             Self {
                 reusable_state_identity,
                 source_program,
                 program: normalized,
-                provenance_source_program: None,
+                provenance_source_program,
                 authored_constraints,
                 plan: LogicExecutionPlan::Ordinary(Box::new(plan)),
                 schemas,
@@ -3197,6 +3199,9 @@ impl LogicProgram {
             })
         })?;
         let active_program = prepared.value.active_program();
+        // Lowering can erase modal operators. Index the active source by its
+        // physical relation keys while retaining the authored premise kinds.
+        let provenance_source_program = qualified_execution_source(&normalized, scope)?;
 
         // Positive Gelfond-1991 `possible` cycles require tuple-level dynamic
         // compatibility. Predicate SCC membership alone cannot prove that the same
@@ -3228,7 +3233,7 @@ impl LogicProgram {
                 reusable_state_identity,
                 source_program,
                 program: reduction.refinement_program().clone(),
-                provenance_source_program: Some(normalized),
+                provenance_source_program: Some(provenance_source_program.unwrap_or(normalized)),
                 authored_constraints,
                 plan: LogicExecutionPlan::EpistemicG91Compatibility(Box::new(plan)),
                 schemas,
@@ -3308,7 +3313,7 @@ impl LogicProgram {
             let mut schemas = clone_compilation_schemas(schema_compiler.value.schemas(), scope)?;
             drop(schema_compiler);
             drop(reduced);
-            augment_same_name_multi_arity_schemas_core(active_program, &mut schemas, scope)?;
+            augment_qualified_schemas(provenance_source_program.as_ref(), &mut schemas, scope)?;
 
             acquire_compilation_vector::<StratumExecutable>(scope, stratified.strata.len())?;
             let mut strata = Vec::with_capacity(stratified.strata.len());
@@ -3336,7 +3341,7 @@ impl LogicProgram {
                 reusable_state_identity,
                 source_program,
                 program: normalized,
-                provenance_source_program: None,
+                provenance_source_program,
                 authored_constraints,
                 plan,
                 schemas,
@@ -3381,7 +3386,9 @@ impl LogicProgram {
                     reusable_state_identity,
                     source_program,
                     program: recursive_reduced,
-                    provenance_source_program: Some(normalized),
+                    provenance_source_program: Some(
+                        provenance_source_program.unwrap_or(normalized),
+                    ),
                     authored_constraints,
                     plan: LogicExecutionPlan::EpistemicWfsGpu(Box::new(wfs_plan)),
                     schemas,
@@ -3402,7 +3409,7 @@ impl LogicProgram {
                 reusable_state_identity,
                 source_program,
                 program: recursive_reduced,
-                provenance_source_program: Some(normalized),
+                provenance_source_program: Some(provenance_source_program.unwrap_or(normalized)),
                 authored_constraints,
                 plan: LogicExecutionPlan::Ordinary(Box::new(plan)),
                 schemas: clone_compilation_schemas(compiler.schemas(), scope)?,
@@ -3431,7 +3438,7 @@ impl LogicProgram {
         let mut schemas = clone_compilation_schemas(schema_compiler.value.schemas(), scope)?;
         drop(schema_compiler);
         drop(reduced);
-        augment_same_name_multi_arity_schemas_core(active_program, &mut schemas, scope)?;
+        augment_qualified_schemas(provenance_source_program.as_ref(), &mut schemas, scope)?;
 
         let single_checkpoint = scope
             .as_deref()
@@ -3475,7 +3482,7 @@ impl LogicProgram {
             reusable_state_identity,
             source_program,
             program: normalized,
-            provenance_source_program: None,
+            provenance_source_program,
             authored_constraints,
             plan,
             schemas,
@@ -6667,10 +6674,7 @@ impl LogicProgram {
             if self.epistemic_provenance.is_some() {
                 epistemic_extensional_multi_arity_predicates(&self.program)
             } else {
-                predicate_arities(&self.program)
-                    .into_iter()
-                    .filter_map(|(predicate, arities)| (arities.len() > 1).then_some(predicate))
-                    .collect()
+                xlog_logic::epistemic::multi_arity_predicates(&self.program)
             }
         })
     }
@@ -9077,33 +9081,16 @@ fn distinct_body_variables_core(
     Ok(order)
 }
 
-fn augment_same_name_multi_arity_schemas(
-    program: &Program,
-    schemas: &mut HashMap<String, Schema>,
-) -> Result<()> {
-    augment_same_name_multi_arity_schemas_core(program, schemas, &mut None)
-}
-
-fn augment_same_name_multi_arity_schemas_core(
-    program: &Program,
+/// Modal reduction can remove the only scan of a relation. Restore missing
+/// schemas from the resolved source, where structured keys are already flat.
+fn augment_qualified_schemas(
+    source: Option<&Program>,
     schemas: &mut HashMap<String, Schema>,
     scope: &mut Option<&mut CompilationAllocationScope<'_>>,
 ) -> Result<()> {
-    let predicates = compile_temporary(scope, |scope| {
-        Ok(if program_has_epistemic_literals(program) {
-            match scope.as_deref_mut() {
-            Some(scope) => xlog_logic::epistemic::epistemic_extensional_multi_arity_predicates_with_allocation_owner(program, scope)?,
-            None => epistemic_extensional_multi_arity_predicates(program),
-        }
-        } else {
-            let arities = predicate_arities_core(program, scope)?;
-            acquire_compilation_tree::<String, ()>(scope, arities.len())?;
-            arities
-                .into_iter()
-                .filter_map(|(predicate, arities)| (arities.len() > 1).then_some(predicate))
-                .collect()
-        })
-    })?;
+    let Some(program) = source else {
+        return Ok(());
+    };
     let domains = compile_temporary(scope, |scope| {
         acquire_compilation(
             scope,
@@ -9122,324 +9109,54 @@ fn augment_same_name_multi_arity_schemas_core(
     })?;
 
     for decl in &program.predicates {
-        if !predicates.value.contains(&decl.name) {
-            continue;
-        }
-        acquire_compilation_text(scope, format_args!("{}/{}", decl.name, decl.arity()))?;
-        let key = arity_qualified_name(&decl.name, decl.arity());
-        let schema = schema_from_pred_decl_core(decl, &domains.value, scope)?;
-        if scope.is_some() && !schemas.contains_key(&key) && schemas.len() == schemas.capacity() {
-            acquire_compilation(
-                scope,
-                xlog_logic::compile::hash_allocation_bytes::<String, Schema>(
-                    schemas
-                        .len()
-                        .checked_add(1)
-                        .ok_or_else(|| compilation_allocation_overflow("schema count overflow"))?,
-                )?,
-            )?;
-        }
-        schemas.insert(key, schema);
-    }
-
-    for fact in program.facts() {
-        let pred = fact.head.predicate.as_str();
-        let arity = fact.head.terms.len();
-        if !predicates.value.contains(pred) {
-            continue;
-        }
-        acquire_compilation_text(scope, format_args!("{pred}/{arity}"))?;
-        let key = arity_qualified_name(pred, arity);
-        if !schemas.contains_key(&key) {
-            let schema = schema_from_terms_core(&fact.head.terms, scope)?;
-            if scope.is_some() && schemas.len() == schemas.capacity() {
-                acquire_compilation(
-                    scope,
-                    xlog_logic::compile::hash_allocation_bytes::<String, Schema>(
-                        schemas.len().checked_add(1).ok_or_else(|| {
-                            compilation_allocation_overflow("schema count overflow")
-                        })?,
-                    )?,
-                )?;
-            }
-            schemas.insert(key, schema);
+        if is_arity_qualified(&decl.name) && !schemas.contains_key(&decl.name) {
+            let schema = compile_temporary(scope, |scope| {
+                schema_from_pred_decl_core(decl, &domains.value, scope)
+            })?;
+            insert_compilation_schema(schemas, &decl.name, &schema.value, scope)?;
         }
     }
 
-    for rule in &program.rules {
-        augment_atom_schema_if_needed_core(&rule.head, &predicates.value, schemas, scope)?;
-        for literal in &rule.body {
-            match literal {
-                BodyLiteral::Positive(atom) | BodyLiteral::Negated(atom) => {
-                    augment_atom_schema_if_needed_core(atom, &predicates.value, schemas, scope)?;
-                }
-                BodyLiteral::Epistemic(epistemic) => {
-                    augment_atom_schema_if_needed_core(
-                        &epistemic.atom,
-                        &predicates.value,
-                        schemas,
-                        scope,
-                    )?;
-                }
-                BodyLiteral::Comparison(_) | BodyLiteral::IsExpr(_) | BodyLiteral::Univ(_) => {}
-            }
+    // Prefer a concrete fact to a variable-only reference when inferring types.
+    let atoms = program
+        .facts()
+        .map(|fact| &fact.head)
+        .chain(
+            program
+                .rules
+                .iter()
+                .filter(|r| !r.body.is_empty())
+                .flat_map(|r| {
+                    std::iter::once(&r.head).chain(r.body.iter().filter_map(BodyLiteral::atom))
+                }),
+        )
+        .chain(
+            program
+                .constraints
+                .iter()
+                .flat_map(|c| c.body.iter().filter_map(BodyLiteral::atom)),
+        )
+        .chain(program.queries.iter().map(|q| &q.atom));
+    for atom in atoms {
+        if is_arity_qualified(&atom.predicate) && !schemas.contains_key(&atom.predicate) {
+            let schema =
+                compile_temporary(scope, |scope| schema_from_terms_core(&atom.terms, scope))?;
+            insert_compilation_schema(schemas, &atom.predicate, &schema.value, scope)?;
         }
     }
-
-    for query in &program.queries {
-        augment_atom_schema_if_needed_core(&query.atom, &predicates.value, schemas, scope)?;
-    }
-
     Ok(())
 }
 
-/// Arity-qualify same-name multi-arity predicates; `None` when the program has
-/// no such overloads (the caller then compiles `program` itself, unchanged).
-fn qualify_same_name_multi_arity_program(program: &Program) -> Option<Program> {
-    qualify_same_name_multi_arity_program_core(program, &mut None)
-        .expect("unbounded arity qualification has no owner refusal")
-}
-
-fn qualify_same_name_multi_arity_program_core(
+fn qualified_execution_source(
     program: &Program,
     scope: &mut Option<&mut CompilationAllocationScope<'_>>,
 ) -> Result<Option<Program>> {
-    let overloaded = compile_temporary(scope, |scope| {
-        let arities = predicate_arities_core(program, scope)?;
-        acquire_compilation_tree::<String, ()>(scope, arities.len())?;
-        Ok(arities
-            .into_iter()
-            .filter_map(|(predicate, arities)| (arities.len() > 1).then_some(predicate))
-            .collect::<BTreeSet<_>>())
-    })?;
-    if overloaded.value.is_empty() {
-        return Ok(None);
-    }
-
-    acquire_compilation(scope, program.owned_allocation_bytes()?)?;
-    let mut qualified = program.clone();
-    for declaration in &mut qualified.predicates {
-        if overloaded.value.contains(&declaration.name) {
-            acquire_compilation_text(
-                scope,
-                format_args!("{}/{}", declaration.name, declaration.arity()),
-            )?;
-            declaration.name = arity_qualified_name(&declaration.name, declaration.arity());
+    match scope.as_deref_mut() {
+        Some(scope) => {
+            xlog_logic::epistemic::qualified_execution_source_with_allocation_owner(program, scope)
         }
+        None => xlog_logic::epistemic::qualified_execution_source(program),
     }
-    for rule in &mut qualified.rules {
-        qualify_atom_arity_core(&mut rule.head, &overloaded.value, scope)?;
-        qualify_body_literal_arities_core(&mut rule.body, &overloaded.value, scope)?;
-    }
-    for constraint in &mut qualified.constraints {
-        qualify_body_literal_arities_core(&mut constraint.body, &overloaded.value, scope)?;
-    }
-    for query in &mut qualified.queries {
-        qualify_atom_arity_core(&mut query.atom, &overloaded.value, scope)?;
-    }
-    Ok(Some(qualified))
-}
-
-fn qualify_body_literal_arities(literals: &mut [BodyLiteral], overloaded: &BTreeSet<String>) {
-    qualify_body_literal_arities_core(literals, overloaded, &mut None)
-        .expect("unbounded arity qualification has no owner refusal")
-}
-
-fn qualify_body_literal_arities_core(
-    literals: &mut [BodyLiteral],
-    overloaded: &BTreeSet<String>,
-    scope: &mut Option<&mut CompilationAllocationScope<'_>>,
-) -> Result<()> {
-    for literal in literals {
-        match literal {
-            BodyLiteral::Positive(atom) | BodyLiteral::Negated(atom) => {
-                qualify_atom_arity_core(atom, overloaded, scope)?;
-            }
-            BodyLiteral::Epistemic(epistemic) => {
-                qualify_atom_arity_core(&mut epistemic.atom, overloaded, scope)?;
-            }
-            BodyLiteral::Comparison(_) | BodyLiteral::IsExpr(_) | BodyLiteral::Univ(_) => {}
-        }
-    }
-    Ok(())
-}
-
-fn qualify_atom_arity(atom: &mut Atom, overloaded: &BTreeSet<String>) {
-    qualify_atom_arity_core(atom, overloaded, &mut None)
-        .expect("unbounded arity qualification has no owner refusal")
-}
-
-fn qualify_atom_arity_core(
-    atom: &mut Atom,
-    overloaded: &BTreeSet<String>,
-    scope: &mut Option<&mut CompilationAllocationScope<'_>>,
-) -> Result<()> {
-    if overloaded.contains(&atom.predicate) {
-        acquire_compilation_text(
-            scope,
-            format_args!("{}/{}", atom.predicate, atom.terms.len()),
-        )?;
-        atom.predicate = arity_qualified_name(&atom.predicate, atom.terms.len());
-    }
-    Ok(())
-}
-
-fn augment_atom_schema_if_needed(
-    atom: &Atom,
-    predicates: &BTreeSet<String>,
-    schemas: &mut HashMap<String, Schema>,
-) {
-    augment_atom_schema_if_needed_core(atom, predicates, schemas, &mut None)
-        .expect("unbounded schema augmentation has no owner refusal")
-}
-
-fn augment_atom_schema_if_needed_core(
-    atom: &Atom,
-    predicates: &BTreeSet<String>,
-    schemas: &mut HashMap<String, Schema>,
-    scope: &mut Option<&mut CompilationAllocationScope<'_>>,
-) -> Result<()> {
-    if !predicates.contains(&atom.predicate) {
-        return Ok(());
-    }
-    acquire_compilation_text(
-        scope,
-        format_args!("{}/{}", atom.predicate, atom.terms.len()),
-    )?;
-    let key = arity_qualified_name(&atom.predicate, atom.terms.len());
-    if !schemas.contains_key(&key) {
-        let schema = schema_from_terms_core(&atom.terms, scope)?;
-        if scope.is_some() && schemas.len() == schemas.capacity() {
-            acquire_compilation(
-                scope,
-                xlog_logic::compile::hash_allocation_bytes::<String, Schema>(
-                    schemas
-                        .len()
-                        .checked_add(1)
-                        .ok_or_else(|| compilation_allocation_overflow("schema count overflow"))?,
-                )?,
-            )?;
-        }
-        schemas.insert(key, schema);
-    }
-    Ok(())
-}
-
-fn predicate_arities(program: &Program) -> HashMap<String, BTreeSet<usize>> {
-    predicate_arities_core(program, &mut None).expect("unbounded arity census has no owner refusal")
-}
-
-fn predicate_arities_core(
-    program: &Program,
-    scope: &mut Option<&mut CompilationAllocationScope<'_>>,
-) -> Result<HashMap<String, BTreeSet<usize>>> {
-    let mut arities = HashMap::new();
-    for decl in &program.predicates {
-        add_predicate_arity_core(&mut arities, &decl.name, decl.arity(), scope)?;
-    }
-    for rule in &program.rules {
-        add_predicate_arity_core(
-            &mut arities,
-            &rule.head.predicate,
-            rule.head.terms.len(),
-            scope,
-        )?;
-        for literal in &rule.body {
-            match literal {
-                BodyLiteral::Positive(atom) | BodyLiteral::Negated(atom) => {
-                    add_predicate_arity_core(
-                        &mut arities,
-                        &atom.predicate,
-                        atom.terms.len(),
-                        scope,
-                    )?;
-                }
-                BodyLiteral::Epistemic(epistemic) => {
-                    add_predicate_arity_core(
-                        &mut arities,
-                        &epistemic.atom.predicate,
-                        epistemic.atom.terms.len(),
-                        scope,
-                    )?;
-                }
-                BodyLiteral::Comparison(_) | BodyLiteral::IsExpr(_) | BodyLiteral::Univ(_) => {}
-            }
-        }
-    }
-    for query in &program.queries {
-        add_predicate_arity_core(
-            &mut arities,
-            &query.atom.predicate,
-            query.atom.terms.len(),
-            scope,
-        )?;
-    }
-    for constraint in &program.constraints {
-        for literal in &constraint.body {
-            match literal {
-                BodyLiteral::Positive(atom) | BodyLiteral::Negated(atom) => {
-                    add_predicate_arity_core(
-                        &mut arities,
-                        &atom.predicate,
-                        atom.terms.len(),
-                        scope,
-                    )?;
-                }
-                BodyLiteral::Epistemic(epistemic) => {
-                    add_predicate_arity_core(
-                        &mut arities,
-                        &epistemic.atom.predicate,
-                        epistemic.atom.terms.len(),
-                        scope,
-                    )?;
-                }
-                BodyLiteral::Comparison(_) | BodyLiteral::IsExpr(_) | BodyLiteral::Univ(_) => {}
-            }
-        }
-    }
-    Ok(arities)
-}
-
-fn add_predicate_arity(
-    arities: &mut HashMap<String, BTreeSet<usize>>,
-    predicate: &str,
-    arity: usize,
-) {
-    add_predicate_arity_core(arities, predicate, arity, &mut None)
-        .expect("unbounded arity census has no owner refusal")
-}
-
-fn add_predicate_arity_core(
-    arities: &mut HashMap<String, BTreeSet<usize>>,
-    predicate: &str,
-    arity: usize,
-    scope: &mut Option<&mut CompilationAllocationScope<'_>>,
-) -> Result<()> {
-    if scope.is_some() && !arities.contains_key(predicate) && arities.len() == arities.capacity() {
-        acquire_compilation(
-            scope,
-            xlog_logic::compile::hash_allocation_bytes::<String, BTreeSet<usize>>(
-                arities.len().checked_add(1).ok_or_else(|| {
-                    compilation_allocation_overflow("arity census count overflow")
-                })?,
-            )?,
-        )?;
-    }
-    let set = arities.get(predicate);
-    if scope.is_some() && set.is_none_or(|arities| !arities.contains(&arity)) {
-        acquire_compilation(
-            scope,
-            xlog_logic::compile::btree_insert_allocation_bytes::<usize, ()>(
-                set.map_or(0, BTreeSet::len),
-            )?,
-        )?;
-    }
-    acquire_compilation(scope, predicate.len() as u64)?;
-    arities
-        .entry(predicate.to_string())
-        .or_default()
-        .insert(arity);
-    Ok(())
 }
 
 fn arity_qualified_name(predicate: &str, arity: usize) -> String {
@@ -16074,6 +15791,69 @@ mod tests {
             Some(ScalarType::U64)
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn structured_modal_fields_do_not_register_a_synthetic_unary_schema() -> Result<()> {
+        let program = LogicProgram::compile(
+            r#"
+            #pragma epistemic_mode = faeel
+            pred src(u32,u32). pred item(u32,u32). pred item(u32,u32,u32).
+            src(5,9). item(5,9). item(1,2,3).
+            answer(X,Y) :- src(X,Y), know item([X,Y]).
+            ?- answer(X,Y).
+            "#,
+        )?;
+        assert!(program.schema("item").is_none());
+        assert!(program.schema("item/1").is_none());
+        assert_eq!(program.schema("item/2").unwrap().arity(), 2);
+        assert_eq!(program.schema("item/3").unwrap().arity(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn execution_and_provenance_use_the_same_active_signatures() -> Result<()> {
+        let ordinary = LogicProgram::compile(
+            "pred seed(u32). seed(5). item(X) :- seed(X). item(X,X) :- seed(X). ?- item(X).",
+        )?;
+        let index = ordinary.provenance_program();
+        assert!(!index.has_rules("item"));
+        assert!(index.has_rules("item/1") && index.has_rules("item/2"));
+
+        let modal = LogicProgram::compile(
+            r#"
+            #pragma epistemic_mode = faeel
+            pred item(u32). pred item(u32,u32). item(5). item(5,9).
+            pred a(u32). pred b(u32). pred result(u32).
+            a(X) :- item(X), know item(X,9).
+            b(X) :- item(X,9), know a(X).
+            result(X) :- b(X), item(X).
+            ?- result(X).
+            "#,
+        )?;
+        assert!(modal.schema("item").is_none());
+        let LogicExecutionPlan::EpistemicStratified(plan) = &modal.plan else {
+            panic!("expected stratified execution");
+        };
+        assert!(plan.ordinary_post.rel_ids.contains_key("item/1"));
+        assert!(!plan.ordinary_post.rel_ids.contains_key("item"));
+        let key = modal
+            .provenance_ast()
+            .rules
+            .iter()
+            .find(|r| r.head.predicate == "a")
+            .unwrap();
+        assert_eq!(key.body[0].atom().unwrap().predicate, "item/1");
+        assert!(
+            matches!(&key.body[1], BodyLiteral::Epistemic(epi) if epi.atom.predicate == "item/2")
+        );
+
+        let filtered = LogicProgram::compile(
+            "#pragma epistemic_mode = faeel\nitem(5,9). item(X) :- item(X), possible item(X). ?- item(X,Y).",
+        )?;
+        assert!(filtered.schema("item").is_some());
+        assert!(!filtered.provenance_program().has_rules("item"));
         Ok(())
     }
 
