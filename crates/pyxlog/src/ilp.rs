@@ -12,7 +12,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PySequence};
 
 use xlog_core::{RelId, ScalarType, Schema};
-use xlog_cuda::{CudaKernelProvider, JoinType};
+use xlog_cuda::CudaKernelProvider;
 use xlog_ir::{ExecutionPlan, RirNode};
 use xlog_logic::ast::{Program as AstProgram, Term, TypeRef};
 use xlog_logic::ground_term_encoding::append_ground_term_bytes;
@@ -306,6 +306,24 @@ pub(crate) fn pack_i64_columns_typed(
     Ok(columns)
 }
 
+// A zero-column row has no bytes from which to infer the batch length.
+// Preserve every query row. Set operations deduplicate stored facts later.
+fn upload_fact_columns(
+    provider: &CudaKernelProvider,
+    schema: &Schema,
+    columns: &[Vec<u8>],
+    rows: usize,
+) -> xlog_core::Result<xlog_cuda::CudaBuffer> {
+    if schema.arity() == 0 {
+        let count = u32::try_from(rows).map_err(|_| {
+            xlog_core::XlogError::Kernel(format!("Fact count {rows} exceeds u32::MAX"))
+        })?;
+        return provider.create_zero_arity_buffer(schema.clone(), count);
+    }
+    let slices: Vec<_> = columns.iter().map(Vec::as_slice).collect();
+    provider.create_buffer_from_slices(&slices, schema.clone())
+}
+
 pub(crate) fn load_facts_into_store(
     ast: &AstProgram,
     provider: &CudaKernelProvider,
@@ -348,8 +366,7 @@ pub(crate) fn load_facts_into_store(
             }
         }
 
-        let slices: Vec<&[u8]> = columns.iter().map(|c| c.as_slice()).collect();
-        let fact_buf = provider.create_buffer_from_slices(&slices, schema.clone())?;
+        let fact_buf = upload_fact_columns(provider, schema, &columns, rows.len())?;
 
         let existing = executor.store().get(pred).ok_or_else(|| {
             XlogError::Execution(format!(
@@ -365,9 +382,7 @@ pub(crate) fn load_facts_into_store(
 
 /// Extracted TensorMaskedJoin metadata from the execution plan.
 struct TmjMeta {
-    left_keys: Vec<usize>,
-    right_keys: Vec<usize>,
-    head_projection: Vec<usize>,
+    max_active_rules: usize,
     schema_size: usize,
     head_rel_name: String,
 }
@@ -376,18 +391,14 @@ fn walk_tmj(node: &RirNode, target_mask: Option<&str>) -> Option<TmjMeta> {
     match node {
         RirNode::TensorMaskedJoin {
             mask_name,
-            left_keys,
-            right_keys,
-            head_projection,
+            max_active_rules,
             schema_size,
             head_rel_name,
             ..
         } => {
             if target_mask.is_none() || target_mask == Some(mask_name.as_str()) {
                 Some(TmjMeta {
-                    left_keys: left_keys.clone(),
-                    right_keys: right_keys.clone(),
-                    head_projection: head_projection.clone(),
+                    max_active_rules: *max_active_rules,
                     schema_size: *schema_size,
                     head_rel_name: head_rel_name.clone(),
                 })
@@ -429,9 +440,7 @@ fn extract_tmj_meta_for_mask(plan: &ExecutionPlan, mask_name: Option<&str>) -> T
         }
     }
     TmjMeta {
-        left_keys: vec![],
-        right_keys: vec![],
-        head_projection: vec![],
+        max_active_rules: 0,
         schema_size: 0,
         head_rel_name: String::new(),
     }
@@ -575,9 +584,6 @@ fn build_ilp_program(
         plan,
         rel_index,
         schemas,
-        left_keys: tmj.left_keys,
-        right_keys: tmj.right_keys,
-        head_projection: tmj.head_projection,
         compiled_schema_size: tmj.schema_size,
         head_rel_name: tmj.head_rel_name,
         max_active_rules: active_rules,
@@ -635,11 +641,17 @@ impl CompiledIlpProgram {
             .collect()
     }
 
-    /// Upload candidate (i,j,k) -> index mapping. Called once per attempt.
+    /// Assign one ID per distinct candidate, in the supplied order.
     pub fn set_candidate_map(&mut self, candidates: Vec<(u32, u32, u32)>) -> PyResult<()> {
+        let count = u32::try_from(candidates.len())
+            .map_err(|_| PyValueError::new_err("candidate count exceeds u32::MAX"))?;
         let mut map = HashMap::with_capacity(candidates.len());
-        for (cidx, &(i, j, k)) in candidates.iter().enumerate() {
-            map.insert((i, j, k), cidx as u32);
+        for (id, &candidate) in (0..count).zip(&candidates) {
+            if let Some(first) = map.insert(candidate, id) {
+                return Err(PyValueError::new_err(format!(
+                    "duplicate candidate {candidate:?} at positions {first} and {id}"
+                )));
+            }
         }
         self.candidate_map = Some(map);
         self.candidate_order = Some(candidates);
@@ -872,19 +884,9 @@ impl CompiledIlpProgram {
                 .as_ref()
                 .ok_or_else(|| PyRuntimeError::new_err("internal: filtered entry has no buffer"))?;
             let arity = first_buf.arity();
-            if arity == 0 {
-                continue;
-            }
-            let schema = first_buf.schema().clone();
-
             let fact_values: Vec<Vec<i64>> =
                 facts_with_idx.iter().map(|(_, v)| v.clone()).collect();
-            let col_bytes = pack_i64_columns_typed(relation, &fact_values, &schema)?;
-            let col_slices: Vec<&[u8]> = col_bytes.iter().map(|c| c.as_slice()).collect();
-            let query_buf = self
-                .provider
-                .create_buffer_from_slices(&col_slices, schema)
-                .map_err(|e| types::gpu_err("create_buffer", e))?;
+            let query_buf = self.fact_query(relation, &fact_values, first_buf.schema())?;
 
             let keys: Vec<usize> = (0..arity).collect();
             let num_query = fact_values.len() as u32;
@@ -1128,10 +1130,6 @@ impl CompiledIlpProgram {
             }
 
             let arity = group.query_buf.arity();
-            if arity == 0 {
-                next_global_idx = next_global_idx.saturating_add(group.num_rows);
-                continue;
-            }
             let keys: Vec<usize> = (0..arity).collect();
 
             let global_indices: Vec<u32> =
@@ -1462,9 +1460,8 @@ impl CompiledIlpProgram {
         Ok(())
     }
 
-    /// Strict sparse mask API: selected candidate IDs stay as a device tensor on
-    /// the Python side. Rust resolves them against the fixed candidate order
-    /// uploaded via `set_candidate_map(...)`.
+    /// Resolve device IDs against the candidate order from `set_candidate_map`.
+    /// Validate every ID and keep only the first `max_active_rules` in request order.
     #[pyo3(signature = (name, selected_candidate_ids_dlpack, selected_soft_probs_dlpack, allow_recursive=false))]
     pub fn set_rule_mask_sparse_selected_device(
         &mut self,
@@ -1473,13 +1470,71 @@ impl CompiledIlpProgram {
         selected_soft_probs_dlpack: &Bound<'_, PyAny>,
         allow_recursive: bool,
     ) -> PyResult<()> {
-        self.set_rule_mask_sparse_selected_device_impl(
-            name,
-            selected_candidate_ids_dlpack,
-            selected_soft_probs_dlpack,
-            allow_recursive,
-            true,
-        )
+        let tmj = extract_tmj_meta_for_mask(&self.plan, Some(&name));
+        let n = tmj.schema_size;
+        if n == 0 {
+            return Err(PyValueError::new_err(format!(
+                "no learnable mask '{}' found",
+                name
+            )));
+        }
+        if self.compiled_schema_size > 0 && n != self.compiled_schema_size {
+            return Err(PyValueError::new_err(format!(
+                "schema_size mismatch for '{}': plan N={} compiled N={}",
+                name, n, self.compiled_schema_size
+            )));
+        }
+
+        let _ = allow_recursive;
+        let candidate_order = self.candidate_order.as_ref().ok_or_else(|| {
+            PyRuntimeError::new_err(
+                "candidate order not set — call set_candidate_map() before strict sparse mask updates",
+            )
+        })?;
+        let expected_c = candidate_order.len();
+
+        let ids_dmt = dlpack_from_py(selected_candidate_ids_dlpack)?;
+        let ids_buf = self
+            .provider
+            .from_dlpack_tensors(vec![ids_dmt])
+            .map_err(types::xlog_err)?;
+        let soft_dmt = dlpack_from_py(selected_soft_probs_dlpack)?;
+        let soft_buf = self
+            .provider
+            .from_dlpack_tensors(vec![soft_dmt])
+            .map_err(types::xlog_err)?;
+
+        let selected_len = usize::try_from(ids_buf.num_rows())
+            .map_err(|_| PyValueError::new_err("selected candidate ids length overflow"))?;
+        let soft_len = usize::try_from(soft_buf.num_rows())
+            .map_err(|_| PyValueError::new_err("selected soft_probs length overflow"))?;
+        if soft_len != selected_len {
+            return Err(PyValueError::new_err(format!(
+                "selected soft_probs length {} != selected candidate ids length {}",
+                soft_len, selected_len
+            )));
+        }
+
+        // Invalid IDs in the discarded tail still invalidate the request.
+        self.provider
+            .validate_selected_ids(&ids_buf, expected_c)
+            .map_err(types::val_err)?;
+        let selected_count = selected_len.min(tmj.max_active_rules);
+        let active_flags = self
+            .provider
+            .build_selected_id_mask_prefix(&ids_buf, expected_c, selected_count)
+            .map_err(types::xlog_err)?;
+
+        self.executor
+            .ilp_registry_mut()
+            .insert_selected_mask_device(
+                name,
+                n,
+                candidate_order.clone(),
+                active_flags,
+                selected_count,
+            );
+        Ok(())
     }
 
     pub fn evaluate(&mut self, py: Python<'_>) -> PyResult<()> {
@@ -1726,6 +1781,7 @@ use train_only(..., strict_gpu_native=True) or export an explicit compatibility 
             .collect())
     }
 
+    /// Find a fact in the projected rows retained by the last evaluation.
     pub fn tagged_entries_containing_fact(
         &self,
         relation: &str,
@@ -1754,49 +1810,12 @@ use train_only(..., strict_gpu_native=True) or export an explicit compatibility 
                 continue;
             }
 
-            let (_, left_name) = &self.rel_index[entry.i as usize];
-            let (_, right_name) = &self.rel_index[entry.j as usize];
-
-            let left_buf = match self.executor.store().get(left_name) {
-                Some(buf) if buf.arity() > 0 => buf,
-                _ => continue,
-            };
-            let right_buf = match self.executor.store().get(right_name) {
-                Some(buf) if buf.arity() > 0 => buf,
-                _ => continue,
-            };
-
-            // Arity guard: same as executor (skip if join keys exceed columns)
-            let left_max = self.left_keys.iter().copied().max().unwrap_or(0);
-            let right_max = self.right_keys.iter().copied().max().unwrap_or(0);
-            if left_buf.arity() <= left_max || right_buf.arity() <= right_max {
-                continue;
-            }
-
-            let joined = self
-                .provider
-                .hash_join_v2(
-                    left_buf,
-                    right_buf,
-                    &self.left_keys,
-                    &self.right_keys,
-                    JoinType::Inner,
-                )
-                .map_err(types::xlog_err)?;
-
-            // Apply head_projection: check projected columns against values,
-            // not the raw join output (which has more columns than the head).
-            let found = if !self.head_projection.is_empty()
-                && self.head_projection.len() == values.len()
+            let projected = entry.buffer.as_ref().ok_or_else(|| {
+                PyRuntimeError::new_err("Missing projected rows for a nonempty tagged entry")
+            })?;
+            if Self::fact_exists_in_buffer(&self.provider, projected, &values)
+                .map_err(types::xlog_err)?
             {
-                Self::fact_exists_projected(&self.provider, &joined, &values, &self.head_projection)
-                    .map_err(types::xlog_err)?
-            } else {
-                Self::fact_exists_in_buffer(&self.provider, &joined, &values)
-                    .map_err(types::xlog_err)?
-            };
-
-            if found {
                 result.push((entry.i, entry.j, entry.k));
             }
         }
@@ -1927,9 +1946,6 @@ use train_only(..., strict_gpu_native=True) or export an explicit compatibility 
         self.base_source = new_base;
         self.ast = ast;
         let tmj = extract_tmj_meta(&plan);
-        self.left_keys = tmj.left_keys;
-        self.right_keys = tmj.right_keys;
-        self.head_projection = tmj.head_projection;
         self.compiled_schema_size = tmj.schema_size;
         self.head_rel_name = tmj.head_rel_name;
         self.plan = plan;
@@ -1960,26 +1976,7 @@ use train_only(..., strict_gpu_native=True) or export an explicit compatibility 
                 .map_err(types::xlog_err)?;
             return export_device_bool_tensor(&self.provider, py, empty, 0);
         }
-        if buf.arity() == 0 {
-            let mut zeros = self
-                .provider
-                .memory()
-                .alloc::<u8>(facts.len())
-                .map_err(types::xlog_err)?;
-            self.provider
-                .device()
-                .inner()
-                .memset_zeros(&mut zeros)
-                .map_err(types::xlog_err)?;
-            return export_device_bool_tensor(&self.provider, py, zeros, facts.len());
-        }
-
-        let col_bytes = pack_i64_columns_typed(relation, &facts, buf.schema())?;
-        let col_slices: Vec<&[u8]> = col_bytes.iter().map(|c| c.as_slice()).collect();
-        let query_buf = self
-            .provider
-            .create_buffer_from_slices(&col_slices, buf.schema().clone())
-            .map_err(types::xlog_err)?;
+        let query_buf = self.fact_query(relation, &facts, buf.schema())?;
 
         let keys: Vec<usize> = (0..buf.arity()).collect();
         let mask = self
@@ -2008,17 +2005,7 @@ use train_only(..., strict_gpu_native=True) or export an explicit compatibility 
             })?;
 
         let arity = buf.arity();
-        if arity == 0 {
-            return Ok(vec![false; facts.len()]);
-        }
-
-        // Schema-aware typed upload
-        let col_bytes = pack_i64_columns_typed(relation, &facts, buf.schema())?;
-        let col_slices: Vec<&[u8]> = col_bytes.iter().map(|c| c.as_slice()).collect();
-        let query_buf = self
-            .provider
-            .create_buffer_from_slices(&col_slices, buf.schema().clone())
-            .map_err(types::xlog_err)?;
+        let query_buf = self.fact_query(relation, &facts, buf.schema())?;
 
         // All columns are keys (full-tuple match)
         let keys: Vec<usize> = (0..arity).collect();
@@ -2077,18 +2064,7 @@ use train_only(..., strict_gpu_native=True) or export an explicit compatibility 
             .as_ref()
             .ok_or_else(|| PyRuntimeError::new_err("internal: filtered entry has no buffer"))?;
         let arity = first_buf.arity();
-        if arity == 0 {
-            return Ok(vec![Vec::new(); facts.len()]);
-        }
-
-        // Schema-aware typed upload
-        let schema = first_buf.schema().clone();
-        let col_bytes = pack_i64_columns_typed(relation, &facts, &schema)?;
-        let col_slices: Vec<&[u8]> = col_bytes.iter().map(|c| c.as_slice()).collect();
-        let query_buf = self
-            .provider
-            .create_buffer_from_slices(&col_slices, schema)
-            .map_err(types::xlog_err)?;
+        let query_buf = self.fact_query(relation, &facts, first_buf.schema())?;
 
         let keys: Vec<usize> = (0..arity).collect();
 
@@ -2162,17 +2138,7 @@ use train_only(..., strict_gpu_native=True) or export an explicit compatibility 
             .as_ref()
             .ok_or_else(|| PyRuntimeError::new_err("internal: filtered entry has no buffer"))?;
         let arity = first_buf.arity();
-        if arity == 0 {
-            return empty_tagged_credit_device_result(&self.provider, py, facts.len());
-        }
-
-        let schema = first_buf.schema().clone();
-        let col_bytes = pack_i64_columns_typed(relation, &facts, &schema)?;
-        let col_slices: Vec<&[u8]> = col_bytes.iter().map(|c| c.as_slice()).collect();
-        let query_buf = self
-            .provider
-            .create_buffer_from_slices(&col_slices, schema)
-            .map_err(types::xlog_err)?;
+        let query_buf = self.fact_query(relation, &facts, first_buf.schema())?;
 
         let keys: Vec<usize> = (0..arity).collect();
         let num_facts = u32::try_from(facts.len())
@@ -2329,6 +2295,16 @@ use train_only(..., strict_gpu_native=True) or export an explicit compatibility 
 // ---------------------------------------------------------------------------
 
 impl CompiledIlpProgram {
+    fn fact_query(
+        &self,
+        relation: &str,
+        facts: &[Vec<i64>],
+        schema: &Schema,
+    ) -> PyResult<xlog_cuda::CudaBuffer> {
+        let columns = pack_i64_columns_typed(relation, facts, schema)?;
+        upload_fact_columns(&self.provider, schema, &columns, facts.len()).map_err(types::xlog_err)
+    }
+
     fn collect_relation_example_groups(
         &self,
         relations_obj: &Bound<'_, PyAny>,
@@ -2390,82 +2366,6 @@ impl CompiledIlpProgram {
             self.executor.execute_plan(&self.plan)
         });
         result.map_err(types::xlog_err)?;
-        Ok(())
-    }
-
-    fn set_rule_mask_sparse_selected_device_impl(
-        &mut self,
-        name: String,
-        selected_candidate_ids_dlpack: &Bound<'_, PyAny>,
-        selected_soft_probs_dlpack: &Bound<'_, PyAny>,
-        allow_recursive: bool,
-        validate_ids: bool,
-    ) -> PyResult<()> {
-        let tmj = extract_tmj_meta_for_mask(&self.plan, Some(&name));
-        let n = tmj.schema_size;
-        if n == 0 {
-            return Err(PyValueError::new_err(format!(
-                "no learnable mask '{}' found",
-                name
-            )));
-        }
-        if self.compiled_schema_size > 0 && n != self.compiled_schema_size {
-            return Err(PyValueError::new_err(format!(
-                "schema_size mismatch for '{}': plan N={} compiled N={}",
-                name, n, self.compiled_schema_size
-            )));
-        }
-
-        let _ = allow_recursive;
-        let candidate_order = self.candidate_order.as_ref().ok_or_else(|| {
-            PyRuntimeError::new_err(
-                "candidate order not set — call set_candidate_map() before strict sparse mask updates",
-            )
-        })?;
-        let expected_c = candidate_order.len();
-
-        let ids_dmt = dlpack_from_py(selected_candidate_ids_dlpack)?;
-        let ids_buf = self
-            .provider
-            .from_dlpack_tensors(vec![ids_dmt])
-            .map_err(types::xlog_err)?;
-        let soft_dmt = dlpack_from_py(selected_soft_probs_dlpack)?;
-        let soft_buf = self
-            .provider
-            .from_dlpack_tensors(vec![soft_dmt])
-            .map_err(types::xlog_err)?;
-
-        let selected_len = usize::try_from(ids_buf.num_rows())
-            .map_err(|_| PyValueError::new_err("selected candidate ids length overflow"))?;
-        let soft_len = usize::try_from(soft_buf.num_rows())
-            .map_err(|_| PyValueError::new_err("selected soft_probs length overflow"))?;
-        if soft_len != selected_len {
-            return Err(PyValueError::new_err(format!(
-                "selected soft_probs length {} != selected candidate ids length {}",
-                soft_len, selected_len
-            )));
-        }
-
-        if validate_ids {
-            self.provider
-                .validate_selected_ids(&ids_buf, expected_c)
-                .map_err(types::val_err)?;
-        }
-
-        let active_flags = self
-            .provider
-            .build_selected_id_mask(&ids_buf, expected_c)
-            .map_err(types::xlog_err)?;
-
-        self.executor
-            .ilp_registry_mut()
-            .insert_selected_mask_device(
-                name,
-                n,
-                candidate_order.clone(),
-                active_flags,
-                selected_len,
-            );
         Ok(())
     }
 
@@ -2647,11 +2547,11 @@ impl CompiledIlpProgram {
         values: &[i64],
     ) -> xlog_core::Result<bool> {
         use xlog_core::XlogError;
-        let num_rows = read_device_row_count(provider, buf)? as usize;
-        if num_rows == 0 {
+        if values.len() != buf.arity() {
             return Ok(false);
         }
-        if values.len() != buf.arity() {
+        let num_rows = read_device_row_count(provider, buf)? as usize;
+        if num_rows == 0 {
             return Ok(false);
         }
 
@@ -2677,70 +2577,6 @@ impl CompiledIlpProgram {
                     let col_u64 = provider.download_column::<u64>(buf, col_idx)?;
                     col_u64.into_iter().map(|v| v as i64).collect()
                 }
-                ScalarType::Bool => provider
-                    .download_column::<bool>(buf, col_idx)?
-                    .into_iter()
-                    .map(|v| if v { 1i64 } else { 0i64 })
-                    .collect(),
-                ScalarType::F32 | ScalarType::F64 => {
-                    return Err(XlogError::Kernel(format!(
-                        "fact_exists does not support float column type {:?}",
-                        col_type
-                    )));
-                }
-            };
-            columns.push(col_i64);
-        }
-
-        Ok((0..num_rows).any(|row_index| {
-            values
-                .iter()
-                .enumerate()
-                .all(|(column_index, value)| columns[column_index][row_index] == *value)
-        }))
-    }
-
-    /// Like fact_exists_in_buffer but checks only the projected columns.
-    /// `projection[i]` is the column index in `buf` that corresponds to
-    /// `values[i]` in the head relation.
-    fn fact_exists_projected(
-        provider: &CudaKernelProvider,
-        buf: &xlog_cuda::CudaBuffer,
-        values: &[i64],
-        projection: &[usize],
-    ) -> xlog_core::Result<bool> {
-        use xlog_core::XlogError;
-        let num_rows = read_device_row_count(provider, buf)? as usize;
-        if num_rows == 0 {
-            return Ok(false);
-        }
-
-        let schema = buf.schema();
-        let mut columns: Vec<Vec<i64>> = Vec::new();
-        for &col_idx in projection {
-            if col_idx >= buf.arity() {
-                return Ok(false);
-            }
-            let col_type = schema.column_type(col_idx).ok_or_else(|| {
-                XlogError::Kernel(format!("Column {} type not found in schema", col_idx))
-            })?;
-            let col_i64: Vec<i64> = match col_type {
-                ScalarType::I64 => provider.download_column::<i64>(buf, col_idx)?,
-                ScalarType::I32 => provider
-                    .download_column::<i32>(buf, col_idx)?
-                    .into_iter()
-                    .map(|v| v as i64)
-                    .collect(),
-                ScalarType::U32 | ScalarType::Symbol => provider
-                    .download_column::<u32>(buf, col_idx)?
-                    .into_iter()
-                    .map(|v| v as i64)
-                    .collect(),
-                ScalarType::U64 => provider
-                    .download_column::<u64>(buf, col_idx)?
-                    .into_iter()
-                    .map(|v| v as i64)
-                    .collect(),
                 ScalarType::Bool => provider
                     .download_column::<bool>(buf, col_idx)?
                     .into_iter()

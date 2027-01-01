@@ -46,6 +46,45 @@ def test_batch_fact_membership_device_returns_gpu_mask():
     assert stats["dtoh_bytes"] == 0
 
 
+def test_nullary_fact_batches_and_gradients_preserve_each_example():
+    source = """
+    present(). present(). edge(1,2). edge(2,3). edge(3,4).
+    learnable(W) :: reach() :- b1(X,Z), b2(Z,Y).
+    """
+    prog = pyxlog.IlpProgramFactory.compile(source, device=0, memory_mb=512)
+    examples = [[], [], []]
+    assert prog.relation_facts("present") == [[]]
+    assert prog.batch_fact_membership("present", examples) == [True] * 3
+    assert prog.batch_fact_membership("reach", examples) == [False] * 3
+    with pytest.raises(ValueError, match="expected 0"):
+        prog.batch_fact_membership_device("present", [[7]])
+
+    names = prog.ilp_relation_names()
+    edge = names.index("edge")
+    entry = (edge, edge, names.index("reach"))
+    n = prog.ilp_schema_size()
+    mask = torch.zeros((n, n, n), device="cuda")
+    mask[entry] = 1.0
+    prog.set_rule_mask("W", mask.view(-1), mask.view(-1), n)
+    prog.set_candidate_map([entry])
+    prog.evaluate()
+
+    # Each example gets the rule once, even though its join matched twice.
+    probs = torch.tensor([0.25], device="cuda", dtype=torch.float64)
+    loss, grad = prog.compute_ilp_loss_grad_gpu(
+        [("reach", []), ("reach", [])], [("reach", [])], probs,
+    )
+    expected_loss = -2 * probs.log() - (1 - probs).log()
+    expected_grad = -2 / probs + 1 / (1 - probs)
+    torch.testing.assert_close(torch.from_dlpack(loss).reshape(-1), expected_loss)
+    torch.testing.assert_close(torch.from_dlpack(grad), expected_grad)
+    prog.reset_runtime()
+    assert prog.relation_facts("present") == [[]]
+    assert torch.from_dlpack(
+        prog.batch_fact_membership_device("reach", examples)
+    ).tolist() == [False] * 3
+
+
 def test_batch_tagged_credit_device_matches_host_credit():
     prog = _compile_reach_prog()
     facts = [[1, 3], [2, 4], [99, 99]]

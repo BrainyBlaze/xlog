@@ -5149,8 +5149,9 @@ impl super::CudaKernelProvider {
 
     /// Compute a per-row membership mask on device: for each row in `probe`,
     /// check whether a matching row exists in `build` (by the specified key
-    /// columns).  Returns a `TrackedCudaSlice<u8>` of length = probe row count
-    /// that stays GPU-resident (no D2H transfer).
+    /// columns). The returned mask stays on the GPU. Its length is the live
+    /// probe count, which can require a metadata read. For two zero-column
+    /// relations, each probe matches if the build relation has any live row.
     pub fn membership_mask_device(
         &self,
         probe: &CudaBuffer,
@@ -5158,14 +5159,21 @@ impl super::CudaKernelProvider {
         probe_keys: &[usize],
         build_keys: &[usize],
     ) -> Result<TrackedCudaSlice<u8>> {
-        let num_probe = self.device_row_count(probe)?;
-        let num_build = self.device_row_count(build)?;
+        let num_probe = self.validated_logical_row_count(probe)?;
+        if probe.arity() == 0
+            && build.arity() == 0
+            && probe_keys.is_empty()
+            && build_keys.is_empty()
+        {
+            return self.broadcast_nonzero_mask(&build.num_rows_device().view(), num_probe as u64);
+        }
 
         // Edge case: empty probe → empty device allocation
         if num_probe == 0 {
             return self.memory.alloc::<u8>(0);
         }
 
+        let num_build = self.validated_logical_row_count(build)?;
         // Edge case: empty build → no matches possible, return zeroed mask
         if num_build == 0 {
             let mut d_mask = self.memory.alloc::<u8>(num_probe)?;
@@ -5187,29 +5195,7 @@ impl super::CudaKernelProvider {
             )));
         }
 
-        // Validate key columns
-        if probe_keys.is_empty() || build_keys.is_empty() {
-            return Err(XlogError::Kernel(
-                "membership_mask requires at least one key column".to_string(),
-            ));
-        }
-        if probe_keys.len() != build_keys.len() {
-            return Err(XlogError::Kernel(
-                "Probe and build key columns must have same length".to_string(),
-            ));
-        }
-
-        // Validate key column types match
-        for (&p_idx, &b_idx) in probe_keys.iter().zip(build_keys.iter()) {
-            let p_type = probe.schema().column_type(p_idx);
-            let b_type = build.schema().column_type(b_idx);
-            if p_type != b_type {
-                return Err(XlogError::Kernel(format!(
-                    "Key column type mismatch: probe[{}]={:?}, build[{}]={:?}",
-                    p_idx, p_type, b_idx, b_type
-                )));
-            }
-        }
+        Self::validate_membership_keys(probe.schema(), build.schema(), probe_keys, build_keys)?;
 
         let num_probe_u32 = num_probe as u32;
         let num_build_u32 = num_build as u32;
@@ -5267,6 +5253,40 @@ impl super::CudaKernelProvider {
         }
 
         Ok(d_has_match)
+    }
+
+    fn validate_membership_keys(
+        probe: &Schema,
+        build: &Schema,
+        probe_keys: &[usize],
+        build_keys: &[usize],
+    ) -> Result<()> {
+        if probe_keys.is_empty() || build_keys.is_empty() {
+            return Err(XlogError::Kernel(
+                "membership_mask requires at least one key column".to_string(),
+            ));
+        }
+        if probe_keys.len() != build_keys.len() {
+            return Err(XlogError::Kernel(
+                "Probe and build key columns must have same length".to_string(),
+            ));
+        }
+
+        for (&p_idx, &b_idx) in probe_keys.iter().zip(build_keys.iter()) {
+            let p_type = probe.column_type(p_idx).ok_or_else(|| {
+                XlogError::Kernel(format!("Probe key column {p_idx} out of bounds"))
+            })?;
+            let b_type = build.column_type(b_idx).ok_or_else(|| {
+                XlogError::Kernel(format!("Build key column {b_idx} out of bounds"))
+            })?;
+            if p_type != b_type {
+                return Err(XlogError::Kernel(format!(
+                    "Key column type mismatch: probe[{}]={:?}, build[{}]={:?}",
+                    p_idx, p_type, b_idx, b_type
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Compute a per-row membership mask: for each row in `probe`, check whether

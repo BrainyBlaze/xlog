@@ -3173,7 +3173,11 @@ class CompiledIlpProgram:
     # ------------------------------------------------------------------
 
     def set_candidate_map(self, candidates: list[tuple[int, int, int]]) -> None:
-        """Upload the ``(i, j, k)`` → candidate-index mapping.  Call once per attempt."""
+        """Assign candidate IDs in list order once per attempt.
+
+        A repeated ``(i, j, k)`` raises ``ValueError`` and leaves the previous
+        mapping and selection order intact.
+        """
         ...
 
     def candidate_map_len(self) -> int:
@@ -3224,8 +3228,9 @@ class CompiledIlpProgram:
     ) -> None:
         """Device-resident variant of :meth:`set_rule_mask_sparse_selected`.
 
-        Candidate IDs stay on the GPU; Rust resolves them against the candidate
-        order from :meth:`set_candidate_map`.
+        Candidate IDs stay on the GPU. All IDs must be unique and in range
+        for :meth:`set_candidate_map`. Only the first ``max_active_rules``
+        IDs in the request can contribute, regardless of catalog order.
         """
         ...
 
@@ -3269,6 +3274,7 @@ class CompiledIlpProgram:
     ) -> tuple[Any, Any]:
         """Compute ILP loss and gradient on the GPU.
 
+        Use ``(relation, [])`` for a single example with zero columns.
         Returns a ``(loss_capsule, grad_capsule)`` pair of DLPack tensors.
         """
         ...
@@ -3283,6 +3289,8 @@ class CompiledIlpProgram:
 
         *positives_by_relation* / *negatives_by_relation* are dicts mapping
         relation name → sequence of DLPack column capsules.
+        An empty column sequence has zero rows. Use
+        :meth:`compute_ilp_loss_grad_gpu` for explicit zero-column examples.
         """
         ...
 
@@ -3328,7 +3336,11 @@ class CompiledIlpProgram:
         relation: str,
         values: list[int],
     ) -> list[tuple[int, int, int]]:
-        """Return ``(i, j, k)`` tagged entries whose result contains the specified fact."""
+        """Return triples whose saved projection from the last evaluation contains the fact.
+
+        A new body upload takes effect for credit queries on the next evaluation.
+        A fact with a different width from the projected head has no matches.
+        """
         ...
 
     def batch_fact_membership(
@@ -3336,7 +3348,7 @@ class CompiledIlpProgram:
         relation: str,
         facts: list[list[int]],
     ) -> list[bool]:
-        """Return a boolean mask indicating which facts exist in *relation*."""
+        """Return one boolean per fact, including each zero-column row in ``[[], []]``."""
         ...
 
     def batch_fact_membership_device(

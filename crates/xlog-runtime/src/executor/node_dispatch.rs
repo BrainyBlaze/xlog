@@ -1,13 +1,11 @@
 //! RIR node dispatch and per-node execution handlers.
 
-use std::collections::HashMap;
-
 use xlog_core::{AggOp, RelId, Result, ScalarType, Schema, XlogError};
 use xlog_cuda::provider::NESTED_LOOP_TOTAL_THRESHOLD;
 use xlog_cuda::{CudaBuffer, CudaKernelProvider, JoinIndexV2, JoinType as CudaJoinType};
 use xlog_ir::{JoinType, ProjectExpr, RirNode};
 
-use crate::ilp_registry::{read_device_row_count, IlpMask, IlpTagEntry, IlpTaggedResult};
+use crate::ilp_registry::{IlpMask, IlpTagEntry, IlpTaggedResult};
 
 use super::join_cache::{estimate_join_index_bytes, JoinIndexKey};
 use super::Executor;
@@ -1219,33 +1217,17 @@ impl Executor {
         max_active_rules: usize,
         head_projection: &[usize],
     ) -> Result<CudaBuffer> {
-        // No-op when no mask is registered. Return an empty buffer with
-        // the head relation's schema (not Schema::new(vec![])) to prevent
-        // schema corruption when execute_non_recursive_scc stores the result.
-        let ilp_mask = match self.ilp_registry.get_mask(mask_name) {
-            Some(mask) => mask,
-            None => {
-                self.ilp_last_result = Some(IlpTaggedResult {
-                    entries: Vec::new(),
-                });
-                // Fail hard if the head relation is missing from the store.
-                let schema = self
-                    .store
-                    .get(head_rel_name)
-                    .map(|buf| buf.schema().clone())
-                    .ok_or_else(|| {
-                        XlogError::Execution(format!(
-                            "TensorMaskedJoin: head relation '{}' not found in store \
-                         (was load_facts_into_store called?)",
-                            head_rel_name
-                        ))
-                    })?;
-                return self.provider.create_empty_buffer(schema);
-            }
+        let Some(mask) = self.ilp_registry.get_mask(mask_name) else {
+            return self.install_masked_head(head_rel_name, Vec::new());
         };
-
+        if schema_size != rel_index.len() || mask.schema_size() != schema_size {
+            return Err(XlogError::Execution(format!(
+                "Mask {mask_name} has size {}, expected {schema_size} for {} relations",
+                mask.schema_size(),
+                rel_index.len()
+            )));
+        }
         let start = self.profiler.start_op();
-
         let head_k = rel_index
             .iter()
             .position(|(_, name)| name == head_rel_name)
@@ -1256,80 +1238,50 @@ impl Executor {
                 ))
             })? as u32;
 
-        let mut tag_entries: Vec<IlpTagEntry> = Vec::new();
-        let mut process_rule = |i: u32,
-                                j: u32,
-                                k: u32,
-                                strict_candidate_idx: Option<usize>,
-                                strict_flags: Option<&CudaBuffer>|
-         -> Result<()> {
+        let projection: Vec<_> = head_projection
+            .iter()
+            .copied()
+            .map(ProjectExpr::Column)
+            .collect();
+        let body = |index: u32, keys: &[usize]| {
+            let name = &rel_index[index as usize].1;
+            self.store
+                .get(name)
+                .filter(|buf| buf.arity() > 0 && keys.iter().all(|&key| key < buf.arity()))
+        };
+        let mut entries = Vec::new();
+        let active = self.visit_masked_rules(mask, max_active_rules, |(i, j, k), gate| {
+            if i.max(j).max(k) as usize >= schema_size {
+                return Err(XlogError::Execution(format!(
+                    "Mask {mask_name} candidate ({i}, {j}, {k}) exceeds schema size {schema_size}"
+                )));
+            }
             if k != head_k {
                 return Ok(());
             }
-
-            let (_, left_name) = &rel_index[i as usize];
-            let (_, right_name) = &rel_index[j as usize];
-
-            let left_buf = match self.store.get(left_name) {
-                Some(buf) if buf.arity() > 0 => buf,
-                _ => return Ok(()),
-            };
-            let right_buf = match self.store.get(right_name) {
-                Some(buf) if buf.arity() > 0 => buf,
-                _ => return Ok(()),
-            };
-
-            // Skip arity-mismatched relations: the join keys are fixed by
-            // the learnable rule template, so the mapped relation must have
-            // enough columns for every key index. Relations with matching
-            // arity but different semantic column meanings will join without
-            // error; semantic correctness of the mask is the optimizer's
-            // responsibility.
-            let left_max_key = left_keys.iter().copied().max().unwrap_or(0);
-            let right_max_key = right_keys.iter().copied().max().unwrap_or(0);
-            if left_buf.arity() <= left_max_key || right_buf.arity() <= right_max_key {
+            let (Some(left), Some(right)) = (body(i, left_keys), body(j, right_keys)) else {
                 return Ok(());
-            }
-
-            let joined = self.provider.hash_join_v2(
-                left_buf,
-                right_buf,
-                left_keys,
-                right_keys,
-                CudaJoinType::Inner,
-            )?;
-
-            // Project join result to head schema columns if projection is specified.
-            // The join produces [left_cols..., right_cols...] but the head may only
-            // need a subset (e.g. reach(X,Y) from b1(X,Z) join b2(Z,Y) needs cols 0,3).
-            let projected = if !head_projection.is_empty() && head_projection.len() < joined.arity()
-            {
-                let proj_exprs: Vec<ProjectExpr> = head_projection
-                    .iter()
-                    .map(|&col| ProjectExpr::Column(col))
-                    .collect();
-                self.execute_project(&joined, &proj_exprs)?
-            } else {
-                joined
             };
-
-            let projected = if let (Some(candidate_idx), Some(active_flags)) =
-                (strict_candidate_idx, strict_flags)
-            {
-                self.provider.filter_buffer_by_candidate_flag(
-                    &projected,
-                    active_flags,
-                    candidate_idx,
-                )?
-            } else {
-                projected
+            // The head can reorder or repeat columns, or discard them all.
+            let projected = {
+                let joined = self.provider.hash_join_v2(
+                    left,
+                    right,
+                    left_keys,
+                    right_keys,
+                    CudaJoinType::Inner,
+                )?;
+                self.execute_project(&joined, &projection)?
             };
-
-            // Use the public helper instead of the private device_row_count.
-            let num_rows = read_device_row_count(&self.provider, &projected)? as u32;
-
+            let projected = match gate {
+                Some((flags, index)) => self
+                    .provider
+                    .filter_buffer_by_candidate_flag(&projected, flags, index)?,
+                None => projected,
+            };
+            let num_rows = self.buffer_row_count(&projected)?;
             if num_rows > 0 {
-                tag_entries.push(IlpTagEntry {
+                entries.push(IlpTagEntry {
                     i,
                     j,
                     k,
@@ -1338,28 +1290,36 @@ impl Executor {
                 });
             }
             Ok(())
-        };
+        })?;
+        let result = self.install_masked_head(head_rel_name, entries)?;
+        if let Some(start) = start {
+            let mem = self.provider.memory().allocated_bytes();
+            self.profiler
+                .record_op("TensorMaskedJoin", 0, active as u64, start, mem);
+        }
+        Ok(result)
+    }
 
-        let active_rule_count = match ilp_mask {
-            IlpMask::Dense { hard, soft, .. } => {
-                let active_rules = self.provider.extract_active_rule_indices(
-                    hard,
-                    soft,
-                    schema_size,
-                    max_active_rules,
-                )?;
-                let count = active_rules.len() as u64;
-                for &(i, j, k) in &active_rules {
-                    process_rule(i, j, k, None, None)?;
-                }
-                count
+    fn visit_masked_rules(
+        &self,
+        mask: &IlpMask,
+        limit: usize,
+        mut visit: impl FnMut((u32, u32, u32), Option<(&CudaBuffer, usize)>) -> Result<()>,
+    ) -> Result<usize> {
+        let dense;
+        let selected = match mask {
+            IlpMask::Dense {
+                hard,
+                soft,
+                schema_size,
+            } => {
+                dense =
+                    self.provider
+                        .extract_active_rule_indices(hard, soft, *schema_size, limit)?;
+                dense.as_slice()
             }
             IlpMask::Sparse { active_entries, .. } => {
-                let limit = max_active_rules.min(active_entries.len());
-                for &(i, j, k) in &active_entries[..limit] {
-                    process_rule(i, j, k, None, None)?;
-                }
-                limit as u64
+                &active_entries[..limit.min(active_entries.len())]
             }
             IlpMask::SparseDevice {
                 candidate_order,
@@ -1367,69 +1327,67 @@ impl Executor {
                 selected_count,
                 ..
             } => {
-                if *selected_count > 0 {
-                    for (candidate_idx, &(i, j, k)) in candidate_order.iter().enumerate() {
-                        process_rule(i, j, k, Some(candidate_idx), Some(active_flags))?;
+                // A flag vector has lost the selection order. The producer
+                // must bound the ordered IDs before constructing the vector.
+                if *selected_count > limit || *selected_count > candidate_order.len() {
+                    return Err(XlogError::Execution(format!(
+                        "Device mask selects {selected_count} of {} candidates with limit {limit}",
+                        candidate_order.len()
+                    )));
+                }
+                let flags = self.provider.validated_logical_row_count(active_flags)?;
+                if flags != candidate_order.len() {
+                    return Err(XlogError::Execution(format!(
+                        "Device mask has {flags} flags for {} candidates",
+                        candidate_order.len()
+                    )));
+                }
+                if *selected_count != 0 {
+                    for (index, &entry) in candidate_order.iter().enumerate() {
+                        visit(entry, Some((active_flags, index)))?;
                     }
                 }
-                (*selected_count).min(max_active_rules) as u64
+                return Ok(*selected_count);
             }
         };
-
-        // Union per-rule results by head relation index, borrowing buffers from tag_entries.
-        let mut bufs_by_k: HashMap<u32, Vec<&CudaBuffer>> = HashMap::new();
-        for entry in &tag_entries {
-            if let Some(ref buf) = entry.buffer {
-                bufs_by_k.entry(entry.k).or_default().push(buf);
-            }
+        for &entry in selected {
+            visit(entry, None)?;
         }
+        Ok(selected.len())
+    }
 
-        for (k, buffers) in bufs_by_k {
-            let (_, target_name) = &rel_index[k as usize];
-
-            // One multiway union per head instead of one union per buffer:
-            // re-sorting a growing accumulator per rule goes quadratic in
-            // rules per head. A single buffer deduplicates the same way the
-            // old union-with-empty did.
-            let union_buf = self.provider.union_many_gpu(&buffers)?;
-
-            // Diff against existing and merge
-            if let Some(existing) = self.store.get(target_name) {
-                let delta = self.provider.diff_gpu(&union_buf, existing)?;
-                if !delta.is_empty() {
-                    let merged = self.provider.union_gpu(existing, &delta)?;
-                    self.store_put(target_name, merged);
-                }
-            } else {
-                let key_cols: Vec<usize> = (0..union_buf.arity()).collect();
-                let deduped = self.provider.dedup(&union_buf, &key_cols)?;
-                self.store_put(target_name, deduped);
-            }
-        }
-
-        // Store tag entries with retained buffers.
-        self.ilp_last_result = Some(IlpTaggedResult {
-            entries: tag_entries,
-        });
-
-        if let Some(start) = start {
-            let mem = self.provider.memory().allocated_bytes();
-            self.profiler
-                .record_op("TensorMaskedJoin", 0, active_rule_count, start, mem);
-        }
-
-        // Return empty with head schema (results routed via store).
-        let schema = self
-            .store
-            .get(head_rel_name)
-            .map(|buf| buf.schema().clone())
+    fn install_masked_head(&mut self, head: &str, entries: Vec<IlpTagEntry>) -> Result<CudaBuffer> {
+        // Only this head's rules contributed. Keep their projected rows for
+        // credit queries even when the head already contains every result.
+        let buffers: Vec<_> = entries
+            .iter()
+            .filter_map(|entry| entry.buffer.as_ref())
+            .collect();
+        let existing = self.store.get(head);
+        let schema = existing
+            .or_else(|| buffers.first().copied())
             .ok_or_else(|| {
                 XlogError::Execution(format!(
-                    "TensorMaskedJoin: head relation '{}' not found in store \
-                 (was load_facts_into_store called?)",
-                    head_rel_name
+                    "TensorMaskedJoin: head relation '{head}' not found in store"
                 ))
-            })?;
-        self.provider.create_empty_buffer(schema)
+            })?
+            .schema()
+            .clone();
+        // Allocate the caller's empty result before changing the store.
+        let result = self.provider.create_empty_buffer(schema)?;
+        if !buffers.is_empty() {
+            let rows = self.provider.union_many_gpu(&buffers)?;
+            if let Some(prior) = existing {
+                let delta = self.provider.diff_gpu(&rows, prior)?;
+                if self.buffer_row_count(&delta)? != 0 {
+                    let merged = self.provider.union_gpu(prior, &delta)?;
+                    self.store_put_checked(head, merged)?;
+                }
+            } else {
+                self.store_put_checked(head, rows)?;
+            }
+        }
+        self.ilp_last_result = Some(IlpTaggedResult { entries });
+        Ok(result)
     }
 }
