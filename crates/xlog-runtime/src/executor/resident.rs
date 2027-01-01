@@ -45,9 +45,10 @@ use xlog_ir::{
 
 use super::Executor;
 use crate::resident_graph::{
-    ResidentGraphCertifiedPlan, ResidentGraphDeclineReason, ResidentGraphDeviceStatus,
-    ResidentGraphExecutionError, ResidentGraphPrepareDiagnosticSnapshot,
-    ResidentGraphPrepareOptions, ResidentGraphRouteCertificate,
+    resident_join_keys_supported, ResidentColumns, ResidentGraphCertifiedPlan,
+    ResidentGraphDeclineReason, ResidentGraphDeviceStatus, ResidentGraphExecutionError,
+    ResidentGraphPrepareDiagnosticSnapshot, ResidentGraphPrepareOptions,
+    ResidentGraphRouteCertificate, RESIDENT_GRAPH_MAX_INTERMEDIATE_ARITY,
 };
 
 const MAX_RESIDENT_CAPACITY: u32 = 65_536;
@@ -388,6 +389,113 @@ enum ResidentBufferRef {
     Private(usize),
 }
 
+/// Keep the logical schema for the next expression while the backing slot
+/// contains only the requested columns, in their original order.
+struct ResidentOperand {
+    reference: ResidentBufferRef,
+    logical_schema: Schema,
+    columns: ResidentColumns,
+}
+
+impl ResidentOperand {
+    fn physical_column(&self, logical: usize) -> Result<u32> {
+        let column = self.columns.physical(logical)?;
+        if column >= RESIDENT_GRAPH_MAX_INTERMEDIATE_ARITY || logical >= self.logical_schema.arity()
+        {
+            return Err(XlogError::Execution(
+                "resident operand column is out of range".into(),
+            ));
+        }
+        Ok(column as u32)
+    }
+
+    fn omissions(&self, required: &ResidentColumns, base: usize) -> Result<u32> {
+        let mut mask = 0;
+        for column in 0..self.logical_schema.arity() {
+            if self.columns.keeps(column) && !required.keeps(base + column) {
+                mask |= 1u32 << self.physical_column(column)?;
+            }
+        }
+        Ok(mask)
+    }
+}
+
+struct ResidentJoinLayout {
+    left_key: u32,
+    right_key: u32,
+    omit_left: u32,
+    omit_right: u32,
+    comparisons: Vec<ResidentFilterComparisonDescriptor>,
+}
+
+impl ResidentJoinLayout {
+    fn build(
+        left: &ResidentOperand,
+        right: &ResidentOperand,
+        left_keys: &[usize],
+        right_keys: &[usize],
+        kind: JoinType,
+        required: &ResidentColumns,
+    ) -> Result<Self> {
+        if !resident_join_keys_supported(
+            &left.logical_schema,
+            &right.logical_schema,
+            left_keys,
+            right_keys,
+        ) {
+            return Err(XlogError::Execution("invalid resident join keys".into()));
+        }
+        let mut comparisons = Vec::with_capacity(left_keys.len() - 1);
+        for (&l, &r) in left_keys.iter().zip(right_keys).skip(1) {
+            let scalar = left
+                .logical_schema
+                .column_type(l)
+                .expect("key type checked");
+            comparisons.push(ResidentFilterComparisonDescriptor {
+                left_column: left.physical_column(l)?,
+                right_column: right.physical_column(r)?,
+                width: scalar.size_bytes() as u32,
+                op: u32::from(CudaCompareOp::Eq as u8),
+                ..Default::default()
+            });
+        }
+        let omit_right = if kind == JoinType::Inner {
+            right.omissions(required, left.logical_schema.arity())?
+        } else {
+            0
+        };
+        Ok(Self {
+            left_key: left.physical_column(left_keys[0])?,
+            right_key: right.physical_column(right_keys[0])?,
+            omit_left: left.omissions(required, 0)?,
+            omit_right,
+            comparisons,
+        })
+    }
+
+    /// Append extra key comparisons after the filter ranges. These do not
+    /// require separate filter scratch or a per-replay upload.
+    fn append_comparisons(
+        &self,
+        tables: &mut ResidentCompactDescriptorTables,
+    ) -> Result<(u32, u32)> {
+        if self.comparisons.is_empty() {
+            return Ok((0, 0));
+        }
+        let offset = u32::try_from(tables.filter_comparisons.len()).map_err(|_| {
+            XlogError::Execution("resident join comparison offset exceeds u32".into())
+        })?;
+        let count = self.comparisons.len() as u32;
+        offset
+            .checked_add(count)
+            .ok_or_else(|| XlogError::Execution("resident comparison table exceeds u32".into()))?;
+        tables
+            .filter_comparisons
+            .extend_from_slice(&self.comparisons);
+        Ok((offset, count))
+    }
+}
+
 enum ResidentRecordedOp {
     Unit {
         output: usize,
@@ -433,9 +541,8 @@ enum ResidentRecordedOp {
     Join {
         kind: ResidentJoinKind,
         left: ResidentBufferRef,
-        left_key: usize,
         right: ResidentBufferRef,
-        right_key: usize,
+        layout: ResidentJoinLayout,
         output: usize,
         op_id: u32,
     },
@@ -907,7 +1014,7 @@ fn resident_lower_compact_regions<'a>(
     physical_slots: &[ResidentPhysicalSlotPlan],
     assignments: &[ResidentSlotAssignment],
     source_names: impl IntoIterator<Item = &'a str>,
-    tables: ResidentCompactDescriptorTables,
+    mut tables: ResidentCompactDescriptorTables,
 ) -> Result<ResidentCompactSchedulePlan> {
     let source_slots = resident_source_slot_map(physical_slots.len(), source_names)?;
     let slot_count = physical_slots
@@ -1104,12 +1211,12 @@ fn resident_lower_compact_regions<'a>(
                 ResidentRecordedOp::Join {
                     kind,
                     left,
-                    left_key,
                     right,
-                    right_key,
+                    layout,
                     output,
                     op_id,
                 } => {
+                    let (aux_offset, aux_count) = layout.append_comparisons(&mut tables)?;
                     let left = resident_compact_slot_ref(&left, assignments, &source_slots)?;
                     let right = resident_compact_slot_ref(&right, assignments, &source_slots)?;
                     let output = resident_compact_slot_ref(
@@ -1130,16 +1237,12 @@ fn resident_lower_compact_regions<'a>(
                             in0_generation: left.generation,
                             in1_generation: right.generation,
                             out_generation: output.generation,
-                            left_key: u32::try_from(left_key).map_err(|_| {
-                                XlogError::Execution(
-                                    "resident compact left join key exceeds u32".into(),
-                                )
-                            })?,
-                            right_key: u32::try_from(right_key).map_err(|_| {
-                                XlogError::Execution(
-                                    "resident compact right join key exceeds u32".into(),
-                                )
-                            })?,
+                            left_key: layout.left_key,
+                            right_key: layout.right_key,
+                            join_omit_left: layout.omit_left,
+                            join_omit_right: layout.omit_right,
+                            aux_offset,
+                            aux_count,
                             ..Default::default()
                         },
                         output,
@@ -3540,6 +3643,250 @@ impl ResidentBuild<'_> {
         occurrences: &mut HashMap<RelId, usize>,
         ops: &mut Vec<ResidentRecordedOp>,
     ) -> Result<ResidentBufferRef> {
+        Ok(self
+            .plan_live_node(node, ResidentColumns::All, override_scan, occurrences, ops)?
+            .reference)
+    }
+
+    fn plan_live_node(
+        &mut self,
+        node: &RirNode,
+        required: ResidentColumns,
+        override_scan: Option<(RelId, usize, usize)>,
+        occurrences: &mut HashMap<RelId, usize>,
+        ops: &mut Vec<ResidentRecordedOp>,
+    ) -> Result<ResidentOperand> {
+        match node {
+            RirNode::Filter { input, predicate } => {
+                let input = self.plan_live_node(
+                    input,
+                    required.unary_input(node),
+                    override_scan,
+                    occurrences,
+                    ops,
+                )?;
+                self.plan_live_filter(input, predicate, override_scan, ops)
+            }
+            RirNode::Project { input, columns } => {
+                let input = self.plan_live_node(
+                    input,
+                    required.unary_input(node),
+                    override_scan,
+                    occurrences,
+                    ops,
+                )?;
+                self.plan_live_project(node, input, columns, required, ops)
+            }
+            RirNode::Join {
+                left,
+                right,
+                left_keys,
+                right_keys,
+                join_type,
+            } => {
+                let left_arity = self
+                    .certificate
+                    .node_schema(left)
+                    .ok_or_else(|| {
+                        XlogError::Execution("resident left join schema missing".into())
+                    })?
+                    .arity();
+                let (left_columns, right_columns) =
+                    required.join_inputs(left_arity, left_keys, right_keys, *join_type);
+                let left =
+                    self.plan_live_node(left, left_columns, override_scan, occurrences, ops)?;
+                let right =
+                    self.plan_live_node(right, right_columns, override_scan, occurrences, ops)?;
+                let layout = ResidentJoinLayout::build(
+                    &left, &right, left_keys, right_keys, *join_type, &required,
+                )?;
+                self.plan_live_join(node, (left, right), layout, required, ops)
+            }
+            RirNode::ChainJoin { fallback, .. } | RirNode::MultiWayJoin { fallback, .. } => {
+                self.plan_live_node(fallback, required, override_scan, occurrences, ops)
+            }
+            _ => {
+                let reference = self.plan_full_row_node(node, override_scan, occurrences, ops)?;
+                Ok(ResidentOperand {
+                    logical_schema: self.schema(&reference)?.clone(),
+                    reference,
+                    columns: ResidentColumns::All,
+                })
+            }
+        }
+    }
+
+    fn allocate_live_output(
+        &mut self,
+        node: &RirNode,
+        schema: &Schema,
+        required: &ResidentColumns,
+    ) -> Result<usize> {
+        let certified = self
+            .certificate
+            .node_schema(node)
+            .ok_or_else(|| XlogError::Execution("resident output schema missing".into()))?;
+        if !resident_schemas_type_compatible(schema, &certified)
+            || required.width(schema.arity()) > RESIDENT_GRAPH_MAX_INTERMEDIATE_ARITY
+        {
+            return Err(XlogError::Execution(
+                "resident output schema differs from the certified layout".into(),
+            ));
+        }
+        let physical = if required.width(schema.arity()) == schema.arity() {
+            schema.clone()
+        } else {
+            let columns = (0..schema.arity())
+                .filter(|&index| required.keeps(index))
+                .map(ProjectExpr::Column)
+                .collect::<Vec<_>>();
+            self.executor.project_schema(schema, &columns)?
+        };
+        self.allocate_scratch_relation(physical)
+    }
+
+    fn plan_live_filter(
+        &mut self,
+        input: ResidentOperand,
+        predicate: &Expr,
+        override_scan: Option<(RelId, usize, usize)>,
+        ops: &mut Vec<ResidentRecordedOp>,
+    ) -> Result<ResidentOperand> {
+        let mut compact_comparisons =
+            resident_compact_filter_descriptors(predicate, &input.logical_schema)?;
+        for comparison in &mut compact_comparisons {
+            if comparison.left_kind == 0 {
+                comparison.left_column = input.physical_column(comparison.left_column as usize)?;
+            }
+            if comparison.right_kind == 0 {
+                comparison.right_column =
+                    input.physical_column(comparison.right_column as usize)?;
+            }
+        }
+        let workspace = self.filter_workspaces.len();
+        self.filter_workspaces.push(ResidentFilterPlan {
+            compact_comparisons,
+        });
+        let output = self.allocate_scratch_relation(self.schema(&input.reference)?.clone())?;
+        let op_id = self.next_op_id()?;
+        self.push_physical_op(
+            ops,
+            ResidentRecordedOp::Filter {
+                input: input.reference,
+                output,
+                workspace,
+                op_id,
+            },
+            op_id,
+        );
+        ops.push(ResidentRecordedOp::TraceDelta {
+            scan_delta: 0,
+            filter_delta: 1,
+            semantic_guard: resident_semantic_trace_guard(override_scan),
+        });
+        Ok(ResidentOperand {
+            reference: ResidentBufferRef::Private(output),
+            logical_schema: input.logical_schema,
+            columns: input.columns,
+        })
+    }
+
+    fn plan_live_project(
+        &mut self,
+        node: &RirNode,
+        input: ResidentOperand,
+        columns: &[ProjectExpr],
+        required: ResidentColumns,
+        ops: &mut Vec<ResidentRecordedOp>,
+    ) -> Result<ResidentOperand> {
+        let logical_schema = self
+            .executor
+            .project_schema(&input.logical_schema, columns)?;
+        let expressions =
+            resident_compact_project_descriptors(columns, &input.logical_schema, &logical_schema)?;
+        let mut compact_expressions = Vec::with_capacity(required.width(columns.len()));
+        for (index, mut expression) in expressions.into_iter().enumerate() {
+            if required.keeps(index) {
+                if expression.kind == 0 {
+                    expression.column = input.physical_column(expression.column as usize)?;
+                }
+                compact_expressions.push(expression);
+            }
+        }
+        let workspace = self.project_workspaces.len();
+        self.project_workspaces.push(ResidentProjectPlan {
+            compact_expressions,
+        });
+        let output = self.allocate_live_output(node, &logical_schema, &required)?;
+        let op_id = self.next_op_id()?;
+        self.push_physical_op(
+            ops,
+            ResidentRecordedOp::Project {
+                input: input.reference,
+                output,
+                workspace,
+                op_id,
+            },
+            op_id,
+        );
+        Ok(ResidentOperand {
+            reference: ResidentBufferRef::Private(output),
+            logical_schema,
+            columns: required,
+        })
+    }
+
+    fn plan_live_join(
+        &mut self,
+        node: &RirNode,
+        (left, right): (ResidentOperand, ResidentOperand),
+        layout: ResidentJoinLayout,
+        required: ResidentColumns,
+        ops: &mut Vec<ResidentRecordedOp>,
+    ) -> Result<ResidentOperand> {
+        let (kind, logical_schema) = match node {
+            RirNode::Join {
+                join_type: JoinType::Semi,
+                ..
+            } => (ResidentJoinKind::Semi, left.logical_schema),
+            RirNode::Join {
+                join_type: JoinType::Inner,
+                ..
+            } => {
+                let mut columns = left.logical_schema.columns;
+                columns.extend(right.logical_schema.columns);
+                (ResidentJoinKind::Inner, Schema::new(columns))
+            }
+            _ => return Err(XlogError::Execution("uncertified resident join".into())),
+        };
+        let output = self.allocate_live_output(node, &logical_schema, &required)?;
+        let op_id = self.next_op_id()?;
+        self.push_physical_op(
+            ops,
+            ResidentRecordedOp::Join {
+                kind,
+                left: left.reference,
+                right: right.reference,
+                layout,
+                output,
+                op_id,
+            },
+            op_id,
+        );
+        Ok(ResidentOperand {
+            reference: ResidentBufferRef::Private(output),
+            logical_schema,
+            columns: required,
+        })
+    }
+
+    fn plan_full_row_node(
+        &mut self,
+        node: &RirNode,
+        override_scan: Option<(RelId, usize, usize)>,
+        occurrences: &mut HashMap<RelId, usize>,
+        ops: &mut Vec<ResidentRecordedOp>,
+    ) -> Result<ResidentBufferRef> {
         match node {
             RirNode::Unit => {
                 let op_id = self.next_op_id()?;
@@ -3557,142 +3904,6 @@ impl ResidentBuild<'_> {
                     ops,
                     |ops, op, op_id| self.push_physical_op(ops, op, op_id),
                 ))
-            }
-            RirNode::Filter { input, predicate } => {
-                let input_ref = self.plan_node(input, override_scan, occurrences, ops)?;
-                let input_schema = self.schema(&input_ref)?.clone();
-                let compact_comparisons =
-                    resident_compact_filter_descriptors(predicate, &input_schema)?;
-                let workspace = ResidentFilterPlan {
-                    compact_comparisons,
-                };
-                let workspace_index = self.filter_workspaces.len();
-                self.filter_workspaces.push(workspace);
-                let schema = self
-                    .certificate
-                    .node_schema(node)
-                    .ok_or_else(|| XlogError::Execution("resident filter schema missing".into()))?;
-                let output = self.allocate_scratch_relation(schema)?;
-                let op_id = self.next_op_id()?;
-                self.push_physical_op(
-                    ops,
-                    ResidentRecordedOp::Filter {
-                        input: input_ref,
-                        output,
-                        workspace: workspace_index,
-                        op_id,
-                    },
-                    op_id,
-                );
-                ops.push(ResidentRecordedOp::TraceDelta {
-                    scan_delta: 0,
-                    filter_delta: 1,
-                    semantic_guard: resident_semantic_trace_guard(override_scan),
-                });
-                Ok(ResidentBufferRef::Private(output))
-            }
-            RirNode::Project { input, columns } => {
-                let input_ref = self.plan_node(input, override_scan, occurrences, ops)?;
-                let input_schema = self.schema(&input_ref)?.clone();
-                let certified_schema = self.certificate.node_schema(node).ok_or_else(|| {
-                    XlogError::Execution("resident project schema missing".into())
-                })?;
-                let schema = self.executor.project_schema(&input_schema, columns)?;
-                if schema.arity() != certified_schema.arity()
-                    || (0..schema.arity()).any(|column| {
-                        schema.column_type(column) != certified_schema.column_type(column)
-                    })
-                {
-                    return Err(XlogError::Execution(
-                        "resident project physical schema differs from certificate".into(),
-                    ));
-                }
-                let compact_expressions =
-                    resident_compact_project_descriptors(columns, &input_schema, &schema)?;
-                let workspace = ResidentProjectPlan {
-                    compact_expressions,
-                };
-                let workspace_index = self.project_workspaces.len();
-                self.project_workspaces.push(workspace);
-                let output = self.allocate_scratch_relation(schema)?;
-                let op_id = self.next_op_id()?;
-                self.push_physical_op(
-                    ops,
-                    ResidentRecordedOp::Project {
-                        input: input_ref,
-                        output,
-                        workspace: workspace_index,
-                        op_id,
-                    },
-                    op_id,
-                );
-                Ok(ResidentBufferRef::Private(output))
-            }
-            RirNode::Join {
-                left,
-                right,
-                left_keys,
-                right_keys,
-                join_type,
-            } => {
-                let left_ref = self.plan_node(left, override_scan, occurrences, ops)?;
-                let right_ref = self.plan_node(right, override_scan, occurrences, ops)?;
-                let certified_schema = self
-                    .certificate
-                    .node_schema(node)
-                    .ok_or_else(|| XlogError::Execution("resident join schema missing".into()))?;
-                let kind = match join_type {
-                    JoinType::Inner => ResidentJoinKind::Inner,
-                    JoinType::Semi => ResidentJoinKind::Semi,
-                    _ => return Err(XlogError::Execution("uncertified resident join".into())),
-                };
-                // The provider preserves operand column names. The route
-                // certificate canonicalizes those names and binds the same
-                // physical column types, so construct the provider's exact
-                // schema here and normalize names at the next projection.
-                let left_schema = self.schema(&left_ref)?.clone();
-                let right_schema = self.schema(&right_ref)?.clone();
-                let schema = match kind {
-                    ResidentJoinKind::Semi => left_schema,
-                    ResidentJoinKind::Inner => {
-                        let mut columns = left_schema.columns;
-                        columns.extend(right_schema.columns);
-                        Schema::new(columns)
-                    }
-                };
-                if schema.arity() != certified_schema.arity()
-                    || (0..schema.arity()).any(|column| {
-                        schema.column_type(column) != certified_schema.column_type(column)
-                    })
-                {
-                    return Err(XlogError::Execution(
-                        "resident join physical schema differs from certificate".into(),
-                    ));
-                }
-                let output = self.allocate_scratch_relation(schema).map_err(|error| {
-                    XlogError::Execution(format!(
-                        "resident join intermediate arity {} at {node:?} could not be allocated: {error}",
-                        certified_schema.arity()
-                    ))
-                })?;
-                let op_id = self.next_op_id()?;
-                self.push_physical_op(
-                    ops,
-                    ResidentRecordedOp::Join {
-                        kind,
-                        left: left_ref,
-                        left_key: left_keys[0],
-                        right: right_ref,
-                        right_key: right_keys[0],
-                        output,
-                        op_id,
-                    },
-                    op_id,
-                );
-                Ok(ResidentBufferRef::Private(output))
-            }
-            RirNode::ChainJoin { fallback, .. } | RirNode::MultiWayJoin { fallback, .. } => {
-                self.plan_node(fallback, override_scan, occurrences, ops)
             }
             RirNode::Distinct { input, .. } => {
                 let input_ref = self.plan_node(input, override_scan, occurrences, ops)?;
@@ -3719,10 +3930,8 @@ impl ResidentBuild<'_> {
                 }
                 Ok(result)
             }
-            RirNode::Fixpoint { .. }
-            | RirNode::GroupBy { .. }
-            | RirNode::TensorMaskedJoin { .. } => Err(XlogError::Execution(
-                "uncertified node reached resident planner".into(),
+            _ => Err(XlogError::Execution(
+                "uncertified node reached resident full-row planner".into(),
             )),
         }
     }
@@ -4188,21 +4397,23 @@ fn validate_compact_resident_node_envelope(
     node: &RirNode,
     schema_for: &impl Fn(&RirNode) -> std::result::Result<Schema, ResidentGraphDeclineReason>,
 ) -> std::result::Result<(), ResidentGraphDeclineReason> {
+    validate_compact_resident_columns(node, ResidentColumns::All, schema_for)
+}
+
+fn validate_compact_resident_columns(
+    node: &RirNode,
+    required: ResidentColumns,
+    schema_for: &impl Fn(&RirNode) -> std::result::Result<Schema, ResidentGraphDeclineReason>,
+) -> std::result::Result<(), ResidentGraphDeclineReason> {
     match node {
         RirNode::Unit | RirNode::Scan { .. } => Ok(()),
         RirNode::Filter { input, .. } | RirNode::Project { input, .. } => {
-            validate_compact_resident_node_envelope(input, schema_for)
+            validate_compact_resident_columns(input, required.unary_input(node), schema_for)
         }
         RirNode::Distinct { input, key_cols } => {
             validate_compact_resident_node_envelope(input, schema_for)?;
             let arity = schema_for(input)?.arity();
-            if key_cols.len() != arity
-                || key_cols
-                    .iter()
-                    .copied()
-                    .enumerate()
-                    .any(|(column, key)| column != key)
-            {
+            if key_cols.iter().copied().ne(0..arity) {
                 return Err(resident_workspace_decline(format!(
                     "compact resident Distinct requires canonical full-row key columns 0..{arity}"
                 )));
@@ -4231,48 +4442,17 @@ fn validate_compact_resident_node_envelope(
             right_keys,
             join_type,
         } => {
-            if !matches!(join_type, JoinType::Inner | JoinType::Semi) {
-                return Err(resident_workspace_decline(format!(
-                    "compact resident Join does not support {join_type:?}"
-                )));
-            }
-            if left_keys.len() != 1 || right_keys.len() != 1 {
-                return Err(resident_workspace_decline(
-                    "compact resident Join requires exactly one key per input",
-                ));
-            }
-            validate_compact_resident_node_envelope(left, schema_for)?;
-            validate_compact_resident_node_envelope(right, schema_for)?;
             let left_schema = schema_for(left)?;
             let right_schema = schema_for(right)?;
-            let left_key = left_keys[0];
-            let right_key = right_keys[0];
-            if left_key >= left_schema.arity() || right_key >= right_schema.arity() {
+            if !resident_join_keys_supported(&left_schema, &right_schema, left_keys, right_keys) {
                 return Err(resident_workspace_decline(
-                    "compact resident Join key is outside its input schema",
+                    "compact resident Join requires 1..=17 pairs with matching U32, U64, or Symbol key types",
                 ));
             }
-            let left_key_type = left_schema
-                .column_type(left_key)
-                .expect("left key bounds checked");
-            let right_key_type = right_schema
-                .column_type(right_key)
-                .expect("right key bounds checked");
-            if left_key_type != right_key_type
-                || !matches!(
-                    left_key_type,
-                    ScalarType::U32 | ScalarType::U64 | ScalarType::Symbol
-                )
-            {
-                return Err(resident_workspace_decline(
-                    "compact resident Join requires matching U32, U64, or Symbol key types",
-                ));
-            }
-            if left_key_type.size_bytes() != right_key_type.size_bytes() {
-                return Err(resident_workspace_decline(
-                    "compact resident Join key widths differ",
-                ));
-            }
+            let (left_columns, right_columns) =
+                required.join_inputs(left_schema.arity(), left_keys, right_keys, *join_type);
+            validate_compact_resident_columns(left, left_columns, schema_for)?;
+            validate_compact_resident_columns(right, right_columns, schema_for)?;
             let output_arity = match join_type {
                 JoinType::Inner => left_schema
                     .arity()
@@ -4281,9 +4461,13 @@ fn validate_compact_resident_node_envelope(
                         resident_workspace_decline("compact resident Join arity overflow")
                     })?,
                 JoinType::Semi => left_schema.arity(),
-                _ => unreachable!("join kind checked above"),
+                _ => {
+                    return Err(resident_workspace_decline(format!(
+                        "compact resident Join does not support {join_type:?}"
+                    )))
+                }
             };
-            if output_arity > 17 {
+            if required.width(output_arity) > RESIDENT_GRAPH_MAX_INTERMEDIATE_ARITY {
                 return Err(resident_workspace_decline(
                     "compact resident Join output arity exceeds 17",
                 ));
@@ -4291,7 +4475,7 @@ fn validate_compact_resident_node_envelope(
             Ok(())
         }
         RirNode::ChainJoin { fallback, .. } | RirNode::MultiWayJoin { fallback, .. } => {
-            validate_compact_resident_node_envelope(fallback, schema_for)
+            validate_compact_resident_columns(fallback, required, schema_for)
         }
         RirNode::Fixpoint { .. } | RirNode::GroupBy { .. } | RirNode::TensorMaskedJoin { .. } => {
             Err(resident_workspace_decline(
@@ -4545,45 +4729,7 @@ impl Executor {
             }
         }
 
-        let mut scc_by_id = HashMap::new();
-        for (index, scc) in plan.sccs.iter().enumerate() {
-            if scc_by_id.insert(scc.id, index).is_some() {
-                return Err(runtime_error(format!(
-                    "duplicate resident SCC id {}",
-                    scc.id
-                )));
-            }
-        }
-        let ordered_sccs = if plan.strata.is_empty() {
-            (0..plan.sccs.len()).collect::<Vec<_>>()
-        } else {
-            let mut ordered = Vec::new();
-            for stratum in &plan.strata {
-                for scc_id in &stratum.sccs {
-                    ordered.push(*scc_by_id.get(scc_id).ok_or_else(|| {
-                        runtime_error(format!(
-                            "stratum {} references unknown SCC {scc_id}",
-                            stratum.id
-                        ))
-                    })?);
-                }
-            }
-            ordered
-        };
-        let mut seen_sccs = HashSet::new();
-        for index in &ordered_sccs {
-            if !seen_sccs.insert(*index) {
-                return Err(runtime_error(format!(
-                    "resident execution schedule repeats SCC {}",
-                    plan.sccs[*index].id
-                )));
-            }
-        }
-        if seen_sccs.len() != plan.sccs.len() {
-            return Err(runtime_error(
-                "resident execution schedule omits one or more SCCs",
-            ));
-        }
+        let ordered_sccs = resident_scc_order(plan).map_err(runtime_error)?;
 
         let mut phases = Vec::new();
         for scc_index in ordered_sccs {
@@ -5884,12 +6030,27 @@ impl Executor {
         plan: &ExecutionPlan,
         certificate: &ResidentGraphRouteCertificate,
     ) -> std::result::Result<(u64, String), ResidentGraphDeclineReason> {
+        Self::resident_capacity_from_sources(
+            plan,
+            certificate,
+            &self.name_to_rel,
+            &self.rel_names,
+            |name| self.store.get(name).map(CudaBuffer::num_rows).unwrap_or(0),
+        )
+    }
+
+    fn resident_capacity_from_sources(
+        plan: &ExecutionPlan,
+        certificate: &ResidentGraphRouteCertificate,
+        name_to_rel: &HashMap<String, RelId>,
+        rel_names: &HashMap<RelId, String>,
+        count_rows: impl Fn(&str) -> u64,
+    ) -> std::result::Result<(u64, String), ResidentGraphDeclineReason> {
         let mut relation_domains = HashMap::<RelId, ResidentColumnDomains>::new();
-        let mut synthetic_domains = HashMap::<String, ResidentColumnDomains>::new();
         let mut source_rows = HashMap::<RelId, u64>::new();
         let plan_relations =
-            resident_plan_relation_ids(plan.rules_by_scc.iter().flatten(), &self.name_to_rel);
-        for (relation, name) in &self.rel_names {
+            resident_plan_relation_ids(plan.rules_by_scc.iter().flatten(), name_to_rel);
+        for (relation, name) in rel_names {
             if !plan_relations.contains(relation) {
                 continue;
             }
@@ -5899,7 +6060,7 @@ impl Executor {
                 ))
             })?;
             let mut columns = vec![BTreeMap::new(); schema.arity()];
-            let rows = self.store.get(name).map(CudaBuffer::num_rows).unwrap_or(0);
+            let rows = count_rows(name);
             if rows != 0 {
                 for (column, domain) in columns.iter_mut().enumerate() {
                     domain.insert(format!("source:{}:{column}", relation.0), rows);
@@ -5908,248 +6069,276 @@ impl Executor {
             relation_domains.insert(*relation, columns);
             source_rows.insert(*relation, rows);
         }
+        let mut proof = ResidentCapacityProof {
+            name_to_rel,
+            sets: source_rows
+                .iter()
+                .map(|(&id, &n)| (id, ResidentSetBound::new(n)))
+                .collect(),
+            required: 1,
+            witness: "unit relation bound=1".to_string(),
+            domains: relation_domains,
+            synthetic_domains: HashMap::new(),
+            synthetic_rows: HashMap::new(),
+            source_rows,
+        };
+        if let Some((&id, &rows)) = proof.source_rows.iter().max_by_key(|(_, rows)| *rows) {
+            proof.record(rows, || {
+                format!("source relation {} ({id:?}) rows={rows}", rel_names[&id])
+            });
+        }
+        proof.propagate_domains(plan)?;
+        for index in resident_scc_order(plan).map_err(resident_workspace_decline)? {
+            let scc = &plan.sccs[index];
+            let rules = plan.rules_by_scc.get(index).ok_or_else(|| {
+                resident_workspace_decline(format!("resident SCC {index} has no rule vector"))
+            })?;
+            if scc.is_recursive {
+                proof.bound_recursive_heads(&scc.predicates, rules)?;
+            }
+            proof.bound_rule_outputs(index, rules, scc.is_recursive)?;
+        }
+        Ok((proof.required, proof.witness))
+    }
+}
 
+fn resident_scc_order(plan: &ExecutionPlan) -> std::result::Result<Vec<usize>, String> {
+    let mut by_id = HashMap::new();
+    for (index, scc) in plan.sccs.iter().enumerate() {
+        if by_id.insert(scc.id, index).is_some() {
+            return Err(format!("duplicate resident SCC id {}", scc.id));
+        }
+    }
+    if plan.strata.is_empty() {
+        return Ok((0..plan.sccs.len()).collect());
+    }
+    let mut order = Vec::with_capacity(plan.sccs.len());
+    for stratum in &plan.strata {
+        for id in &stratum.sccs {
+            let index = by_id.remove(id).ok_or_else(|| {
+                if plan.sccs.iter().any(|scc| scc.id == *id) {
+                    format!("resident execution schedule repeats SCC {id}")
+                } else {
+                    format!("stratum {} references unknown SCC {id}", stratum.id)
+                }
+            })?;
+            order.push(index);
+        }
+    }
+    if !by_id.is_empty() {
+        return Err("resident execution schedule omits one or more SCCs".into());
+    }
+    Ok(order)
+}
+
+/// The capacity bound must cover source sets, intermediate bags and the
+/// staged union before deduplication. Query heads can lack a relation id.
+struct ResidentCapacityProof<'a> {
+    name_to_rel: &'a HashMap<String, RelId>,
+    source_rows: HashMap<RelId, u64>,
+    domains: HashMap<RelId, ResidentColumnDomains>,
+    synthetic_domains: HashMap<String, ResidentColumnDomains>,
+    sets: HashMap<RelId, ResidentSetBound>,
+    synthetic_rows: HashMap<String, u64>,
+    required: u64,
+    witness: String,
+}
+
+#[derive(Default)]
+struct ResidentHeadAddition {
+    raw: u64,
+    distinct: u64,
+    witness: String,
+}
+
+impl ResidentCapacityProof<'_> {
+    fn record(&mut self, rows: u64, detail: impl FnOnce() -> String) {
+        if rows > self.required {
+            self.required = rows;
+            self.witness = detail();
+        }
+    }
+
+    fn propagate_domains(
+        &mut self,
+        plan: &ExecutionPlan,
+    ) -> std::result::Result<(), ResidentGraphDeclineReason> {
         loop {
             let mut changed = false;
-            for rules in &plan.rules_by_scc {
-                for rule in rules {
-                    let contribution = resident_node_domains(&rule.body, &relation_domains)?;
-                    if contribution.len() != rule.meta.schema.arity() {
-                        return Err(resident_workspace_decline(format!(
-                            "resident rule head {} has {} certified domains for schema arity {}",
-                            rule.head,
-                            contribution.len(),
-                            rule.meta.schema.arity()
-                        )));
-                    }
-                    let target = if let Some(head) = self.name_to_rel.get(&rule.head) {
-                        relation_domains.get_mut(head).ok_or_else(|| {
-                            resident_workspace_decline(format!(
-                                "resident rule head {} has no domain slot",
-                                rule.head
-                            ))
-                        })?
-                    } else {
-                        synthetic_domains
-                            .entry(rule.head.clone())
-                            .or_insert_with(|| vec![BTreeMap::new(); rule.meta.schema.arity()])
-                    };
-                    changed |= merge_resident_domains(&rule.head, target, contribution)?;
+            for rule in plan.rules_by_scc.iter().flatten() {
+                let contribution = resident_node_domains(&rule.body, &self.domains)?;
+                if contribution.len() != rule.meta.schema.arity() {
+                    return Err(resident_workspace_decline(format!(
+                        "resident rule head {} has {} certified domains for schema arity {}",
+                        rule.head,
+                        contribution.len(),
+                        rule.meta.schema.arity()
+                    )));
                 }
+                let target = if let Some(head) = self.name_to_rel.get(&rule.head) {
+                    self.domains.get_mut(head).ok_or_else(|| {
+                        resident_workspace_decline(format!(
+                            "resident rule head {} has no domain slot",
+                            rule.head
+                        ))
+                    })?
+                } else {
+                    self.synthetic_domains
+                        .entry(rule.head.clone())
+                        .or_insert_with(|| vec![BTreeMap::new(); rule.meta.schema.arity()])
+                };
+                changed |= merge_resident_domains(&rule.head, target, contribution)?;
             }
             if !changed {
-                break;
+                return Ok(());
             }
         }
+    }
 
-        let mut relation_set_bounds = source_rows.clone();
-        let mut synthetic_set_bounds = HashMap::<String, u64>::new();
-        let mut required = source_rows.values().copied().max().unwrap_or(1).max(1);
-        let mut witness = source_rows
+    fn bound_recursive_heads(
+        &mut self,
+        predicates: &[String],
+        rules: &[CompiledRule],
+    ) -> std::result::Result<(), ResidentGraphDeclineReason> {
+        let recursive: HashSet<_> = predicates
             .iter()
-            .max_by_key(|(_, rows)| *rows)
-            .map(|(relation, rows)| {
-                let name = self
-                    .rel_names
-                    .get(relation)
-                    .map(String::as_str)
-                    .unwrap_or("<unregistered>");
-                format!("source relation {name} ({relation:?}) rows={rows}")
-            })
-            .unwrap_or_else(|| "unit relation bound=1".to_string());
-
-        let mut scc_by_id = HashMap::new();
-        for (index, scc) in plan.sccs.iter().enumerate() {
-            if scc_by_id.insert(scc.id, index).is_some() {
-                return Err(resident_workspace_decline(format!(
-                    "resident row proof found duplicate SCC id {}",
-                    scc.id
-                )));
-            }
-        }
-        let ordered_sccs = if plan.strata.is_empty() {
-            (0..plan.sccs.len()).collect::<Vec<_>>()
-        } else {
-            let mut ordered = Vec::new();
-            for stratum in &plan.strata {
-                for scc_id in &stratum.sccs {
-                    ordered.push(*scc_by_id.get(scc_id).ok_or_else(|| {
-                        resident_workspace_decline(format!(
-                            "resident row proof stratum {} references unknown SCC {scc_id}",
-                            stratum.id
-                        ))
-                    })?);
-                }
-            }
-            ordered
-        };
-        let mut seen_sccs = HashSet::new();
-        for scc_index in ordered_sccs {
-            if !seen_sccs.insert(scc_index) {
-                return Err(resident_workspace_decline(format!(
-                    "resident row proof schedule repeats SCC {}",
-                    plan.sccs[scc_index].id
-                )));
-            }
-            let scc = &plan.sccs[scc_index];
-            let rules = plan.rules_by_scc.get(scc_index).ok_or_else(|| {
+            .filter_map(|name| self.name_to_rel.get(name).copied())
+            .collect();
+        for name in predicates {
+            let id = *self.name_to_rel.get(name).ok_or_else(|| {
                 resident_workspace_decline(format!(
-                    "resident row proof SCC {scc_index} has no rule vector"
+                    "recursive relation {name} has no registered relation id"
                 ))
             })?;
-
-            if scc.is_recursive {
-                for name in &scc.predicates {
-                    let relation = self.name_to_rel.get(name).ok_or_else(|| {
-                        resident_workspace_decline(format!(
-                            "recursive relation {name} has no registered relation id"
-                        ))
-                    })?;
-                    let columns = relation_domains.get(relation).ok_or_else(|| {
-                        resident_workspace_decline(format!(
-                            "recursive relation {relation:?} has no active-domain proof"
-                        ))
-                    })?;
-                    let context = format!("recursive relation {name} ({relation:?})");
-                    let finite_cap = resident_domain_product(columns, &context)?;
-                    relation_set_bounds.insert(*relation, finite_cap);
-                    if finite_cap > required {
-                        required = finite_cap;
-                        witness = format!(
-                            "{context} finite_domain_cap={finite_cap} domains={}",
-                            resident_domain_description(columns)
-                        );
-                    }
-                }
-            }
-
-            let mut additions = BTreeMap::<String, u64>::new();
-            let mut raw_additions = BTreeMap::<String, u64>::new();
-            let mut addition_witnesses = BTreeMap::<String, String>::new();
-            for (rule_index, rule) in rules.iter().enumerate() {
-                let path = format!("scc[{scc_index}].rule[{rule_index}] head={}", rule.head);
-                let proof = resident_node_row_bound(
-                    &rule.body,
-                    &source_rows,
-                    &relation_set_bounds,
-                    &relation_domains,
-                    &path,
-                )?;
-                let rows = proof.rows;
-                let transient = proof.peak;
-                let rule_domains = resident_node_domains(&rule.body, &relation_domains)?;
-                let set_rows = resident_domain_product_capped(
-                    &rule_domains,
-                    rows,
-                    &format!("{path} projected set"),
-                )?;
-                if transient > required {
-                    required = transient;
-                    witness = format!(
-                        "{path} transient_bound={transient} proof={} body={:?}",
-                        proof.peak_detail, rule.body
-                    );
-                }
-                let total = additions.entry(rule.head.clone()).or_default();
-                *total = total.checked_add(set_rows).ok_or_else(|| {
-                    resident_workspace_decline(format!(
-                        "{path} rule-output addition overflow: partial={total} addition={set_rows} raw_rows={rows}"
-                    ))
-                })?;
-                let raw_total = raw_additions.entry(rule.head.clone()).or_default();
-                *raw_total = raw_total.checked_add(rows).ok_or_else(|| {
-                    resident_workspace_decline(format!(
-                        "{path} raw rule-output addition overflow: partial={raw_total} addition={rows}"
-                    ))
-                })?;
-                addition_witnesses.insert(
-                    rule.head.clone(),
-                    format!(
-                        "{path} body={:?} raw_rows={rows} per_clause_set_cap={set_rows} domains={}",
-                        rule.body,
-                        resident_domain_description(&rule_domains)
-                    ),
+            let columns = self.domains.get(&id).ok_or_else(|| {
+                resident_workspace_decline(format!(
+                    "recursive relation {id:?} has no active-domain proof"
+                ))
+            })?;
+            let context = format!("recursive relation {name} ({id:?})");
+            let projections = resident_recursive_projections(
+                id,
+                rules.iter().filter(|rule| &rule.head == name),
+                &recursive,
+                &self.sets,
+                &self.domains,
+            )?;
+            let bound = resident_recursive_size(columns, projections, &context)?;
+            if bound.rows > self.required {
+                self.required = bound.rows;
+                self.witness = format!(
+                    "{context} finite_domain_cap={} domains={}",
+                    bound.rows,
+                    resident_domain_description(columns)
                 );
             }
+            self.sets.insert(id, bound);
+        }
+        Ok(())
+    }
 
-            for (head, addition) in additions {
-                let (current, relation) = if let Some(relation) = self.name_to_rel.get(&head) {
-                    (
-                        relation_set_bounds.get(relation).copied().unwrap_or(0),
-                        Some(*relation),
-                    )
-                } else {
-                    (synthetic_set_bounds.get(&head).copied().unwrap_or(0), None)
-                };
-                let path = addition_witnesses
-                    .get(&head)
-                    .map(String::as_str)
-                    .unwrap_or("unknown rule");
-                let raw_addition = raw_additions.get(&head).copied().unwrap_or(0);
-                let raw_candidate = current.checked_add(raw_addition).ok_or_else(|| {
-                    resident_workspace_decline(format!(
-                        "{path} staged candidate addition overflow: prior={current} raw_rule_rows={raw_addition}"
-                    ))
-                })?;
-                if raw_candidate > required {
-                    required = raw_candidate;
-                    witness = format!(
-                        "{path} staged_candidate_bound={raw_candidate} prior={current} raw_rule_rows={raw_addition}"
-                    );
-                }
-                if scc.is_recursive {
-                    let candidate = current.checked_add(addition).ok_or_else(|| {
-                        resident_workspace_decline(format!(
-                            "{path} recursive set candidate addition overflow: finite_cap={current} set_rule_rows={addition}"
-                        ))
-                    })?;
-                    if candidate > required {
-                        required = candidate;
-                        witness = format!(
-                            "{path} recursive_candidate_bound={candidate} finite_cap={current} raw_rule_rows={addition}"
-                        );
-                    }
-                } else {
-                    let summed_bound = current.checked_add(addition).ok_or_else(|| {
-                        resident_workspace_decline(format!(
-                            "{path} nonrecursive set addition overflow: prior={current} rule_rows={addition}"
-                        ))
-                    })?;
-                    let columns = if let Some(relation) = relation {
-                        relation_domains.get(&relation)
-                    } else {
-                        synthetic_domains.get(&head)
-                    }
-                    .ok_or_else(|| {
-                        resident_workspace_decline(format!(
-                            "{path} nonrecursive head {head} has no active-domain proof"
-                        ))
-                    })?;
-                    let set_bound = resident_domain_product_capped(
-                        columns,
-                        summed_bound,
-                        &format!("{path} merged set {head}"),
-                    )?;
-                    if let Some(relation) = relation {
-                        relation_set_bounds.insert(relation, set_bound);
-                    } else {
-                        synthetic_set_bounds.insert(head.clone(), set_bound);
-                    }
-                    if set_bound > required {
-                        required = set_bound;
-                        witness = format!(
-                            "{path} nonrecursive_set_bound={set_bound} prior={current} rule_rows={addition}"
-                        );
-                    }
-                }
-            }
+    fn bound_rule_outputs(
+        &mut self,
+        scc: usize,
+        rules: &[CompiledRule],
+        recursive: bool,
+    ) -> std::result::Result<(), ResidentGraphDeclineReason> {
+        let mut additions = BTreeMap::<&str, ResidentHeadAddition>::new();
+        for (index, rule) in rules.iter().enumerate() {
+            let path = format!("scc[{scc}].rule[{index}] head={}", rule.head);
+            let proof = resident_node_row_bound(
+                &rule.body,
+                &self.source_rows,
+                &self.sets,
+                &self.domains,
+                &path,
+            )?;
+            self.record(proof.peak, || {
+                format!(
+                    "{path} transient_bound={} proof={} body={:?}",
+                    proof.peak, proof.peak_detail, rule.body
+                )
+            });
+            let head = additions.entry(&rule.head).or_default();
+            head.raw = head.raw.checked_add(proof.rows).ok_or_else(|| {
+                resident_workspace_decline(format!(
+                    "{path} raw rule-output addition overflow: partial={} addition={}",
+                    head.raw, proof.rows
+                ))
+            })?;
+            let distinct = resident_domain_product_capped(
+                &proof.domains,
+                proof.rows,
+                &format!("{path} projected set"),
+            )?;
+            head.distinct = head.distinct.checked_add(distinct).ok_or_else(|| {
+                resident_workspace_decline(format!(
+                    "{path} rule-output addition overflow: partial={} addition={distinct}",
+                    head.distinct
+                ))
+            })?;
+            head.witness = format!(
+                "{path} body={:?} raw_rows={} per_clause_set_cap={distinct} domains={}",
+                rule.body,
+                proof.rows,
+                resident_domain_description(&proof.domains)
+            );
         }
-        if seen_sccs.len() != plan.sccs.len() {
-            return Err(resident_workspace_decline(
-                "resident row proof schedule omits one or more SCCs",
-            ));
+        for (head, addition) in additions {
+            self.stage_head(head, addition, recursive)?;
         }
-        Ok((required, witness))
+        Ok(())
+    }
+
+    fn stage_head(
+        &mut self,
+        head: &str,
+        addition: ResidentHeadAddition,
+        recursive: bool,
+    ) -> std::result::Result<(), ResidentGraphDeclineReason> {
+        let id = self.name_to_rel.get(head).copied();
+        let prior = match id {
+            Some(rel) => self.sets.get(&rel).map_or(0, |bound| bound.rows),
+            None => self.synthetic_rows.get(head).copied().unwrap_or(0),
+        };
+        let raw = addition.raw;
+        let path = &addition.witness;
+        let candidate = prior.checked_add(raw).ok_or_else(|| {
+            resident_workspace_decline(format!(
+                "{path} staged candidate addition overflow: prior={prior} raw_rule_rows={raw}"
+            ))
+        })?;
+        self.record(candidate, || {
+            format!("{path} staged_candidate_bound={candidate} prior={prior} raw_rule_rows={raw}")
+        });
+        // Every clause set is bounded by its bag. Recursive sets already
+        // have a bound valid for the entire fixed point.
+        if recursive {
+            return Ok(());
+        }
+        let columns = match id {
+            Some(rel) => self.domains.get(&rel),
+            None => self.synthetic_domains.get(head),
+        }
+        .ok_or_else(|| {
+            resident_workspace_decline(format!(
+                "{path} nonrecursive head {head} has no active-domain proof"
+            ))
+        })?;
+        let summed = prior.checked_add(addition.distinct).ok_or_else(|| {
+            resident_workspace_decline(format!(
+                "{path} nonrecursive set addition overflow: prior={prior} rule_rows={}",
+                addition.distinct
+            ))
+        })?;
+        let rows =
+            resident_domain_product_capped(columns, summed, &format!("{path} merged set {head}"))?;
+        if let Some(rel) = id {
+            self.sets.insert(rel, ResidentSetBound::new(rows));
+        } else {
+            self.synthetic_rows.insert(head.to_owned(), rows);
+        }
+        Ok(())
     }
 }
 
@@ -6364,19 +6553,16 @@ fn resident_domain_product(
         })
 }
 
-fn resident_domain_product_capped(
-    columns: &[ResidentDomain],
+fn resident_domain_product_capped<'a>(
+    columns: impl IntoIterator<Item = &'a ResidentDomain>,
     cap: u64,
     context: &str,
 ) -> std::result::Result<u64, ResidentGraphDeclineReason> {
     if cap == 0 {
         return Ok(0);
     }
-    if columns.is_empty() {
-        return Ok(1);
-    }
     let mut product = 1u64;
-    for (column_index, domain) in columns.iter().enumerate() {
+    for (column_index, domain) in columns.into_iter().enumerate() {
         let mut values = 0u64;
         for bound in domain.values() {
             let addition = (*bound).min(cap.saturating_sub(values));
@@ -6484,6 +6670,237 @@ fn resident_join_capacity_bound(
     }
 }
 
+/// Each occurrence of a scan is independent, even when two scans read the
+/// same relation. An entry for a logical column lists the columns of this
+/// particular source row known to equal it. Only source indices use bits.
+/// The vector itself can span a wide logical join before projection.
+struct ResidentTupleSource {
+    relation: RelId,
+    columns: Vec<u32>,
+}
+
+impl ResidentTupleSource {
+    // When the source is the recursive head, only values copied from the
+    // same position are already covered by the inductive bound.
+    fn covered_columns(&self, inherited: bool) -> u32 {
+        let mut covered = 0;
+        for (i, &columns) in self.columns.iter().enumerate() {
+            if columns != 0 && (!inherited || columns & (1 << i) != 0) {
+                covered |= 1 << i;
+            }
+        }
+        covered
+    }
+}
+
+fn resident_join_sources(
+    (left_width, mut inputs): (usize, Vec<ResidentTupleSource>),
+    (right_width, others): (usize, Vec<ResidentTupleSource>),
+    left_keys: &[usize],
+    right_keys: &[usize],
+    join_type: JoinType,
+) -> std::result::Result<(usize, Vec<ResidentTupleSource>), ResidentGraphDeclineReason> {
+    if left_keys.len() != right_keys.len()
+        || left_keys.iter().any(|&key| key >= left_width)
+        || right_keys.iter().any(|&key| key >= right_width)
+    {
+        return Err(resident_workspace_decline("invalid tuple proof join keys"));
+    }
+    let width = left_width + right_width;
+    for input in &mut inputs {
+        input.columns.resize(width, 0);
+    }
+    for mut input in others {
+        input.columns.resize(width, 0);
+        input.columns.rotate_right(left_width);
+        inputs.push(input);
+    }
+    let output = if join_type == JoinType::Semi {
+        left_width
+    } else {
+        width
+    };
+    for input in &mut inputs {
+        for (&l, &r) in left_keys.iter().zip(right_keys) {
+            let equivalent = input.columns[l] | input.columns[left_width + r];
+            input.columns[l] = equivalent;
+            input.columns[left_width + r] = equivalent;
+        }
+        input.columns.truncate(output);
+    }
+    Ok((output, inputs))
+}
+
+fn resident_tuple_sources(
+    node: &RirNode,
+    relations: &HashMap<RelId, ResidentColumnDomains>,
+) -> std::result::Result<(usize, Vec<ResidentTupleSource>), ResidentGraphDeclineReason> {
+    let sources = |input: &RirNode| resident_tuple_sources(input, relations);
+    match node {
+        RirNode::Unit => Ok((0, Vec::new())),
+        RirNode::Scan { rel } => {
+            let arity = relations
+                .get(rel)
+                .ok_or_else(|| resident_workspace_decline(format!("missing tuple source {rel:?}")))?
+                .len();
+            if arity > RESIDENT_GRAPH_MAX_INTERMEDIATE_ARITY {
+                return Err(resident_workspace_decline(
+                    "invalid resident tuple source arity",
+                ));
+            }
+            Ok((
+                arity,
+                vec![ResidentTupleSource {
+                    relation: *rel,
+                    columns: (0..arity).map(|i| 1 << i).collect(),
+                }],
+            ))
+        }
+        RirNode::Distinct { input, .. }
+        | RirNode::Filter { input, .. }
+        | RirNode::Diff { left: input, .. } => sources(input),
+        RirNode::ChainJoin { fallback, .. } | RirNode::MultiWayJoin { fallback, .. } => {
+            sources(fallback)
+        }
+        RirNode::Project { input, columns } => {
+            let (_, mut inputs) = sources(input)?;
+            for input in &mut inputs {
+                input.columns = columns
+                    .iter()
+                    .map(|column| match column {
+                        ProjectExpr::Column(index) => {
+                            input.columns.get(*index).copied().unwrap_or(0)
+                        }
+                        ProjectExpr::Computed(..) => 0,
+                    })
+                    .collect();
+            }
+            Ok((columns.len(), inputs))
+        }
+        RirNode::Join {
+            left,
+            right,
+            left_keys,
+            right_keys,
+            join_type,
+        } => resident_join_sources(
+            sources(left)?,
+            sources(right)?,
+            left_keys,
+            right_keys,
+            *join_type,
+        ),
+        // A row of a union need not come from any one particular input.
+        RirNode::Union { .. } => Ok((resident_node_domains(node, relations)?.len(), Vec::new())),
+        _ => Err(resident_workspace_decline(
+            "uncertified resident tuple source",
+        )),
+    }
+}
+
+/// A projection of a set can have fewer tuples than the product of its
+/// column domains. The masks refer to positions in a certified relation.
+struct ResidentSetBound {
+    rows: u64,
+    projections: BTreeMap<u32, u64>,
+}
+
+impl ResidentSetBound {
+    fn new(rows: u64) -> Self {
+        Self {
+            rows,
+            projections: BTreeMap::new(),
+        }
+    }
+}
+
+/// Bound distinct tuples for a recursive head. A projection copied in the
+/// same positions from one recursive row adds no new tuples. Any projection
+/// supplied by a single fixed scan adds at most the size of that relation.
+/// Intersect the covered positions across clauses and sum their contributions.
+/// This is an induction over set union, including any rows present initially.
+fn resident_recursive_projections<'a>(
+    head: RelId,
+    rules: impl Iterator<Item = &'a CompiledRule>,
+    recursive: &HashSet<RelId>,
+    sets: &HashMap<RelId, ResidentSetBound>,
+    domains: &HashMap<RelId, ResidentColumnDomains>,
+) -> std::result::Result<BTreeMap<u32, u64>, ResidentGraphDeclineReason> {
+    let arity = domains[&head].len();
+    if arity > RESIDENT_GRAPH_MAX_INTERMEDIATE_ARITY {
+        return Err(resident_workspace_decline("invalid recursive tuple arity"));
+    }
+    let initial = sets.get(&head).map_or(0, |bound| bound.rows);
+    let mut bounds = BTreeMap::from([((1u32 << arity) - 1, initial)]);
+    for rule in rules {
+        let (width, sources) = resident_tuple_sources(&rule.body, domains)?;
+        if width != arity {
+            return Err(resident_workspace_decline("recursive tuple arity mismatch"));
+        }
+        let mut next = BTreeMap::<u32, u64>::new();
+        for source in sources {
+            let inherited = source.relation == head;
+            if !inherited && recursive.contains(&source.relation) {
+                continue;
+            }
+            let covered = source.covered_columns(inherited);
+            let added = if inherited {
+                0
+            } else {
+                sets[&source.relation].rows
+            };
+            for (&previous, &rows) in &bounds {
+                let mask = previous & covered;
+                if mask != 0 {
+                    let sum = rows.saturating_add(added);
+                    next.entry(mask)
+                        .and_modify(|v| *v = (*v).min(sum))
+                        .or_insert(sum);
+                }
+            }
+        }
+        bounds = next;
+        if bounds.is_empty() {
+            break;
+        }
+    }
+    Ok(bounds)
+}
+
+/// Minimize the scalar product bound using tuples supplied by a single row.
+/// Columns outside that tuple still vary independently. Saturation is only
+/// used before taking the minimum with an existing safe upper bound.
+fn resident_projected_product<'a>(
+    remaining: impl Iterator<Item = &'a ResidentDomain>,
+    tuples: u64,
+    limit: u64,
+    context: &str,
+) -> std::result::Result<u64, ResidentGraphDeclineReason> {
+    let extra = resident_domain_product_capped(remaining, limit, context)?;
+    Ok(limit.min(tuples.saturating_mul(extra)))
+}
+
+fn resident_recursive_size(
+    columns: &ResidentColumnDomains,
+    projections: BTreeMap<u32, u64>,
+    context: &str,
+) -> std::result::Result<ResidentSetBound, ResidentGraphDeclineReason> {
+    let mut limit = u64::MAX;
+    for (&mask, &rows) in &projections {
+        let remaining = columns
+            .iter()
+            .enumerate()
+            .filter_map(|(i, domain)| (mask & (1 << i) == 0).then_some(domain));
+        limit = resident_projected_product(remaining, rows, limit, context)?;
+    }
+    let rows = if limit == u64::MAX {
+        resident_domain_product(columns, context)?
+    } else {
+        resident_domain_product_capped(columns, limit, context)?
+    };
+    Ok(ResidentSetBound { rows, projections })
+}
+
 struct ResidentRowProof {
     rows: u64,
     peak: u64,
@@ -6495,7 +6912,7 @@ struct ResidentRowProof {
 fn resident_node_row_bound(
     node: &RirNode,
     source_rows: &HashMap<RelId, u64>,
-    relation_set_bounds: &HashMap<RelId, u64>,
+    relation_set_bounds: &HashMap<RelId, ResidentSetBound>,
     relation_domains: &HashMap<RelId, ResidentColumnDomains>,
     path: &str,
 ) -> std::result::Result<ResidentRowProof, ResidentGraphDeclineReason> {
@@ -6512,7 +6929,7 @@ fn resident_node_row_bound(
                 .get(rel)
                 .copied()
                 .unwrap_or(0)
-                .max(relation_set_bounds.get(rel).copied().unwrap_or(0));
+                .max(relation_set_bounds.get(rel).map_or(0, |bound| bound.rows));
             let domains = relation_domains.get(rel).cloned().ok_or_else(|| {
                 resident_workspace_decline(format!(
                     "{path}.scan {rel:?} has no active-domain proof"
@@ -6580,21 +6997,21 @@ fn resident_node_row_bound(
             Ok(proof)
         }
         RirNode::Join {
-            left,
-            right,
+            left: left_input,
+            right: right_input,
             left_keys,
             right_keys,
             join_type,
         } => {
             let left = resident_node_row_bound(
-                left,
+                left_input,
                 source_rows,
                 relation_set_bounds,
                 relation_domains,
                 &format!("{path}.join.left"),
             )?;
             let right = resident_node_row_bound(
-                right,
+                right_input,
                 source_rows,
                 relation_set_bounds,
                 relation_domains,
@@ -6613,46 +7030,26 @@ fn resident_node_row_bound(
                     },
                 }),
                 JoinType::Inner => {
-                    if left_keys.len() != 1 || right_keys.len() != 1 {
+                    if left_keys.len() != right_keys.len() {
                         return Err(resident_workspace_decline(format!(
-                            "{path} resident row proof requires exactly one join key per side"
+                            "{path} resident row proof requires paired join keys"
                         )));
                     }
-                    let left_key = left_keys[0];
-                    let right_key = right_keys[0];
-                    let left_fanout = resident_key_fanout_bound(
-                        &left.domains,
-                        left_key,
-                        left.rows,
-                        left.full_row_unique,
+                    let (left_fanout, left_key_values) = resident_key_bounds(
+                        left_input,
+                        &left,
+                        relation_set_bounds,
+                        relation_domains,
+                        left_keys,
                         &format!("{path}.join.left"),
                     )?;
-                    let right_fanout = resident_key_fanout_bound(
-                        &right.domains,
-                        right_key,
-                        right.rows,
-                        right.full_row_unique,
+                    let (right_fanout, right_key_values) = resident_key_bounds(
+                        right_input,
+                        &right,
+                        relation_set_bounds,
+                        relation_domains,
+                        right_keys,
                         &format!("{path}.join.right"),
-                    )?;
-                    let left_key_values = resident_domain_cardinality_capped(
-                        left.domains.get(left_key).ok_or_else(|| {
-                            resident_workspace_decline(format!(
-                                "{path} left join key {left_key} exceeds arity {}",
-                                left.domains.len()
-                            ))
-                        })?,
-                        left.rows,
-                        &format!("{path}.join.left_key"),
-                    )?;
-                    let right_key_values = resident_domain_cardinality_capped(
-                        right.domains.get(right_key).ok_or_else(|| {
-                            resident_workspace_decline(format!(
-                                "{path} right join key {right_key} exceeds arity {}",
-                                right.domains.len()
-                            ))
-                        })?,
-                        right.rows,
-                        &format!("{path}.join.right_key"),
                     )?;
                     let matching_key_values = left_key_values.min(right_key_values);
                     let (rows, bound_proof) = match resident_join_capacity_bound(
@@ -6834,28 +7231,62 @@ fn resident_domain_cardinality_capped(
     Ok(total)
 }
 
-fn resident_key_fanout_bound(
-    domains: &[ResidentDomain],
-    key: usize,
-    rows: u64,
-    full_row_unique: bool,
+/// Bound distinct key tuples and the number of logical rows per tuple.
+/// Repeated key references constrain one column. Projection preserves the
+/// multiplicity of logical input rows until a set operation consumes them.
+fn resident_key_bounds(
+    node: &RirNode,
+    input: &ResidentRowProof,
+    sets: &HashMap<RelId, ResidentSetBound>,
+    domains: &HashMap<RelId, ResidentColumnDomains>,
+    keys: &[usize],
     context: &str,
-) -> std::result::Result<u64, ResidentGraphDeclineReason> {
-    if key >= domains.len() {
+) -> std::result::Result<(u64, u64), ResidentGraphDeclineReason> {
+    if !(1..=RESIDENT_GRAPH_MAX_INTERMEDIATE_ARITY).contains(&keys.len())
+        || keys.iter().any(|&key| key >= input.domains.len())
+    {
         return Err(resident_workspace_decline(format!(
-            "{context} join key {key} exceeds input arity {}",
-            domains.len()
+            "{context} invalid join keys {keys:?} for input arity {}",
+            input.domains.len()
         )));
     }
-    if !full_row_unique {
-        return Ok(rows);
+    let columns = |is_key| {
+        input
+            .domains
+            .iter()
+            .enumerate()
+            .filter_map(move |(column, domain)| {
+                (keys.contains(&column) == is_key).then_some(domain)
+            })
+    };
+    let mut fanout = if input.full_row_unique {
+        resident_domain_product_capped(columns(false), input.rows, &format!("{context}.fanout"))?
+    } else {
+        input.rows
+    };
+    let mut values = resident_domain_product_capped(columns(true), input.rows, context)?;
+    if sets.values().all(|set| set.projections.is_empty()) {
+        return Ok((fanout, values));
     }
-    let non_key = domains
-        .iter()
-        .enumerate()
-        .filter_map(|(index, domain)| (index != key).then_some(domain.clone()))
-        .collect::<Vec<_>>();
-    resident_domain_product_capped(&non_key, rows, &format!("{context}.fanout"))
+    for source in resident_tuple_sources(node, domains)?.1 {
+        for (&mask, &rows) in &sets[&source.relation].projections {
+            let remainder = |is_key| {
+                input
+                    .domains
+                    .iter()
+                    .zip(&source.columns)
+                    .enumerate()
+                    .filter_map(move |(column, (domain, &origin))| {
+                        (keys.contains(&column) == is_key && origin & mask == 0).then_some(domain)
+                    })
+            };
+            if input.full_row_unique {
+                fanout = resident_projected_product(remainder(false), rows, fanout, context)?;
+            }
+            values = resident_projected_product(remainder(true), rows, values, context)?;
+        }
+    }
+    Ok((fanout, values))
 }
 
 fn merge_domain_columns(
@@ -7069,6 +7500,102 @@ mod tests {
         let relations = resident_plan_relation_ids(rules.iter(), &names);
 
         assert_eq!(relations, HashSet::from([source, head]));
+    }
+
+    /// Each source may have many columns, but the proof only receives an
+    /// upper bound on its row count. The names are local to this plan.
+    fn recursive_join_capacity(
+        arity: usize,
+        left_keys: &[usize],
+        right_keys: &[usize],
+        output: &[usize],
+        self_join: bool,
+        rows: u64,
+    ) -> std::result::Result<u64, ResidentGraphDeclineReason> {
+        use crate::resident_graph::{ResidentGraphRouteCertificate, ResidentGraphSchemaCatalog};
+        use xlog_ir::{ExecutionPlan, Scc, Stratum};
+        let head = RelId(1);
+        let edge = RelId(2);
+        let schema = |width| {
+            Schema::new(
+                (0..width)
+                    .map(|i| (format!("c{i}"), ScalarType::U32))
+                    .collect(),
+            )
+        };
+        let names = HashMap::from([(head, "reach".to_owned()), (edge, "edge".to_owned())]);
+        let ids = names.iter().map(|(id, name)| (name.clone(), *id)).collect();
+        let catalog = ResidentGraphSchemaCatalog::from_named_schemas([
+            (names[&head].clone(), head, schema(arity)),
+            (names[&edge].clone(), edge, schema(3)),
+        ]);
+        let rule = CompiledRule {
+            head: names[&head].clone(),
+            body: RirNode::Project {
+                input: Box::new(RirNode::Join {
+                    left: Box::new(RirNode::Scan { rel: head }),
+                    right: Box::new(RirNode::Scan {
+                        rel: if self_join { head } else { edge },
+                    }),
+                    left_keys: left_keys.to_vec(),
+                    right_keys: right_keys.to_vec(),
+                    join_type: JoinType::Inner,
+                }),
+                columns: output.iter().copied().map(ProjectExpr::Column).collect(),
+            },
+            meta: RirMeta {
+                schema: schema(arity),
+                ..RirMeta::default()
+            },
+        };
+        let plan = ExecutionPlan {
+            sccs: vec![Scc {
+                id: 1,
+                predicates: vec![names[&head].clone()],
+                is_recursive: true,
+            }],
+            strata: vec![Stratum {
+                id: 0,
+                sccs: vec![1],
+            }],
+            rules_by_scc: vec![vec![rule]],
+            generated_query_rules: vec![],
+            est_memory_peak: 0,
+            rel_arities: HashMap::from([(head, arity), (edge, 3)]),
+        };
+        let certificate = ResidentGraphRouteCertificate::inspect(&plan, &catalog).unwrap();
+        assert!(certificate.is_supported(), "{:?}", certificate.declines());
+        super::Executor::resident_capacity_from_sources(&plan, &certificate, &ids, &names, |_| rows)
+            .map(|(required, _)| required)
+    }
+
+    #[test]
+    fn recursive_join_counts_equal_keys_and_carried_columns_together() {
+        // reach(S,X) :- reach(S,Y), edge(S,Y,X). Both projected columns
+        // are supplied by one edge, including S read from the left operand.
+        for rows in [1, 16, 64, 256, 4096] {
+            let from_left =
+                recursive_join_capacity(2, &[0, 1], &[0, 1], &[0, 4], false, rows).unwrap();
+            let from_right =
+                recursive_join_capacity(2, &[0, 1], &[0, 1], &[2, 4], false, rows).unwrap();
+            assert_eq!(from_left, from_right);
+            assert_eq!(from_left, 3 * rows);
+        }
+    }
+
+    #[test]
+    fn recursive_join_does_not_merge_independent_rows() {
+        // The middle column can be constant. Independent payloads from
+        // 257 left rows and 257 right rows then yield 66,049 distinct pairs.
+        for result in [
+            recursive_join_capacity(2, &[1], &[1], &[0, 4], false, 257),
+            recursive_join_capacity(3, &[1], &[1], &[0, 1, 5], true, 257),
+        ] {
+            let error = result.expect_err("the full Cartesian product exceeds the resident limit");
+            assert!(
+                matches!(error, ResidentGraphDeclineReason::WorkspaceUnbounded { detail } if detail.contains("inner join exceeds"))
+            );
+        }
     }
 
     #[test]

@@ -21,7 +21,7 @@ use crate::memory::{
 
 const RESIDENT_SCHEDULE_MAX_ARITY: usize = 17;
 const RESIDENT_SCHEDULE_BLOCK_SIZE: u32 = 256;
-pub const RESIDENT_SCHEDULE_ABI_VERSION: u32 = 3;
+pub const RESIDENT_SCHEDULE_ABI_VERSION: u32 = 4;
 const RESIDENT_SCHEDULE_MAX_ROWS: u64 = 65_536;
 const MODULE: &str = "xlog_resident_schedule";
 const KERNEL: &str = "resident_schedule_execute";
@@ -317,6 +317,10 @@ pub struct ResidentOpDescriptor {
     pub schema_winner_head: u32,
     pub schema_winner_id: u32,
     pub reserved: u32,
+    /// Physical left columns removed after matching, one bit per column.
+    pub join_omit_left: u32,
+    /// Physical right columns removed from an inner join, zero for semi joins.
+    pub join_omit_right: u32,
 }
 
 // SAFETY: stable C layout, no references, and `kind` is created through its
@@ -540,7 +544,7 @@ pub struct ResidentScheduleHeader {
 // SAFETY: stable C layout, no references, and every field accepts all bit patterns.
 unsafe impl DeviceRepr for ResidentScheduleHeader {}
 
-/// One flattened filter comparison consumed by the compact schedule.
+/// One filter comparison or additional join equality in the compact schedule.
 #[repr(C, align(8))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ResidentFilterComparisonDescriptor {
@@ -1173,7 +1177,7 @@ const _: () = {
     assert!(offset_of!(ResidentRelationSlot, initial_count) == 232);
     assert!(offset_of!(ResidentRelationSlot, schema_tag) == 236);
 
-    assert!(size_of::<ResidentOpDescriptor>() == 72);
+    assert!(size_of::<ResidentOpDescriptor>() == 80);
     assert!(align_of::<ResidentOpDescriptor>() == 4);
     assert!(offset_of!(ResidentOpDescriptor, kind) == 0);
     assert!(offset_of!(ResidentOpDescriptor, flags) == 4);
@@ -1193,6 +1197,8 @@ const _: () = {
     assert!(offset_of!(ResidentOpDescriptor, schema_winner_head) == 60);
     assert!(offset_of!(ResidentOpDescriptor, schema_winner_id) == 64);
     assert!(offset_of!(ResidentOpDescriptor, reserved) == 68);
+    assert!(offset_of!(ResidentOpDescriptor, join_omit_left) == 72);
+    assert!(offset_of!(ResidentOpDescriptor, join_omit_right) == 76);
 
     assert!(size_of::<ResidentWaveDescriptor>() == 16);
     assert!(align_of::<ResidentWaveDescriptor>() == 4);
@@ -1415,6 +1421,73 @@ fn column_width_matches(relation: &ResidentRelationView, column: u32, width: u32
     column < relation.arity as usize && relation.widths[column] == width
 }
 
+/// Validate the suffix of equality comparisons for a join. Both operands
+/// are columns, but they index different input slots.
+fn validate_join_comparisons(
+    op: &ResidentOpDescriptor,
+    types: &[Vec<ScalarType>],
+    comparisons: &[ResidentFilterComparisonDescriptor],
+) -> Result<()> {
+    let invalid = || {
+        XlogError::Kernel(format!(
+            "resident schedule join {} has an invalid key comparison",
+            op.op_id
+        ))
+    };
+    let left = types.get(op.in0 as usize).ok_or_else(invalid)?;
+    let right = types.get(op.in1 as usize).ok_or_else(invalid)?;
+    for item in comparisons {
+        let scalar = *left.get(item.left_column as usize).ok_or_else(invalid)?;
+        if right.get(item.right_column as usize) != Some(&scalar)
+            || item.width != resident_schedule_scalar_width(scalar)?
+            || item.left_kind != 0
+            || item.right_kind != 0
+            || item.op != 0
+            || item.left_constant != 0
+            || item.right_constant != 0
+            || item.reserved_zero != 0
+            || item.reserved_one != 0
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+/// Slot scalar types and physical widths have already been checked together.
+fn valid_join_layout(
+    op: &ResidentOpDescriptor,
+    left: &[ScalarType],
+    right: &[ScalarType],
+    output: &[ScalarType],
+) -> bool {
+    let Some(key) = left.get(op.left_key as usize) else {
+        return false;
+    };
+    if right.get(op.right_key as usize) != Some(key)
+        || op.join_omit_left >> left.len() != 0
+        || op.join_omit_right >> right.len() != 0
+        || (op.kind == OP_JOIN_SEMI && op.join_omit_right != 0)
+    {
+        return false;
+    }
+    let right = if op.kind == OP_JOIN_SEMI {
+        &[][..]
+    } else {
+        right
+    };
+    let selected = [(left, op.join_omit_left), (right, op.join_omit_right)];
+    selected
+        .into_iter()
+        .flat_map(|(types, omit)| {
+            types
+                .iter()
+                .enumerate()
+                .filter_map(move |(column, ty)| (omit & (1u32 << column) == 0).then_some(ty))
+        })
+        .eq(output)
+}
+
 fn validate_flattened_filter_project_descriptors(
     slots: &[ResidentRelationSlot],
     slot_types: &[Vec<ScalarType>],
@@ -1428,7 +1501,8 @@ fn validate_flattened_filter_project_descriptors(
         ));
     }
     for (slot, types) in slots.iter().zip(slot_types) {
-        if types.len() != slot.relation.arity as usize {
+        if types.len() > RESIDENT_SCHEDULE_MAX_ARITY || types.len() != slot.relation.arity as usize
+        {
             return Err(XlogError::Kernel(
                 "resident schedule slot type table arity is invalid".into(),
             ));
@@ -1595,7 +1669,57 @@ fn validate_flattened_filter_project_descriptors(
             project_cursor = op.aux_offset + op.aux_count;
         }
     }
-    if filter_cursor != filter_total || project_cursor != project_total {
+    if project_cursor != project_total {
+        return Err(XlogError::Kernel(
+            "resident schedule flattened descriptor tables are not exactly covered".into(),
+        ));
+    }
+    validate_join_comparison_ranges(
+        ops,
+        slot_types,
+        filter_comparisons,
+        filter_cursor,
+        filter_total,
+    )
+}
+
+fn validate_join_comparison_ranges(
+    ops: &[ResidentOpDescriptor],
+    slot_types: &[Vec<ScalarType>],
+    filter_comparisons: &[ResidentFilterComparisonDescriptor],
+    mut cursor: u32,
+    total: u32,
+) -> Result<()> {
+    // Each join uses its first column pair directly. Additional equalities
+    // follow the filter expressions in the same immutable comparison table.
+    for op in ops {
+        if !matches!(op.kind, OP_JOIN_INNER | OP_JOIN_SEMI) {
+            if op.join_omit_left != 0 || op.join_omit_right != 0 {
+                return Err(XlogError::Kernel(
+                    "resident column omissions require a join".into(),
+                ));
+            }
+            continue;
+        }
+        let offset = if op.aux_count == 0 { 0 } else { cursor };
+        if op.aux_offset != offset
+            || op.aux_count as usize >= RESIDENT_SCHEDULE_MAX_ARITY
+            || op.aux_count > total - cursor
+        {
+            return Err(XlogError::Kernel(format!(
+                "resident schedule join {} comparison range is invalid",
+                op.op_id
+            )));
+        }
+        let end = cursor + op.aux_count;
+        validate_join_comparisons(
+            op,
+            slot_types,
+            &filter_comparisons[cursor as usize..end as usize],
+        )?;
+        cursor = end;
+    }
+    if cursor != total {
         return Err(XlogError::Kernel(
             "resident schedule flattened descriptor tables are not exactly covered".into(),
         ));
@@ -2094,45 +2218,13 @@ fn validate_schedule_program(
                             requirements.set_candidate_capacity.max(candidate_capacity);
                     }
                     OP_JOIN_INNER | OP_JOIN_SEMI => {
-                        if op.aux_offset != 0 || op.aux_count != 0 {
-                            return Err(XlogError::Kernel(format!(
-                                "resident schedule join {} has invalid auxiliary operands",
-                                op.op_id
-                            )));
-                        }
-                        let left = &slots[in0].relation;
                         let right = &slots[in1].relation;
-                        let output = &slots[out].relation;
-                        let expected_arity = if op.kind == OP_JOIN_SEMI {
-                            left.arity
-                        } else {
-                            left.arity.checked_add(right.arity).ok_or_else(|| {
-                                XlogError::Kernel("resident schedule join arity overflow".into())
-                            })?
-                        };
-                        let left_key = usize::try_from(op.left_key).unwrap_or(usize::MAX);
-                        let right_key = usize::try_from(op.right_key).unwrap_or(usize::MAX);
-                        let keys_match = left_key < left.arity as usize
-                            && right_key < right.arity as usize
-                            && left.widths[left_key] == right.widths[right_key]
-                            && slot_types[in0].get(left_key) == slot_types[in1].get(right_key);
-                        let output_widths_match = output.arity == expected_arity
-                            && output.widths[..left.arity as usize]
-                                == left.widths[..left.arity as usize]
-                            && (op.kind == OP_JOIN_SEMI
-                                || output.widths[left.arity as usize..expected_arity as usize]
-                                    == right.widths[..right.arity as usize]);
-                        let output_types_match = slot_types[out].get(..left.arity as usize)
-                            == slot_types[in0].get(..left.arity as usize)
-                            && (op.kind == OP_JOIN_SEMI
-                                || slot_types[out]
-                                    .get(left.arity as usize..expected_arity as usize)
-                                    == slot_types[in1].get(..right.arity as usize));
-                        if expected_arity as usize > RESIDENT_SCHEDULE_MAX_ARITY
-                            || !keys_match
-                            || !output_widths_match
-                            || !output_types_match
-                        {
+                        if !valid_join_layout(
+                            op,
+                            &slot_types[in0],
+                            &slot_types[in1],
+                            &slot_types[out],
+                        ) {
                             return Err(XlogError::Kernel(format!(
                                 "resident schedule join {} key or output schema is invalid",
                                 op.op_id
@@ -3996,7 +4088,7 @@ mod tests {
         assert_eq!(offset_of!(super::ResidentRelationSlot, generation), 224);
         assert_eq!(offset_of!(super::ResidentRelationSlot, schema_tag), 236);
 
-        assert_eq!(size_of::<super::ResidentOpDescriptor>(), 72);
+        assert_eq!(size_of::<super::ResidentOpDescriptor>(), 80);
         assert_eq!(align_of::<super::ResidentOpDescriptor>(), 4);
         assert_eq!(offset_of!(super::ResidentOpDescriptor, aux_offset), 36);
         assert_eq!(
@@ -4008,6 +4100,8 @@ mod tests {
             64
         );
         assert_eq!(offset_of!(super::ResidentOpDescriptor, reserved), 68);
+        assert_eq!(offset_of!(super::ResidentOpDescriptor, join_omit_left), 72);
+        assert_eq!(offset_of!(super::ResidentOpDescriptor, join_omit_right), 76);
 
         assert_eq!(size_of::<super::ResidentWaveDescriptor>(), 16);
         assert_eq!(align_of::<super::ResidentWaveDescriptor>(), 4);
@@ -4059,14 +4153,14 @@ mod tests {
         );
         assert_eq!(offset_of!(super::ResidentScheduleHeader, abi_version), 280);
         assert_eq!(offset_of!(super::ResidentScheduleHeader, reserved), 284);
-        assert_eq!(super::RESIDENT_SCHEDULE_ABI_VERSION, 3);
+        assert_eq!(super::RESIDENT_SCHEDULE_ABI_VERSION, 4);
     }
 
     #[test]
     fn cuda_schedule_wire_matches_active_host_abi() {
         let source = include_str!("../../kernels/resident_schedule.cu");
         for required in [
-            "constexpr uint32_t kAbiVersion = 3;",
+            "constexpr uint32_t kAbiVersion = 4;",
             "uint32_t schema_winner_head;",
             "uint32_t schema_winner_id;",
             "uint32_t generation_offset;",
@@ -4077,7 +4171,9 @@ mod tests {
             "uint64_t semantic_filter_trace;",
             "uint32_t generation_metadata_count;",
             "uint32_t abi_version;",
-            "static_assert(sizeof(ResidentOpDescriptor) == 72",
+            "static_assert(sizeof(ResidentOpDescriptor) == 80",
+            "offsetof(ResidentOpDescriptor, join_omit_left) == 72",
+            "offsetof(ResidentOpDescriptor, join_omit_right) == 76",
             "static_assert(sizeof(ResidentScheduleHeader) == 288",
         ] {
             assert!(
@@ -4851,27 +4947,35 @@ mod tests {
         .is_err());
     }
 
-    #[test]
-    fn shared_validator_checks_set_and_join_layouts_and_workspace_envelopes() {
-        let slot = |arity: u32, widths: &[u32], capacity: u32, generation: u32, permanent| {
-            let mut relation = super::ResidentRelationView {
-                arity,
-                capacity,
-                ..Default::default()
-            };
-            relation.widths[..widths.len()].copy_from_slice(widths);
-            super::ResidentRelationSlot {
-                relation,
-                generation,
-                flags: if permanent {
-                    super::RESIDENT_SCHEDULE_SLOT_PERMANENT | super::RESIDENT_SCHEDULE_SLOT_DEFINED
-                } else {
-                    0
-                },
-                schema_tag: if widths == [4] { 1 } else { 2 },
-                ..Default::default()
-            }
+    fn binary_slot(
+        widths: &[u32],
+        capacity: u32,
+        generation: u32,
+        permanent: bool,
+    ) -> super::ResidentRelationSlot {
+        let mut relation = super::ResidentRelationView {
+            arity: widths.len() as u32,
+            capacity,
+            ..Default::default()
         };
+        relation.widths[..widths.len()].copy_from_slice(widths);
+        super::ResidentRelationSlot {
+            relation,
+            generation,
+            flags: if permanent {
+                super::RESIDENT_SCHEDULE_SLOT_PERMANENT | super::RESIDENT_SCHEDULE_SLOT_DEFINED
+            } else {
+                0
+            },
+            schema_tag: if widths == [4] { 1 } else { 2 },
+            ..Default::default()
+        }
+    }
+
+    fn single_binary_region() -> (
+        [super::ResidentWaveDescriptor; 1],
+        super::ResidentRegionDescriptor,
+    ) {
         let waves = [super::ResidentWaveDescriptor {
             first_op: 0,
             op_count: 1,
@@ -4888,11 +4992,133 @@ mod tests {
             generation_offset: 0,
             ..Default::default()
         };
+        (waves, region)
+    }
+
+    #[test]
+    fn typed_composite_keys_and_projected_columns_must_match_the_actual_slots() {
+        use super::{
+            ResidentFilterComparisonDescriptor as Comparison, ResidentOpDescriptor as Op,
+            ResidentScheduleOpKind as Kind,
+        };
+        let (waves, region) = single_binary_region();
+
+        let slots = [
+            binary_slot(&[4, 8, 4], 5, 1, true),
+            binary_slot(&[8, 4, 4], 6, 2, true),
+            binary_slot(&[4, 4], 8, 3, false),
+        ];
+        let types = [
+            vec![ScalarType::Symbol, ScalarType::U64, ScalarType::U32],
+            vec![ScalarType::U64, ScalarType::U32, ScalarType::Symbol],
+            vec![ScalarType::U32, ScalarType::U32],
+        ];
+        let join = Op {
+            kind: Kind::JoinInner,
+            out: 2,
+            in1: 1,
+            in0_generation: 1,
+            in1_generation: 2,
+            out_generation: 3,
+            left_key: 1,
+            right_key: 0,
+            aux_count: 1,
+            join_omit_left: 0b011,
+            join_omit_right: 0b101,
+            ..Default::default()
+        };
+        let key = Comparison {
+            left_column: 0,
+            right_column: 2,
+            width: 4,
+            ..Default::default()
+        };
+        let validate = |op, comparisons: &[Comparison]| {
+            super::validate_schedule_program(
+                &slots,
+                &types,
+                &[op],
+                &waves,
+                &[region],
+                &[1, 2, 3],
+                comparisons,
+                &[],
+                &[],
+            )
+        };
+        assert_eq!(validate(join, &[key]).unwrap().join_right_capacity, 6);
+        for invalid in [
+            Comparison {
+                right_column: 1,
+                ..key
+            },
+            Comparison { width: 8, ..key },
+            Comparison {
+                right_kind: 1,
+                ..key
+            },
+            Comparison { op: 1, ..key },
+            Comparison {
+                left_column: u32::MAX,
+                ..key
+            },
+            Comparison {
+                right_constant: 1,
+                ..key
+            },
+        ] {
+            assert!(validate(join, &[invalid]).is_err());
+        }
+        for invalid in [
+            Op {
+                aux_offset: u32::MAX,
+                ..join
+            },
+            Op {
+                aux_count: 0,
+                ..join
+            },
+            Op {
+                join_omit_left: 0b110,
+                ..join
+            },
+            Op {
+                join_omit_right: 0b1101,
+                ..join
+            },
+            Op {
+                kind: Kind::JoinSemi,
+                ..join
+            },
+        ] {
+            assert!(validate(invalid, &[key]).is_err());
+        }
+        assert!(validate(
+            Op {
+                aux_count: 16,
+                ..join
+            },
+            &[key; 16]
+        )
+        .is_ok());
+        assert!(validate(
+            Op {
+                aux_count: 17,
+                ..join
+            },
+            &[key; 17]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn shared_validator_checks_set_and_join_layouts_and_workspace_envelopes() {
+        let (waves, region) = single_binary_region();
 
         let set_slots = [
-            slot(1, &[4], 3, 1, true),
-            slot(1, &[4], 4, 2, true),
-            slot(1, &[4], 7, 3, false),
+            binary_slot(&[4], 3, 1, true),
+            binary_slot(&[4], 4, 2, true),
+            binary_slot(&[4], 7, 3, false),
         ];
         let set_types = [
             vec![ScalarType::U32],
@@ -4924,9 +5150,9 @@ mod tests {
         assert_eq!(requirements.set_candidate_capacity, 7);
 
         let join_slots = [
-            slot(1, &[4], 5, 1, true),
-            slot(1, &[8], 6, 2, true),
-            slot(2, &[4, 8], 8, 3, false),
+            binary_slot(&[4], 5, 1, true),
+            binary_slot(&[8], 6, 2, true),
+            binary_slot(&[4, 8], 8, 3, false),
         ];
         let join_types = [
             vec![ScalarType::U32],
@@ -7749,7 +7975,7 @@ mod tests {
                 filter_delta: 0,
                 schema_winner_head: 0,
                 schema_winner_id: 0,
-                reserved: 0,
+                ..Default::default()
             },
             super::ResidentOpDescriptor {
                 kind: super::OP_PROJECT,
@@ -7769,7 +7995,7 @@ mod tests {
                 filter_delta: 0,
                 schema_winner_head: 0,
                 schema_winner_id: 0,
-                reserved: 0,
+                ..Default::default()
             },
             super::ResidentOpDescriptor {
                 kind: super::OP_JOIN_INNER,
@@ -7789,7 +8015,7 @@ mod tests {
                 filter_delta: 0,
                 schema_winner_head: 0,
                 schema_winner_id: 0,
-                reserved: 0,
+                ..Default::default()
             },
             super::ResidentOpDescriptor {
                 kind: super::OP_UNION,
@@ -7809,7 +8035,7 @@ mod tests {
                 filter_delta: 0,
                 schema_winner_head: 0,
                 schema_winner_id: 0,
-                reserved: 0,
+                ..Default::default()
             },
             super::ResidentOpDescriptor {
                 kind: super::OP_DIFF,
@@ -7829,7 +8055,7 @@ mod tests {
                 filter_delta: 0,
                 schema_winner_head: 0,
                 schema_winner_id: 0,
-                reserved: 0,
+                ..Default::default()
             },
         ];
         let filter_descriptors = [
@@ -8241,7 +8467,7 @@ mod tests {
             filter_delta: 0,
             schema_winner_head: 0,
             schema_winner_id: 0,
-            reserved: 0,
+            ..Default::default()
         };
         let wave = super::ResidentWaveDescriptor {
             first_op: 0,
