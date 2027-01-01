@@ -1685,15 +1685,18 @@ def test_native_logic_inputs_preserve_prefix_and_column_order():
     context, table, columns, _ = _padded_pairs()
     program = context.compile_logic(_COPY_PAIRS)
     expected = [(7, 1), (7, 2)]
-    for source, rows in (
-        (table, expected),
-        (table.columns, expected),
-        (table.columns[::-1], [(1, 7), (2, 7)]),
-        ([table.columns[1]] * 2, [(1, 1), (2, 2)]),
-    ):
+
+    def query(source):
         result = program.evaluate(dlpack_inputs={"raw": source})
         values = [torch.from_dlpack(t).cpu().tolist() for t in result.queries[0].tensors]
-        assert sorted(zip(*values)) == rows
+        return sorted(zip(*values))
+
+    assert query(table) == expected
+    assert query(table.columns) == expected
+    assert query(table.columns[::-1]) == [(1, 7), (2, 7)]
+    assert query([table.columns[1]] * 2) == [(1, 1), (2, 2)]
+    assert query([table.columns[0]] * 2) == [(7, 7)]
+    assert query(table) == expected
 
     session = program.session()
     session.put_relation("raw", [table.columns[0], _witness_column([3, 4])])

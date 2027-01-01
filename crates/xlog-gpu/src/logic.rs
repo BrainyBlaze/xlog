@@ -5330,7 +5330,7 @@ impl LogicProgram {
                 },
             );
         }
-        let resident_inputs = resident_inputs
+        let mut resident_inputs = resident_inputs
             .into_iter()
             .map(|(name, buffer)| {
                 let canonical = canonical_replacements.remove(&name).unwrap_or(buffer);
@@ -5376,11 +5376,15 @@ impl LogicProgram {
         };
         let (mut executor, mut prepared) = if let Some(mut owner) = cached {
             for (name, input) in resident_inputs {
-                let target = owner.executor.store_mut().get_mut(&name).ok_or_else(|| {
-                    XlogError::Execution(format!(
-                        "resident source {name} disappeared before in-place replacement"
-                    ))
-                })?;
+                let target = owner
+                    .executor
+                    .store_mut()
+                    .try_get_mut(&name)?
+                    .ok_or_else(|| {
+                        XlogError::Execution(format!(
+                            "resident source {name} disappeared before in-place replacement"
+                        ))
+                    })?;
                 resident_provider.overwrite_resident_source(target, &input)?;
             }
             owner
@@ -5389,6 +5393,17 @@ impl LogicProgram {
                 .map_err(Self::resident_execution_error)?;
             (owner.executor, owner.prepared)
         } else {
+            // A canonical set may still share columns or just the device count
+            // with its caller. Copy-on-write during replay would move the
+            // addresses bound by the graph. Detach once, before capture.
+            if reusable_source_shape {
+                for input in resident_inputs
+                    .values_mut()
+                    .filter(|input| input.has_shared_storage())
+                {
+                    *input = resident_provider.clone_buffer(input)?;
+                }
+            }
             let mut executor = self.prepare_resident_executor_with_config(
                 &resident_provider,
                 resident_inputs,
@@ -13468,6 +13483,70 @@ mod tests {
             ResidentGraphSelectionKind::ResidentConditionalGraph
         );
         assert_eq!(graph.conditional_graph_launches, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn resident_replay_keeps_shared_inputs_separate_from_captured_storage() -> Result<()> {
+        let _env_lock = resident_env_lock().lock().expect("resident env lock");
+        let Some(provider) = ground_term_encoding_test_provider() else {
+            return Ok(());
+        };
+        let _env = ResidentEnvGuard::set(&[("XLOG_REQUIRE_RESIDENT_RECURSION", "1")]);
+        // Sorting a unique input can retain its count. A certified input
+        // can retain every allocation. Keep the caller alive across replay.
+        for certified in [false, true] {
+            let program = LogicProgram::compile(
+                "pred input(u32). pred output(u32). output(X) :- input(X). ?- output(X).",
+            )?;
+            let schema = program.schemas()["input"].clone();
+            let caller = provider.create_buffer_from_slice(&[2_u32, 1], schema.clone())?;
+            let caller = if certified {
+                provider.dedup_full_row(&caller)?
+            } else {
+                caller
+            };
+            assert_eq!(caller.canonical_full_row_set_certified(), certified);
+            let captured_addresses = || {
+                let cache = program
+                    .reusable_state_identity
+                    .resident_evaluation_owner
+                    .lock()
+                    .expect("resident cache lock");
+                let owner = cache.as_ref().expect("cached resident graph");
+                let source = owner.executor.store().get("input").expect("captured input");
+                assert!(source.canonical_full_row_set_certified());
+                assert!(!source.has_shared_storage());
+                (
+                    *source.columns()[0].device_ptr(),
+                    source.num_rows_device().device_ptr_value(),
+                )
+            };
+            let evaluate = |input| {
+                program.evaluate_with_options(
+                    provider.clone(),
+                    HashMap::from([("input".to_owned(), input)]),
+                    true,
+                )
+            };
+            let first = evaluate(provider.retain_buffer_shallow(&caller)?)?;
+            let addresses = captured_addresses();
+            let next = provider.create_buffer_from_slice(&[4_u32, 3], schema)?;
+            let second = evaluate(next)?;
+            assert_eq!(addresses, captured_addresses());
+            assert_eq!(
+                provider.download_column::<u32>(&first.queries[0].buffer, 0)?,
+                [1, 2]
+            );
+            assert_eq!(
+                provider.download_column::<u32>(&second.queries[0].buffer, 0)?,
+                [3, 4]
+            );
+            assert_eq!(
+                provider.download_column::<u32>(&caller, 0)?,
+                if certified { [1, 2] } else { [2, 1] }
+            );
+        }
         Ok(())
     }
 
