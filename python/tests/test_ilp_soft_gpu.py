@@ -1,6 +1,7 @@
 """Tests for Python Soft-ILP DiagProj ergonomics and zero-D2H GPU DLPack VJP/fit paths."""
 from __future__ import annotations
 
+import gc
 import os
 
 import pytest
@@ -481,6 +482,8 @@ def test_gpu_dlpack_vjp_and_fit_zero_d2h_parity_with_cpu() -> None:
     assert p_upstream.requests == [1]
     assert hasattr(stream_fit["rule_logits"], "__dlpack__")
     assert hasattr(stream_vjp["predictions"], "__dlpack__")
+    assert stream_fit["rule_logits"].shape == (len(rules),)
+    assert stream_fit["rule_logits"].scalar_type == "f64"
 
     with torch.cuda.stream(consumer_stream):
         c_final_loss = torch.from_dlpack(stream_fit["final_loss"]).clone()
@@ -488,6 +491,8 @@ def test_gpu_dlpack_vjp_and_fit_zero_d2h_parity_with_cpu() -> None:
         c_preds = torch.from_dlpack(stream_vjp["predictions"]).clone()
         c_grad_rel0 = torch.from_dlpack(stream_vjp["grad_fact_probs"]["rel0"]).clone()
     consumer_stream.synchronize()
+    del stream_fit, stream_vjp
+    gc.collect()
 
     assert abs(float(c_final_loss.item()) - cpu_fit["final_loss"]) < 1e-10
     assert torch.allclose(
@@ -519,15 +524,37 @@ def test_gpu_dlpack_vjp_and_fit_zero_d2h_parity_with_cpu() -> None:
         rtol=1e-10,
     )
 
-    # 6. Fail-closed on wrong dtype or mixed column types within one relation in GPU DLPack path.
+    # 6. Fail-closed on non-u64/f64 CUDA dtypes in auto/gpu (no silent D2H) and explicit widening on cpu,
+    #    plus fail-closed on mixed column types within one relation.
     bad_q_x = torch.tensor(q_x_host, dtype=torch.int64, device="cuda")
-    with pytest.raises((ValueError, RuntimeError)):
-        prog.fit_soft_rule_ensemble(
-            cuda_rels,
-            (bad_q_x, q_y, q_labels),
-            rules,
-            backend="gpu",
-        )
+    f32_labels = torch.tensor(labels_host, dtype=torch.float32, device="cuda")
+    for mode in ("auto", "gpu"):
+        with pytest.raises((ValueError, RuntimeError)):
+            prog.fit_soft_rule_ensemble(
+                cuda_rels,
+                (bad_q_x, q_y, q_labels),
+                rules,
+                backend=mode,
+            )
+        with pytest.raises((ValueError, RuntimeError)):
+            prog.fit_soft_rule_ensemble(
+                cuda_rels,
+                (q_x, q_y, f32_labels),
+                rules,
+                backend=mode,
+            )
+    widened_cpu_fit = prog.fit_soft_rule_ensemble(
+        cuda_rels,
+        (bad_q_x, q_y, f32_labels),
+        rules,
+        initial_logits=init_logits_host,
+        semantics="noisy_or",
+        learning_rate=0.25,
+        steps=40,
+        l1_penalty=0.02,
+        backend="cpu",
+    )
+    assert abs(widened_cpu_fit["final_loss"] - cpu_fit["final_loss"]) < 1e-6
     with pytest.raises(ValueError, match="cannot mix"):
         prog.fit_soft_rule_ensemble(
             [("rel0", cuda_rels[0][1], [10, 11, 20], cuda_rels[0][3]), cuda_rels[1]],

@@ -17,7 +17,7 @@
 //!     `CudaKernelProvider::ilp_exact_score`; native parity is locked by
 //!     `python/tests/test_ilp_exact_induce.py`.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use cudarc::driver::sys;
 use pyo3::exceptions::{PyTypeError, PyValueError};
@@ -29,6 +29,7 @@ use xlog_cuda::device_runtime::StreamId;
 use xlog_cuda::dlpack::DlpackStreamTensor;
 use xlog_cuda::launch::LaunchRecorder;
 use xlog_cuda::memory::TrackedCudaSlice;
+use xlog_cuda::tensor::RetainedHostUpload;
 use xlog_cuda::{CudaBuffer, CudaKernelProvider};
 use xlog_induce::{
     evaluate_ensemble_and_grads, evaluate_ensemble_vjp, evaluate_ensemble_vjp_device_gpu,
@@ -1718,10 +1719,78 @@ fn import_raw_pairs_gpu(
     }
 }
 
+struct SoftIlpRetainedState {
+    _inputs: Vec<CudaBuffer>,
+    _uploads: Mutex<Vec<RetainedHostUpload>>,
+}
+
+impl SoftIlpRetainedState {
+    fn new(inputs: Vec<CudaBuffer>, uploads: Vec<RetainedHostUpload>) -> Option<Arc<Self>> {
+        if inputs.is_empty() && uploads.is_empty() {
+            None
+        } else {
+            Some(Arc::new(Self {
+                _inputs: inputs,
+                _uploads: Mutex::new(uploads),
+            }))
+        }
+    }
+}
+
+#[pyclass(frozen, module = "pyxlog._native")]
+struct SoftIlpDeviceColumn {
+    column: Py<crate::logic::DeviceColumn>,
+    _retained: Arc<SoftIlpRetainedState>,
+}
+
+#[pymethods]
+impl SoftIlpDeviceColumn {
+    #[getter]
+    fn shape(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.column.bind(py).getattr("shape").map(Bound::unbind)
+    }
+
+    #[getter]
+    fn scalar_type(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.column
+            .bind(py)
+            .getattr("scalar_type")
+            .map(Bound::unbind)
+    }
+
+    fn __dlpack_device__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.column
+            .bind(py)
+            .call_method0("__dlpack_device__")
+            .map(Bound::unbind)
+    }
+
+    #[pyo3(signature = (*, stream=None, max_version=None, dl_device=None, copy=None))]
+    fn __dlpack__(
+        &self,
+        py: Python<'_>,
+        stream: Option<i64>,
+        max_version: Option<(u32, u32)>,
+        dl_device: Option<(i32, usize)>,
+        copy: Option<bool>,
+    ) -> PyResult<Py<PyAny>> {
+        let kw = PyDict::new(py);
+        kw.set_item("stream", stream)?;
+        kw.set_item("max_version", max_version)?;
+        kw.set_item("dl_device", dl_device)?;
+        kw.set_item("copy", copy)?;
+        self.column
+            .bind(py)
+            .call_method("__dlpack__", (), Some(&kw))
+            .map(Bound::unbind)
+    }
+}
+
 fn import_raw_labeled_queries_gpu(
     prov: &CudaKernelProvider,
     raw: &RawLabeledQueriesInput<'_>,
     label: &str,
+    retained_inputs: &mut Vec<CudaBuffer>,
 ) -> PyResult<(CudaBuffer, TrackedCudaSlice<f64>)> {
     match raw {
         RawLabeledQueriesInput::Columns([c0, c1, c2]) => {
@@ -1747,7 +1816,8 @@ fn import_raw_labeled_queries_gpu(
                     "{label}: query pair columns cannot mix a DLPack tensor with a host sequence"
                 )));
             };
-            let labels = import_f64_input_gpu(prov, c2, &format!("{label}.label"))?;
+            let labels =
+                import_f64_input_gpu(prov, c2, &format!("{label}.label"), retained_inputs)?;
             Ok((q_buf, labels))
         }
         RawLabeledQueriesInput::Rows(_) => {
@@ -1767,9 +1837,10 @@ fn import_f64_input_gpu(
     prov: &CudaKernelProvider,
     obj: &Bound<'_, PyAny>,
     label: &str,
+    retained_inputs: &mut Vec<CudaBuffer>,
 ) -> PyResult<TrackedCudaSlice<f64>> {
     if is_dlpack_object(obj)? {
-        return import_f64_dlpack_to_tracked_slice(prov, obj, label);
+        return import_f64_dlpack_to_tracked_slice(prov, obj, label, retained_inputs);
     }
     let mut lazy = LazyProvider::Borrowed(prov);
     let host = extract_f64_column(obj, &mut lazy, label)?;
@@ -1780,12 +1851,14 @@ fn import_f64_dlpack_to_tracked_slice(
     prov: &CudaKernelProvider,
     obj: &Bound<'_, PyAny>,
     label: &str,
+    retained_inputs: &mut Vec<CudaBuffer>,
 ) -> PyResult<TrackedCudaSlice<f64>> {
     let buf = import_dlpack_buffer_for_stream(prov, f64_column_schema(), &[obj])?;
     let len = usize::try_from(buf.num_rows())
         .map_err(|_| PyValueError::new_err(format!("{label}: tensor length overflows usize")))?;
     let dst = prov.memory().alloc::<f64>(len).map_err(types::xlog_err)?;
     if len == 0 {
+        retained_inputs.push(buf);
         return Ok(dst);
     }
     let col0 = buf
@@ -1818,6 +1891,7 @@ fn import_f64_dlpack_to_tracked_slice(
     .map_err(|e| PyValueError::new_err(e.to_string()))?;
     enq.commit()
         .map_err(|e| PyValueError::new_err(format!("{label}: stream commit failed: {e}")))?;
+    retained_inputs.push(buf);
     Ok(dst)
 }
 
@@ -1876,10 +1950,22 @@ fn export_f64_slice_as_device_column<'py>(
     py: Python<'py>,
     prov: &CudaKernelProvider,
     slice: TrackedCudaSlice<f64>,
+    retained: Option<&Arc<SoftIlpRetainedState>>,
 ) -> PyResult<Py<PyAny>> {
     let buf = f64_slice_to_buffer(prov, slice)?;
     let (mut cols, _) = crate::logic::device_columns(py, prov, buf)?;
-    Ok(cols.swap_remove(0).into_any())
+    let col = cols.swap_remove(0);
+    match retained {
+        Some(retained) => Ok(Py::new(
+            py,
+            SoftIlpDeviceColumn {
+                column: col,
+                _retained: Arc::clone(retained),
+            },
+        )?
+        .into_any()),
+        None => Ok(col.into_any()),
+    }
 }
 
 fn export_fact_grad_slices_as_device_columns<'py>(
@@ -1888,6 +1974,7 @@ fn export_fact_grad_slices_as_device_columns<'py>(
     rel_names: &[String],
     grad_fact_probs: &TrackedCudaSlice<f64>,
     relation_offsets: &[u32],
+    retained: Option<&Arc<SoftIlpRetainedState>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     if relation_offsets.len() != rel_names.len() + 1 {
         return Err(PyValueError::new_err(
@@ -1943,7 +2030,7 @@ fn export_fact_grad_slices_as_device_columns<'py>(
     }
     let out = PyDict::new(py);
     for (name, (_, dst)) in rel_names.iter().zip(slices) {
-        let col = export_f64_slice_as_device_column(py, prov, dst)?;
+        let col = export_f64_slice_as_device_column(py, prov, dst, retained)?;
         out.set_item(name, col)?;
     }
     Ok(out)
@@ -1971,6 +2058,7 @@ fn evaluate_soft_ensemble_vjp_gpu_path<'py>(
     parsed_semantics: SoftLogicSemantics,
 ) -> PyResult<Py<PyAny>> {
     const LABEL: &str = "evaluate_soft_ensemble_vjp";
+    let mut retained_inputs: Vec<CudaBuffer> = Vec::new();
     let (rel_names, cand_bufs) = import_raw_relations_gpu(prov, raw_rels, LABEL)?;
     let queries_buf = import_raw_pairs_gpu(prov, raw_pairs, LABEL)?;
     let parsed_rules = parse_soft_rules(inputs.rules, &rel_names, LABEL)?;
@@ -1978,11 +2066,13 @@ fn evaluate_soft_ensemble_vjp_gpu_path<'py>(
         prov,
         inputs.rule_logits,
         "evaluate_soft_ensemble_vjp.rule_logits",
+        &mut retained_inputs,
     )?;
     let d_upstream = import_f64_input_gpu(
         prov,
         inputs.upstream_grad_pred,
         "evaluate_soft_ensemble_vjp.upstream_grad_pred",
+        &mut retained_inputs,
     )?;
 
     let cand_refs: Vec<&CudaBuffer> = cand_bufs.iter().collect();
@@ -2005,33 +2095,42 @@ fn evaluate_soft_ensemble_vjp_gpu_path<'py>(
 
     let d = PyDict::new(py);
     if opts.return_dlpack_outputs {
+        drop(cand_refs);
+        retained_inputs.extend(cand_bufs);
+        retained_inputs.push(queries_buf);
+        let retained_uploads: Vec<RetainedHostUpload> =
+            dev_out.metadata_upload.into_iter().collect();
+        let retained = SoftIlpRetainedState::new(retained_inputs, retained_uploads);
+        let retained_ref = retained.as_ref();
         let grad_fact_dict = export_fact_grad_slices_as_device_columns(
             py,
             prov,
             &rel_names,
             &dev_out.grad_fact_probs,
             &dev_out.relation_offsets,
+            retained_ref,
         )?;
         d.set_item(
             "predictions",
-            export_f64_slice_as_device_column(py, prov, dev_out.predictions)?,
+            export_f64_slice_as_device_column(py, prov, dev_out.predictions, retained_ref)?,
         )?;
         d.set_item(
             "rule_weights",
-            export_f64_slice_as_device_column(py, prov, dev_out.rule_weights)?,
+            export_f64_slice_as_device_column(py, prov, dev_out.rule_weights, retained_ref)?,
         )?;
         d.set_item(
             "grad_rule_weights",
-            export_f64_slice_as_device_column(py, prov, dev_out.grad_rule_weights)?,
+            export_f64_slice_as_device_column(py, prov, dev_out.grad_rule_weights, retained_ref)?,
         )?;
         d.set_item(
             "grad_rule_logits",
-            export_f64_slice_as_device_column(py, prov, dev_out.grad_rule_logits)?,
+            export_f64_slice_as_device_column(py, prov, dev_out.grad_rule_logits, retained_ref)?,
         )?;
         d.set_item("grad_fact_probs", grad_fact_dict)?;
         return Ok(d.into());
     }
 
+    let _metadata_upload = dev_out.metadata_upload;
     let grad_fact_dict = if opts.return_dlpack_grads {
         export_fact_grad_slices_as_device_columns(
             py,
@@ -2039,6 +2138,7 @@ fn evaluate_soft_ensemble_vjp_gpu_path<'py>(
             &rel_names,
             &dev_out.grad_fact_probs,
             &dev_out.relation_offsets,
+            None,
         )?
     } else {
         let flat = download_f64_slice(prov, dev_out.grad_fact_probs)?;
@@ -2159,11 +2259,18 @@ fn fit_soft_rule_ensemble_gpu_path<'py>(
     config: SoftEnsembleTrainConfig,
 ) -> PyResult<Py<PyAny>> {
     const LABEL: &str = "fit_soft_rule_ensemble";
+    let mut retained_inputs: Vec<CudaBuffer> = Vec::new();
     let (names, cand_bufs) = import_raw_relations_gpu(prov, raw_rels, LABEL)?;
-    let (queries_buf, d_labels) = import_raw_labeled_queries_gpu(prov, raw_queries, LABEL)?;
+    let (queries_buf, d_labels) =
+        import_raw_labeled_queries_gpu(prov, raw_queries, LABEL, &mut retained_inputs)?;
     let parsed_rules = parse_soft_rules(inputs.rules, &names, LABEL)?;
     let d_init_logits = match inputs.initial_logits {
-        Some(obj) => import_f64_input_gpu(prov, obj, "fit_soft_rule_ensemble.initial_logits")?,
+        Some(obj) => import_f64_input_gpu(
+            prov,
+            obj,
+            "fit_soft_rule_ensemble.initial_logits",
+            &mut retained_inputs,
+        )?,
         None => {
             let mut z = prov
                 .memory()
@@ -2198,25 +2305,33 @@ fn fit_soft_rule_ensemble_gpu_path<'py>(
 
     let d = PyDict::new(py);
     if opts.return_dlpack_outputs {
+        drop(cand_refs);
+        retained_inputs.extend(cand_bufs);
+        retained_inputs.push(queries_buf);
+        let retained_uploads: Vec<RetainedHostUpload> =
+            dev_out.metadata_upload.into_iter().collect();
+        let retained = SoftIlpRetainedState::new(retained_inputs, retained_uploads);
+        let retained_ref = retained.as_ref();
         d.set_item(
             "initial_loss",
-            export_f64_slice_as_device_column(py, prov, dev_out.initial_loss)?,
+            export_f64_slice_as_device_column(py, prov, dev_out.initial_loss, retained_ref)?,
         )?;
         d.set_item(
             "final_loss",
-            export_f64_slice_as_device_column(py, prov, dev_out.final_loss)?,
+            export_f64_slice_as_device_column(py, prov, dev_out.final_loss, retained_ref)?,
         )?;
         d.set_item(
             "rule_logits",
-            export_f64_slice_as_device_column(py, prov, dev_out.rule_logits)?,
+            export_f64_slice_as_device_column(py, prov, dev_out.rule_logits, retained_ref)?,
         )?;
         d.set_item(
             "rule_weights",
-            export_f64_slice_as_device_column(py, prov, dev_out.rule_weights)?,
+            export_f64_slice_as_device_column(py, prov, dev_out.rule_weights, retained_ref)?,
         )?;
         return Ok(d.into());
     }
 
+    let _metadata_upload = dev_out.metadata_upload;
     let init_loss = download_f64_slice(prov, dev_out.initial_loss)?;
     let final_loss = download_f64_slice(prov, dev_out.final_loss)?;
     d.set_item("initial_loss", init_loss[0])?;

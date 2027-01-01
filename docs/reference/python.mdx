@@ -1546,11 +1546,19 @@ backpropagation, both `CompiledIlpProgram` and top-level `pyxlog` expose:
   reverse-mode gradients with respect to rule weights, rule logits, and input fact
   probabilities (`grad_fact_probs`, exported as CUDA DLPack tensors when
   `return_dlpack_grads=True`).
-- `evaluate_soft_ensemble_vjp(relations, query_pairs, rules, rule_logits, upstream_grad_pred, *, semantics="noisy_or", beta=10.0, l1_penalty=0.0, return_dlpack_grads=False)` —
+- `evaluate_soft_ensemble_vjp(relations, query_pairs, rules, rule_logits, upstream_grad_pred, *, semantics="noisy_or", beta=10.0, l1_penalty=0.0, return_dlpack_grads=False, return_dlpack_outputs=False, backend="auto", device=0)` —
   propagates an arbitrary upstream cotangent `dL/dpred[q]` into rule and input-fact
-  gradients without requiring BCE supervision labels.
-- `fit_soft_rule_ensemble(relations, queries, rules, *, initial_logits=None, semantics="noisy_or", beta=10.0, learning_rate=0.05, steps=100, l1_penalty=0.0)` —
-  optimizes ensemble rule logits with Adam over smoothed BCE + L1 penalty.
+  gradients without requiring BCE supervision labels. Supports binary topologies
+  (`"chain"`, `"star"`, `"fanout"`, `"fanin"`) and `"diag_proj"` (`("diag_proj", left_rel)`).
+  With `backend="auto"`, any CUDA DLPack input or `return_dlpack_outputs=True` runs on GPU
+  with zero D2H and strictly requires `uint64` entity IDs and `float64` probabilities/logits/cotangents
+  (use `backend="cpu"` to download and widen `int64`/`int32`/`uint32` or `float32` tensors).
+  With `return_dlpack_outputs=True`, outputs are stream-ordered DLPack views (`__dlpack__(stream=...)`)
+  that retain imported foreign input buffers until all returned device outputs are released.
+- `fit_soft_rule_ensemble(relations, queries, rules, *, initial_logits=None, semantics="noisy_or", beta=10.0, learning_rate=0.05, steps=100, l1_penalty=0.0, return_dlpack_outputs=False, backend="auto", device=0)` —
+  optimizes ensemble rule logits (including `"diag_proj"` rules) with Adam over smoothed BCE + L1 penalty,
+  following the same `backend`, strict `uint64`/`float64` GPU dtype, and stream-ordered
+  `return_dlpack_outputs=True` contract as `evaluate_soft_ensemble_vjp`.
 
 See [Bounded exact induction and soft-ILP](/neural/exact-induction) for full runnable
 examples.
