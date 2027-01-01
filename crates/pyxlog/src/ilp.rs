@@ -624,11 +624,17 @@ impl CompiledIlpProgram {
             .collect()
     }
 
-    /// Upload candidate (i,j,k) -> index mapping. Called once per attempt.
+    /// Assign one ID per distinct candidate, in the supplied order.
     pub fn set_candidate_map(&mut self, candidates: Vec<(u32, u32, u32)>) -> PyResult<()> {
+        let count = u32::try_from(candidates.len())
+            .map_err(|_| PyValueError::new_err("candidate count exceeds u32::MAX"))?;
         let mut map = HashMap::with_capacity(candidates.len());
-        for (cidx, &(i, j, k)) in candidates.iter().enumerate() {
-            map.insert((i, j, k), cidx as u32);
+        for (id, &candidate) in (0..count).zip(&candidates) {
+            if let Some(first) = map.insert(candidate, id) {
+                return Err(PyValueError::new_err(format!(
+                    "duplicate candidate {candidate:?} at positions {first} and {id}"
+                )));
+            }
         }
         self.candidate_map = Some(map);
         self.candidate_order = Some(candidates);

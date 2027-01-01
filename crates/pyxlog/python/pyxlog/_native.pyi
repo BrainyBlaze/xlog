@@ -3169,7 +3169,11 @@ class CompiledIlpProgram:
     # ------------------------------------------------------------------
 
     def set_candidate_map(self, candidates: list[tuple[int, int, int]]) -> None:
-        """Upload the ``(i, j, k)`` → candidate-index mapping.  Call once per attempt."""
+        """Assign candidate IDs in list order once per attempt.
+
+        A repeated ``(i, j, k)`` raises ``ValueError`` and leaves the previous
+        mapping and selection order intact.
+        """
         ...
 
     def candidate_map_len(self) -> int:
