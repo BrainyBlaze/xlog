@@ -1925,6 +1925,9 @@ class GpuContext:
     def sat_session(
         self, clauses: Sequence[Sequence[int]], *, num_vars: Optional[int] = None
     ) -> GpuSatSession: ...
+    def host_transfer_stats(self) -> dict[str, int]:
+        """Shared payload, metadata, kernel launch and observation counters."""
+        ...
     def memory_stats(self) -> dict[str, Any]: ...
 
 class LogicProgram:
@@ -2153,8 +2156,9 @@ class LogicRelationSession:
         """Compute the upper bound minus the lower bound on CUDA without consuming the snapshot.
 
         Only the prefix selected by row_count is valid. The result owns its
-        storage independently of the session. Computing the difference can
-        read scalar counts. Exporting the columns leaves row_count on CUDA.
+        storage independently of the session. The difference keeps counts
+        on CUDA for certified sorted sets. Sorting other inputs can read
+        scalar counts. Exporting the columns leaves row_count on CUDA.
         """
         ...
 

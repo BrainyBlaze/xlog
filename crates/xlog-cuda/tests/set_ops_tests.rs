@@ -126,6 +126,177 @@ fn buffer_with_row_cap(
     CudaBuffer::from_columns(vec![col.into()], row_cap, d_num_rows, schema)
 }
 
+fn device_only_diff(provider: &CudaKernelProvider, a: &CudaBuffer, b: &CudaBuffer) -> CudaBuffer {
+    let transfers = provider.begin_resident_host_transfer_scope();
+    let before = provider.host_launch_metadata_transfer_stats();
+    let diff = provider.diff_full_row(a, b).unwrap();
+    let after = provider.host_launch_metadata_transfer_stats();
+    let stats = transfers.snapshot();
+    assert_eq!(stats.tracked_htod_calls, 0);
+    assert_eq!(stats.tracked_dtoh_calls, 0);
+    assert_eq!(stats.provider_dtoh_calls, 0);
+    assert_eq!(stats.final_dtoh_calls, 0);
+    assert_eq!(stats.untracked_metadata_dtoh_calls, 0);
+    assert_eq!(stats.deterministic_dtoh_violations, 0);
+    assert_eq!(before.htod_calls, after.htod_calls);
+    assert_eq!(before.htod_bytes, after.htod_bytes);
+    assert!(diff.canonical_full_row_set_certified());
+    diff
+}
+
+fn assert_zero_padding(provider: &CudaKernelProvider, result: &CudaBuffer, count: usize) {
+    for (index, column) in result.columns().iter().enumerate() {
+        let width = result.schema().column_type(index).unwrap().size_bytes();
+        let mut bytes = vec![0xff; result.num_rows() as usize * width];
+        provider
+            .device()
+            .inner()
+            .dtoh_sync_copy_into(column, &mut bytes)
+            .unwrap();
+        assert!(
+            bytes[count * width..].iter().all(|&b| b == 0),
+            "padding in column {index}"
+        );
+    }
+}
+
+#[test]
+fn difference_uses_device_prefixes_even_when_all_rows_cancel() {
+    let Some(provider) = setup_provider() else {
+        return;
+    };
+    let schema = Schema::new(vec![("value".into(), ScalarType::U32)]);
+    let make = |rows: &[u32], count| {
+        let mut b = buffer_with_row_cap(&provider, rows, 1025, count, schema.clone());
+        b.certify_canonical_col0_strictly_ascending();
+        b
+    };
+    let a = make(&[2, 3, 7, 9, 11], 4);
+    let b = make(&[2, 3, 7], 2);
+    let partial = device_only_diff(&provider, &a, &b);
+    assert_eq!(partial.cached_row_count(), None);
+    let empty = device_only_diff(&provider, &partial, &a);
+    let identity = device_only_diff(&provider, &a, &empty);
+    drop((a, b));
+    for (result, expected) in [
+        (&partial, &[7, 9][..]),
+        (&empty, &[]),
+        (&identity, &[2, 3, 7, 9]),
+    ] {
+        assert!(result.canonical_col0_strictly_ascending());
+        assert_eq!(
+            provider.download_column::<u32>(result, 0).unwrap(),
+            expected
+        );
+        assert_zero_padding(&provider, result, expected.len());
+    }
+}
+
+#[test]
+fn difference_of_nullary_sets_uses_device_truth() {
+    let Some(provider) = setup_provider() else {
+        return;
+    };
+    let unit = |truth| {
+        let mut buffer = CudaBuffer::from_columns(
+            Vec::new(),
+            1,
+            device_row_count(&provider, truth),
+            Schema::new(vec![]),
+        );
+        buffer.certify_canonical_full_row_set();
+        buffer
+    };
+    for (a, b, n) in [(0, 0, 0), (0, 1, 0), (1, 0, 1), (1, 1, 0)] {
+        let result = device_only_diff(&provider, &unit(a), &unit(b));
+        assert_eq!(result.arity(), 0);
+        assert_eq!(host_row_count(&provider, &result), n);
+    }
+}
+
+#[test]
+fn wide_difference_restricts_each_search_to_the_matching_prefix() {
+    let Some(provider) = setup_provider() else {
+        return;
+    };
+    // Equal prefixes extend over two groups. Each side ends with one padded key.
+    let make = |rows: &[(u64, i32, u32)]| {
+        let mut fields = Vec::new();
+        let mut bytes = Vec::new();
+        for index in 0..33 {
+            let (ty, data): (ScalarType, Vec<u8>) = match index {
+                0 => (
+                    ScalarType::U64,
+                    rows.iter().flat_map(|r| r.0.to_le_bytes()).collect(),
+                ),
+                16 => (
+                    ScalarType::I32,
+                    rows.iter().flat_map(|r| r.1.to_le_bytes()).collect(),
+                ),
+                32 => (
+                    ScalarType::F32,
+                    rows.iter().flat_map(|r| r.2.to_le_bytes()).collect(),
+                ),
+                _ => (ScalarType::Bool, vec![1; rows.len()]),
+            };
+            fields.push((format!("key{index}"), ty));
+            bytes.push(data);
+        }
+        let slices = bytes.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let mut buf = provider
+            .create_buffer_from_slices(&slices, Schema::new(fields))
+            .unwrap();
+        let n = rows.len() as u32 - 1;
+        provider
+            .device()
+            .inner()
+            .htod_sync_copy_into(&[n], buf.num_rows_device_mut())
+            .unwrap();
+        buf.certify_canonical_full_row_set();
+        buf
+    };
+    let neg_zero = (-0.0f32).to_bits();
+    let nan = 0x7fc0_0001;
+    let a = make(&[
+        (4, -2, neg_zero),
+        (4, -2, 0),
+        (4, -2, nan),
+        (4, -2, nan + 1),
+        (4, -1, 0),
+        (4, 5, 0),
+        (5, 0, 0),
+        (6, 3, 0),
+        (9, 9, 0),
+    ]);
+    let b = make(&[
+        (4, -2, 0),
+        (4, -2, nan),
+        (4, 0, 0),
+        (4, 5, 0),
+        (5, -1, 0),
+        (7, 0, 0),
+        (6, 3, 0),
+    ]);
+    let result = device_only_diff(&provider, &a, &b);
+    drop((a, b));
+    assert_eq!(
+        provider.download_column::<u64>(&result, 0).unwrap(),
+        [4, 4, 4, 5, 6]
+    );
+    assert_eq!(
+        provider.download_column::<i32>(&result, 16).unwrap(),
+        [-2, -2, -1, 0, 3]
+    );
+    let bits = provider
+        .download_column::<f32>(&result, 32)
+        .unwrap()
+        .into_iter()
+        .map(f32::to_bits)
+        .collect::<Vec<_>>();
+    assert_eq!(bits, [neg_zero, nan + 1, 0, 0, 0]);
+    assert_zero_padding(&provider, &result, 5);
+}
+
 fn buffer_i64_triples(provider: &CudaKernelProvider, rows: &[(i64, i64, i64)]) -> CudaBuffer {
     let c0: Vec<i64> = rows.iter().map(|r| r.0).collect();
     let c1: Vec<i64> = rows.iter().map(|r| r.1).collect();
@@ -725,12 +896,18 @@ fn test_union_many_gpu_single_certified_set_avoids_metadata_read_and_rededup() {
         "cached set reuse must stay on device"
     );
     assert_eq!(provider.untracked_metadata_dtoh_count(), 0);
+    assert_eq!(provider.memory().alloc_count(), 0);
     assert_eq!(
-        provider.memory().alloc_count(),
-        (set.arity() + 1) as u64,
-        "the fast path should only clone columns and the device row count"
+        *result.column(0).unwrap().device_ptr(),
+        *set.column(0).unwrap().device_ptr()
     );
+    assert_eq!(
+        *result.num_rows_device().device_ptr(),
+        *set.num_rows_device().device_ptr()
+    );
+    assert_eq!(result.cached_row_count(), set.cached_row_count());
     assert!(result.canonical_full_row_set_certified());
+    drop((set, empty, bag));
     assert_eq!(
         provider.download_column::<u32>(&result, 0).unwrap(),
         vec![1, 2, 3]
@@ -1039,6 +1216,7 @@ fn test_diff_gpu_zero_arity() {
     // unit - empty = unit
     let d1 = provider.diff_gpu(&unit, &empty).unwrap();
     assert_eq!(host_row_count(&provider, &d1), 1);
+    assert!(d1.canonical_full_row_set_certified());
 
     // unit - unit = empty
     let d2 = provider.diff_gpu(&unit, &unit).unwrap();

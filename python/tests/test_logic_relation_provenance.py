@@ -1599,7 +1599,8 @@ def _read_device_table(result):
 
 
 def test_undefined_buffer_preserves_the_snapshot_and_owns_its_cuda_views():
-    session = _session(
+    context = pyxlog.GpuContext(memory_mb=512)
+    session = context.compile_logic(
         """
         #pragma epistemic_mode = faeel
         pred edge(u32, u32, u32).
@@ -1607,7 +1608,7 @@ def test_undefined_buffer_preserves_the_snapshot_and_owns_its_cuda_views():
         cyc(K, X) :- edge(K, X, Y), not know cyc(K, Y).
         ?- cyc(K, X).
         """
-    )
+    ).session()
     edges = [(7, 1, 2), (7, 2, 1), (19, 2, 1)]
     session.put_relation_rows("edge", [list(map(str, row)) for row in edges])
     with pytest.raises(RuntimeError, match="evaluate"):
@@ -1623,12 +1624,12 @@ def test_undefined_buffer_preserves_the_snapshot_and_owns_its_cuda_views():
     child.reset_deterministic_d2h_violations()
     child.set_strict_deterministic_d2h(True)
     try:
+        before = context.host_transfer_stats()
         table = child.undefined_buffer("cyc")
-        reads = child.untracked_metadata_dtoh_count()
         with torch.cuda.stream(stream):
             columns, count = _import_device_table(table)
             saved = ([col.clone() for col in columns], count.clone())
-        assert child.untracked_metadata_dtoh_count() == reads
+        assert context.host_transfer_stats() == before
         assert child.host_transfer_stats()["dtoh_calls"] == 0
         assert child.deterministic_d2h_violation_count() == 0
     finally:
@@ -1636,6 +1637,9 @@ def test_undefined_buffer_preserves_the_snapshot_and_owns_its_cuda_views():
     stream.synchronize()
     expected = [(7, 1), (7, 2)]
     assert _read_device_table(saved) == expected
+    assert table.capacity >= len(expected) + 1
+    for col in saved[0]:
+        assert not col.view(torch.int32)[len(expected) :].any().item()
     for col in columns:
         col.view(torch.int32).fill_(99)
     count.zero_()
@@ -1645,7 +1649,7 @@ def test_undefined_buffer_preserves_the_snapshot_and_owns_its_cuda_views():
     child.delete_relation("edge", [_witness_column([value]) for value in (7, 2, 1)])
     assert child.undefined_tuples("cyc") == []
     assert session.undefined_tuples("cyc") == expected
-    del session, child
+    del session, child, context
     gc.collect()
     assert _read_device_table(held) == expected
 
@@ -1682,6 +1686,62 @@ def test_undefined_buffer_preserves_empty_schemas_and_nullary_truth():
     assert result.columns == ()
     assert torch.from_dlpack(result.row_count).item() == 1
     assert nullary.undefined_tuples("p") == [()]
+
+
+def test_signed_evidence_keeps_all_four_states_distinct_across_a_fork():
+    context = pyxlog.GpuContext(memory_mb=512)
+    program = context.compile_logic(
+        """
+        pred domain(u32, u32).
+        pred support(u32, u32).
+        pred opposition(u32, u32).
+        pred state(u32, u32, u32).
+        state(S, X, 0) :- domain(S, X), not support(S, X), not opposition(S, X).
+        state(S, X, 1) :- domain(S, X), support(S, X), not opposition(S, X).
+        state(S, X, 2) :- domain(S, X), not support(S, X), opposition(S, X).
+        state(S, X, 3) :- domain(S, X), support(S, X), opposition(S, X).
+        ?- state(S, X, V).
+        """
+    )
+    parent = program.session()
+
+    def put(name, rows):
+        parent.put_relation_rows(name, [list(map(str, row)) for row in sorted(rows)])
+
+    def columns(rows):
+        return [_witness_column(values) for values in zip(*sorted(rows))]
+
+    # Each key describes one transition from its first coordinate to its second.
+    keys = [(old, new) for old in range(4) for new in range(4)]
+    put("domain", keys)
+    updates = []
+    for name, bit in (("support", 1), ("opposition", 2)):
+        initial = {key for key in keys if key[0] & bit}
+        final = {key for key in keys if key[1] & bit}
+        put(name, initial | {(4, 1)})  # Evidence outside the domain has no state.
+        updates.append(
+            {
+                "name": name,
+                "insert_columns": columns(final - initial),
+                "delete_columns": columns(initial - final),
+            }
+        )
+    parent.evaluate()
+    child = _checked_fork(parent)
+    child.apply_relation_delta_batch(updates)
+    child.evaluate()
+
+    def states(session):
+        bounds = session.take_device_bounds(["state"])["state"]
+        assert bounds.lower is bounds.upper
+        return _import_device_table(bounds.lower)
+
+    before = context.host_transfer_stats()
+    updated = states(child)
+    original = states(parent)
+    assert context.host_transfer_stats() == before
+    assert _read_device_table(updated) == [(old, new, new) for old, new in keys]
+    assert _read_device_table(original) == [(old, new, old) for old, new in keys]
 
 
 def test_take_device_bounds_separates_scenarios_streams_and_lifetimes():
@@ -1932,6 +1992,25 @@ def test_conflicting_scenario_rejects_the_whole_batch_before_a_filtered_retry(si
     assert {tuple(map(int, row)) for row in session.export_relation_rows("selected")} == expected
     assert session.undefined_tuples("selected") == []
     assert _exported_rows(session, "anchor") == [(7, 42)]
+
+
+@pytest.mark.parametrize("delete_first", [False, True])
+def test_batch_partial_cancellation_counts_only_survivors(delete_first):
+    session = _session()
+    old, shared, first, second = [(1, 2, 3, time) for time in range(4)]
+    session.put_relation("transfer", _transfer_columns([old]))
+    updates = [
+        {"name": "transfer", "insert_columns": _transfer_columns([first, shared, second])},
+        {"name": "transfer", "delete_columns": _transfer_columns([shared, old])},
+    ]
+    if delete_first:
+        updates.reverse()
+    stats = session.apply_relation_delta_batch(updates)
+    assert stats["changed_relation_names"] == ["transfer"]
+    assert stats["canceled_rows"] == 1
+    assert stats["insert_rows"] == stats["coalesced_insert_rows"] == 2
+    assert stats["delete_rows"] == stats["coalesced_delete_rows"] == 1
+    assert _exported_rows(session, "transfer") == [first, second]
 
 
 def test_batch_complete_cancellation_is_a_data_metadata_generation_noop():

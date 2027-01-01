@@ -501,64 +501,93 @@ extern "C" __global__ __launch_bounds__(1024, 1) void small_sort_full_row_indice
     }
 }
 
-// Mark rows of sorted, deduped buffer `a` that do NOT appear in sorted,
-// deduped buffer `b`. Each thread handles one a-row and performs a binary
-// search over b's row space using the typed per-column comparator above,
-// which agrees with the multi-column sort's order convention. The probe
-// converges because the buffers were sorted with the same convention; the
-// equality result is the same as bytewise equality (totalOrder
-// normalization is bijective, so distinct bit patterns map to distinct
-// ordered keys).
-//
-// keep_mask[t] = 1 iff a[t] is NOT found in b.
+// Pass addresses as launch parameters. Each group refines the interval of
+// right rows equal on every preceding column in the canonical sort order.
+constexpr uint32_t DIFF_COLUMNS_PER_GROUP = 16;
+struct DiffColumns {
+    const uint8_t* left[DIFF_COLUMNS_PER_GROUP];
+    const uint8_t* right[DIFF_COLUMNS_PER_GROUP];
+    uint8_t widths[DIFF_COLUMNS_PER_GROUP];
+    uint8_t types[DIFF_COLUMNS_PER_GROUP];
+};
+static_assert(sizeof(DiffColumns) == 288 && alignof(DiffColumns) == 8,
+              "DiffColumns must match the Rust launch layout");
+
+__device__ __forceinline__ int32_t compare_diff_group(
+    const DiffColumns& columns, uint32_t count, uint32_t row, uint32_t probe
+) {
+    for (uint32_t c = 0; c < count; ++c) {
+        const uint32_t width = columns.widths[c];
+        const int32_t cmp = xlog_typed_cmp_cell(
+            columns.left[c] + (uint64_t)row * width,
+            columns.right[c] + (uint64_t)probe * width,
+            columns.types[c]);
+        if (cmp != 0) return cmp;
+    }
+    return 0;
+}
+
+// A final group only needs an equality test. Earlier groups keep all ties
+// for the next launch, since the remaining columns can still differ.
+__device__ __forceinline__ bool narrow_diff_range(
+    const DiffColumns& columns, uint32_t count, uint32_t row, bool last,
+    uint32_t& lo, uint32_t& hi
+) {
+    const uint32_t end = hi;
+    while (lo < hi) {
+        const uint32_t mid = lo + ((hi - lo) >> 1);
+        const int32_t cmp = compare_diff_group(columns, count, row, mid);
+        if (cmp == 0 && last) return true;
+        if (cmp > 0) lo = mid + 1;
+        else hi = mid;
+    }
+    if (last) return false;
+
+    uint32_t upper = lo;
+    hi = end;
+    while (upper < hi) {
+        const uint32_t mid = upper + ((hi - upper) >> 1);
+        if (compare_diff_group(columns, count, row, mid) < 0) hi = mid;
+        else upper = mid + 1;
+    }
+    return false;
+}
+
+// Set keep_mask[row] iff this row of the left set has no match in the right.
+// Both counts are logical device lengths. Unused capacity must never match.
 extern "C" __global__ void mark_diff_full_row_typed_sorted(
-    const uint64_t* __restrict__ a_col_ptrs,
-    const uint64_t* __restrict__ b_col_ptrs,
-    const uint32_t* __restrict__ col_sizes,
-    const uint8_t* __restrict__ col_types,
-    uint32_t num_cols,
-    const uint32_t* __restrict__ num_a_device,
-    uint32_t num_b,
+    const __grid_constant__ DiffColumns columns,
+    uint32_t first_column,
+    uint32_t arity,
+    const uint32_t* num_a_device,
     uint32_t a_cap,
+    const uint32_t* num_b_device,
+    uint32_t b_cap,
+    uint64_t* __restrict__ ranges,
     uint8_t* __restrict__ keep_mask
 ) {
-    uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
     if (row >= a_cap) return;
-
-    uint32_t num_a = *num_a_device;
-    if (num_a > a_cap) num_a = a_cap;
-    if (row >= num_a) {
+    if (row >= *num_a_device) {
         keep_mask[row] = 0;
         return;
     }
 
-    if (num_b == 0) {
-        keep_mask[row] = 1;
-        return;
+    const uint32_t remaining = arity - first_column;
+    const bool last = remaining <= DIFF_COLUMNS_PER_GROUP;
+    const uint32_t count = last ? remaining : DIFF_COLUMNS_PER_GROUP;
+    uint32_t lo = 0;
+    uint32_t hi = *num_b_device;
+    if (hi > b_cap) hi = b_cap;
+    if (first_column != 0) {
+        const uint64_t range = ranges[row];
+        lo = (uint32_t)range;
+        hi = (uint32_t)(range >> 32);
     }
-
-    int32_t lo = 0;
-    int32_t hi = (int32_t)num_b;
-    while (lo < hi) {
-        int32_t mid = lo + ((hi - lo) >> 1);
-        int32_t cmp = 0;
-        for (uint32_t c = 0; c < num_cols; c++) {
-            const uint8_t* a_col = (const uint8_t*)(uintptr_t)a_col_ptrs[c];
-            const uint8_t* b_col = (const uint8_t*)(uintptr_t)b_col_ptrs[c];
-            uint32_t sz = col_sizes[c];
-            const uint8_t* a_cell = a_col + (uint64_t)row * sz;
-            const uint8_t* b_cell = b_col + (uint64_t)mid * sz;
-            cmp = xlog_typed_cmp_cell(a_cell, b_cell, col_types[c]);
-            if (cmp != 0) break;
-        }
-        if (cmp < 0) {
-            hi = mid;
-        } else if (cmp > 0) {
-            lo = mid + 1;
-        } else {
-            keep_mask[row] = 0;
-            return;
-        }
+    const bool found = narrow_diff_range(columns, count, row, last, lo, hi);
+    if (last) {
+        keep_mask[row] = !found;
+    } else {
+        ranges[row] = ((uint64_t)hi << 32) | lo;
     }
-    keep_mask[row] = 1;
 }
