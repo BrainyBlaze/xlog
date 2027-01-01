@@ -14,7 +14,164 @@ use std::cell::Cell;
 use xlog_core::{CompilationAllocationScope, RelId, Result, ScalarType, Schema, XlogError};
 use xlog_ir::{ConstValue, ExecutionPlan, Expr, JoinType, ProjectExpr, RirNode};
 
-const RESIDENT_GRAPH_MAX_INTERMEDIATE_ARITY: usize = 17;
+pub(crate) const RESIDENT_GRAPH_MAX_INTERMEDIATE_ARITY: usize = 17;
+
+#[derive(Clone, Copy)]
+struct ResidentRuleLocation {
+    scc_index: usize,
+    rule_index: usize,
+    recursive: bool,
+}
+
+/// Columns needed by a consumer, in logical order. The physical limit bounds
+/// the set size, not the original column numbers. A larger requirement keeps
+/// the whole row so that the normal width check rejects it. No heap storage
+/// escapes the compiler's allocation accounting during route inspection.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum ResidentColumns {
+    #[default]
+    All,
+    Selected {
+        indices: [usize; RESIDENT_GRAPH_MAX_INTERMEDIATE_ARITY],
+        len: usize,
+    },
+}
+
+impl ResidentColumns {
+    fn empty() -> Self {
+        Self::Selected {
+            indices: [0; RESIDENT_GRAPH_MAX_INTERMEDIATE_ARITY],
+            len: 0,
+        }
+    }
+
+    fn include(&mut self, column: usize) {
+        let Self::Selected { indices, len } = self else {
+            return;
+        };
+        let Err(at) = indices[..*len].binary_search(&column) else {
+            return;
+        };
+        if *len == indices.len() {
+            *self = Self::All;
+            return;
+        }
+        indices.copy_within(at..*len, at + 1);
+        indices[at] = column;
+        *len += 1;
+    }
+
+    fn include_predicate(&mut self, predicate: &Expr) {
+        match predicate {
+            Expr::Column(column) => self.include(*column),
+            Expr::Const(_) => {}
+            Expr::Compare { left, right, .. } => {
+                self.include_predicate(left);
+                self.include_predicate(right);
+            }
+            Expr::And(terms) => {
+                for term in terms {
+                    self.include_predicate(term);
+                }
+            }
+            _ => *self = Self::All,
+        }
+    }
+
+    pub(crate) fn keeps(&self, column: usize) -> bool {
+        match self {
+            Self::All => true,
+            Self::Selected { indices, len } => indices[..*len].binary_search(&column).is_ok(),
+        }
+    }
+
+    pub(crate) fn physical(&self, column: usize) -> Result<usize> {
+        match self {
+            Self::All => Ok(column),
+            Self::Selected { indices, len } => {
+                indices[..*len].binary_search(&column).map_err(|_| {
+                    XlogError::Execution(format!("resident input column {column} was not retained"))
+                })
+            }
+        }
+    }
+
+    pub(crate) fn width(&self, arity: usize) -> usize {
+        match self {
+            Self::All => arity,
+            Self::Selected { len, .. } => *len,
+        }
+    }
+
+    /// Set operations compare complete rows. Only pass requirements through
+    /// operators that preserve row multiplicity when extra columns disappear.
+    pub(crate) fn unary_input(mut self, node: &RirNode) -> Self {
+        match node {
+            RirNode::Filter { predicate, .. } => {
+                self.include_predicate(predicate);
+                self
+            }
+            RirNode::Project { columns, .. } => {
+                let mut needed = Self::empty();
+                for (i, expression) in columns.iter().enumerate() {
+                    if self.keeps(i) {
+                        if let ProjectExpr::Column(column) = expression {
+                            needed.include(*column);
+                        }
+                    }
+                }
+                needed
+            }
+            _ => Self::All,
+        }
+    }
+
+    pub(crate) fn join_inputs(
+        &self,
+        left_arity: usize,
+        left_keys: &[usize],
+        right_keys: &[usize],
+        kind: JoinType,
+    ) -> (Self, Self) {
+        let (mut left, mut right) = match self {
+            Self::All if kind == JoinType::Semi => (Self::All, Self::empty()),
+            Self::All => return (Self::All, Self::All),
+            Self::Selected { indices, len } => {
+                let mut left = Self::empty();
+                let mut right = Self::empty();
+                for &column in &indices[..*len] {
+                    if column < left_arity {
+                        left.include(column);
+                    } else {
+                        right.include(column - left_arity);
+                    }
+                }
+                (left, right)
+            }
+        };
+        for &key in left_keys {
+            left.include(key);
+        }
+        for &key in right_keys {
+            right.include(key);
+        }
+        (left, right)
+    }
+}
+
+pub(crate) fn resident_join_keys_supported(
+    left: &Schema,
+    right: &Schema,
+    left_keys: &[usize],
+    right_keys: &[usize],
+) -> bool {
+    (1..=RESIDENT_GRAPH_MAX_INTERMEDIATE_ARITY).contains(&left_keys.len())
+        && left_keys.len() == right_keys.len()
+        && left_keys.iter().zip(right_keys).all(|(&l, &r)| {
+            left.column_type(l)
+                .is_some_and(|ty| resident_scalar_supported(ty) && Some(ty) == right.column_type(r))
+        })
+}
 
 #[derive(Clone, Default)]
 struct ResidentAllocationOwner(Option<Arc<dyn Send + Sync>>);
@@ -870,10 +1027,13 @@ impl ResidentGraphRouteCertificate {
             for (rule_index, rule) in rules.iter().enumerate() {
                 certificate.visit(
                     catalog,
-                    scc_index,
-                    rule_index,
-                    scc.is_recursive,
+                    ResidentRuleLocation {
+                        scc_index,
+                        rule_index,
+                        recursive: scc.is_recursive,
+                    },
                     &rule.body,
+                    ResidentColumns::All,
                     "primary/root",
                     scope,
                 )?;
@@ -960,14 +1120,13 @@ impl ResidentGraphRouteCertificate {
     fn visit(
         &mut self,
         catalog: &ResidentGraphSchemaCatalog,
-        scc_index: usize,
-        rule_index: usize,
-        recursive: bool,
+        location: ResidentRuleLocation,
         node: &RirNode,
+        required: ResidentColumns,
         path: &str,
         scope: &mut Option<&mut CompilationAllocationScope<'_>>,
     ) -> Result<()> {
-        self.validate_node_route(catalog, node, path, scope)?;
+        self.validate_node_route(catalog, node, required, path, scope)?;
         let scan_schema = match node {
             RirNode::Scan { rel } => match catalog.descriptor(*rel, scope)? {
                 Some(descriptor) => descriptor,
@@ -982,28 +1141,46 @@ impl ResidentGraphRouteCertificate {
             _ => ResidentText::empty(),
         };
         let node_descriptor = resident_node_descriptor(node, scope)?;
+        let ResidentRuleLocation {
+            scc_index,
+            rule_index,
+            recursive,
+        } = location;
         self.insert_descriptor(resident_text(scope, format_args!(
             "scc={scc_index};rule={rule_index};recursive={recursive};path={path};node={node_descriptor};scan_schema={scan_schema}"
         ))?, scope)?;
+        // Keep path construction and the shared rule context out of each
+        // match arm. Deep plans reuse this small recursive frame.
+        let visit = |this: &mut Self,
+                     input: &RirNode,
+                     columns: &ResidentColumns,
+                     suffix: std::fmt::Arguments<'_>,
+                     scope: &mut Option<&mut CompilationAllocationScope<'_>>| {
+            let child_path = resident_text(scope, format_args!("{path}/{suffix}"))?;
+            this.visit(catalog, location, input, *columns, &child_path.value, scope)
+        };
         match node {
             RirNode::Unit | RirNode::Scan { .. } => {}
             RirNode::Filter { input, .. }
             | RirNode::Project { input, .. }
-            | RirNode::Distinct { input, .. } => self.visit(
-                catalog,
-                scc_index,
-                rule_index,
-                recursive,
+            | RirNode::Distinct { input, .. } => visit(
+                self,
                 input,
-                &resident_text(scope, format_args!("{path}/input"))?.value,
+                &required.unary_input(node),
+                format_args!("input"),
                 scope,
             )?,
             RirNode::Join {
                 left,
                 right,
                 join_type,
-                ..
+                left_keys,
+                right_keys,
             } => {
+                let left_arity = node_schema_core(catalog, left, scope)?
+                    .map_or(0, |schema| schema.schema.arity());
+                let (left_columns, right_columns) =
+                    required.join_inputs(left_arity, left_keys, right_keys, *join_type);
                 if !matches!(join_type, JoinType::Inner | JoinType::Semi) {
                     self.push_decline(
                         ResidentGraphDeclineReason::UnsupportedJoin {
@@ -1014,24 +1191,8 @@ impl ResidentGraphRouteCertificate {
                         scope,
                     )?;
                 }
-                self.visit(
-                    catalog,
-                    scc_index,
-                    rule_index,
-                    recursive,
-                    left,
-                    &resident_text(scope, format_args!("{path}/left"))?.value,
-                    scope,
-                )?;
-                self.visit(
-                    catalog,
-                    scc_index,
-                    rule_index,
-                    recursive,
-                    right,
-                    &resident_text(scope, format_args!("{path}/right"))?.value,
-                    scope,
-                )?;
+                visit(self, left, &left_columns, format_args!("left"), scope)?;
+                visit(self, right, &right_columns, format_args!("right"), scope)?;
             }
             RirNode::ChainJoin {
                 left,
@@ -1039,65 +1200,52 @@ impl ResidentGraphRouteCertificate {
                 fallback,
                 ..
             } => {
-                self.visit(
-                    catalog,
-                    scc_index,
-                    rule_index,
-                    recursive,
+                visit(
+                    self,
                     left,
-                    &resident_text(scope, format_args!("{path}/primary/left"))?.value,
+                    &ResidentColumns::All,
+                    format_args!("primary/left"),
                     scope,
                 )?;
-                self.visit(
-                    catalog,
-                    scc_index,
-                    rule_index,
-                    recursive,
+                visit(
+                    self,
                     right,
-                    &resident_text(scope, format_args!("{path}/primary/right"))?.value,
+                    &ResidentColumns::All,
+                    format_args!("primary/right"),
                     scope,
                 )?;
-                self.visit(
-                    catalog,
-                    scc_index,
-                    rule_index,
-                    recursive,
+                visit(
+                    self,
                     fallback,
-                    &resident_text(scope, format_args!("{path}/alternative/captured_fallback"))?
-                        .value,
+                    &required,
+                    format_args!("alternative/captured_fallback"),
                     scope,
                 )?;
             }
             RirNode::Union { inputs } => {
                 for (index, input) in inputs.iter().enumerate() {
-                    self.visit(
-                        catalog,
-                        scc_index,
-                        rule_index,
-                        recursive,
+                    visit(
+                        self,
                         input,
-                        &resident_text(scope, format_args!("{path}/input[{index}]"))?.value,
+                        &ResidentColumns::All,
+                        format_args!("input[{index}]"),
                         scope,
                     )?;
                 }
             }
             RirNode::Diff { left, right } => {
-                self.visit(
-                    catalog,
-                    scc_index,
-                    rule_index,
-                    recursive,
+                visit(
+                    self,
                     left,
-                    &resident_text(scope, format_args!("{path}/left"))?.value,
+                    &ResidentColumns::All,
+                    format_args!("left"),
                     scope,
                 )?;
-                self.visit(
-                    catalog,
-                    scc_index,
-                    rule_index,
-                    recursive,
+                visit(
+                    self,
                     right,
-                    &resident_text(scope, format_args!("{path}/right"))?.value,
+                    &ResidentColumns::All,
+                    format_args!("right"),
                     scope,
                 )?;
             }
@@ -1106,54 +1254,40 @@ impl ResidentGraphRouteCertificate {
                 recursive: step,
                 ..
             } => {
-                self.visit(
-                    catalog,
-                    scc_index,
-                    rule_index,
-                    recursive,
+                visit(
+                    self,
                     base,
-                    &resident_text(scope, format_args!("{path}/base"))?.value,
+                    &ResidentColumns::All,
+                    format_args!("base"),
                     scope,
                 )?;
-                self.visit(
-                    catalog,
-                    scc_index,
-                    rule_index,
-                    recursive,
+                visit(
+                    self,
                     step,
-                    &resident_text(scope, format_args!("{path}/recursive"))?.value,
+                    &ResidentColumns::All,
+                    format_args!("recursive"),
                     scope,
                 )?;
             }
             RirNode::MultiWayJoin {
                 inputs, fallback, ..
             } => {
-                self.push_decline(
-                    ResidentGraphDeclineReason::UnsupportedNode {
-                        path: resident_text(scope, format_args!("{path}"))?.into_retained(scope)?,
-                        node: "multi_way_join",
-                    },
-                    scope,
-                )?;
+                // The resident executor runs the captured binary plan. Keep the primary
+                // descriptors in the seal and propagate the consumer into that plan.
                 for (index, input) in inputs.iter().enumerate() {
-                    self.visit(
-                        catalog,
-                        scc_index,
-                        rule_index,
-                        recursive,
+                    visit(
+                        self,
                         input,
-                        &resident_text(scope, format_args!("{path}/primary/input[{index}]"))?.value,
+                        &ResidentColumns::All,
+                        format_args!("primary/input[{index}]"),
                         scope,
                     )?;
                 }
-                self.visit(
-                    catalog,
-                    scc_index,
-                    rule_index,
-                    recursive,
+                visit(
+                    self,
                     fallback,
-                    &resident_text(scope, format_args!("{path}/alternative/captured_fallback"))?
-                        .value,
+                    &required,
+                    format_args!("alternative/captured_fallback"),
                     scope,
                 )?;
             }
@@ -1165,13 +1299,11 @@ impl ResidentGraphRouteCertificate {
                     },
                     scope,
                 )?;
-                self.visit(
-                    catalog,
-                    scc_index,
-                    rule_index,
-                    recursive,
+                visit(
+                    self,
                     input,
-                    &resident_text(scope, format_args!("{path}/input"))?.value,
+                    &ResidentColumns::All,
+                    format_args!("input"),
                     scope,
                 )?;
             }
@@ -1190,13 +1322,25 @@ impl ResidentGraphRouteCertificate {
         &mut self,
         catalog: &ResidentGraphSchemaCatalog,
         node: &RirNode,
+        required: ResidentColumns,
         path: &str,
         scope: &mut Option<&mut CompilationAllocationScope<'_>>,
     ) -> Result<()> {
         let schema = node_schema_core(catalog, node, scope)?;
         let mut unsupported = schema
             .as_ref()
-            .is_some_and(|schema| schema.schema.arity() > RESIDENT_GRAPH_MAX_INTERMEDIATE_ARITY)
+            .is_some_and(|schema| {
+                let arity = schema.schema.arity();
+                let width = match node {
+                    RirNode::Join { .. }
+                    | RirNode::ChainJoin { .. }
+                    | RirNode::MultiWayJoin { .. }
+                    | RirNode::Project { .. }
+                    | RirNode::Filter { .. } => required.width(arity),
+                    _ => arity,
+                };
+                width > RESIDENT_GRAPH_MAX_INTERMEDIATE_ARITY
+            })
             .then_some("intermediate_arity")
             .or_else(|| {
                 schema
@@ -1234,17 +1378,13 @@ impl ResidentGraphRouteCertificate {
                         let Some(right_schema) = node_schema_core(catalog, right, scope)? else {
                             return Ok(None);
                         };
-                        if left_keys.len() != 1 || right_keys.len() != 1 {
-                            return Ok(None);
-                        }
-                        let Some(left_ty) = left_schema.schema.column_type(left_keys[0]) else {
-                            return Ok(None);
-                        };
-                        let Some(right_ty) = right_schema.schema.column_type(right_keys[0]) else {
-                            return Ok(None);
-                        };
-                        Ok((left_ty == right_ty && resident_scalar_supported(left_ty))
-                            .then_some(()))
+                        Ok(resident_join_keys_supported(
+                            &left_schema.schema,
+                            &right_schema.schema,
+                            left_keys,
+                            right_keys,
+                        )
+                        .then_some(()))
                     })()?
                     .is_some();
                     (!compatible).then_some("join_key_layout")
@@ -2392,6 +2532,101 @@ mod tests {
     #[test]
     fn certificate_binds_estimated_memory_peak() {
         assert_mutation_rejected(|plan| plan.est_memory_peak += 1);
+    }
+
+    #[test]
+    fn resident_join_requires_paired_keys_of_the_same_type() {
+        let left = schema(&[("a", ScalarType::U64), ("b", ScalarType::Symbol)]);
+        let right = schema(&[
+            ("s", ScalarType::Symbol),
+            ("a", ScalarType::U64),
+            ("n", ScalarType::U32),
+        ]);
+        let accepts = |l: &[usize], r: &[usize]| resident_join_keys_supported(&left, &right, l, r);
+        assert!(accepts(&[0, 1], &[1, 0]));
+        assert!(accepts(&[1; 17], &[0; 17]));
+        assert!(!accepts(&[], &[]));
+        assert!(!accepts(&[0], &[1, 0]));
+        assert!(!accepts(&[0, 1], &[1, 2]));
+        assert!(!accepts(&[0, usize::MAX], &[1, 0]));
+        assert!(!accepts(&[1; 18], &[0; 18]));
+    }
+
+    #[test]
+    fn only_a_projected_join_can_cross_the_logical_width_limit() {
+        let wide = Schema::new(
+            (0..11)
+                .map(|i| (format!("c{i}"), ScalarType::U32))
+                .collect(),
+        );
+        let catalog = ResidentGraphSchemaCatalog::from_named_schemas([
+            ("first".to_owned(), RelId(1), wide.clone()),
+            ("second".to_owned(), RelId(2), wide),
+        ]);
+        let join = RirNode::Join {
+            left: Box::new(RirNode::Scan { rel: RelId(1) }),
+            right: Box::new(RirNode::Scan { rel: RelId(2) }),
+            left_keys: vec![0, 1, 2],
+            right_keys: vec![2, 1, 0],
+            join_type: JoinType::Inner,
+        };
+        let project = |input| RirNode::Project {
+            input: Box::new(input),
+            columns: vec![ProjectExpr::Column(21), ProjectExpr::Column(10)],
+        };
+        let inspect = |body| {
+            let width = node_schema(&catalog, &body).unwrap().arity();
+            let columns = (0..width)
+                .map(|i| (format!("c{i}"), ScalarType::U32))
+                .collect();
+            let plan = ExecutionPlan {
+                sccs: vec![Scc {
+                    id: 1,
+                    predicates: vec!["result".into()],
+                    is_recursive: false,
+                }],
+                strata: vec![Stratum {
+                    id: 0,
+                    sccs: vec![1],
+                }],
+                rules_by_scc: vec![vec![CompiledRule {
+                    head: "result".into(),
+                    body,
+                    meta: RirMeta {
+                        schema: Schema::new(columns),
+                        ..RirMeta::default()
+                    },
+                }]],
+                generated_query_rules: vec![],
+                est_memory_peak: 0,
+                rel_arities: HashMap::from([(RelId(1), 11), (RelId(2), 11)]),
+            };
+            ResidentGraphRouteCertificate::inspect(&plan, &catalog).unwrap()
+        };
+        let projected = inspect(project(join.clone()));
+        assert!(projected.is_supported(), "{:?}", projected.declines());
+        for body in [
+            join.clone(),
+            project(RirNode::Distinct {
+                input: Box::new(join.clone()),
+                key_cols: (0..22).collect(),
+            }),
+            project(RirNode::Union {
+                inputs: vec![join.clone(), join.clone()],
+            }),
+            project(RirNode::Diff {
+                left: Box::new(join.clone()),
+                right: Box::new(join),
+            }),
+        ] {
+            assert!(inspect(body).declines().iter().any(|reason| matches!(
+                reason,
+                ResidentGraphDeclineReason::UnsupportedNode {
+                    node: "intermediate_arity",
+                    ..
+                }
+            )));
+        }
     }
 
     #[test]

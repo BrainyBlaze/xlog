@@ -111,6 +111,10 @@ fn put_u32_columns(plan: &mut AuthoredPlan, name: &str, columns: &[&[u32]]) {
         .provider
         .create_buffer_from_u32_columns(columns, schema)
         .unwrap_or_else(|error| panic!("failed to upload {name}: {error}"));
+    put_full_row_set(plan, name, uploaded);
+}
+
+fn put_full_row_set(plan: &mut AuthoredPlan, name: &str, uploaded: CudaBuffer) {
     let full_row_keys = (0..uploaded.schema().arity()).collect::<Vec<_>>();
     let buffer = plan
         .executor
@@ -1564,6 +1568,317 @@ fn sequential_filters_share_one_mutable_scan_workspace() {
     );
 }
 
+fn composite_join_program() -> &'static str {
+    r#"
+        pred rows(u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32).
+        pred codes(u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32).
+        pred selected(u32, u32).
+        selected(Y, X) :- rows(A, B, C, D, E, F, G, H, I, J, X), codes(C, B, A, L, M, N, O, P, Q, R, Y), X > Y.
+        ?- selected(Y, X).
+    "#
+}
+
+fn composite_join_inputs(provider: Arc<CudaKernelProvider>) -> AuthoredPlan {
+    let mut plan =
+        compile_authored_plan(provider, composite_join_program(), RuntimeConfig::default());
+    let mut left = vec![&[0, 0, 0, 0][..]; 11];
+    left[0] = &[7, 7, 7, 7];
+    left[1] = &[1, 2, 3, 1];
+    left[2] = &[9, 9, 9, 9];
+    left[3] = &[0, 0, 0, 1];
+    left[10] = &[50, 60, 70, 50];
+    let mut right = vec![&[0, 0, 0, 0, 0][..]; 11];
+    right[0] = &[9, 9, 10, 9, 9];
+    right[1] = &[1, 2, 3, 3, 3];
+    right[2] = &[7, 7, 7, 8, 7];
+    right[10] = &[5, 8, 3, 4, 90];
+    put_u32_columns(&mut plan, "rows", &left);
+    put_u32_columns(&mut plan, "codes", &right);
+    plan
+}
+
+fn assert_projected_join(
+    fixture: &RuntimeFixture,
+    inputs: impl Fn(Arc<CudaKernelProvider>) -> AuthoredPlan,
+    name: &str,
+    expected: Vec<Vec<u32>>,
+) -> super::resident::ResidentGraphPreflightReport {
+    let mut baseline = inputs(fixture.provider.clone());
+    baseline
+        .executor
+        .execute_plan(&baseline.plan)
+        .expect("ordinary join");
+    assert_eq!(download_u32_relation(&baseline.executor, name), expected);
+    drop(baseline);
+
+    let mut authored = inputs(fixture.provider.clone());
+    let certificate = certified(&authored);
+    assert!(certificate.is_supported(), "{:?}", certificate.declines());
+    let prepared = authored
+        .executor
+        .prepare_resident_graph(
+            &authored.plan,
+            &certificate,
+            ResidentGraphPrepareOptions::default(),
+        )
+        .expect("prepare a projected join");
+    let report = prepared.preflight_report().clone();
+    assert_eq!(
+        report.estimated_required_bytes,
+        report.tracked_device_allocation_bytes
+    );
+
+    reset_independent_recorders(fixture);
+    fixture.provider.memory().reset_alloc_count();
+    let allocations = fixture.provider.memory().alloc_count();
+    let synchronized = prepared
+        .launch(&authored.executor)
+        .unwrap()
+        .synchronize_core()
+        .unwrap();
+    assert_core_recorders_are_zero(fixture, allocations);
+    let receipt = synchronized.observe_final_receipt().unwrap();
+    let observed = fixture.provider.final_observation_transfer_stats();
+    assert_eq!(observed.dtoh_calls, 1);
+    assert_eq!(observed.dtoh_bytes, receipt.encoded_len() as u64);
+    receipt.commit(&mut authored.executor).unwrap();
+    assert_eq!(download_u32_relation(&authored.executor, name), expected);
+    report
+}
+
+#[test]
+fn projected_composite_join_matches_ordinary_execution_and_excludes_partial_keys() {
+    let Some(fixture) = runtime_fixture() else {
+        return;
+    };
+    let report = assert_projected_join(
+        &fixture,
+        composite_join_inputs,
+        "selected",
+        vec![vec![5, 8], vec![50, 60]],
+    );
+    assert_eq!(report.max_row_bytes, 2 * 4);
+    assert_eq!(report.filter_descriptor_device_bytes, 3 * 48);
+}
+
+#[test]
+fn full_width_join_key_can_feed_a_constant_without_output_columns() {
+    let Some(fixture) = runtime_fixture() else {
+        return;
+    };
+    for (last, expected) in [(16, vec![7]), (17, vec![])] {
+        let inputs = |provider| {
+            let mut plan = compile_authored_plan(
+                provider,
+                r#"
+        pred first(u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32).
+        pred second(u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32).
+        pred matched(u32).
+        matched(7) :- first(K0, K1, K2, K3, K4, K5, K6, K7, K8, K9, K10, K11, K12, K13, K14, K15, K16),
+                      second(K0, K1, K2, K3, K4, K5, K6, K7, K8, K9, K10, K11, K12, K13, K14, K15, K16).
+        ?- matched(N).
+            "#,
+                RuntimeConfig::default(),
+            );
+            let mut values: Vec<[u32; 1]> = (0..17).map(|k| [k]).collect();
+            fn columns(v: &[[u32; 1]]) -> Vec<&[u32]> {
+                v.iter().map(|x| &x[..]).collect()
+            }
+            put_u32_columns(&mut plan, "first", &columns(&values));
+            values[16] = [last];
+            put_u32_columns(&mut plan, "second", &columns(&values));
+            plan
+        };
+        let report = assert_projected_join(&fixture, inputs, "matched", vec![expected]);
+        assert_eq!(report.filter_descriptor_device_bytes, 16 * 48);
+    }
+}
+
+#[test]
+fn cyclic_join_uses_the_complete_projected_binary_fallback() {
+    let Some(fixture) = runtime_fixture() else {
+        return;
+    };
+    let inputs = |provider| {
+        let mut plan = compile_authored_plan(
+            provider,
+            r#"
+        pred left_edge(u32, u32, u32).
+        pred right_edge(u32, u32, u32).
+        pred link_edge(u32, u32, u32).
+        pred linked(u32, u32).
+        linked(A, C) :- left_edge(S,A,B), right_edge(S,B,C), link_edge(S,C,A).
+        ?- linked(X,Y).
+        "#,
+            RuntimeConfig::default(),
+        );
+        assert!(plan
+            .plan
+            .rules_by_scc
+            .iter()
+            .flatten()
+            .any(|rule| matches!(&rule.body, xlog_ir::RirNode::MultiWayJoin { .. })));
+        put_u32_columns(&mut plan, "left_edge", &[&[1, 2], &[10, 10], &[20, 20]]);
+        put_u32_columns(&mut plan, "right_edge", &[&[1, 2], &[20, 20], &[30, 40]]);
+        put_u32_columns(
+            &mut plan,
+            "link_edge",
+            &[&[1, 1, 2], &[30, 40, 40], &[10, 10, 11]],
+        );
+        plan
+    };
+    assert_projected_join(&fixture, inputs, "linked", vec![vec![10], vec![30]]);
+}
+
+fn mixed_key_join_inputs(provider: Arc<CudaKernelProvider>) -> AuthoredPlan {
+    let mut plan = compile_authored_plan(
+        provider,
+        r#"
+        pred rows(symbol, u64, u32, u32).
+        pred codes(u64, symbol, u32, u32).
+        pred links(u32, u32, u32).
+        pred selected(u32, u32).
+        selected(Z, X) :- rows(K, A, B, X), codes(A, K, C, Y), links(C, B, Z), X > Z.
+        ?- selected(Z, X).
+    "#,
+        RuntimeConfig::default(),
+    );
+    let a = xlog_core::symbol::intern("a");
+    let b = xlog_core::symbol::intern("b");
+    let low = 17u64;
+    let high = low | (1 << 63);
+    let words = |xs: &[u32]| {
+        xs.iter()
+            .copied()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    let wide = |xs: &[u64]| {
+        xs.iter()
+            .copied()
+            .flat_map(u64::to_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    for (name, columns) in [
+        (
+            "rows",
+            [
+                words(&[a, a, b, a]),
+                wide(&[low, high, high, high]),
+                words(&[10, 10, 10, 11]),
+                words(&[101, 202, 303, 45]),
+            ],
+        ),
+        (
+            "codes",
+            [
+                wide(&[low, high, high, high]),
+                words(&[a, a, b, a]),
+                words(&[21, 22, 23, 22]),
+                words(&[0, 0, 0, 1]),
+            ],
+        ),
+    ] {
+        let slices = columns.each_ref().map(Vec::as_slice);
+        let uploaded = plan
+            .executor
+            .provider
+            .create_buffer_from_slices(&slices, plan.schemas[name].clone())
+            .unwrap();
+        put_full_row_set(&mut plan, name, uploaded);
+    }
+    put_u32_columns(
+        &mut plan,
+        "links",
+        &[
+            &[21, 22, 23, 22, 23],
+            &[10, 10, 10, 11, 11],
+            &[1, 2, 3, 100, 5],
+        ],
+    );
+    plan
+}
+
+#[test]
+fn parent_join_remaps_keys_after_projecting_mixed_width_inputs() {
+    let Some(fixture) = runtime_fixture() else {
+        return;
+    };
+    // Two keys differ only in bit 63. The parent compares logical
+    // columns 2 and 6 after the first join retains only 2, 3 and 6.
+    let report = assert_projected_join(
+        &fixture,
+        mixed_key_join_inputs,
+        "selected",
+        vec![vec![1, 2, 3], vec![101, 202, 303]],
+    );
+    assert_eq!(report.max_row_bytes, 3 * 4);
+}
+
+#[test]
+fn projected_semi_join_preserves_full_difference_keys() {
+    let Some(fixture) = runtime_fixture() else {
+        return;
+    };
+    let inputs = |provider| {
+        let mut plan = compile_authored_plan(
+            provider,
+            r#"
+        pred seen(u32, u32, u32).
+        pred hidden(u32, u32).
+        pred selected(u32).
+        selected(V) :- seen(A, B, V), not hidden(B, A).
+        ?- selected(V).
+    "#,
+            RuntimeConfig::default(),
+        );
+        put_u32_columns(
+            &mut plan,
+            "seen",
+            &[&[1, 1, 2, 2], &[7, 8, 7, 8], &[40, 50, 60, 70]],
+        );
+        put_u32_columns(&mut plan, "hidden", &[&[7, 8], &[1, 2]]);
+        plan
+    };
+    assert_projected_join(&fixture, inputs, "selected", vec![vec![50, 60]]);
+}
+
+#[test]
+fn recursive_composite_join_keeps_each_pair_together() {
+    let Some(fixture) = runtime_fixture() else {
+        return;
+    };
+    let inputs = |provider| {
+        let mut plan = compile_authored_plan(
+            provider,
+            r#"
+        pred edges(u32, u32, u32).
+        pred starts(u32, u32).
+        pred reached(u32, u32).
+        reached(S, X) :- starts(S, X).
+        reached(S, X) :- reached(S, Y), edges(S, Y, X).
+        ?- reached(S, X).
+    "#,
+            RuntimeConfig::default(),
+        );
+        let keys: Vec<u32> = (0..256).collect();
+        put_u32_columns(&mut plan, "starts", &[&keys, &[1; 256]]);
+        let groups: Vec<u32> = keys.iter().flat_map(|&k| [k, k]).collect();
+        let from: Vec<u32> = [1, 2].repeat(256);
+        let to: Vec<u32> = [2, 3].repeat(256);
+        put_u32_columns(&mut plan, "edges", &[&groups, &from, &to]);
+        plan
+    };
+    let groups = (0u32..256).flat_map(|k| [k, k, k]).collect();
+    let report = assert_projected_join(
+        &fixture,
+        inputs,
+        "reached",
+        vec![groups, [1, 2, 3].repeat(256)],
+    );
+    assert!(report.relation_capacity <= 2048);
+}
+
 #[test]
 fn manifest_accounts_for_a_wider_join_intermediate_than_the_committed_head() {
     let Some(fixture) = runtime_fixture() else {
@@ -1580,6 +1895,25 @@ fn manifest_accounts_for_a_wider_join_intermediate_than_the_committed_head() {
     let right_columns = vec![&right[..]; 9];
     put_u32_columns(&mut authored, "left", &left_columns);
     put_u32_columns(&mut authored, "right", &right_columns);
+    // The full-row distinct observes all seventeen columns. It must not be
+    // narrowed even though only one column reaches the head.
+    let rule = authored
+        .plan
+        .rules_by_scc
+        .iter_mut()
+        .flatten()
+        .find(|rule| rule.head == "projected")
+        .unwrap();
+    let xlog_ir::RirNode::ChainJoin { fallback, .. } = &mut rule.body else {
+        panic!("expected the compiler's binary chain");
+    };
+    let xlog_ir::RirNode::Project { input, .. } = fallback.as_mut() else {
+        panic!("expected a projected join");
+    };
+    **input = xlog_ir::RirNode::Distinct {
+        input: input.clone(),
+        key_cols: (0..17).collect(),
+    };
     let certificate = certified(&authored);
     let prepared = authored
         .executor
@@ -1622,10 +1956,9 @@ fn sibling_filter_branches_remain_live_through_their_join() {
     let report = prepared.preflight_report();
     assert_eq!(report.filter_descriptor_device_bytes, 2 * 48);
     assert_eq!(report.filter_scratch_allocations, 1);
-    // Both two-column filter results overlap at the join. The four-column
-    // join and the overlapping one-column set stages force a five-slot peak,
-    // while later compatible logical values reuse those generations.
-    assert_eq!(report.scratch_slots, 5);
+    // The two-column filters overlap. The projected join reuses the same
+    // one-column layout as later set stages, requiring only two more slots.
+    assert_eq!(report.scratch_slots, 4);
     assert!(
         report.logical_relation_values - report.permanent_relation_slots as usize
             > report.scratch_slots as usize

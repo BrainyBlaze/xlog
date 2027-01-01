@@ -14,7 +14,7 @@ namespace xlog_resident_schedule {
 
 constexpr uint32_t kBlockSize = 256;
 constexpr uint32_t kMaxArity = 17;
-constexpr uint32_t kAbiVersion = 3;
+constexpr uint32_t kAbiVersion = 4;
 constexpr uint32_t kRunning = 0;
 constexpr uint32_t kSuccess = 1;
 constexpr uint32_t kIterationLimit = 2;
@@ -96,6 +96,8 @@ struct ResidentOpDescriptor {
     uint32_t schema_winner_head;
     uint32_t schema_winner_id;
     uint32_t reserved;
+    uint32_t join_omit_left;
+    uint32_t join_omit_right;
 };
 
 struct ResidentWaveDescriptor {
@@ -200,7 +202,7 @@ static_assert(offsetof(ResidentRelationSlot, generation) == 224, "ResidentRelati
 static_assert(offsetof(ResidentRelationSlot, flags) == 228, "ResidentRelationSlot flags");
 static_assert(offsetof(ResidentRelationSlot, initial_count) == 232, "ResidentRelationSlot initial_count");
 static_assert(offsetof(ResidentRelationSlot, schema_tag) == 236, "ResidentRelationSlot schema_tag");
-static_assert(sizeof(ResidentOpDescriptor) == 72, "ResidentOpDescriptor size");
+static_assert(sizeof(ResidentOpDescriptor) == 80, "ResidentOpDescriptor size");
 static_assert(alignof(ResidentOpDescriptor) == 4, "ResidentOpDescriptor alignment");
 static_assert(offsetof(ResidentOpDescriptor, kind) == 0, "ResidentOpDescriptor kind");
 static_assert(offsetof(ResidentOpDescriptor, flags) == 4, "ResidentOpDescriptor flags");
@@ -220,6 +222,8 @@ static_assert(offsetof(ResidentOpDescriptor, filter_delta) == 56, "ResidentOpDes
 static_assert(offsetof(ResidentOpDescriptor, schema_winner_head) == 60, "ResidentOpDescriptor schema_winner_head");
 static_assert(offsetof(ResidentOpDescriptor, schema_winner_id) == 64, "ResidentOpDescriptor schema_winner_id");
 static_assert(offsetof(ResidentOpDescriptor, reserved) == 68, "ResidentOpDescriptor reserved");
+static_assert(offsetof(ResidentOpDescriptor, join_omit_left) == 72, "ResidentOpDescriptor join_omit_left");
+static_assert(offsetof(ResidentOpDescriptor, join_omit_right) == 76, "ResidentOpDescriptor join_omit_right");
 static_assert(sizeof(ResidentWaveDescriptor) == 16, "ResidentWaveDescriptor size");
 static_assert(alignof(ResidentWaveDescriptor) == 4, "ResidentWaveDescriptor alignment");
 static_assert(offsetof(ResidentWaveDescriptor, first_op) == 0, "ResidentWaveDescriptor first_op");
@@ -898,6 +902,61 @@ __device__ void execute_set(
     grid.sync();
 }
 
+// The first key pair is inline. Additional column equalities are part of
+// the prepared comparison table, so both probe passes use the same inputs.
+__device__ __forceinline__ uint32_t join_bucket(
+    const ResidentScheduleHeader *header,
+    const ResidentOpDescriptor &op,
+    const ResidentFilterComparisonDescriptor *keys,
+    const ResidentRelationView &input,
+    uint32_t row,
+    bool right
+) {
+    uint64_t hash = key_hash(value_at(input, right ? op.right_key : op.left_key, row));
+    for (uint32_t i = 0; i < op.aux_count; ++i) {
+        const uint32_t column = right ? keys[i].right_column : keys[i].left_column;
+        const uint64_t value = value_at(input, column, row);
+        hash = key_hash(hash ^ (value + 0x9e3779b97f4a7c15ULL + (hash << 6) + (hash >> 2)));
+    }
+    return static_cast<uint32_t>(hash) & header->join_bucket_mask;
+}
+
+__device__ __forceinline__ bool join_matches(
+    const ResidentOpDescriptor &op,
+    const ResidentFilterComparisonDescriptor *keys,
+    const ResidentRelationView &left,
+    uint32_t left_row,
+    const ResidentRelationView &right,
+    uint32_t right_row
+) {
+    if (value_at(left, op.left_key, left_row) != value_at(right, op.right_key, right_row)) {
+        return false;
+    }
+    for (uint32_t i = 0; i < op.aux_count; ++i) {
+        if (value_at(left, keys[i].left_column, left_row) !=
+            value_at(right, keys[i].right_column, right_row)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+__device__ __forceinline__ uint32_t copy_join_columns(
+    const ResidentRelationView &input,
+    uint32_t row,
+    uint32_t omit,
+    const ResidentRelationView &output,
+    uint32_t destination,
+    uint32_t next_column
+) {
+    for (uint32_t i = 0; i < input.arity; ++i) {
+        if ((omit & (1U << i)) == 0) {
+            write_value(output, next_column++, destination, value_at(input, i, row));
+        }
+    }
+    return next_column;
+}
+
 __device__ void execute_join(
     cg::grid_group grid,
     const ResidentScheduleHeader *header,
@@ -908,6 +967,9 @@ __device__ void execute_join(
     ResidentTerminalStatus *status,
     bool semi
 ) {
+    const auto *keys = op.aux_count == 0 ? nullptr :
+        device_ptr<const ResidentFilterComparisonDescriptor>(header->filter_comparisons) +
+            op.aux_offset;
     uint32_t *buckets = device_ptr<uint32_t>(header->join_buckets);
     uint32_t *next = device_ptr<uint32_t>(header->join_next);
     unsigned long long *required = device_ptr<unsigned long long>(header->join_required);
@@ -930,8 +992,7 @@ __device__ void execute_join(
         : 0;
     for (uint32_t row = global_rank(); row < right_rows; row += global_stride()) {
         if (status->code != kRunning) continue;
-        const uint32_t bucket = static_cast<uint32_t>(key_hash(value_at(right, op.right_key, row))) &
-            header->join_bucket_mask;
+        const uint32_t bucket = join_bucket(header, op, keys, right, row, true);
         next[row] = atomicExch(&buckets[bucket], row);
     }
     grid.sync();
@@ -942,11 +1003,10 @@ __device__ void execute_join(
     for (uint32_t left_row = global_rank(); left_row < left_rows;
          left_row += global_stride()) {
         if (status->code != kRunning) continue;
-        const uint64_t key = value_at(left, op.left_key, left_row);
-        const uint32_t bucket = static_cast<uint32_t>(key_hash(key)) & header->join_bucket_mask;
+        const uint32_t bucket = join_bucket(header, op, keys, left, left_row, false);
         for (uint32_t right_row = buckets[bucket]; right_row != 0xffffffffU;
              right_row = next[right_row]) {
-            if (key != value_at(right, op.right_key, right_row)) continue;
+            if (!join_matches(op, keys, left, left_row, right, right_row)) continue;
             atomicAdd(required, 1ULL);
             if (semi) break;
         }
@@ -968,17 +1028,18 @@ __device__ void execute_join(
     for (uint32_t left_row = global_rank(); left_row < left_rows;
          left_row += global_stride()) {
         if (status->code != kRunning) continue;
-        const uint64_t key = value_at(left, op.left_key, left_row);
-        const uint32_t bucket = static_cast<uint32_t>(key_hash(key)) & header->join_bucket_mask;
+        const uint32_t bucket = join_bucket(header, op, keys, left, left_row, false);
         for (uint32_t right_row = buckets[bucket]; right_row != 0xffffffffU;
              right_row = next[right_row]) {
-            if (key != value_at(right, op.right_key, right_row)) continue;
+            if (!join_matches(op, keys, left, left_row, right, right_row)) continue;
             const uint64_t destination = atomicAdd(required, 1ULL);
             if (destination < output.capacity) {
-                copy_row(left, left_row, output, static_cast<uint32_t>(destination), 0);
+                const uint32_t target = static_cast<uint32_t>(destination);
+                const uint32_t first_right =
+                    copy_join_columns(left, left_row, op.join_omit_left, output, target, 0);
                 if (!semi) {
-                    copy_row(right, right_row, output, static_cast<uint32_t>(destination),
-                             left.arity);
+                    copy_join_columns(right, right_row, op.join_omit_right,
+                                      output, target, first_right);
                 }
             }
             if (semi) break;
@@ -1038,6 +1099,87 @@ __device__ bool checked_receipt_head_count(
     return true;
 }
 
+__device__ bool join_output_matches(
+    const ResidentRelationView &input,
+    uint32_t omit,
+    const ResidentRelationView &output,
+    uint32_t &column
+) {
+    if ((omit >> input.arity) != 0) return false;
+    for (uint32_t i = 0; i < input.arity; ++i) {
+        if ((omit & (1U << i)) != 0) continue;
+        if (column >= output.arity || output.widths[column] != input.widths[i]) return false;
+        ++column;
+    }
+    return true;
+}
+
+// validate_operation has checked the arity of all three slots.
+__device__ bool join_columns_match(
+    const ResidentRelationView &left,
+    const ResidentRelationView &right,
+    uint32_t l,
+    uint32_t r
+) {
+    if (l >= left.arity || r >= right.arity) return false;
+    const uint32_t width = left.widths[l];
+    return (width == 4 || width == 8) && width == right.widths[r];
+}
+
+__device__ bool valid_join_key(
+    const ResidentFilterComparisonDescriptor &key,
+    const ResidentRelationView &left,
+    const ResidentRelationView &right
+) {
+    return key.left_kind == 0 && key.right_kind == 0 && key.op == 0 &&
+           key.left_constant == 0 && key.right_constant == 0 &&
+           key.reserved_zero == 0 && key.reserved_one == 0 &&
+           join_columns_match(left, right, key.left_column, key.right_column) &&
+           key.width == left.widths[key.left_column];
+}
+
+__device__ bool valid_join_comparisons(
+    const ResidentScheduleHeader *header,
+    const ResidentOpDescriptor &op,
+    const ResidentRelationView &left,
+    const ResidentRelationView &right
+) {
+    if (op.aux_count == 0) return op.aux_offset == 0;
+    if (op.aux_count >= kMaxArity || header->filter_comparisons == 0 ||
+        op.aux_offset > header->filter_comparison_count ||
+        op.aux_count > header->filter_comparison_count - op.aux_offset) {
+        return false;
+    }
+    const auto *keys = device_ptr<const ResidentFilterComparisonDescriptor>(
+        header->filter_comparisons);
+    for (uint32_t i = 0; i < op.aux_count; ++i) {
+        if (!valid_join_key(keys[op.aux_offset + i], left, right)) return false;
+    }
+    return true;
+}
+
+__device__ bool valid_join_layout(
+    const ResidentScheduleHeader *header,
+    const ResidentOpDescriptor &op,
+    const ResidentRelationView &left,
+    const ResidentRelationView &right,
+    const ResidentRelationView &output
+) {
+    if (!join_columns_match(left, right, op.left_key, op.right_key) ||
+        right.capacity > header->join_right_capacity ||
+        !valid_join_comparisons(header, op, left, right)) {
+        return false;
+    }
+    uint32_t column = 0;
+    if (!join_output_matches(left, op.join_omit_left, output, column)) return false;
+    if (op.kind == kOpJoinInner) {
+        if (!join_output_matches(right, op.join_omit_right, output, column)) return false;
+    } else if (op.join_omit_right != 0) {
+        return false;
+    }
+    return column == output.arity;
+}
+
 __device__ bool validate_operation(
     const ResidentScheduleHeader *header,
     const ResidentOpDescriptor &op,
@@ -1045,6 +1187,10 @@ __device__ bool validate_operation(
     const ResidentRelationSlot *slots,
     ResidentTerminalStatus *status
 ) {
+    if (op.kind != kOpJoinInner && op.kind != kOpJoinSemi &&
+        (op.join_omit_left != 0 || op.join_omit_right != 0)) {
+        return false;
+    }
     if (op.kind == kOpTraceDelta) {
         if (!valid_trace_delta(op)) return false;
         if ((op.flags & kOpTraceSemanticGuard) == 0) return true;
@@ -1250,28 +1396,10 @@ __device__ bool validate_operation(
                                  kScheduleDescriptor, 1, 0);
                 return false;
             }
-        } else {
-            const uint32_t expected_arity = op.kind == kOpJoinSemi
-                ? in0.arity
-                : in0.arity + in1.arity;
-            if (op.aux_offset != 0 || op.aux_count != 0 ||
-                expected_arity > kMaxArity ||
-                op.left_key >= in0.arity || op.right_key >= in1.arity ||
-                in0.widths[op.left_key] != in1.widths[op.right_key] ||
-                out.arity != expected_arity ||
-                in1.capacity > header->join_right_capacity) {
-                publish_terminal(status, kResourceExhausted, op.op_id,
-                                 kScheduleDescriptor, expected_arity, out.arity);
-                return false;
-            }
-            for (uint32_t column = 0; column < in0.arity; ++column) {
-                if (out.widths[column] != in0.widths[column]) return false;
-            }
-            if (op.kind == kOpJoinInner) {
-                for (uint32_t column = 0; column < in1.arity; ++column) {
-                    if (out.widths[in0.arity + column] != in1.widths[column]) return false;
-                }
-            }
+        } else if (!valid_join_layout(header, op, in0, in1, out)) {
+            publish_terminal(status, kResourceExhausted, op.op_id,
+                             kScheduleDescriptor, op.aux_count, out.arity);
+            return false;
         }
     }
     return op.kind <= kOpDiff;
