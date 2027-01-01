@@ -1,8 +1,8 @@
 //! Epistemic validation, reduction, and executable planning.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use xlog_core::{Result, XlogError};
+use xlog_core::{Result, Schema, XlogError};
 use xlog_ir::{
     EirBodyLiteral, EirEpistemicLiteral, EirEpistemicMode, EirEpistemicOp, EirProgram, EirTerm,
     EpistemicConstraintPlan, EpistemicExecutablePlan, EpistemicGpuPlan, EpistemicReductionPlan,
@@ -4282,15 +4282,9 @@ fn reduce_epistemic_program_to_ordinary_inner(
         scope,
     )?;
 
-    // Drop reduced-program queries that reference an AUGMENTED head: the reduced
-    // relation is now arity-bumped, so an original arity-N query over it would union
-    // the arity-N query projection against the augmented relation and fail with a
-    // schema mismatch. The user-visible query results for epistemic heads are
-    // surfaced separately from the GPU gated buffers (`epistemic_result_to_query_
-    // results`, projected to public arity), and the surfacing gate
-    // (`queried_predicates`) reads the ORIGINAL program's queries, so dropping the
-    // redundant reduced query here is inert for display and only removes the crash.
-    // Non-augmented epistemic heads keep their arity-matched reduced queries untouched.
+    // An augmented head carries private membership keys. Queries use the
+    // public arity after gating, so the reduced executor cannot project them
+    // directly from the wider candidate relation.
     if !augmented_signatures.value.is_empty() {
         let mut allocation_error = None;
         reduced.queries.retain(|query| {
@@ -7011,8 +7005,7 @@ fn try_plan_stratified_epistemic_program_core(
         }
     }
 
-    let mut ordinary_post_program =
-        build_post_stratification_ordinary_program_core(program, scope)?;
+    let mut ordinary_post_program = ordinary_post_program_core(program, scope)?;
     qualify_predicate_signatures_core(&mut ordinary_post_program, &overloaded.value, scope)?;
     validate_authored_constraint_identity_with_scope(&ordinary_post_program, scope)?;
 
@@ -7022,19 +7015,89 @@ fn try_plan_stratified_epistemic_program_core(
     }))
 }
 
-/// Build the single ordinary epilogue for a stratified epistemic execution.
+/// Heads of rules gated by at least one epistemic literal, in source order.
+pub fn epistemic_heads(program: &Program) -> impl Iterator<Item = &Atom> {
+    program
+        .rules
+        .iter()
+        .filter(|rule| {
+            rule.body
+                .iter()
+                .any(|lit| matches!(lit, BodyLiteral::Epistemic(_)))
+        })
+        .map(|rule| &rule.head)
+}
+
+/// Build the ordinary closure, constraints and queries over gated epistemic heads.
 ///
 /// Modal rules belong to their ordered strata. Every non-modal rule is replayed once
 /// after all gated heads are materialized so deferred transitive closure (for example
 /// `c :- b` where `b` is a top-stratum head) reaches its final extension before the
 /// authored ordinary constraints are evaluated. Queries stay attached so the
 /// high-level executor can surface relations derived only by this final stage.
-fn build_post_stratification_ordinary_program(program: &Program) -> Program {
-    build_post_stratification_ordinary_program_core(program, &mut None)
-        .expect("unbounded ordinary epilogue has no owner refusal")
+pub fn build_epistemic_ordinary_post_program(
+    program: &Program,
+    schemas: &HashMap<String, Schema>,
+    scope: &mut Option<&mut CompilationAllocationScope<'_>>,
+) -> Result<Program> {
+    let mut post = ordinary_post_program_core(program, scope)?;
+    declare_gated_heads(&mut post, program, schemas, scope)?;
+    Ok(post)
 }
 
-fn build_post_stratification_ordinary_program_core(
+/// Removing a modal rule also removes the ordinary compiler's type evidence
+/// for an undeclared head. Carry only the public fields of the gated tuple.
+/// Extra columns in the reduced schema are private membership keys.
+fn declare_gated_heads(
+    post: &mut Program,
+    source: &Program,
+    schemas: &HashMap<String, Schema>,
+    scope: &mut AllocationScope<'_, '_>,
+) -> Result<()> {
+    use crate::ast::{PredDecl, TypeRef};
+
+    let capacity = source
+        .predicates
+        .len()
+        .checked_add(source.rules.len())
+        .ok_or_else(|| allocation_extent_overflow("gated predicate count overflow"))?;
+    let _names_owner = reserve_scratch(scope, tree_allocation_bytes::<&str, ()>(capacity)?)?;
+    let mut names: BTreeSet<_> = source
+        .predicates
+        .iter()
+        .map(|decl| decl.name.as_str())
+        .collect();
+    for head in epistemic_heads(source) {
+        if !names.insert(head.predicate.as_str()) {
+            continue;
+        }
+        let Some(fields) = schemas
+            .get(&head.predicate)
+            .and_then(|schema| schema.columns.get(..head.arity()))
+        else {
+            return Err(compilation_diagnostic(
+                scope,
+                format_args!(
+                    "missing public schema for epistemic head {}/{}",
+                    head.predicate,
+                    head.arity()
+                ),
+            )?);
+        };
+        acquire_push(&post.predicates, post.predicates.capacity(), scope)?;
+        acquire(scope, head.predicate.len() as u64)?;
+        acquire_vector::<TypeRef>(scope, fields.len())?;
+        post.predicates.push(PredDecl {
+            name: head.predicate.clone(),
+            types: fields.iter().map(|(_, ty)| TypeRef::Scalar(*ty)).collect(),
+            columns: Vec::new(),
+            is_private: false,
+        });
+    }
+    Ok(())
+}
+
+fn ordinary_post_program_core(
     program: &Program,
     scope: &mut AllocationScope<'_, '_>,
 ) -> Result<Program> {

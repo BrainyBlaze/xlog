@@ -695,6 +695,38 @@ fn iterative_epistemic_plans_return_collected_profiling_stats() -> Result<()> {
     Ok(())
 }
 
+fn assert_ordinary_violation(
+    error: xlog_core::XlogError,
+    index: usize,
+    body: &str,
+    witness: Option<u32>,
+) {
+    let xlog_core::XlogError::ConstraintViolation {
+        constraint_index,
+        relation_name,
+        witness_rows,
+        details: Some(details),
+    } = error
+    else {
+        panic!("expected a typed ordinary constraint violation, got {error:?}");
+    };
+    assert_eq!(constraint_index, index);
+    assert_eq!(relation_name, format!("__xlog_constraint_{index}"));
+    assert_eq!(witness_rows, 1);
+    assert_eq!(details.body.as_deref(), Some(body));
+    assert!(!details.truncated);
+    if let Some(value) = witness {
+        assert_eq!(details.witness_columns, ["X"]);
+        assert_eq!(
+            details.sample_rows,
+            [vec![xlog_core::ConstraintWitnessValue::U32(value)]]
+        );
+    } else {
+        assert!(details.witness_columns.is_empty());
+        assert_eq!(details.sample_rows, [Vec::new()]);
+    }
+}
+
 #[test]
 fn g91_constraint_errors_preserve_authored_predicate_names() -> Result<()> {
     let Some(provider) = create_test_provider() else {
@@ -718,12 +750,7 @@ fn g91_constraint_errors_preserve_authored_predicate_names() -> Result<()> {
         Ok(_) => panic!("the authored p(a) constraint must be violated"),
         Err(error) => error,
     };
-    let message = error.to_string();
-    assert!(
-        message.contains("Constraint 0 violated: :- p(a)."),
-        "{message}"
-    );
-    assert!(!message.contains("p/1"), "{message}");
+    assert_ordinary_violation(error, 0, ":- p(a).", None);
     Ok(())
 }
 
@@ -1257,12 +1284,7 @@ fn stratified_ordinary_constraint_is_enforced() -> Result<()> {
         Ok(_) => panic!("the ordinary stratum constraint must reject b(2)"),
         Err(error) => error,
     };
-    assert!(
-        error
-            .to_string()
-            .contains("Constraint 3 violated: :- b(X)."),
-        "{error}"
-    );
+    assert_ordinary_violation(error, 3, ":- b(X).", Some(2));
     Ok(())
 }
 
@@ -1331,12 +1353,7 @@ fn stratified_cross_stratum_ordinary_constraint_true_body_reports_authored_ident
         Ok(_) => panic!("the true cross-stratum ordinary constraint must be rejected"),
         Err(error) => error,
     };
-    match error {
-        xlog_core::XlogError::Execution(message) => {
-            assert_eq!(message, "Constraint 3 violated: :- a(X), b(X).")
-        }
-        other => panic!("expected typed execution error, got {other}"),
-    }
+    assert_ordinary_violation(error, 3, ":- a(X), b(X).", Some(1));
     Ok(())
 }
 
@@ -1366,6 +1383,258 @@ fn stratified_post_ordinary_closure_false_constraint_succeeds() -> Result<()> {
     let program = xlog_gpu::logic::LogicProgram::compile_program(authored)?;
     let result = program.evaluate(provider.clone(), std::collections::HashMap::new())?;
     assert_eq!(read_unary(&provider, &result.queries[0].buffer), vec![1]);
+    Ok(())
+}
+
+#[test]
+fn direct_modal_queries_run_one_final_ordinary_stage() -> Result<()> {
+    for source in [
+        "a(X) :- seed(X), know enabled(X).",
+        "a(X) :- seed(X), know enabled(X). b(X) :- seed(X), know other(X).",
+    ] {
+        let facts = "#pragma epistemic_mode = faeel\npred seed(u32). pred enabled(u32). \
+                     pred other(u32). seed(2). enabled(2). other(2).";
+        for query in ["", "?- a(X). ?- a(2)."] {
+            let program =
+                xlog_gpu::logic::LogicProgram::compile(&format!("{facts} {source} {query}"))?;
+            let plan = program.epistemic_plan_json().expect("direct modal plan");
+            assert_eq!(
+                plan.matches("\"unit\":\"ordinary_post\"").count(),
+                usize::from(!query.is_empty()),
+                "{plan}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn hidden_membership_keys_preserve_query_order_and_public_arity() -> Result<()> {
+    for (decl, upper) in [
+        ("", ""),
+        (
+            "pred selected(u32).",
+            "final(X) :- seed(X), know selected(X).",
+        ),
+    ] {
+        let mixed = xlog_gpu::logic::LogicProgram::compile(&format!(
+            r#"
+            #pragma epistemic_mode = faeel
+            pred seed(u32). pred edge(u32, u64). {decl}
+            seed(2). edge(2, 5).
+            selected(X) :- seed(X), know edge(X, Y).
+            {upper}
+            ?- selected(S). ?- edge(X, Y).
+        "#
+        ))?;
+        // The widened executor and the public proof use different arities.
+        let execution = mixed.schema("selected").expect("membership keys");
+        assert_eq!(execution.arity(), 2);
+        let proof = mixed.provenance_program();
+        let selected = proof.schema("selected").expect("public proof schema");
+        assert_eq!(selected.arity(), 1);
+        assert_eq!(selected.column_type(0), Some(ScalarType::U32));
+        assert_eq!(selected.key_columns, [0]);
+        assert_eq!(selected.sort_labels(), &execution.sort_labels()[..1]);
+        let first = mixed.schema("__xlog_query_0").expect("first projection");
+        let second = mixed.schema("__xlog_query_1").expect("second projection");
+        assert_eq!(first.arity(), 1);
+        assert_eq!(first.column_type(0), Some(ScalarType::U32));
+        assert_eq!(second.arity(), 2);
+        assert_eq!(second.column_type(1), Some(ScalarType::U64));
+    }
+    Ok(())
+}
+
+#[test]
+fn direct_modal_queries_select_only_requested_split_and_joint_heads() -> Result<()> {
+    let Some(provider) = create_test_provider() else {
+        assert_ne!(std::env::var("XLOG_REQUIRE_CUDA").as_deref(), Ok("1"));
+        return Ok(());
+    };
+
+    // The binary item signature has no facts. The first independent
+    // component derives a row, but the only query asks for the second.
+    let split = xlog_gpu::logic::LogicProgram::compile(
+        r#"
+        #pragma epistemic_mode = faeel
+        pred item(u32). pred src(u32). pred aux(u32). pred a(u32). pred b(u32).
+        item(5). src(5). aux(5).
+        a(X) :- src(X), know item(X).
+        b(X) :- src(X), item(7, 9), know aux(X).
+        ?- b(X).
+    "#,
+    )?;
+    let result = split.evaluate(provider.clone(), Default::default())?;
+    assert_eq!(result.queries.len(), 1);
+    assert_eq!(result.queries[0].relation_name, "b");
+    assert_eq!(result.queries[0].columns, ["X"]);
+    assert_eq!(provider.device_row_count(&result.queries[0].buffer)?, 0);
+
+    let joint = xlog_gpu::logic::LogicProgram::compile(
+        r#"
+        #pragma epistemic_mode = faeel
+        pred seed(u32). pred gate(u32). pred a(u32). pred b(u32).
+        seed(2). seed(5). gate(5).
+        a(X) :- seed(X), know gate(X).
+        b(X) :- seed(X), not know gate(X).
+        ?- b(Y). ?- a(X). ?- b(T).
+    "#,
+    )?;
+    let result = joint.evaluate(provider.clone(), Default::default())?;
+    let expected = [("b", "Y", 2), ("a", "X", 5), ("b", "T", 2)];
+    assert_eq!(result.queries.len(), expected.len());
+    for (query, (name, column, value)) in result.queries.iter().zip(expected) {
+        assert_eq!(query.relation_name, name);
+        assert_eq!(query.columns, [column]);
+        assert_eq!(provider.download_column::<u32>(&query.buffer, 0)?, [value]);
+    }
+    Ok(())
+}
+
+#[test]
+fn direct_modal_queries_project_typed_rows_and_zero_column_truth() -> Result<()> {
+    let Some(provider) = create_test_provider() else {
+        assert_ne!(std::env::var("XLOG_REQUIRE_CUDA").as_deref(), Ok("1"));
+        return Ok(());
+    };
+    let program = xlog_gpu::logic::LogicProgram::compile(
+        r#"
+        #pragma epistemic_mode = faeel
+        pred edge(u32, u32). pred gate(u32).
+        gate(1).
+        selected(X, Y) :- edge(X, Y), know gate(X).
+        ?- selected(1, V). ?- selected(X, X).
+        ?- selected(1, 2). ?- selected(2, 2).
+    "#,
+    )?;
+    let edges = create_edge_buffer(&provider, &[(1, 1), (1, 2), (2, 2)])?;
+    let inputs = [("edge".to_owned(), provider.retain_buffer_shallow(&edges)?)].into();
+    let result = program.evaluate_with_options(provider.clone(), inputs, true)?;
+    assert_eq!(provider.download_column::<u32>(&edges, 0)?, [1, 1, 2]);
+    assert_eq!(provider.download_column::<u32>(&edges, 1)?, [1, 2, 2]);
+    assert_eq!(result.stats.expect("profiling").total_output_rows, 4);
+    let queries = &result.queries;
+    assert_eq!(queries.len(), 4);
+    assert!(queries.iter().all(|q| q.relation_name == "selected"));
+    assert_eq!(queries[0].columns, ["V"]);
+    assert_eq!(queries[0].buffer.schema().columns[0].1, ScalarType::U32);
+    let mut values = provider.download_column::<u32>(&queries[0].buffer, 0)?;
+    values.sort_unstable();
+    assert_eq!(values, [1, 2]);
+    assert_eq!(queries[1].columns, ["X"]);
+    assert_eq!(provider.download_column::<u32>(&queries[1].buffer, 0)?, [1]);
+    for (query, rows) in queries[2..].iter().zip([1, 0]) {
+        assert!(query.columns.is_empty());
+        assert_eq!(query.buffer.schema().arity(), 0);
+        assert_eq!(provider.device_row_count(&query.buffer)?, rows);
+    }
+    Ok(())
+}
+
+#[test]
+fn direct_modal_queries_recompute_ordinary_rows_from_gated_inputs() -> Result<()> {
+    let Some(provider) = create_test_provider() else {
+        assert_ne!(std::env::var("XLOG_REQUIRE_CUDA").as_deref(), Ok("1"));
+        return Ok(());
+    };
+    let program = xlog_gpu::logic::LogicProgram::compile(
+        r#"
+        #pragma epistemic_mode = faeel
+        pred seed(u32). pred gate(u32). pred a(u32). pred answer(u32).
+        seed(2). seed(5). gate(5). answer(7).
+        a(X) :- seed(X), not know gate(X).
+        answer(X) :- a(X).
+        :- answer(5).
+        ?- answer(X). ?- gate(Y).
+    "#,
+    )?;
+    let result = program.evaluate(provider.clone(), Default::default())?;
+    assert_eq!(result.queries.len(), 2);
+    assert_eq!(result.queries[0].relation_name, "answer");
+    let mut rows = provider.download_column::<u32>(&result.queries[0].buffer, 0)?;
+    rows.sort_unstable();
+    assert_eq!(rows, [2, 7]);
+    assert_eq!(result.queries[1].relation_name, "gate");
+    assert_eq!(
+        provider.download_column::<u32>(&result.queries[1].buffer, 0)?,
+        [5]
+    );
+
+    let evidence = program.execute_epistemic_evidence(provider.clone(), Default::default())?;
+    assert_eq!(
+        provider.download_column::<u32>(&evidence.final_output, 0)?,
+        [2]
+    );
+    Ok(())
+}
+
+#[test]
+fn direct_modal_constraints_keep_authored_identity_for_queries_and_evidence() -> Result<()> {
+    let Some(provider) = create_test_provider() else {
+        assert_ne!(std::env::var("XLOG_REQUIRE_CUDA").as_deref(), Ok("1"));
+        return Ok(());
+    };
+    for query in ["", "?- answer(T)."] {
+        let source = format!(
+            r#"
+            #pragma epistemic_mode = faeel
+            pred seed(u32). pred gate(u32). pred a(u32). pred answer(u32).
+            seed(2). seed(5). gate(5).
+            a(X) :- seed(X), know gate(X).
+            answer(X) :- a(X).
+            :- answer(2).
+            :- answer(5).
+            {query}
+        "#
+        );
+        let program = xlog_gpu::logic::LogicProgram::compile(&source)?;
+        let evaluation = program.evaluate(provider.clone(), Default::default()).err();
+        let evidence = program
+            .execute_epistemic_evidence(provider.clone(), Default::default())
+            .err();
+        for failure in [evaluation, evidence] {
+            assert_ordinary_violation(
+                failure.expect("the gated answer violates the second constraint"),
+                1,
+                ":- answer(5).",
+                None,
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn modal_programs_without_queries_keep_final_heads() -> Result<()> {
+    let Some(provider) = create_test_provider() else {
+        assert_ne!(std::env::var("XLOG_REQUIRE_CUDA").as_deref(), Ok("1"));
+        return Ok(());
+    };
+    for (extra, expected) in [
+        ("", &["a"][..]),
+        ("b(X) :- seed(X), know other(X).", &["a", "b"][..]),
+        ("b(X) :- seed(X), know a(X).", &["b"][..]),
+    ] {
+        let source = format!(
+            r#"
+            #pragma epistemic_mode = faeel
+            pred seed(u32). pred gate(u32). pred other(u32). pred a(u32). pred b(u32).
+            seed(2). gate(2). other(2).
+            a(X) :- seed(X), know gate(X).
+            {extra}
+        "#
+        );
+        let program = xlog_gpu::logic::LogicProgram::compile(&source)?;
+        let result = program.evaluate(provider.clone(), Default::default())?;
+        let mut names = Vec::new();
+        for output in &result.queries {
+            names.push(output.relation_name.as_str());
+            assert_eq!(provider.download_column::<u32>(&output.buffer, 0)?, [2]);
+        }
+        names.sort_unstable();
+        assert_eq!(names, expected);
+    }
     Ok(())
 }
 
@@ -1641,12 +1910,7 @@ fn stratified_post_ordinary_closure_true_constraint_reports_authored_identity() 
         Ok(_) => panic!("the post-stratification ordinary closure must derive c(1)"),
         Err(error) => error,
     };
-    match error {
-        xlog_core::XlogError::Execution(message) => {
-            assert_eq!(message, "Constraint 3 violated: :- c(X).")
-        }
-        other => panic!("expected typed execution error, got {other}"),
-    }
+    assert_ordinary_violation(error, 3, ":- c(X).", Some(1));
     Ok(())
 }
 
@@ -1683,12 +1947,7 @@ fn stratified_post_constraint_preserves_declared_augmented_head_schema() -> Resu
         Ok(_) => panic!("the deferred closure must derive c(1)"),
         Err(error) => error,
     };
-    match error {
-        xlog_core::XlogError::Execution(message) => {
-            assert_eq!(message, "Constraint 3 violated: :- c(X).")
-        }
-        other => panic!("expected authored constraint error, got {other}"),
-    }
+    assert_ordinary_violation(error, 3, ":- c(X).", Some(1));
     assert_eq!(
         program.schema("a").expect("compiled a schema").arity(),
         2,
@@ -1776,12 +2035,7 @@ fn stratified_multi_head_post_constraint_on_fact_reports_authored_identity() -> 
         Ok(_) => panic!("the fact-only post-stratification constraint must reject"),
         Err(error) => error,
     };
-    match error {
-        xlog_core::XlogError::Execution(message) => {
-            assert_eq!(message, "Constraint 3 violated: :- shared(2).")
-        }
-        other => panic!("expected typed execution error, got {other}"),
-    }
+    assert_ordinary_violation(error, 3, ":- shared(2).", None);
     Ok(())
 }
 

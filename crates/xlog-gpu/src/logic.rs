@@ -17,8 +17,9 @@ use xlog_ir::{EpistemicExecutablePlan, ExecutionPlan};
 use xlog_logic::ast::{PredColumn, PredDecl, TypeRef};
 use xlog_logic::compile::{constraint_witness_variables, CompilationAllocationScope};
 use xlog_logic::epistemic::{
-    compile_epistemic_gpu_execution, compile_epistemic_gpu_split_execution,
-    epistemic_extensional_multi_arity_predicates, is_arity_qualified, prepare_epistemic_program,
+    build_epistemic_ordinary_post_program, compile_epistemic_gpu_execution,
+    compile_epistemic_gpu_split_execution, epistemic_extensional_multi_arity_predicates,
+    epistemic_heads, is_arity_qualified, prepare_epistemic_program,
     reduce_epistemic_program_to_ordinary,
     reduce_epistemic_program_to_ordinary_for_stratified_schema_from_plan,
     try_plan_stratified_epistemic_program, try_prepare_g91_compatibility_reduction,
@@ -1530,9 +1531,14 @@ struct StratifiedExecutable {
 }
 
 #[derive(Clone)]
-enum StratumPlanKind {
+enum ModalStage {
     Single(Box<EpistemicExecutablePlan>),
     Split(Box<EpistemicSplitExecutablePlan>),
+}
+
+#[derive(Clone)]
+enum StratumPlanKind {
+    Modal(ModalStage),
     /// A higher stratum that RECURSES over a lower stratum's materialized
     /// (now-base) determined head. Once the determined head is a base relation in
     /// the store, its `know`/`possible` modal is over an invariant relation, so the
@@ -1552,8 +1558,11 @@ enum LogicExecutionPlan {
     Ordinary(Box<ExecutionPlan>),
     EpistemicG91Compatibility(Box<EpistemicG91CompatibilityGpuPlan>),
     EpistemicWfsGpu(Box<EpistemicWfsGpuPlan>),
-    EpistemicSingle(Box<EpistemicExecutablePlan>),
-    EpistemicSplit(Box<EpistemicSplitExecutablePlan>),
+    EpistemicDirect {
+        stage: ModalStage,
+        /// Needed only for authored queries or ordinary constraints.
+        ordinary_post: Option<Box<GpuOrdinaryPass>>,
+    },
     /// Stratified epistemic execution: ordered strata, each materializing its
     /// gated head(s) into the store before the next stratum runs.
     EpistemicStratified(Box<StratifiedExecutable>),
@@ -1592,6 +1601,61 @@ struct GpuOrdinaryPass {
     rel_ids: HashMap<String, RelId>,
 }
 
+impl GpuOrdinaryPass {
+    /// Each compiler pass owns its own relation IDs. Output relations never
+    /// inherit tentative query rows or constraint witnesses from an earlier pass.
+    fn seed(
+        &self,
+        provider: &Arc<CudaKernelProvider>,
+        base_store: &RelationStore,
+        runtime_config: &RuntimeConfig,
+        retain: impl Fn(&CudaBuffer) -> Result<CudaBuffer>,
+    ) -> Result<Executor> {
+        let mut executor = Executor::new_with_config(provider.clone(), runtime_config.clone());
+        for (name, rel_id) in &self.rel_ids {
+            executor.register_relation(*rel_id, name);
+        }
+        for (name, schema) in &self.schemas {
+            let buffer = match base_store.get(name) {
+                Some(buffer)
+                    if !name.starts_with("__xlog_query_")
+                        && !name.starts_with("__xlog_constraint_") =>
+                {
+                    retain(buffer)?
+                }
+                _ => provider.create_empty_buffer(schema.clone())?,
+            };
+            executor.store_mut().put(name, buffer);
+        }
+        Ok(executor)
+    }
+
+    fn prepare_modal_post(
+        &self,
+        provider: &Arc<CudaKernelProvider>,
+        base: &Executor,
+    ) -> Result<(Executor, &Self)> {
+        // Snapshot the original facts and caller inputs before any candidate
+        // rule can contribute rows to an ordinary relation.
+        let executor = self.seed(provider, base.store(), base.config(), |buffer| {
+            provider.retain_buffer_shallow(buffer)
+        })?;
+        Ok((executor, self))
+    }
+
+    fn execute(
+        &self,
+        executor: &mut Executor,
+        profiling: bool,
+        started: std::time::Instant,
+    ) -> Result<()> {
+        executor.set_profiling(profiling);
+        executor.set_eval_started_at(Some(started));
+        executor.execute_plan(&self.plan)?;
+        Ok(())
+    }
+}
+
 /// Compile-time epistemic provenance, retained even when the executable plan is
 /// `Ordinary` (e.g. a Case-A recursive epistemic fixpoint whose modal literals were
 /// resolved into invariant joins). This carries the source's epistemic literals so
@@ -1603,9 +1667,6 @@ struct EpistemicProvenance {
     reduction: &'static str,
     /// Epistemic `know`/`possible` literals (with negation) seen in the source EIR.
     literals: Vec<xlog_ir::EirEpistemicLiteral>,
-    /// Whether ordinary-plan query results retain the source epistemic relation name
-    /// and logical zero-column shape instead of exposing compiler projection details.
-    surface_source_queries: bool,
 }
 
 /// A compiled Datalog program ready for GPU evaluation.
@@ -3153,11 +3214,28 @@ impl LogicProgram {
     }
 
     pub(crate) fn user_schemas(&self) -> HashMap<String, Schema> {
-        self.schemas
+        let mut schemas: HashMap<_, _> = self
+            .schemas
             .iter()
             .filter(|(name, _)| is_user_visible_relation(name))
             .map(|(name, schema)| (name.clone(), schema.clone()))
-            .collect()
+            .collect();
+        if self.epistemic_provenance.is_none() {
+            return schemas;
+        }
+        // Proofs refer to the public tuples. The execution schema may also
+        // contain trailing keys used only to establish modal membership.
+        for head in epistemic_heads(self.provenance_ast()) {
+            if let Some(schema) = schemas.get_mut(&head.predicate) {
+                if schema.arity() > head.arity() {
+                    let arity = head.arity();
+                    *schema = Schema::new(schema.columns[..arity].to_vec())
+                        .with_sort_labels(schema.sort_labels()[..arity].to_vec())
+                        .expect("projecting equal prefixes preserves sort label arity");
+                }
+            }
+        }
+        schemas
     }
 
     /// Return `true` when this compiled program executes via the GPU 3-valued WFS plan.
@@ -3243,7 +3321,6 @@ impl LogicProgram {
                 epistemic_provenance: Some(EpistemicProvenance {
                     reduction: "g91_tuple_compatibility",
                     literals: provenance_literals,
-                    surface_source_queries: true,
                 }),
             });
         }
@@ -3291,27 +3368,13 @@ impl LogicProgram {
             // the determined head is already a materialized base relation (strict
             // invariant resolve), so no modal is ever resolved over an un-gated
             // candidate at runtime.
-            let reduced = compile_temporary(scope, |scope| {
+            let mut reduced = compile_temporary(scope, |scope| {
                 Ok(match scope.as_deref_mut() {
                 Some(scope) => xlog_logic::epistemic::reduce_epistemic_program_to_ordinary_for_stratified_schema_from_plan_with_allocation_owner(active_program, stratified, scope)?,
                 None => reduce_epistemic_program_to_ordinary_for_stratified_schema_from_plan(active_program, stratified)?,
             })
             })?;
-            let schema_compiler = compile_temporary(scope, |scope| {
-                let mut compiler = Compiler::new();
-                match scope.as_deref_mut() {
-                    Some(scope) => {
-                        compiler
-                            .infer_schemas_prepared_with_allocation_owner(&reduced.value, scope)?;
-                    }
-                    None => {
-                        compiler.infer_schemas_prepared(&reduced.value)?;
-                    }
-                }
-                Ok(compiler)
-            })?;
-            let mut schemas = clone_compilation_schemas(schema_compiler.value.schemas(), scope)?;
-            drop(schema_compiler);
+            let mut schemas = infer_epistemic_schemas(&mut reduced.value, scope)?;
             drop(reduced);
             augment_qualified_schemas(provenance_source_program.as_ref(), &mut schemas, scope)?;
 
@@ -3351,7 +3414,6 @@ impl LogicProgram {
                 epistemic_provenance: Some(EpistemicProvenance {
                     reduction: "stratified",
                     literals: provenance_literals,
-                    surface_source_queries: true,
                 }),
             });
         }
@@ -3398,7 +3460,6 @@ impl LogicProgram {
                     epistemic_provenance: Some(EpistemicProvenance {
                         reduction: "wfs_gpu_recursive",
                         literals: provenance_literals,
-                        surface_source_queries: true,
                     }),
                 });
             }
@@ -3419,7 +3480,6 @@ impl LogicProgram {
                 epistemic_provenance: Some(EpistemicProvenance {
                     reduction: "ordinary_recursive_modal_reduction",
                     literals: provenance_literals,
-                    surface_source_queries: true,
                 }),
             });
         }
@@ -3427,56 +3487,17 @@ impl LogicProgram {
         if let (Some(scope), Some(checkpoint)) = (scope.as_deref_mut(), recursive_checkpoint) {
             scope.retire_since(checkpoint)?;
         }
-        let reduced = compile_temporary(scope, |scope| {
+        let mut reduced = compile_temporary(scope, |scope| {
             reduce_epistemic_with_scope(active_program, scope)
         })?;
-        let schema_compiler = compile_temporary(scope, |scope| {
-            let mut compiler = Compiler::new();
-            compile_prepared_with_scope(&mut compiler, &reduced.value, scope)?;
-            Ok(compiler)
-        })?;
-        let mut schemas = clone_compilation_schemas(schema_compiler.value.schemas(), scope)?;
-        drop(schema_compiler);
+        let mut schemas = infer_epistemic_schemas(&mut reduced.value, scope)?;
         drop(reduced);
         augment_qualified_schemas(provenance_source_program.as_ref(), &mut schemas, scope)?;
 
-        let single_checkpoint = scope
-            .as_deref()
-            .map(CompilationAllocationScope::receipt_checkpoint);
-        let plan = if epistemic_output_head_predicate_count_core(active_program, scope)? > 1 {
-            acquire_compilation(
-                scope,
-                std::mem::size_of::<EpistemicSplitExecutablePlan>() as u64,
-            )?;
-            LogicExecutionPlan::EpistemicSplit(Box::new(compile_epistemic_split_with_scope(
-                active_program,
-                scope,
-            )?))
-        } else {
-            acquire_compilation(scope, std::mem::size_of::<EpistemicExecutablePlan>() as u64)?;
-            match compile_epistemic_single_with_scope(active_program, scope) {
-                Ok(executable) => LogicExecutionPlan::EpistemicSingle(Box::new(executable)),
-                Err(error)
-                    if matches!(error.unowned(), XlogError::UnsupportedEpistemicConstruct { construct, .. }
-                        if construct == "epistemic GPU final output relation") =>
-                {
-                    drop(error);
-                    if let (Some(scope), Some(checkpoint)) =
-                        (scope.as_deref_mut(), single_checkpoint)
-                    {
-                        scope.retire_since(checkpoint)?;
-                    }
-                    acquire_compilation(
-                        scope,
-                        std::mem::size_of::<EpistemicSplitExecutablePlan>() as u64,
-                    )?;
-                    LogicExecutionPlan::EpistemicSplit(Box::new(
-                        compile_epistemic_split_with_scope(active_program, scope)?,
-                    ))
-                }
-                Err(err) => return Err(err),
-            }
-        };
+        // Use the physical signatures before dropping any queries. A query
+        // may be the only reference to a second arity of a modal predicate.
+        let source = provenance_source_program.as_ref().unwrap_or(active_program);
+        let plan = Self::compile_direct_epistemic_plan(source, &mut schemas, scope)?;
         let rel_ids = epistemic_relation_ids_core(&plan, scope)?;
         Ok(Self {
             reusable_state_identity,
@@ -3492,9 +3513,66 @@ impl LogicProgram {
             epistemic_provenance: Some(EpistemicProvenance {
                 reduction: "epistemic_executable",
                 literals: provenance_literals,
-                surface_source_queries: false,
             }),
         })
+    }
+
+    fn compile_direct_epistemic_plan(
+        source: &Program,
+        schemas: &mut HashMap<String, Schema>,
+        scope: &mut Option<&mut CompilationAllocationScope<'_>>,
+    ) -> Result<LogicExecutionPlan> {
+        let (stage, ordinary_post) = if source.queries.is_empty()
+            && !source.constraints.iter().any(is_ordinary_constraint)
+        {
+            (Self::compile_modal_stage(source, scope)?, None)
+        } else {
+            // Only world-view constraints may reject a modal candidate. Ordinary
+            // constraints and projections apply once all heads have been gated.
+            let modal = compile_temporary(scope, |scope| {
+                acquire_compilation(scope, source.owned_allocation_bytes()?)?;
+                let mut modal = source.clone();
+                modal.queries.clear();
+                modal.constraints.retain(|c| !is_ordinary_constraint(c));
+                Ok(modal)
+            })?;
+            let stage = Self::compile_modal_stage(&modal.value, scope)?;
+            drop(modal);
+            let post = compile_temporary(scope, |scope| {
+                build_epistemic_ordinary_post_program(source, schemas, scope)
+            })?;
+            let pass = compile_gpu_ordinary_pass_core(&post.value, scope)?;
+            for (name, schema) in &pass.schemas {
+                insert_compilation_schema(schemas, name, schema, scope)?;
+            }
+            acquire_compilation(scope, std::mem::size_of::<GpuOrdinaryPass>() as u64)?;
+            (stage, Some(Box::new(pass)))
+        };
+        Ok(LogicExecutionPlan::EpistemicDirect {
+            stage,
+            ordinary_post,
+        })
+    }
+
+    fn compile_modal_stage(
+        program: &Program,
+        scope: &mut Option<&mut CompilationAllocationScope<'_>>,
+    ) -> Result<ModalStage> {
+        // Name qualification already distinguishes every active arity.
+        if epistemic_output_head_predicate_count_core(program, scope)? > 1 {
+            acquire_compilation(
+                scope,
+                std::mem::size_of::<EpistemicSplitExecutablePlan>() as u64,
+            )?;
+            Ok(ModalStage::Split(Box::new(
+                compile_epistemic_split_with_scope(program, scope)?,
+            )))
+        } else {
+            acquire_compilation(scope, std::mem::size_of::<EpistemicExecutablePlan>() as u64)?;
+            Ok(ModalStage::Single(Box::new(
+                compile_epistemic_single_with_scope(program, scope)?,
+            )))
+        }
     }
 
     /// Compile one stratum sub-program into its plan kind.
@@ -3524,20 +3602,7 @@ impl LogicProgram {
                 head_predicates,
             });
         }
-        if epistemic_output_head_predicate_count_core(stratum_program, scope)? > 1 {
-            acquire_compilation(
-                scope,
-                std::mem::size_of::<EpistemicSplitExecutablePlan>() as u64,
-            )?;
-            Ok(StratumPlanKind::Split(Box::new(
-                compile_epistemic_split_with_scope(stratum_program, scope)?,
-            )))
-        } else {
-            acquire_compilation(scope, std::mem::size_of::<EpistemicExecutablePlan>() as u64)?;
-            Ok(StratumPlanKind::Single(Box::new(
-                compile_epistemic_single_with_scope(stratum_program, scope)?,
-            )))
-        }
+        Self::compile_modal_stage(stratum_program, scope).map(StratumPlanKind::Modal)
     }
 
     /// Compile a program with module resolution.
@@ -3582,7 +3647,7 @@ impl LogicProgram {
     /// records observed dispatch, kernel, device-buffer, candidate-accounting,
     /// solver/probability event, and scoped-transfer behavior.
     pub fn epistemic_plan_json(&self) -> Option<String> {
-        let mut has_ordinary_post = false;
+        let has_ordinary_post;
         let gpu_plans: Vec<(String, &xlog_ir::EpistemicGpuPlan)> = match &self.plan {
             // A program whose source was epistemic but whose executable plan is
             // ordinary either resolved admissible recursive modal literals into joins
@@ -3616,23 +3681,31 @@ impl LogicProgram {
                     g91,
                 ));
             }
-            LogicExecutionPlan::EpistemicSingle(plan) => {
-                vec![("single".to_string(), &plan.gpu_plan)]
+            LogicExecutionPlan::EpistemicDirect {
+                stage,
+                ordinary_post,
+            } => {
+                has_ordinary_post = ordinary_post.is_some();
+                match stage {
+                    ModalStage::Single(plan) => {
+                        vec![("single".to_string(), &plan.gpu_plan)]
+                    }
+                    ModalStage::Split(split) => split
+                        .components
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| (format!("split[{i}]"), &c.executable.gpu_plan))
+                        .collect(),
+                }
             }
-            LogicExecutionPlan::EpistemicSplit(split) => split
-                .components
-                .iter()
-                .enumerate()
-                .map(|(i, c)| (format!("split[{i}]"), &c.executable.gpu_plan))
-                .collect(),
             LogicExecutionPlan::EpistemicStratified(stratified) => {
                 let mut plans = Vec::new();
                 for (i, stratum) in stratified.strata.iter().enumerate() {
                     match &stratum.plan {
-                        StratumPlanKind::Single(plan) => {
+                        StratumPlanKind::Modal(ModalStage::Single(plan)) => {
                             plans.push((format!("stratum[{i}]"), &plan.gpu_plan));
                         }
-                        StratumPlanKind::Split(split) => {
+                        StratumPlanKind::Modal(ModalStage::Split(split)) => {
                             for (j, c) in split.components.iter().enumerate() {
                                 plans.push((
                                     format!("stratum[{i}].split[{j}]"),
@@ -3663,8 +3736,10 @@ impl LogicProgram {
             LogicExecutionPlan::Ordinary(_) => "ordinary",
             LogicExecutionPlan::EpistemicG91Compatibility(_) => "epistemic_g91_compatibility_gpu",
             LogicExecutionPlan::EpistemicWfsGpu(_) => "epistemic_wfs_gpu",
-            LogicExecutionPlan::EpistemicSingle(_) => "epistemic_single",
-            LogicExecutionPlan::EpistemicSplit(_) => "epistemic_split",
+            LogicExecutionPlan::EpistemicDirect { stage, .. } => match stage {
+                ModalStage::Single(_) => "epistemic_single",
+                ModalStage::Split(_) => "epistemic_split",
+            },
             LogicExecutionPlan::EpistemicStratified(_) => "epistemic_stratified",
         }
     }
@@ -6397,27 +6472,7 @@ impl LogicProgram {
 
         self.enforce_constraints(&provider, &executor)?;
 
-        let mut queries: Vec<LogicQueryResult> = Vec::with_capacity(self.program.queries.len());
-        for (i, query) in self.program.queries.iter().enumerate() {
-            let internal_relation_name = format!("__xlog_query_{}", i);
-            let buffer = executor
-                .store_mut()
-                .remove(&internal_relation_name)
-                .ok_or_else(|| {
-                    XlogError::Execution(format!(
-                        "Missing query result relation {} (compiler bug?)",
-                        internal_relation_name
-                    ))
-                })?;
-
-            queries.push(self.logic_query_result(
-                provider.as_ref(),
-                i,
-                query,
-                internal_relation_name,
-                buffer,
-            )?);
-        }
+        let queries = self.take_compiled_queries(&provider, &mut executor)?;
 
         let stats = if profiling {
             let total_output_rows =
@@ -6485,7 +6540,11 @@ impl LogicProgram {
         provider: Arc<CudaKernelProvider>,
         inputs: HashMap<String, CudaBuffer>,
     ) -> Result<EpistemicGpuExecutionResult> {
-        let LogicExecutionPlan::EpistemicSingle(executable) = &self.plan else {
+        let LogicExecutionPlan::EpistemicDirect {
+            stage: ModalStage::Single(executable),
+            ordinary_post,
+        } = &self.plan
+        else {
             let reduction = self
                 .epistemic_provenance
                 .as_ref()
@@ -6506,6 +6565,13 @@ impl LogicProgram {
         };
 
         let mut executor = self.prepare_executor(&provider, inputs, false)?;
+        let started = std::time::Instant::now();
+        executor.set_eval_started_at(Some(started));
+        let post = ordinary_post
+            .as_deref()
+            .filter(|_| self.program.constraints.iter().any(is_ordinary_constraint))
+            .map(|pass| pass.prepare_modal_post(&provider, &executor))
+            .transpose()?;
         let result = executor
             .execute_epistemic_gpu_execution(
                 executable,
@@ -6513,6 +6579,16 @@ impl LogicProgram {
             )
             .map_err(|error| self.present_epistemic_constraint_violation(error))?;
         result.require_runtime_dispatch_certification()?;
+        // The raw trace describes the modal execution. Its evidence is usable
+        // only after the final ordinary constraints have passed as well.
+        if let Some((mut checked, pass)) = post {
+            checked.materialize_epistemic_head_relation(
+                &epistemic_output_relation_name(executable)?,
+                &result.final_output,
+            )?;
+            pass.execute(&mut checked, false, started)?;
+            self.enforce_constraints(&provider, &checked)?;
+        }
         Ok(result)
     }
 
@@ -6621,6 +6697,35 @@ impl LogicProgram {
         Ok(LogicEvalResult { queries, stats })
     }
 
+    fn take_compiled_queries(
+        &self,
+        provider: &CudaKernelProvider,
+        executor: &mut Executor,
+    ) -> Result<Vec<LogicQueryResult>> {
+        let mut queries: Vec<LogicQueryResult> = Vec::with_capacity(self.program.queries.len());
+        for (i, query) in self.program.queries.iter().enumerate() {
+            let internal_relation_name = format!("__xlog_query_{}", i);
+            let buffer = executor
+                .store_mut()
+                .remove(&internal_relation_name)
+                .ok_or_else(|| {
+                    XlogError::Execution(format!(
+                        "Missing query result relation {} (compiler bug?)",
+                        internal_relation_name
+                    ))
+                })?;
+
+            queries.push(self.logic_query_result(
+                provider,
+                i,
+                query,
+                internal_relation_name,
+                buffer,
+            )?);
+        }
+        Ok(queries)
+    }
+
     fn logic_query_result(
         &self,
         provider: &CudaKernelProvider,
@@ -6629,8 +6734,7 @@ impl LogicProgram {
         internal_relation_name: String,
         buffer: CudaBuffer,
     ) -> Result<LogicQueryResult> {
-        let provenance = self.epistemic_provenance.as_ref();
-        let surface_source_query = provenance.is_some_and(|value| value.surface_source_queries);
+        let surface_source_query = self.epistemic_provenance.is_some();
         let presentation_query = if surface_source_query {
             self.source_program
                 .queries
@@ -7065,39 +7169,15 @@ impl LogicProgram {
         runtime_config: &RuntimeConfig,
         eval_started_at: std::time::Instant,
     ) -> Result<Executor> {
-        let mut executor = Executor::new_with_config(provider.clone(), runtime_config.clone());
-        executor.set_profiling(profiling);
-        executor.set_eval_started_at(Some(eval_started_at));
-        for (name, rel_id) in &pass.rel_ids {
-            executor.register_relation(*rel_id, name);
-        }
-        for (name, schema) in &pass.schemas {
-            executor
-                .store_mut()
-                .put(name, provider.create_empty_buffer(schema.clone())?);
-        }
-        for name in base_store.names() {
-            // Query and constraint relations are outputs of this compiled pass.
-            // Seeding them from an earlier epistemic stratum would union stale,
-            // ungated candidates into the authoritative recomputation.
-            if pass.schemas.contains_key(name)
-                && !name.starts_with("__xlog_query_")
-                && !name.starts_with("__xlog_constraint_")
-            {
-                let buffer = base_store.get(name).ok_or_else(|| {
-                    XlogError::Execution(format!("WFS base relation {name} disappeared"))
-                })?;
-                executor
-                    .store_mut()
-                    .put(name, provider.clone_buffer(buffer)?);
-            }
-        }
+        let mut executor = pass.seed(provider, base_store, runtime_config, |buffer| {
+            provider.clone_buffer(buffer)
+        })?;
         for &(source, fixed, source_store) in fixed_relations {
             let buffer =
                 self.gpu_clone_or_empty(provider, &pass.schemas, source, fixed, source_store)?;
             executor.store_mut().put(fixed, buffer);
         }
-        executor.execute_plan(&pass.plan)?;
+        pass.execute(&mut executor, profiling, eval_started_at)?;
         Ok(executor)
     }
 
@@ -7221,8 +7301,7 @@ impl LogicProgram {
             LogicExecutionPlan::Ordinary(plan) => Ok(plan),
             LogicExecutionPlan::EpistemicG91Compatibility(_)
             | LogicExecutionPlan::EpistemicWfsGpu(_)
-            | LogicExecutionPlan::EpistemicSingle(_)
-            | LogicExecutionPlan::EpistemicSplit(_)
+            | LogicExecutionPlan::EpistemicDirect { .. }
             | LogicExecutionPlan::EpistemicStratified(_) => {
                 Err(XlogError::UnsupportedEpistemicConstruct {
                     construct: "epistemic high-level persistent execution".to_string(),
@@ -7235,20 +7314,14 @@ impl LogicProgram {
         }
     }
 
-    fn evaluate_epistemic_with_executor(
+    fn execute_modal_stage(
         &self,
-        provider: &Arc<CudaKernelProvider>,
-        mut executor: Executor,
-        profiling: bool,
-    ) -> Result<LogicEvalResult> {
-        let runtime_config = executor.config().clone();
-        let eval_started_at = std::time::Instant::now();
-        executor.set_eval_started_at(Some(eval_started_at));
-        runtime_config.check_eval_timeout(eval_started_at, "epistemic evaluation")?;
-        let mut queries = Vec::new();
-        let mut accumulated_stats = None;
-        match &self.plan {
-            LogicExecutionPlan::EpistemicSingle(executable) => {
+        executor: &mut Executor,
+        stage: &ModalStage,
+        mut visit: impl FnMut(&mut Executor, String, EpistemicGpuExecutionResult) -> Result<()>,
+    ) -> Result<()> {
+        match stage {
+            ModalStage::Single(executable) => {
                 let result = executor
                     .execute_epistemic_gpu_execution(
                         executable,
@@ -7256,12 +7329,13 @@ impl LogicProgram {
                     )
                     .map_err(|error| self.present_epistemic_constraint_violation(error))?;
                 result.require_runtime_dispatch_certification()?;
-                queries.extend(epistemic_result_to_query_results(
+                visit(
+                    executor,
                     epistemic_output_relation_name(executable)?,
                     result,
-                ));
+                )
             }
-            LogicExecutionPlan::EpistemicSplit(split) => {
+            ModalStage::Split(split) => {
                 let executables: Vec<_> = split
                     .components
                     .iter()
@@ -7279,160 +7353,118 @@ impl LogicProgram {
                     result.require_runtime_dispatch_certification()?;
                 }
                 for (component, result) in split.components.iter().zip(batch.results) {
-                    // A JOINT-SOLVED coalesced multi-head component yields one query
-                    // per coupled head: the primary head from `final_output` plus
-                    // each additional head materialized against the SAME accepted
-                    // world view. Single-head components yield exactly one query.
-                    queries.extend(epistemic_result_to_query_results(
+                    visit(
+                        executor,
                         epistemic_output_relation_name(&component.executable)?,
                         result,
-                    ));
-                }
-            }
-            LogicExecutionPlan::EpistemicStratified(stratified) => {
-                // Execute strata in topological order on the SAME executor. After
-                // each stratum, write its GATED head output(s) into the store as
-                // base relations so the NEXT stratum's `know`/`possible` over a
-                // lower head reads the gated extension through the existing tuple-key
-                // membership filter (or, once the head is a materialized base
-                // relation, Case-A resolve-into-body) — never double-gating against
-                // a still-modal relation.
-                //
-                // Every authored query is evaluated by its compiled query rule only
-                // after the modal heads and ordinary closure are final. This preserves
-                // source order, constants, repeated-variable filters, projections and
-                // logical zero-column truth without exposing whole head relations.
-                let has_authored_queries = !self.program.queries.is_empty();
-                let stratum_count = stratified.strata.len();
-                for (stratum_index, stratum) in stratified.strata.iter().enumerate() {
-                    runtime_config.check_eval_timeout(
-                        eval_started_at,
-                        &format!("epistemic stratum {stratum_index}"),
                     )?;
-                    let is_last = stratum_index + 1 == stratum_count;
-                    match &stratum.plan {
-                        StratumPlanKind::Single(executable) => {
-                            let result = executor
-                                .execute_epistemic_gpu_execution(
-                                    executable,
-                                    capacities_for_epistemic_executable(executable)?,
-                                )
-                                .map_err(|error| {
-                                    self.present_epistemic_constraint_violation(error)
-                                })?;
-                            result.require_runtime_dispatch_certification()?;
-                            let primary_head = epistemic_output_relation_name(executable)?;
-                            Self::materialize_epistemic_stratum_result(
-                                &mut executor,
-                                primary_head,
-                                result,
-                                is_last && !has_authored_queries,
-                                &mut queries,
-                            )?;
-                        }
-                        StratumPlanKind::Split(split) => {
-                            let executables: Vec<_> = split
-                                .components
-                                .iter()
-                                .map(|component| &component.executable)
-                                .collect();
-                            let batch = executor
-                                .execute_epistemic_gpu_execution_batch_with_trace(
-                                    &executables,
-                                    capacities_for_epistemic_split(split)?,
-                                )
-                                .map_err(|error| {
-                                    self.present_epistemic_constraint_violation(error)
-                                })?;
-                            batch.require_trace_matches_components(
-                                "xlog high-level stratified epistemic GPU execution",
-                            )?;
-                            for result in &batch.results {
-                                result.require_runtime_dispatch_certification()?;
-                            }
-                            let primaries: Vec<String> = split
-                                .components
-                                .iter()
-                                .map(|component| {
-                                    epistemic_output_relation_name(&component.executable)
-                                })
-                                .collect::<Result<Vec<_>>>()?;
-                            for (primary_head, result) in primaries.into_iter().zip(batch.results) {
-                                Self::materialize_epistemic_stratum_result(
-                                    &mut executor,
-                                    primary_head,
-                                    result,
-                                    is_last && !has_authored_queries,
-                                    &mut queries,
-                                )?;
-                            }
-                        }
-                        StratumPlanKind::Ordinary {
-                            plan,
-                            head_predicates,
-                        } => {
-                            // Case-A recursive stratum over the materialized base
-                            // determined head: the ordinary semi-naive engine writes
-                            // the (correctly gated) head relation into the store.
-                            executor.execute_plan(plan)?;
-                            for head in head_predicates {
-                                if is_last && !has_authored_queries {
-                                    let buffer =
-                                        executor.store().get(head.as_str()).ok_or_else(|| {
-                                            XlogError::Execution(format!(
-                                            "missing stratified ordinary stratum output relation \
-                                             {head}"
-                                        ))
-                                        })?;
-                                    let cloned = executor.clone_store_relation(buffer)?;
-                                    queries.push(epistemic_buffer_to_query_result(
-                                        head.clone(),
-                                        cloned,
-                                    ));
-                                }
-                            }
-                        }
-                    }
                 }
+                Ok(())
+            }
+        }
+    }
 
-                // Compiler-local relation IDs cannot safely be registered into the
-                // modal executor. Run the ordinary closure, authored query rules and
-                // generated constraint relations in an isolated executor seeded from
-                // the final gated store, then make that store authoritative.
-                if profiling {
-                    accumulated_stats = Some(executor.execution_stats(0));
+    fn execute_epistemic_strata(
+        &self,
+        executor: &mut Executor,
+        strata: &[StratumExecutable],
+        eval_started_at: std::time::Instant,
+        queries: &mut Vec<LogicQueryResult>,
+    ) -> Result<()> {
+        // Higher strata must see the gated relations of every preceding stratum.
+        for (index, stratum) in strata.iter().enumerate() {
+            executor
+                .config()
+                .check_eval_timeout(eval_started_at, &format!("epistemic stratum {index}"))?;
+            let default_outputs = index + 1 == strata.len() && self.program.queries.is_empty();
+            match &stratum.plan {
+                StratumPlanKind::Modal(stage) => {
+                    self.execute_modal_stage(executor, stage, |executor, head, result| {
+                        Self::materialize_epistemic_stratum_result(
+                            executor,
+                            head,
+                            result,
+                            default_outputs,
+                            queries,
+                        )
+                    })?;
                 }
-                executor = self.run_gpu_ordinary_pass(
-                    provider,
-                    &stratified.ordinary_post,
-                    executor.store(),
-                    &[],
-                    profiling,
-                    &runtime_config,
-                    eval_started_at,
-                )?;
-                if profiling {
-                    collect_iterative_execution_stats(&mut accumulated_stats, &executor);
-                }
-                for (query_index, query) in self.program.queries.iter().enumerate() {
-                    let internal_relation_name = format!("__xlog_query_{query_index}");
-                    let buffer = executor
-                        .store_mut()
-                        .remove(&internal_relation_name)
-                        .ok_or_else(|| {
+                StratumPlanKind::Ordinary {
+                    plan,
+                    head_predicates,
+                } => {
+                    // The recursive plan reads previously gated heads as base relations.
+                    executor.execute_plan(plan)?;
+                    if !default_outputs {
+                        continue;
+                    }
+                    for head in head_predicates {
+                        let buffer = executor.store().get(head.as_str()).ok_or_else(|| {
                             XlogError::Execution(format!(
-                                "missing stratified post-stage query relation \
-                                 {internal_relation_name}"
+                                "missing stratified ordinary stratum output relation {head}"
                             ))
                         })?;
-                    queries.push(self.logic_query_result(
-                        provider,
-                        query_index,
-                        query,
-                        internal_relation_name,
-                        buffer,
-                    )?);
+                        queries.push(epistemic_buffer_to_query_result(
+                            head.clone(),
+                            executor.clone_store_relation(buffer)?,
+                        ));
+                    }
                 }
+            }
+        }
+        Ok(())
+    }
+
+    fn evaluate_epistemic_with_executor(
+        &self,
+        provider: &Arc<CudaKernelProvider>,
+        mut executor: Executor,
+        profiling: bool,
+    ) -> Result<LogicEvalResult> {
+        let runtime_config = executor.config().clone();
+        let eval_started_at = std::time::Instant::now();
+        executor.set_eval_started_at(Some(eval_started_at));
+        runtime_config.check_eval_timeout(eval_started_at, "epistemic evaluation")?;
+        let mut queries = Vec::new();
+        let mut accumulated_stats = None;
+        let post = match &self.plan {
+            LogicExecutionPlan::EpistemicDirect {
+                stage,
+                ordinary_post,
+            } => {
+                let mut post = ordinary_post
+                    .as_deref()
+                    .map(|pass| pass.prepare_modal_post(provider, &executor))
+                    .transpose()?;
+                self.execute_modal_stage(&mut executor, stage, |_, head, result| {
+                    match &mut post {
+                        Some((next, _)) => Self::materialize_epistemic_stratum_result(
+                            next,
+                            head,
+                            result,
+                            self.program.queries.is_empty(),
+                            &mut queries,
+                        )?,
+                        None => queries.extend(epistemic_result_to_query_results(head, result)),
+                    }
+                    Ok(())
+                })?;
+                post
+            }
+            LogicExecutionPlan::EpistemicStratified(plan) => {
+                self.execute_epistemic_strata(
+                    &mut executor,
+                    &plan.strata,
+                    eval_started_at,
+                    &mut queries,
+                )?;
+                let next = plan.ordinary_post.seed(
+                    provider,
+                    executor.store(),
+                    &runtime_config,
+                    |buffer| provider.clone_buffer(buffer),
+                )?;
+                Some((next, &plan.ordinary_post))
             }
             LogicExecutionPlan::EpistemicG91Compatibility(_)
             | LogicExecutionPlan::EpistemicWfsGpu(_) => {
@@ -7441,6 +7473,18 @@ impl LogicProgram {
             LogicExecutionPlan::Ordinary(_) => {
                 unreachable!("ordinary plans are handled earlier")
             }
+        };
+
+        if let Some((mut next, pass)) = post {
+            if profiling {
+                accumulated_stats = Some(executor.execution_stats(0));
+            }
+            pass.execute(&mut next, profiling, eval_started_at)?;
+            executor = next;
+            if profiling {
+                collect_iterative_execution_stats(&mut accumulated_stats, &executor);
+            }
+            queries.extend(self.take_compiled_queries(provider, &mut executor)?);
         }
 
         self.enforce_constraints_in_store(provider, executor.store())?;
@@ -7484,12 +7528,19 @@ impl LogicProgram {
         surface_default_results: bool,
         queries: &mut Vec<LogicQueryResult>,
     ) -> Result<()> {
-        executor.materialize_epistemic_head_relation(&primary_head, &result.final_output)?;
-        for (head, buffer) in &result.additional_head_outputs {
-            executor.materialize_epistemic_head_relation(head, buffer)?;
-        }
         if surface_default_results {
+            // The caller retains the original buffers as query results.
+            executor.materialize_epistemic_head_relation(&primary_head, &result.final_output)?;
+            for (head, buffer) in &result.additional_head_outputs {
+                executor.materialize_epistemic_head_relation(head, buffer)?;
+            }
             queries.extend(epistemic_result_to_query_results(primary_head, result));
+        } else {
+            // A later pass is the sole consumer of these gated relations.
+            executor.put_relation(&primary_head, result.final_output);
+            for (head, buffer) in result.additional_head_outputs {
+                executor.put_relation(&head, buffer);
+            }
         }
         Ok(())
     }
@@ -7584,14 +7635,12 @@ impl LogicProgram {
         store: &RelationStore,
     ) -> Result<Vec<ViolatedGpuConstraint>> {
         let mut violations = Vec::new();
-        for constraint in &self.program.constraints {
-            if constraint
-                .body
-                .iter()
-                .any(|literal| matches!(literal, BodyLiteral::Epistemic(_)))
-            {
-                continue;
-            }
+        for constraint in self
+            .program
+            .constraints
+            .iter()
+            .filter(|c| is_ordinary_constraint(c))
+        {
             let i = constraint.authored_index.ok_or_else(|| {
                 XlogError::Execution(
                     "ordinary constraint reached execution without an authored identity"
@@ -9181,20 +9230,33 @@ fn epistemic_output_head_predicate_count(program: &Program) -> usize {
         .expect("unbounded output-head census has no owner refusal")
 }
 
+fn infer_epistemic_schemas(
+    reduced: &mut Program,
+    scope: &mut Option<&mut CompilationAllocationScope<'_>>,
+) -> Result<HashMap<String, Schema>> {
+    // The reduction can omit queries over heads with private membership
+    // keys. Only the final ordinary pass has the authored query numbering
+    // and the gated relations needed to evaluate ordinary constraints.
+    reduced.queries.clear();
+    reduced.constraints.clear();
+    let compiler = compile_temporary(scope, |scope| {
+        let mut compiler = Compiler::new();
+        match scope.as_deref_mut() {
+            Some(scope) => compiler.infer_schemas_prepared_with_allocation_owner(reduced, scope)?,
+            None => compiler.infer_schemas_prepared(reduced)?,
+        }
+        Ok(compiler)
+    })?;
+    clone_compilation_schemas(compiler.value.schemas(), scope)
+}
+
 fn epistemic_output_head_predicate_count_core(
     program: &Program,
     scope: &mut Option<&mut CompilationAllocationScope<'_>>,
 ) -> Result<usize> {
     let _heads_owner = reserve_compilation_tree::<&str, ()>(scope, program.rules.len())?;
-    Ok(program
-        .rules
-        .iter()
-        .filter(|rule| {
-            rule.body
-                .iter()
-                .any(|lit| matches!(lit, BodyLiteral::Epistemic(_)))
-        })
-        .map(|rule| rule.head.predicate.as_str())
+    Ok(epistemic_heads(program)
+        .map(|head| head.predicate.as_str())
         .collect::<BTreeSet<_>>()
         .len())
 }
@@ -9213,24 +9275,11 @@ fn epistemic_stratum_output_heads_core(
 ) -> Result<Vec<String>> {
     let _heads_owner = reserve_compilation_tree::<String, ()>(scope, program.rules.len())?;
     acquire_compilation_vector::<String>(scope, program.rules.len())?;
-    for rule in &program.rules {
-        if rule
-            .body
-            .iter()
-            .any(|literal| matches!(literal, BodyLiteral::Epistemic(_)))
-        {
-            acquire_compilation(scope, rule.head.predicate.len() as u64)?;
-        }
+    for head in epistemic_heads(program) {
+        acquire_compilation(scope, head.predicate.len() as u64)?;
     }
-    Ok(program
-        .rules
-        .iter()
-        .filter(|rule| {
-            rule.body
-                .iter()
-                .any(|lit| matches!(lit, BodyLiteral::Epistemic(_)))
-        })
-        .map(|rule| rule.head.predicate.clone())
+    Ok(epistemic_heads(program)
+        .map(|head| head.predicate.clone())
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect())
@@ -9240,28 +9289,37 @@ fn epistemic_relation_ids(plan: &LogicExecutionPlan) -> Result<HashMap<String, R
     epistemic_relation_ids_core(plan, &mut None)
 }
 
+fn is_ordinary_constraint(constraint: &Constraint) -> bool {
+    constraint
+        .body
+        .iter()
+        .all(|literal| !matches!(literal, BodyLiteral::Epistemic(_)))
+}
+
 fn epistemic_relation_ids_core(
     plan: &LogicExecutionPlan,
     scope: &mut Option<&mut CompilationAllocationScope<'_>>,
 ) -> Result<HashMap<String, RelId>> {
     let mut rel_ids = HashMap::new();
     match plan {
-        LogicExecutionPlan::EpistemicSingle(executable) => {
-            for (name, rel_id) in &executable.relation_ids {
-                insert_epistemic_relation_id_core(&mut rel_ids, name, *rel_id, scope)?;
-            }
-        }
-        LogicExecutionPlan::EpistemicSplit(split) => {
-            for component in &split.components {
-                for (name, rel_id) in &component.executable.relation_ids {
+        LogicExecutionPlan::EpistemicDirect { stage, .. } => match stage {
+            ModalStage::Single(executable) => {
+                for (name, rel_id) in &executable.relation_ids {
                     insert_epistemic_relation_id_core(&mut rel_ids, name, *rel_id, scope)?;
                 }
             }
-        }
+            ModalStage::Split(split) => {
+                for component in &split.components {
+                    for (name, rel_id) in &component.executable.relation_ids {
+                        insert_epistemic_relation_id_core(&mut rel_ids, name, *rel_id, scope)?;
+                    }
+                }
+            }
+        },
         LogicExecutionPlan::EpistemicStratified(stratified) => {
             for stratum in &stratified.strata {
                 match &stratum.plan {
-                    StratumPlanKind::Single(executable) => {
+                    StratumPlanKind::Modal(ModalStage::Single(executable)) => {
                         for (name, rel_id) in &executable.relation_ids {
                             // Each stratum is a distinct sub-program compiled with a
                             // fresh compiler, so relation ids legitimately differ
@@ -9269,7 +9327,7 @@ fn epistemic_relation_ids_core(
                             insert_compilation_rel_id(&mut rel_ids, name, *rel_id, scope)?;
                         }
                     }
-                    StratumPlanKind::Split(split) => {
+                    StratumPlanKind::Modal(ModalStage::Split(split)) => {
                         for component in &split.components {
                             for (name, rel_id) in &component.executable.relation_ids {
                                 insert_compilation_rel_id(&mut rel_ids, name, *rel_id, scope)?;
