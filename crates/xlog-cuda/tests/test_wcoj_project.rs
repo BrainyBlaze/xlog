@@ -3,10 +3,12 @@
 //! `wcoj_project_2col_swap_recorded` +
 //! `wcoj_project_output_columns_recorded`.
 //!
-//! 11 tests:
+//! 14 tests:
 //!   * 6 swap (u32, u64, Symbol, empty, schema-swap, row-count parity)
-//!   * 5 output projection (u32 triangle perm, u64 4-cycle perm,
-//!     Symbol, row-count + identity, empty n=0 with non-identity perm)
+//!   * 8 output projection (u32 triangle perm, u64 4-cycle perm,
+//!     Symbol, row-count + identity, empty n=0 with non-identity perm,
+//!     padded host-counted live prefix, padded zero host count,
+//!     padded device-counted live rows)
 
 use std::sync::Arc;
 
@@ -16,7 +18,9 @@ use xlog_cuda::device_runtime::{
     LogRecord, LoggingSink, SinkError, StreamId, StreamPool, XlogDeviceRuntime,
 };
 use xlog_cuda::memory::CudaBuffer;
-use xlog_cuda::{CudaDevice, CudaKernelProvider, CudaProviderBuilder, GpuMemoryManager};
+use xlog_cuda::{
+    CudaDevice, CudaKernelProvider, CudaProviderBuilder, DeviceSlice, GpuMemoryManager,
+};
 
 struct DiscardSink;
 impl LoggingSink for DiscardSink {
@@ -37,14 +41,30 @@ struct RuntimeFixture {
     pool: Arc<StreamPool>,
 }
 
+fn require_cuda_env() -> bool {
+    std::env::var("XLOG_REQUIRE_CUDA").as_deref() == Ok("1")
+}
+
 fn make_runtime_fixture() -> Option<RuntimeFixture> {
-    let provider = CudaProviderBuilder::new(0, MemoryBudget::with_limit(64 * 1024 * 1024))
+    let provider = match CudaProviderBuilder::new(0, MemoryBudget::with_limit(64 * 1024 * 1024))
         .with_logging_sink(Arc::new(DiscardSink) as Arc<dyn LoggingSink>)
         .build()
-        .ok()?;
+    {
+        Ok(provider) => provider,
+        Err(err) if require_cuda_env() => {
+            panic!("XLOG_REQUIRE_CUDA=1 but CUDA runtime fixture failed: {err}");
+        }
+        Err(_) => return None,
+    };
     let device = Arc::clone(provider.device());
     let memory = Arc::clone(provider.memory());
-    let runtime = Arc::clone(memory.runtime()?);
+    let runtime = match memory.runtime() {
+        Some(runtime) => Arc::clone(runtime),
+        None if require_cuda_env() => {
+            panic!("XLOG_REQUIRE_CUDA=1 but provider memory manager has no device runtime");
+        }
+        None => return None,
+    };
     let pool = Arc::clone(runtime.stream_pool());
     Some(RuntimeFixture {
         device,
@@ -456,7 +476,7 @@ fn swap_carries_cached_row_count_and_num_rows_device() {
 }
 
 // ===============================================================
-// Tests — wcoj_project_output_columns_recorded (5)
+// Tests — wcoj_project_output_columns_recorded (8)
 // ===============================================================
 
 #[test]
@@ -592,4 +612,150 @@ fn output_proj_empty_n_zero_with_non_identity_perm() {
     assert_eq!(projected.schema().columns[2].0, "Z");
     assert_eq!(projected.cached_row_count(), Some(0));
     assert_eq!(download_num_rows_device(&projected), 0);
+}
+
+fn upload_padded_3col_u32(
+    memory: &Arc<GpuMemoryManager>,
+    live_rows: &[(u32, u32, u32)],
+    row_cap: usize,
+    with_host_count: bool,
+) -> CudaBuffer {
+    assert!(live_rows.len() <= row_cap);
+    let n = live_rows.len() as u32;
+    let cap_bytes = row_cap * std::mem::size_of::<u32>();
+    // Deliberately leave tail bytes beyond `live_rows.len()` uninitialized so
+    // `compute-sanitizer --tool initcheck` flags any full-capacity tail read.
+    let c0 = memory.alloc::<u8>(cap_bytes).expect("alloc padded c0");
+    let c1 = memory.alloc::<u8>(cap_bytes).expect("alloc padded c1");
+    let c2 = memory.alloc::<u8>(cap_bytes).expect("alloc padded c2");
+    let mut d_num_rows = memory.alloc::<u32>(1).expect("alloc d_num_rows");
+    let device = memory.device().inner();
+    if !live_rows.is_empty() {
+        let bs0: Vec<u8> = live_rows
+            .iter()
+            .flat_map(|(a, _, _)| a.to_le_bytes())
+            .collect();
+        let bs1: Vec<u8> = live_rows
+            .iter()
+            .flat_map(|(_, b, _)| b.to_le_bytes())
+            .collect();
+        let bs2: Vec<u8> = live_rows
+            .iter()
+            .flat_map(|(_, _, c)| c.to_le_bytes())
+            .collect();
+        unsafe {
+            for (src_bytes, dst_col) in [(&bs0, &c0), (&bs1, &c1), (&bs2, &c2)] {
+                let res = sys::cuMemcpyHtoD_v2(
+                    *dst_col.device_ptr(),
+                    src_bytes.as_ptr() as *const _,
+                    src_bytes.len(),
+                );
+                assert_eq!(res, sys::cudaError_enum::CUDA_SUCCESS);
+            }
+        }
+    }
+    device.htod_sync_copy_into(&[n], &mut d_num_rows).unwrap();
+    let schema = Schema::new(vec![
+        ("c0".to_string(), ScalarType::U32),
+        ("c1".to_string(), ScalarType::U32),
+        ("c2".to_string(), ScalarType::U32),
+    ]);
+    if with_host_count {
+        CudaBuffer::from_columns_with_host_count(
+            vec![c0.into(), c1.into(), c2.into()],
+            row_cap as u64,
+            d_num_rows,
+            schema,
+            n,
+        )
+    } else {
+        CudaBuffer::from_columns(
+            vec![c0.into(), c1.into(), c2.into()],
+            row_cap as u64,
+            d_num_rows,
+            schema,
+        )
+    }
+}
+
+#[test]
+fn output_proj_padded_host_count_copies_only_live_prefix_without_tail_access() {
+    let Some(fix) = make_runtime_fixture() else {
+        eprintln!("Skipping: CUDA runtime unavailable");
+        return;
+    };
+    let src = upload_padded_3col_u32(&fix.memory, &[(10, 20, 30)], 4, true);
+    let head_schema = Schema::new(vec![
+        ("X".to_string(), ScalarType::U32),
+        ("Y".to_string(), ScalarType::U32),
+        ("Z".to_string(), ScalarType::U32),
+    ]);
+    let projected = fix
+        .provider
+        .wcoj_project_output_columns_recorded(&src, &[2, 0, 1], head_schema, StreamId(0))
+        .expect("padded host-counted projection must succeed");
+    assert_eq!(projected.num_rows(), 1);
+    assert_eq!(projected.column(0).unwrap().len(), 4);
+    assert_eq!(projected.cached_row_count(), Some(1));
+    assert_eq!(download_num_rows_device(&projected), 1);
+    assert_eq!(download_triples_u32(&projected), vec![(30, 10, 20)]);
+}
+
+#[test]
+fn output_proj_padded_zero_host_count_returns_empty_buffer() {
+    let Some(fix) = make_runtime_fixture() else {
+        eprintln!("Skipping: CUDA runtime unavailable");
+        return;
+    };
+    let src = upload_padded_3col_u32(&fix.memory, &[], 4, true);
+    let head_schema = Schema::new(vec![
+        ("X".to_string(), ScalarType::U32),
+        ("Y".to_string(), ScalarType::U32),
+        ("Z".to_string(), ScalarType::U32),
+    ]);
+    let projected = fix
+        .provider
+        .wcoj_project_output_columns_recorded(&src, &[2, 0, 1], head_schema, StreamId(0))
+        .expect("padded empty projection must succeed");
+    assert_eq!(projected.num_rows(), 0);
+    assert_eq!(projected.cached_row_count(), Some(0));
+    assert_eq!(download_num_rows_device(&projected), 0);
+}
+
+#[test]
+fn output_proj_padded_device_count_copies_only_live_rows() {
+    let Some(fix) = make_runtime_fixture() else {
+        eprintln!("Skipping: CUDA runtime unavailable");
+        return;
+    };
+    let src = upload_padded_3col_u32(&fix.memory, &[(7, 8, 9)], 4, false);
+    assert_eq!(src.cached_row_count(), None);
+    let head_schema = Schema::new(vec![
+        ("X".to_string(), ScalarType::U32),
+        ("Y".to_string(), ScalarType::U32),
+        ("Z".to_string(), ScalarType::U32),
+    ]);
+    let projected = fix
+        .provider
+        .wcoj_project_output_columns_recorded(&src, &[2, 0, 1], head_schema, StreamId(0))
+        .expect("padded device-counted projection must succeed");
+    assert_eq!(projected.cached_row_count(), None);
+    assert_eq!(download_num_rows_device(&projected), 1);
+    let mut c = [vec![0u8; 4], vec![0u8; 4], vec![0u8; 4]];
+    unsafe {
+        for (idx, bytes) in c.iter_mut().enumerate() {
+            let res = sys::cuMemcpyDtoH_v2(
+                bytes.as_mut_ptr() as *mut _,
+                *projected.column(idx).unwrap().device_ptr(),
+                4,
+            );
+            assert_eq!(res, sys::cudaError_enum::CUDA_SUCCESS);
+        }
+    }
+    let row = (
+        u32::from_le_bytes(c[0].as_slice().try_into().unwrap()),
+        u32::from_le_bytes(c[1].as_slice().try_into().unwrap()),
+        u32::from_le_bytes(c[2].as_slice().try_into().unwrap()),
+    );
+    assert_eq!(row, (9, 7, 8));
 }

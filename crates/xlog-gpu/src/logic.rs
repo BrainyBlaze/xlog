@@ -2831,10 +2831,12 @@ impl LogicProgram {
                 source: source.to_owned(),
                 buried_skew_threshold: std::env::var("XLOG_BURIED_SKEW_THRESHOLD").ok(),
             };
-            if let Ok(mut cache) = compile_cache().lock() {
-                if let Some(hit) = cache.get(&key) {
-                    return Ok(hit);
-                }
+            let cached_hit = compile_cache()
+                .lock()
+                .ok()
+                .and_then(|mut cache| cache.get(&key));
+            if let Some(hit) = cached_hit {
+                return Ok(hit.finalize_compilation());
             }
             Some(key)
         } else {
@@ -2862,10 +2864,12 @@ impl LogicProgram {
                     .collect(),
                 buried_skew_threshold: std::env::var("XLOG_BURIED_SKEW_THRESHOLD").ok(),
             };
-            if let Ok(mut cache) = compile_cache().lock() {
-                if let Some(hit) = cache.get_file(&key) {
-                    return Ok(hit);
-                }
+            let cached_hit = compile_cache()
+                .lock()
+                .ok()
+                .and_then(|mut cache| cache.get_file(&key));
+            if let Some(hit) = cached_hit {
+                return Ok(hit.finalize_compilation());
             }
             Some(key)
         } else {
@@ -10883,6 +10887,50 @@ mod tests {
         assert_eq!(fresh.resident_certification_initializations(), 1);
         assert!(!Arc::ptr_eq(&certified[0], &fresh_certified));
         Ok(())
+    }
+
+    #[test]
+    fn resident_compile_file_cache_hit_preserves_eager_certification_and_isolation() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "xlog_compile_file_cache_hit_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp test directory");
+        let ordinary_path = dir.join("ordinary.xlog");
+        let epistemic_path = dir.join("epistemic.xlog");
+        std::fs::write(
+            &ordinary_path,
+            "pred input(u32).\npred output(u32).\noutput(X) :- input(X).\n?- output(X).\n",
+        )
+        .expect("write ordinary test source");
+        std::fs::write(
+            &epistemic_path,
+            "pred p(u32).\npred q(u32).\np(1).\nq(X) :- p(X), know p(X).\n?- q(X).\n",
+        )
+        .expect("write epistemic test source");
+
+        let result = (|| -> Result<()> {
+            let first = LogicProgram::compile_file(&ordinary_path, vec![dir.clone()])?;
+            let second = LogicProgram::compile_file(&ordinary_path, vec![dir.clone()])?;
+            assert_eq!(first.resident_certification_initializations(), 1);
+            assert_eq!(second.resident_certification_initializations(), 1);
+            let (first_cert, first_warm, first_init) =
+                first.resident_certified_plan_with_outcome()?;
+            let (second_cert, second_warm, second_init) =
+                second.resident_certified_plan_with_outcome()?;
+            assert!(first_warm && !first_init);
+            assert!(second_warm && !second_init);
+            assert!(!Arc::ptr_eq(&first_cert, &second_cert));
+
+            let epistemic_first = LogicProgram::compile_file(&epistemic_path, vec![dir.clone()])?;
+            let epistemic_second = LogicProgram::compile_file(&epistemic_path, vec![dir.clone()])?;
+            assert_eq!(epistemic_first.resident_certification_initializations(), 0);
+            assert_eq!(epistemic_second.resident_certification_initializations(), 0);
+            assert!(epistemic_second.resident_certified_plan().is_err());
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&dir);
+        result
     }
 
     #[test]
