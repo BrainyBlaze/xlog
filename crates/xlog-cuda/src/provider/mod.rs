@@ -2226,31 +2226,6 @@ impl CudaKernelProvider {
             })
     }
 
-    /// Enqueue bounded launch metadata upload asynchronously on the default stream,
-    /// returning the pinned-staging write handle to resolve after a downstream sync.
-    pub(crate) fn htod_launch_metadata_async_copy_into<
-        T: DeviceRepr,
-        Dst: crate::memory::DeviceWrite<T>,
-    >(
-        &self,
-        src: &[T],
-        dst: &mut Dst,
-    ) -> Result<crate::device::RetainedDeviceWrite<T>> {
-        let bytes = std::mem::size_of::<T>()
-            .checked_mul(src.len())
-            .ok_or_else(|| XlogError::Kernel("launch metadata htod size overflow".to_string()))?;
-        self.admit_launch_metadata_htod(bytes);
-        self.device
-            .inner()
-            .htod_async_copy_into_slice(src, dst)
-            .map_err(|e| {
-                XlogError::Kernel(format!(
-                    "Failed to enqueue async launch metadata copy to device: {}",
-                    e
-                ))
-            })
-    }
-
     pub(crate) fn admit_launch_metadata_htod(&self, bytes: usize) {
         self.transfer_tracker
             .record_htod_launch_metadata(bytes as u64);
