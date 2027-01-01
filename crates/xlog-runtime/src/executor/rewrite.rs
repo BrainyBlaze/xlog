@@ -391,6 +391,56 @@ impl Executor {
         Ok((old_buf, updated))
     }
 
+    /// Compute the exact deletions and insertions for a base or derived relation.
+    pub(super) fn net_relation_delta(
+        &self,
+        old: &CudaBuffer,
+        new: &CudaBuffer,
+        small_relation: Option<SmallU64SetRelation>,
+    ) -> Result<RelationDelta> {
+        let old_rows = self.buffer_row_count(old)?;
+        let new_rows = self.buffer_row_count(new)?;
+        if small_relation == Some(SmallU64SetRelation::Identical)
+            || (Self::buffers_share_identical_storage(old, new) && old.schema() == new.schema())
+        {
+            return Ok(RelationDelta::new(None, None));
+        }
+        if old_rows == 0 || new_rows == 0 || small_relation == Some(SmallU64SetRelation::Disjoint) {
+            let retain = |rows: u32, buffer: &CudaBuffer| {
+                (rows != 0)
+                    .then(|| self.provider.retain_buffer_shallow(buffer))
+                    .transpose()
+            };
+            return Ok(RelationDelta {
+                insert: retain(new_rows, new)?,
+                delete: retain(old_rows, old)?,
+            });
+        }
+
+        let removed = self.provider.diff_gpu(old, new)?;
+        let removed_rows = self.buffer_row_count(&removed)?;
+        // For sets, |old ∩ new| = |old| - |old ∖ new|. Raw row counts
+        // can include duplicates and cannot establish either shortcut.
+        let overlap =
+            if old.canonical_full_row_set_certified() && new.canonical_full_row_set_certified() {
+                old_rows.checked_sub(removed_rows)
+            } else {
+                None
+            };
+        let insert = match overlap {
+            Some(0) => Some(self.provider.retain_buffer_shallow(new)?),
+            Some(rows) if rows == new_rows => None,
+            _ => {
+                let added = self.provider.diff_gpu(new, old)?;
+                (self.buffer_row_count(&added)? != 0).then_some(added)
+            }
+        };
+        Ok(RelationDelta {
+            insert,
+            delete: (removed_rows != 0).then_some(removed),
+        })
+    }
+
     fn has_delete_rows(&self, deltas: &HashMap<String, RelationDelta>) -> Result<bool> {
         for delete in deltas.values().filter_map(|delta| delta.delete.as_ref()) {
             if self.buffer_row_count(delete)? > 0 {
@@ -456,61 +506,20 @@ impl Executor {
             };
 
             if use_dred {
-                let old_rows = self.buffer_row_count(&old_buf)?;
-                let new_rows = self.buffer_row_count(&updated)?;
                 let small_relation = match (&old_small_vals, &new_small_vals) {
                     (Some(ov), Some(nv)) => Some(Self::classify_small_u64_set_change(ov, nv)),
                     _ => None,
                 };
-                match small_relation {
-                    Some(SmallU64SetRelation::Identical) => {}
-                    Some(SmallU64SetRelation::Disjoint) => {
-                        if old_rows > 0 {
-                            del_deltas.insert(
-                                name.clone(),
-                                self.provider.retain_buffer_shallow(&old_buf)?,
-                            );
-                            old_snapshots.insert(
-                                name.clone(),
-                                self.provider.retain_buffer_shallow(&old_buf)?,
-                            );
-                        }
-                        if new_rows > 0 {
-                            ins_deltas.insert(
-                                name.clone(),
-                                self.provider.retain_buffer_shallow(&updated)?,
-                            );
-                        }
-                    }
-                    _ => {
-                        if old_rows > 0 {
-                            let net_del = if new_rows == 0 {
-                                self.provider.retain_buffer_shallow(&old_buf)?
-                            } else {
-                                self.provider.diff_gpu(&old_buf, &updated)?
-                            };
-                            if self.buffer_row_count(&net_del)? > 0 {
-                                del_deltas.insert(name.clone(), net_del);
-                                old_snapshots.insert(
-                                    name.clone(),
-                                    self.provider.retain_buffer_shallow(&old_buf)?,
-                                );
-                            }
-                        }
-                        if new_rows > 0 {
-                            let net_ins = if old_rows == 0 {
-                                self.provider.retain_buffer_shallow(&updated)?
-                            } else {
-                                self.provider.diff_gpu(&updated, &old_buf)?
-                            };
-                            if self.buffer_row_count(&net_ins)? > 0 {
-                                ins_deltas.insert(name.clone(), net_ins);
-                            }
-                        }
-                    }
-                }
-                if del_deltas.contains_key(name) || ins_deltas.contains_key(name) {
+                let net = self.net_relation_delta(&old_buf, &updated, small_relation)?;
+                if net.delete.is_some() || net.insert.is_some() {
                     actually_changed_preds.insert(name.clone());
+                }
+                if let Some(removed) = net.delete {
+                    del_deltas.insert(name.clone(), removed);
+                    old_snapshots.insert(name.clone(), old_buf);
+                }
+                if let Some(added) = net.insert {
+                    ins_deltas.insert(name.clone(), added);
                 }
             } else {
                 actually_changed_preds.insert(name.clone());
@@ -1022,19 +1031,130 @@ impl Executor {
     }
 }
 
-#[test]
-fn padded_delete_triggers_deletion_planning_only_for_live_rows() -> Result<()> {
-    use std::sync::Arc;
+#[cfg(test)]
+fn delta_test_provider() -> Result<Option<std::sync::Arc<xlog_cuda::CudaKernelProvider>>> {
     use xlog_core::MemoryBudget;
     use xlog_cuda::CudaProviderBuilder;
 
-    let provider = match CudaProviderBuilder::new(0, MemoryBudget::with_limit(1 << 30)).build() {
-        Ok(provider) => Arc::new(provider),
+    match CudaProviderBuilder::new(0, MemoryBudget::with_limit(1 << 30)).build() {
+        Ok(provider) => Ok(Some(std::sync::Arc::new(provider))),
         Err(error) if std::env::var("XLOG_REQUIRE_CUDA").as_deref() != Ok("1") => {
-            eprintln!("Skipping delete planning test because CUDA is unavailable ({error})");
-            return Ok(());
+            eprintln!("Skipping delta test because CUDA is unavailable ({error})");
+            Ok(None)
         }
-        Err(error) => return Err(error),
+        Err(error) => Err(error),
+    }
+}
+
+#[test]
+fn net_changes_use_logical_set_counts_before_reading_a_reverse_difference() -> Result<()> {
+    let Some(provider) = delta_test_provider()? else {
+        return Ok(());
+    };
+    let executor = Executor::new(provider.clone());
+    let schema = xlog_core::Schema::new(vec![("value".to_owned(), ScalarType::U32)]);
+    let raw = |values: &[u32]| provider.create_buffer_from_slice(values, schema.clone());
+    let set = |values: &[u32]| provider.dedup_full_row(&raw(values)?);
+    let read = |rows: &Option<CudaBuffer>| {
+        rows.as_ref()
+            .map(|b| provider.download_column::<u32>(b, 0))
+            .transpose()
+    };
+    let check =
+        |old: &CudaBuffer, new: &CudaBuffer, removed: &[u32], added: &[u32], reads| -> Result<()> {
+            provider.reset_untracked_metadata_dtoh_count();
+            provider.enable_strict_deterministic_d2h();
+            let delta = executor.net_relation_delta(old, new, None)?;
+            provider.disable_strict_deterministic_d2h();
+            assert_eq!(provider.deterministic_d2h_violation_count(), 0);
+            assert_eq!(provider.untracked_metadata_dtoh_count(), reads);
+            assert_eq!(
+                read(&delta.delete)?.as_deref(),
+                (!removed.is_empty()).then_some(removed)
+            );
+            assert_eq!(
+                read(&delta.insert)?.as_deref(),
+                (!added.is_empty()).then_some(added)
+            );
+            Ok(())
+        };
+    let old = set(&[1, 2, 3])?;
+    check(&old, &provider.retain_buffer_shallow(&old)?, &[], &[], 0)?;
+    check(&old, &set(&[3, 1, 2])?, &[], &[], 1)?;
+    check(&old, &set(&[5, 4])?, &[1, 2, 3], &[4, 5], 1)?;
+    check(&old, &set(&[3, 4])?, &[1, 2], &[4], 2)?;
+    check(&old, &set(&[1, 2, 3, 4])?, &[], &[4], 2)?;
+    let subset = provider.diff_gpu(&old, &set(&[1])?)?;
+    assert_eq!(subset.num_rows(), 3);
+    assert_eq!(subset.cached_row_count(), None);
+    // One read for the cold padded input, one for the forward difference.
+    check(&old, &subset, &[1], &[], 2)?;
+    check(&old, &subset, &[1], &[], 1)?;
+    Ok(())
+}
+
+#[test]
+fn net_changes_require_unique_inputs_for_cardinality_inference() -> Result<()> {
+    let Some(provider) = delta_test_provider()? else {
+        return Ok(());
+    };
+    let executor = Executor::new(provider.clone());
+    let schema = xlog_core::Schema::new(vec![("value".to_owned(), ScalarType::U32)]);
+    let repeated = provider.create_buffer_from_slice(&[1_u32, 1], schema.clone())?;
+    let singleton = provider.create_buffer_from_slice(&[2_u32], schema)?;
+    assert!(!repeated.canonical_full_row_set_certified());
+    assert!(singleton.canonical_full_row_set_certified());
+    // Using the raw length of [1, 1] would lose the insertion of 2.
+    // Reversing the inputs would incorrectly insert two copies of 1.
+    for (old, new, removed, added) in [(&repeated, &singleton, 1, 2), (&singleton, &repeated, 2, 1)]
+    {
+        let delta = executor.net_relation_delta(old, new, None)?;
+        assert_eq!(
+            provider.download_column::<u32>(&delta.delete.unwrap(), 0)?,
+            [removed]
+        );
+        assert_eq!(
+            provider.download_column::<u32>(&delta.insert.unwrap(), 0)?,
+            [added]
+        );
+    }
+    let mut different_type = provider.retain_buffer_shallow(&singleton)?;
+    different_type.set_schema(xlog_core::Schema::new(vec![(
+        "value".to_owned(),
+        ScalarType::F32,
+    )]));
+    assert!(executor
+        .net_relation_delta(&singleton, &different_type, None)
+        .is_err());
+    Ok(())
+}
+
+#[test]
+fn net_changes_for_nullary_relations_preserve_truth() -> Result<()> {
+    let Some(provider) = delta_test_provider()? else {
+        return Ok(());
+    };
+    let executor = Executor::new(provider.clone());
+    let truth = |rows| provider.create_zero_arity_buffer(xlog_core::Schema::new(Vec::new()), rows);
+    for a in 0..=1 {
+        for b in 0..=1 {
+            let net = executor.net_relation_delta(&truth(a)?, &truth(b)?, None)?;
+            for (rows, present) in [(net.insert, b > a), (net.delete, a > b)] {
+                assert_eq!(rows.is_some(), present);
+                if let Some(rows) = rows {
+                    assert_eq!(rows.arity(), 0);
+                    assert_eq!(provider.validated_logical_row_count(&rows)?, 1);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn padded_delete_triggers_deletion_planning_only_for_live_rows() -> Result<()> {
+    let Some(provider) = delta_test_provider()? else {
+        return Ok(());
     };
     let mut compiler = xlog_logic::Compiler::new();
     let plan = compiler.compile("pred fact(u32). pred visible(u32). visible(X) :- fact(X).")?;

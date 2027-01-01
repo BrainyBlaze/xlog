@@ -846,47 +846,16 @@ impl Executor {
             let new_buf = self.store.get(pred).ok_or_else(|| {
                 XlogError::Execution(format!("Missing relation {pred} after DRed"))
             })?;
-            let old_rows = self.buffer_row_count(&old_buf)?;
-            let new_rows = self.buffer_row_count(new_buf)?;
-
-            let out_del = if old_rows == 0 {
-                None
-            } else if new_rows == 0 {
-                Some(self.provider.retain_buffer_shallow(&old_buf)?)
-            } else {
-                let d = self.provider.diff_gpu(&old_buf, new_buf)?;
-                if self.buffer_row_count(&d)? > 0 {
-                    Some(d)
-                } else {
-                    None
-                }
-            };
-
-            let out_ins = if new_rows == 0 {
-                None
-            } else if old_rows == 0 {
-                Some(self.provider.retain_buffer_shallow(new_buf)?)
-            } else {
-                let i = self.provider.diff_gpu(new_buf, &old_buf)?;
-                if self.buffer_row_count(&i)? > 0 {
-                    Some(i)
-                } else {
-                    None
-                }
-            };
-
-            let mut pred_changed = false;
-            if let Some(d) = out_del {
-                del_deltas.insert(pred.clone(), d);
-                old_snapshots.insert(pred.clone(), old_buf);
-                pred_changed = true;
-            }
-            if let Some(i) = out_ins {
-                ins_deltas.insert(pred.clone(), i);
-                pred_changed = true;
-            }
-            if pred_changed {
+            let net = self.net_relation_delta(&old_buf, new_buf, None)?;
+            if net.delete.is_some() || net.insert.is_some() {
                 changed_heads.push(pred.clone());
+            }
+            if let Some(removed) = net.delete {
+                del_deltas.insert(pred.clone(), removed);
+                old_snapshots.insert(pred.clone(), old_buf);
+            }
+            if let Some(added) = net.insert {
+                ins_deltas.insert(pred.clone(), added);
             }
         }
 
