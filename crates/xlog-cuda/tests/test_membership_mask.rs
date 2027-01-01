@@ -121,6 +121,64 @@ fn membership_mask_empty_relation() {
 }
 
 #[test]
+fn nullary_membership_broadcasts_the_live_build_count_without_downloading_it() {
+    let Some(provider) = setup_provider() else {
+        return;
+    };
+    let schema = Schema::new(Vec::new());
+    let probes = provider
+        .create_zero_arity_buffer(schema.clone(), 257)
+        .unwrap();
+    let mut build = provider
+        .create_zero_arity_buffer(schema.clone(), 3)
+        .unwrap();
+    for live in [0_u32, 1, 3] {
+        provider
+            .device()
+            .inner()
+            .htod_sync_copy_into(&[live], build.num_rows_device_mut())
+            .unwrap();
+        provider.reset_host_transfer_stats();
+        provider.reset_untracked_metadata_dtoh_count();
+        let mask = {
+            let _guard = StrictDeterministicD2hGuard::enable(&provider);
+            provider
+                .membership_mask_device(&probes, &build, &[], &[])
+                .unwrap()
+        };
+        assert_eq!(build.cached_row_count(), None);
+        assert_eq!(provider.untracked_metadata_dtoh_count(), 0);
+        let stats = provider.host_transfer_stats();
+        assert_eq!((stats.dtoh_calls, stats.htod_calls), (0, 0));
+        let result = provider.device().inner().dtoh_sync_copy(&mask).unwrap();
+        assert_eq!(result, vec![u8::from(live != 0); 257]);
+        assert_eq!(
+            provider.membership_mask(&probes, &build, &[], &[]).unwrap(),
+            vec![live != 0; 257]
+        );
+    }
+
+    let empty = provider.create_zero_arity_buffer(schema, 0).unwrap();
+    assert!(provider
+        .membership_mask(&empty, &build, &[], &[])
+        .unwrap()
+        .is_empty());
+    let unary = provider
+        .create_buffer_from_u32_columns(&[&[1]], Schema::new(vec![("key".into(), ScalarType::U32)]))
+        .unwrap();
+    assert!(matches!(
+        provider.membership_mask_device(&probes, &build, &[0], &[0]),
+        Err(XlogError::Kernel(message)) if message.contains("out of bounds")
+    ));
+    for (probe, relation) in [(&probes, &unary), (&unary, &build), (&unary, &unary)] {
+        assert!(
+            matches!(provider.membership_mask_device(probe, relation, &[], &[]),
+            Err(XlogError::Kernel(message)) if message.contains("requires at least one key"))
+        );
+    }
+}
+
+#[test]
 fn membership_mask_projected_keys() {
     let Some(provider) = setup_provider() else {
         return;

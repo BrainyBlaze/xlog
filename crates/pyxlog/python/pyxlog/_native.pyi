@@ -3270,6 +3270,7 @@ class CompiledIlpProgram:
     ) -> tuple[Any, Any]:
         """Compute ILP loss and gradient on the GPU.
 
+        Use ``(relation, [])`` for a single example with zero columns.
         Returns a ``(loss_capsule, grad_capsule)`` pair of DLPack tensors.
         """
         ...
@@ -3284,6 +3285,8 @@ class CompiledIlpProgram:
 
         *positives_by_relation* / *negatives_by_relation* are dicts mapping
         relation name → sequence of DLPack column capsules.
+        An empty column sequence has zero rows. Use
+        :meth:`compute_ilp_loss_grad_gpu` for explicit zero-column examples.
         """
         ...
 
@@ -3341,7 +3344,7 @@ class CompiledIlpProgram:
         relation: str,
         facts: list[list[int]],
     ) -> list[bool]:
-        """Return a boolean mask indicating which facts exist in *relation*."""
+        """Return one boolean per fact, including each zero-column row in ``[[], []]``."""
         ...
 
     def batch_fact_membership_device(
