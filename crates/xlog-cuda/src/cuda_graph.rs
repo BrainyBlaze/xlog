@@ -4468,6 +4468,7 @@ mod tests {
             handle,
             context,
             modules: Arc::default(),
+            retirement: CudaGraphRetirement::default(),
         };
 
         assert_eq!(body.graph(), graph);
