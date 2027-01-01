@@ -656,9 +656,10 @@ __device__ __forceinline__ void record_batched_csr_terminal_flags(
 }
 
 /**
- * Build block-diagonal batched CSR row_offsets[0..=num_batches * rows_per_batch]
+ * Build row-grouped batched CSR row_offsets[0..=num_batches * rows_per_batch]
  * from lexicographically ascending (sorted_batches, sorted_rows) pairs using the
- * device-resident logical edge count num_rows_device[0].
+ * device-resident logical edge count num_rows_device[0]. Column indices are
+ * left unshifted by the caller.
  *
  * `packed_dims` encodes `(uint64_t)num_batches | ((uint64_t)rows_per_batch << 32)`.
  * Caller must zero-initialize `out_of_bounds_flag[0]` on the launch stream before

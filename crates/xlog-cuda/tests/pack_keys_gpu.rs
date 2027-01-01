@@ -268,15 +268,17 @@ fn pack_csr_on_stream_covers_unsorted_canonical_padded_empty_and_oob_without_d2h
         .create_buffer_from_slices(&[&rows_1, &cols_1, &weights_1], weighted_schema.clone())
         .expect("upload unsorted weighted edges");
     let csr_1 = run_zero_d2h(&unsorted_buf, 6, 0, 1, Some(2));
-    assert_eq!(sync_and_read_u32(&csr_1.d_num_edges), vec![5]);
-    assert_eq!(sync_and_read_u32(&csr_1.d_row_out_of_bounds), vec![0]);
+    assert_eq!(csr_1.num_rows(), 6);
+    assert_eq!(csr_1.edge_capacity(), 5);
+    assert_eq!(sync_and_read_u32(csr_1.d_num_edges()), vec![5]);
+    assert_eq!(sync_and_read_u32(csr_1.d_row_out_of_bounds()), vec![0]);
     assert_eq!(
-        sync_and_read_u32(&csr_1.row_offsets),
+        sync_and_read_u32(csr_1.row_offsets()),
         vec![0, 0, 3, 3, 5, 5, 5]
     );
-    assert_eq!(sync_and_read_u32(&csr_1.col_indices), vec![2, 5, 9, 0, 4]);
+    assert_eq!(sync_and_read_u32(csr_1.col_indices()), vec![2, 5, 9, 0, 4]);
     assert_eq!(
-        sync_and_read_f32(csr_1.weights.as_ref().expect("weights")),
+        sync_and_read_f32(csr_1.weights().expect("weights")),
         vec![1.5, 2.5, 3.5, 0.25, 0.75]
     );
 
@@ -302,17 +304,17 @@ fn pack_csr_on_stream_covers_unsorted_canonical_padded_empty_and_oob_without_d2h
     canonical_buf.certify_canonical_full_row_set();
     let csr_2 = run_zero_d2h(&canonical_buf, 4, 0, 1, Some(2));
     assert_eq!(
-        csr_2.col_indices.device_ptr_value(),
+        csr_2.col_indices().device_ptr_value(),
         *canonical_buf.column(1).expect("col 1").device_ptr(),
         "canonical fast path must shallow-retain col_indices without D2D copy"
     );
     assert_eq!(
-        csr_2.weights.as_ref().expect("weights").device_ptr_value(),
+        csr_2.weights().expect("weights").device_ptr_value(),
         *canonical_buf.column(2).expect("col 2").device_ptr(),
         "canonical fast path must shallow-retain weights without D2D copy"
     );
-    assert_eq!(sync_and_read_u32(&csr_2.row_offsets), vec![0, 1, 3, 3, 4]);
-    assert_eq!(sync_and_read_u32(&csr_2.d_row_out_of_bounds), vec![0]);
+    assert_eq!(sync_and_read_u32(csr_2.row_offsets()), vec![0, 1, 3, 3, 4]);
+    assert_eq!(sync_and_read_u32(csr_2.d_row_out_of_bounds()), vec![0]);
 
     // 3. Over-allocated padded buffer: row_cap=8, d_num_rows=3, garbage OOB rows in tail [3..8).
     let pair_schema = Schema::new(vec![
@@ -352,32 +354,32 @@ fn pack_csr_on_stream_covers_unsorted_canonical_padded_empty_and_oob_without_d2h
         pair_schema.clone(),
     );
     let csr_3 = run_zero_d2h(&padded_buf, 3, 0, 1, None);
-    assert_eq!(sync_and_read_u32(&csr_3.d_num_edges), vec![3]);
-    assert_eq!(sync_and_read_u32(&csr_3.d_row_out_of_bounds), vec![0]);
-    assert_eq!(sync_and_read_u32(&csr_3.row_offsets), vec![0, 1, 3, 3]);
-    assert_eq!(&sync_and_read_u32(&csr_3.col_indices)[..3], &[7, 1, 4]);
+    assert_eq!(sync_and_read_u32(csr_3.d_num_edges()), vec![3]);
+    assert_eq!(sync_and_read_u32(csr_3.d_row_out_of_bounds()), vec![0]);
+    assert_eq!(sync_and_read_u32(csr_3.row_offsets()), vec![0, 1, 3, 3]);
+    assert_eq!(&sync_and_read_u32(csr_3.col_indices())[..3], &[7, 1, 4]);
 
     // 4. Empty buffer (zero capacity) produces all-zero row_offsets without error or D2H.
     let empty_buf = provider
         .create_empty_buffer(pair_schema.clone())
         .expect("empty buffer");
     let csr_4 = run_zero_d2h(&empty_buf, 4, 0, 1, None);
-    assert_eq!(sync_and_read_u32(&csr_4.d_num_edges), vec![0]);
-    assert_eq!(sync_and_read_u32(&csr_4.d_row_out_of_bounds), vec![0]);
-    assert_eq!(sync_and_read_u32(&csr_4.row_offsets), vec![0, 0, 0, 0, 0]);
+    assert_eq!(sync_and_read_u32(csr_4.d_num_edges()), vec![0]);
+    assert_eq!(sync_and_read_u32(csr_4.d_row_out_of_bounds()), vec![0]);
+    assert_eq!(sync_and_read_u32(csr_4.row_offsets()), vec![0, 0, 0, 0, 0]);
 
     // 5. Out-of-range row sets fail-closed FLAG_ROW_OUT_OF_BOUNDS while keeping valid prefix.
     let oob_buf = provider
         .create_buffer_from_u32_columns(&[&[1u32, 7, 2], &[10u32, 20, 30]], pair_schema.clone())
         .expect("oob buffer");
     let csr_5 = run_zero_d2h(&oob_buf, 5, 0, 1, None);
-    assert_eq!(sync_and_read_u32(&csr_5.d_num_edges), vec![3]);
+    assert_eq!(sync_and_read_u32(csr_5.d_num_edges()), vec![3]);
     assert_eq!(
-        sync_and_read_u32(&csr_5.d_row_out_of_bounds),
+        sync_and_read_u32(csr_5.d_row_out_of_bounds()),
         vec![DeviceCsrMatrix::FLAG_ROW_OUT_OF_BOUNDS]
     );
     assert_eq!(
-        sync_and_read_u32(&csr_5.row_offsets),
+        sync_and_read_u32(csr_5.row_offsets()),
         vec![0, 0, 1, 2, 2, 2]
     );
 
@@ -399,12 +401,12 @@ fn pack_csr_on_stream_covers_unsorted_canonical_padded_empty_and_oob_without_d2h
         pair_schema.clone(),
     );
     let csr_6 = run_zero_d2h(&bad_zero_buf, 4, 0, 1, None);
-    assert_eq!(sync_and_read_u32(&csr_6.d_num_edges), vec![0]);
+    assert_eq!(sync_and_read_u32(csr_6.d_num_edges()), vec![0]);
     assert_eq!(
-        sync_and_read_u32(&csr_6.d_row_out_of_bounds),
+        sync_and_read_u32(csr_6.d_row_out_of_bounds()),
         vec![DeviceCsrMatrix::FLAG_COUNT_EXCEEDS_CAPACITY]
     );
-    assert_eq!(sync_and_read_u32(&csr_6.row_offsets), vec![0, 0, 0, 0, 0]);
+    assert_eq!(sync_and_read_u32(csr_6.row_offsets()), vec![0, 0, 0, 0, 0]);
     assert_eq!(sync_and_read_u32(bad_zero_buf.num_rows_device()), vec![1]);
 
     // 7. Malformed positive-capacity overflow (row_cap=2, d_num_rows=[5]) must clamp output
@@ -436,13 +438,13 @@ fn pack_csr_on_stream_covers_unsorted_canonical_padded_empty_and_oob_without_d2h
         pair_schema.clone(),
     );
     let csr_7 = run_zero_d2h(&bad_pos_buf, 4, 0, 1, None);
-    assert_eq!(sync_and_read_u32(&csr_7.d_num_edges), vec![2]);
+    assert_eq!(sync_and_read_u32(csr_7.d_num_edges()), vec![2]);
     assert_eq!(
-        sync_and_read_u32(&csr_7.d_row_out_of_bounds),
+        sync_and_read_u32(csr_7.d_row_out_of_bounds()),
         vec![DeviceCsrMatrix::FLAG_COUNT_EXCEEDS_CAPACITY]
     );
-    assert_eq!(sync_and_read_u32(&csr_7.row_offsets), vec![0, 1, 1, 2, 2]);
-    assert_eq!(sync_and_read_u32(&csr_7.col_indices), vec![3, 9]);
+    assert_eq!(sync_and_read_u32(csr_7.row_offsets()), vec![0, 1, 1, 2, 2]);
+    assert_eq!(sync_and_read_u32(csr_7.col_indices()), vec![3, 9]);
     assert_eq!(sync_and_read_u32(bad_pos_buf.num_rows_device()), vec![5]);
 
     // 8. Host fail-closed validation rejects wrong num_rows_device len and short column bytes.
@@ -576,31 +578,57 @@ fn csr_vjp_and_batched_csr_cover_duplicates_fast_path_padding_cross_stream_and_o
         )
         .expect("upload duplicate edges");
     let grad_csr = upload_f32(&[3.0, 5.0, 2.0, 4.0, 1.0]);
-    let (csr, vjp) = run_zero_host_io(&provider, || {
+    let (csr, vjp, perm_copy) = run_zero_host_io(&provider, || {
         let csr = provider
             .pack_csr_on_stream(&dup_buf, 3, 0, 1, Some(2), stream_a)
             .expect("pack_csr_on_stream");
         let vjp = provider
             .scatter_csr_weights_vjp_on_stream(&csr, &grad_csr, stream_b)
             .expect("scatter_csr_weights_vjp_on_stream cross-stream");
-        (csr, vjp)
+        let perm_copy = provider
+            .copy_csr_orig_edge_indices_on_stream(&csr, stream_b)
+            .expect("copy_csr_orig_edge_indices_on_stream")
+            .expect("unsorted CSR must record permutation");
+        (csr, vjp, perm_copy)
     });
-    assert_eq!(sync_read_u32(stream_a, &csr.row_offsets), vec![0, 1, 4, 5]);
+    assert!(csr.has_orig_edge_indices());
+    assert_eq!(sync_read_u32(stream_a, csr.row_offsets()), vec![0, 1, 4, 5]);
     assert_eq!(
-        sync_read_u32(stream_a, &csr.col_indices),
+        sync_read_u32(stream_a, csr.col_indices()),
         vec![7, 1, 3, 3, 5]
     );
     assert_eq!(
-        sync_read_f32(stream_a, csr.weights.as_ref().unwrap()),
+        sync_read_f32(stream_a, csr.weights().unwrap()),
         vec![30.0, 50.0, 20.0, 40.0, 10.0]
     );
-    assert_eq!(
-        sync_read_u32(stream_a, csr.orig_edge_indices.as_ref().expect("perm")),
-        vec![2, 4, 1, 3, 0]
-    );
+    assert_eq!(sync_read_u32(stream_b, &perm_copy), vec![2, 4, 1, 3, 0]);
     assert_eq!(sync_read_f32(stream_b, &vjp), vec![1.0, 2.0, 3.0, 4.0, 5.0]);
 
-    // 2. Canonical zero-copy fast path -> orig_edge_indices == None, identity VJP scatter works.
+    // 1b. Mutating the public d_num_edges slice or the copied permutation slice via safe
+    //     DeviceWrite views cannot corrupt the sealed VJP mapping inside DeviceCsrMatrix.
+    let mut public_count_view = csr.d_num_edges().slice(..);
+    provider
+        .device()
+        .inner()
+        .htod_sync_copy_into(&[1u32], &mut public_count_view)
+        .unwrap();
+    let mut perm_copy_view = perm_copy.slice(..);
+    provider
+        .device()
+        .inner()
+        .htod_sync_copy_into(&[0u32, 0, 0, 0, 0], &mut perm_copy_view)
+        .unwrap();
+    let vjp_after_tamper = run_zero_host_io(&provider, || {
+        provider
+            .scatter_csr_weights_vjp_on_stream(&csr, &grad_csr, stream_b)
+            .expect("sealed VJP mapping must stay intact after public slice mutations")
+    });
+    assert_eq!(
+        sync_read_f32(stream_b, &vjp_after_tamper),
+        vec![1.0, 2.0, 3.0, 4.0, 5.0]
+    );
+
+    // 2. Canonical zero-copy fast path -> has_orig_edge_indices() == false, identity VJP scatter works.
     let mut canon_buf = provider
         .create_buffer_from_slices(
             &[
@@ -617,7 +645,11 @@ fn csr_vjp_and_batched_csr_cover_duplicates_fast_path_padding_cross_stream_and_o
         let csr_fast = provider
             .pack_csr_on_stream(&canon_buf, 2, 0, 1, Some(2), stream_a)
             .unwrap();
-        assert!(csr_fast.orig_edge_indices.is_none());
+        assert!(!csr_fast.has_orig_edge_indices());
+        assert!(provider
+            .copy_csr_orig_edge_indices_on_stream(&csr_fast, stream_b)
+            .unwrap()
+            .is_none());
         provider
             .scatter_csr_weights_vjp_on_stream(&csr_fast, &grad_canon, stream_b)
             .unwrap()
@@ -692,38 +724,47 @@ fn csr_vjp_and_batched_csr_cover_duplicates_fast_path_padding_cross_stream_and_o
         )
         .unwrap();
     let batched_grad = upload_f32(&[10.0, 20.0, 30.0, 40.0, 50.0, 60.0]);
-    let (bcsr, batched_vjp) = run_zero_host_io(&provider, || {
+    let (bcsr, batched_vjp, batched_perm) = run_zero_host_io(&provider, || {
         let bcsr = provider
             .pack_batched_csr_on_stream(&batched_buf, 4, 3, 0, 1, 2, Some(3), stream_a)
             .expect("pack_batched_csr_on_stream");
         let bvjp = provider
-            .scatter_csr_weights_vjp_on_stream(&bcsr.csr, &batched_grad, stream_b)
+            .scatter_csr_weights_vjp_on_stream(bcsr.csr(), &batched_grad, stream_b)
             .expect("batched scatter_csr_weights_vjp_on_stream");
-        (bcsr, bvjp)
+        let bperm = provider
+            .copy_csr_orig_edge_indices_on_stream(bcsr.csr(), stream_b)
+            .expect("batched copy_csr_orig_edge_indices_on_stream")
+            .expect("unsorted batched CSR must record permutation");
+        (bcsr, bvjp, bperm)
     });
     assert_eq!(
-        (bcsr.num_batches, bcsr.rows_per_batch, bcsr.csr.num_rows),
+        (
+            bcsr.num_batches(),
+            bcsr.rows_per_batch(),
+            bcsr.csr().num_rows()
+        ),
         (4, 3, 12)
     );
-    assert_eq!(sync_read_u32(stream_a, &bcsr.csr.d_num_edges), vec![6]);
+    assert_eq!(sync_read_u32(stream_a, bcsr.csr().d_num_edges()), vec![6]);
     assert_eq!(
-        sync_read_u32(stream_a, &bcsr.csr.d_row_out_of_bounds),
+        sync_read_u32(stream_a, bcsr.csr().d_row_out_of_bounds()),
         vec![0]
     );
     assert_eq!(
-        sync_read_u32(stream_a, &bcsr.csr.row_offsets),
+        sync_read_u32(stream_a, bcsr.csr().row_offsets()),
         vec![0, 1, 1, 2, 3, 3, 5, 5, 5, 5, 5, 6, 6]
     );
+    // Unshifted verbatim column indices across row-grouped batches.
     assert_eq!(
-        sync_read_u32(stream_a, &bcsr.csr.col_indices),
+        sync_read_u32(stream_a, bcsr.csr().col_indices()),
         vec![9, 1, 2, 4, 4, 8]
     );
     assert_eq!(
-        sync_read_f32(stream_a, bcsr.csr.weights.as_ref().unwrap()),
+        sync_read_f32(stream_a, bcsr.csr().weights().unwrap()),
         vec![2.5, 5.5, 4.5, 1.5, 3.5, 0.5]
     );
     assert_eq!(
-        sync_read_u32(stream_a, bcsr.csr.orig_edge_indices.as_ref().unwrap()),
+        sync_read_u32(stream_b, &batched_perm),
         vec![2, 5, 4, 1, 3, 0]
     );
     assert_eq!(
@@ -731,7 +772,7 @@ fn csr_vjp_and_batched_csr_cover_duplicates_fast_path_padding_cross_stream_and_o
         vec![60.0, 40.0, 10.0, 50.0, 30.0, 20.0]
     );
 
-    // 5. Batched canonical fast path shallow-retains col_indices & weights with orig_edge_indices == None.
+    // 5. Batched canonical fast path shallow-retains col_indices & weights with has_orig_edge_indices == false.
     let mut canon_batched = provider
         .create_buffer_from_slices(
             &[
@@ -749,21 +790,21 @@ fn csr_vjp_and_batched_csr_cover_duplicates_fast_path_padding_cross_stream_and_o
             .pack_batched_csr_on_stream(&canon_batched, 2, 2, 0, 1, 2, Some(3), stream_a)
             .unwrap()
     });
-    assert!(canon_bcsr.csr.orig_edge_indices.is_none());
+    assert!(!canon_bcsr.csr().has_orig_edge_indices());
     assert_eq!(
-        canon_bcsr.csr.col_indices.device_ptr_value(),
+        canon_bcsr.csr().col_indices().device_ptr_value(),
         *canon_batched.column(2).unwrap().device_ptr()
     );
     assert_eq!(
-        canon_bcsr.csr.weights.as_ref().unwrap().device_ptr_value(),
+        canon_bcsr.csr().weights().unwrap().device_ptr_value(),
         *canon_batched.column(3).unwrap().device_ptr()
     );
     assert_eq!(
-        sync_read_u32(stream_a, &canon_bcsr.csr.row_offsets),
+        sync_read_u32(stream_a, canon_bcsr.csr().row_offsets()),
         vec![0, 0, 1, 2, 2]
     );
     assert_eq!(
-        sync_read_u32(stream_a, &canon_bcsr.csr.d_row_out_of_bounds),
+        sync_read_u32(stream_a, canon_bcsr.csr().d_row_out_of_bounds()),
         vec![0]
     );
 
@@ -785,7 +826,7 @@ fn csr_vjp_and_batched_csr_cover_duplicates_fast_path_padding_cross_stream_and_o
             .unwrap()
     });
     assert_eq!(
-        sync_read_u32(stream_a, &oob_b1.csr.d_row_out_of_bounds),
+        sync_read_u32(stream_a, oob_b1.csr().d_row_out_of_bounds()),
         vec![xlog_cuda::DeviceCsrMatrix::FLAG_ROW_OUT_OF_BOUNDS]
     );
 
@@ -806,7 +847,7 @@ fn csr_vjp_and_batched_csr_cover_duplicates_fast_path_padding_cross_stream_and_o
             .unwrap()
     });
     assert_eq!(
-        sync_read_u32(stream_a, &oob_b2.csr.d_row_out_of_bounds),
+        sync_read_u32(stream_a, oob_b2.csr().d_row_out_of_bounds()),
         vec![xlog_cuda::DeviceCsrMatrix::FLAG_ROW_OUT_OF_BOUNDS]
     );
 
@@ -818,7 +859,7 @@ fn csr_vjp_and_batched_csr_cover_duplicates_fast_path_padding_cross_stream_and_o
             .pack_batched_csr_on_stream(&empty_batched, 2, 3, 0, 1, 2, Some(3), stream_a)
             .unwrap();
         let ev = provider
-            .scatter_csr_weights_vjp_on_stream(&eb.csr, &empty_grad, stream_b)
+            .scatter_csr_weights_vjp_on_stream(eb.csr(), &empty_grad, stream_b)
             .unwrap();
         assert_eq!(ev.len(), 0);
     });

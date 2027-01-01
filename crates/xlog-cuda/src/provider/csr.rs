@@ -12,34 +12,36 @@ use crate::memory::{CudaColumn, DeviceMemoryView, TrackedCudaSlice};
 use crate::provider::{pack_kernels, CudaKernelProvider, PACK_MODULE};
 use crate::CudaBuffer;
 
+/// Sealed, immutable device-resident mapping used by
+/// [`CudaKernelProvider::scatter_csr_weights_vjp_on_stream`].
+///
+/// Keeping `edge_capacity`, a private copy of `d_num_edges`, and
+/// `orig_edge_indices` behind a private boundary guarantees that no safe Rust
+/// caller can replace fields or mutate backing slices via
+/// [`TrackedCudaSlice::slice`] to break the bijection invariant on `0..actual`.
+struct CsrVjpMapping {
+    edge_capacity: u32,
+    d_num_edges: TrackedCudaSlice<u32>,
+    orig_edge_indices: Option<TrackedCudaSlice<u32>>,
+}
+
 /// Device-resident CSR (Compressed Sparse Row) representation packed directly
 /// from a GPU [`CudaBuffer`] without host transfers or host synchronization.
+///
+/// Fields are exposed through read-only accessors so callers cannot replace
+/// `edge_capacity`, `d_num_edges`, or the internal edge permutation after
+/// packing. Reverse-mode VJP scattering uses an internal immutable copy of
+/// `(edge_capacity, d_num_edges, orig_edge_indices)` that is never aliased by
+/// any public slice accessor.
 pub struct DeviceCsrMatrix {
-    /// Number of rows covered by `row_offsets` (`row_offsets.len() == num_rows + 1`).
-    pub num_rows: u32,
-    /// Allocated element capacity of `col_indices` (and optional `weights`).
-    pub edge_capacity: u64,
-    /// Device-resident logical edge count (`[1] u32`); valid prefix is `0..nnz`.
-    pub d_num_edges: TrackedCudaSlice<u32>,
-    /// Device-resident CSR row offsets (`[num_rows + 1] u32`).
-    pub row_offsets: TrackedCudaSlice<u32>,
-    /// Device-resident sorted column indices (`[edge_capacity] u32`, valid prefix `0..nnz`).
-    pub col_indices: TrackedCudaSlice<u32>,
-    /// Optional device-resident FP32 edge weights aligned with `col_indices`.
-    pub weights: Option<TrackedCudaSlice<f32>>,
-    /// Optional device-resident stable edge permutation (`[edge_capacity] u32`,
-    /// valid prefix `0..nnz`) mapping CSR position `k` back to its original row
-    /// index `orig_edge_indices[k]` in the input [`CudaBuffer`].
-    ///
-    /// `None` when packing took the zero-copy identity fast path (or had zero
-    /// edge capacity); `Some(perm)` when packing sorted the input.
-    pub orig_edge_indices: Option<TrackedCudaSlice<u32>>,
-    /// Device-resident fail-closed status bitmask (`[1] u32`):
-    /// `0` when the device count fits within `edge_capacity` and all logical
-    /// row (and batch, for batched CSR) indices are in bounds; non-zero when
-    /// [`Self::FLAG_ROW_OUT_OF_BOUNDS`] or [`Self::FLAG_COUNT_EXCEEDS_CAPACITY`]
-    /// is set.
-    pub d_row_out_of_bounds: TrackedCudaSlice<u32>,
+    num_rows: u32,
+    edge_capacity: u64,
+    d_num_edges: TrackedCudaSlice<u32>,
+    row_offsets: TrackedCudaSlice<u32>,
+    col_indices: TrackedCudaSlice<u32>,
+    weights: Option<TrackedCudaSlice<f32>>,
+    d_row_out_of_bounds: TrackedCudaSlice<u32>,
+    vjp: CsrVjpMapping,
 }
 
 impl DeviceCsrMatrix {
@@ -47,27 +49,92 @@ impl DeviceCsrMatrix {
     pub const FLAG_ROW_OUT_OF_BOUNDS: u32 = 1;
     /// Bit 1 of `d_row_out_of_bounds`: input device row count exceeded `edge_capacity`.
     pub const FLAG_COUNT_EXCEEDS_CAPACITY: u32 = 2;
+
+    /// Number of rows covered by `row_offsets` (`row_offsets().len() == num_rows() + 1`).
+    pub fn num_rows(&self) -> u32 {
+        self.num_rows
+    }
+
+    /// Allocated element capacity of `col_indices` (and optional `weights`).
+    pub fn edge_capacity(&self) -> u64 {
+        self.edge_capacity
+    }
+
+    /// Device-resident logical edge count (`[1] u32`); valid prefix is `0..nnz`.
+    pub fn d_num_edges(&self) -> &TrackedCudaSlice<u32> {
+        &self.d_num_edges
+    }
+
+    /// Device-resident CSR row offsets (`[num_rows + 1] u32`).
+    pub fn row_offsets(&self) -> &TrackedCudaSlice<u32> {
+        &self.row_offsets
+    }
+
+    /// Device-resident sorted column indices (`[edge_capacity] u32`, valid prefix `0..nnz`).
+    pub fn col_indices(&self) -> &TrackedCudaSlice<u32> {
+        &self.col_indices
+    }
+
+    /// Optional device-resident FP32 edge weights aligned with `col_indices`.
+    pub fn weights(&self) -> Option<&TrackedCudaSlice<f32>> {
+        self.weights.as_ref()
+    }
+
+    /// Device-resident fail-closed status bitmask (`[1] u32`):
+    /// `0` when the device count fits within `edge_capacity` and all logical
+    /// row (and batch, for batched CSR) indices are in bounds; non-zero when
+    /// [`Self::FLAG_ROW_OUT_OF_BOUNDS`] or [`Self::FLAG_COUNT_EXCEEDS_CAPACITY`]
+    /// is set.
+    pub fn d_row_out_of_bounds(&self) -> &TrackedCudaSlice<u32> {
+        &self.d_row_out_of_bounds
+    }
+
+    /// Whether packing recorded a non-identity edge permutation (`false` on the
+    /// zero-copy canonical fast path or zero edge capacity).
+    pub fn has_orig_edge_indices(&self) -> bool {
+        self.vjp.orig_edge_indices.is_some()
+    }
 }
 
-/// Device-resident block-diagonal batched CSR representation across
+/// Device-resident row-grouped batched CSR representation across
 /// `num_batches` graphs of `rows_per_batch` rows each, packed in one
 /// stream-ordered launch.
 ///
 /// The inner [`DeviceCsrMatrix`] has `num_rows = num_batches * rows_per_batch`
 /// and `row_offsets` of length `num_batches * rows_per_batch + 1`:
-/// - Local row `(b, r)` spans
-///   `csr.col_indices[row_offsets[b * rows_per_batch + r] .. row_offsets[b * rows_per_batch + r + 1]]`.
+/// - Rows are grouped by `(batch, local_row)`: local row `(b, r)` spans
+///   `csr.col_indices()[row_offsets[b * rows_per_batch + r] .. row_offsets[b * rows_per_batch + r + 1]]`.
 /// - Entire batch `b` spans
 ///   `row_offsets[b * rows_per_batch] .. row_offsets[(b + 1) * rows_per_batch]`.
+/// - **`col_indices` are preserved verbatim without any per-batch column offset.**
+///   Multiplying directly against a single flat vector therefore treats all
+///   batches as sharing one column space; consumers whose graphs use local
+///   per-batch column numbering must either index per batch `b` using its
+///   `row_offsets` segment or shift `col_indices` by `b * cols_per_batch` for
+///   isolated block-diagonal SpMV/SpMM.
 /// - [`CudaKernelProvider::scatter_csr_weights_vjp_on_stream`] applies directly
-///   to `&batched.csr`.
+///   to `batched.csr()`.
 pub struct DeviceBatchedCsrMatrix {
+    num_batches: u32,
+    rows_per_batch: u32,
+    csr: DeviceCsrMatrix,
+}
+
+impl DeviceBatchedCsrMatrix {
     /// Number of graphs in the batch.
-    pub num_batches: u32,
+    pub fn num_batches(&self) -> u32 {
+        self.num_batches
+    }
+
     /// Number of rows per graph.
-    pub rows_per_batch: u32,
-    /// Underlying flattened block-diagonal CSR storage.
-    pub csr: DeviceCsrMatrix,
+    pub fn rows_per_batch(&self) -> u32 {
+        self.rows_per_batch
+    }
+
+    /// Underlying flattened row-grouped CSR storage.
+    pub fn csr(&self) -> &DeviceCsrMatrix {
+        &self.csr
+    }
 }
 
 impl CudaKernelProvider {
@@ -78,12 +145,14 @@ impl CudaKernelProvider {
     /// - `weight_col`, when `Some(idx)`, must have type `ScalarType::F32`.
     /// - When `input` is already canonically sorted by `(row_col, col_col)` and
     ///   uses XLOG-owned columns with exact byte length `row_cap * 4`, skips radix
-    ///   sort, sets `orig_edge_indices = None`, and shallow-retains `col_indices`
-    ///   and optional `weights` while still registering read dependencies on all
-    ///   retained columns so `launch_stream` waits for their producers.
+    ///   sort (identity VJP mapping; [`DeviceCsrMatrix::has_orig_edge_indices`] is
+    ///   `false`) and shallow-retains `col_indices` and optional `weights` while
+    ///   still registering read dependencies on all retained columns so
+    ///   `launch_stream` waits for their producers.
     /// - Otherwise runs stream-ordered [`Self::sort_recorded_with_permutation`]
-    ///   on `[row_col, col_col]` and retains the exact stable permutation in
-    ///   `orig_edge_indices`.
+    ///   on `[row_col, col_col]` and retains the exact stable permutation inside
+    ///   the sealed VJP mapping for [`Self::scatter_csr_weights_vjp_on_stream`]
+    ///   and [`Self::copy_csr_orig_edge_indices_on_stream`].
     pub fn pack_csr_on_stream(
         &self,
         input: &CudaBuffer,
@@ -123,6 +192,7 @@ impl CudaKernelProvider {
         let row_offsets_len = (num_rows as usize) + 1;
         let mut row_offsets = self.memory.alloc::<u32>(row_offsets_len)?;
         let mut d_num_edges = self.memory.alloc::<u32>(1)?;
+        let vjp_d_num_edges = self.memory.alloc::<u32>(1)?;
         let mut d_row_out_of_bounds = self.memory.alloc::<u32>(1)?;
 
         let mut rec = LaunchRecorder::new_strict(launch_stream);
@@ -133,6 +203,7 @@ impl CudaKernelProvider {
         }
         rec.write(&row_offsets);
         rec.write(&d_num_edges);
+        rec.write(&vjp_d_num_edges);
         rec.write(&d_row_out_of_bounds);
         rec.preflight(runtime)
             .map_err(|e| XlogError::Kernel(format!("{OP}: preflight failed: {e}")))?;
@@ -196,7 +267,7 @@ impl CudaKernelProvider {
             .map_err(|e| {
                 XlogError::Kernel(format!("pack_csr_row_offsets_u32 launch failed: {e}"))
             })?;
-            Ok(())
+            copy_u32_slice_async(&vjp_d_num_edges, &d_num_edges, 1, &cu_stream, OP)
         };
 
         // SAFETY: preflight retained every accessed allocation for this exact stream.
@@ -212,16 +283,23 @@ impl CudaKernelProvider {
             row_offsets,
             col_indices,
             weights,
-            orig_edge_indices,
             d_row_out_of_bounds,
+            vjp: CsrVjpMapping {
+                edge_capacity: row_cap,
+                d_num_edges: vjp_d_num_edges,
+                orig_edge_indices,
+            },
         })
     }
 
     /// Pack a batched GPU [`CudaBuffer`] containing `(batch_col, row_col, col_col, [weight_col])`
     /// edges across `num_batches` graphs of `rows_per_batch` rows each into a
-    /// block-diagonal [`DeviceBatchedCsrMatrix`] in one stream-ordered launch
+    /// row-grouped [`DeviceBatchedCsrMatrix`] in one stream-ordered launch
     /// with zero D2H transfers and zero host synchronization.
     ///
+    /// Rows are grouped by `(batch_col, row_col)` into global rows
+    /// `0..num_batches * rows_per_batch`, while `col_col` values are retained
+    /// verbatim without adding a per-batch column offset.
     /// - `batch_col`, `row_col`, and `col_col` must have type `ScalarType::U32`
     ///   or `ScalarType::Symbol`.
     /// - `weight_col`, when `Some(idx)`, must have type `ScalarType::F32`.
@@ -277,6 +355,7 @@ impl CudaKernelProvider {
         let row_offsets_len = (total_rows as usize) + 1;
         let mut row_offsets = self.memory.alloc::<u32>(row_offsets_len)?;
         let mut d_num_edges = self.memory.alloc::<u32>(1)?;
+        let vjp_d_num_edges = self.memory.alloc::<u32>(1)?;
         let mut d_row_out_of_bounds = self.memory.alloc::<u32>(1)?;
 
         let mut rec = LaunchRecorder::new_strict(launch_stream);
@@ -288,6 +367,7 @@ impl CudaKernelProvider {
         }
         rec.write(&row_offsets);
         rec.write(&d_num_edges);
+        rec.write(&vjp_d_num_edges);
         rec.write(&d_row_out_of_bounds);
         rec.preflight(runtime)
             .map_err(|e| XlogError::Kernel(format!("{OP}: preflight failed: {e}")))?;
@@ -374,7 +454,7 @@ impl CudaKernelProvider {
                     "pack_batched_csr_row_offsets_u32 launch failed: {e}"
                 ))
             })?;
-            Ok(())
+            copy_u32_slice_async(&vjp_d_num_edges, &d_num_edges, 1, &cu_stream, OP)
         };
 
         // SAFETY: preflight retained every accessed allocation for this exact stream.
@@ -393,10 +473,55 @@ impl CudaKernelProvider {
                 row_offsets,
                 col_indices,
                 weights,
-                orig_edge_indices,
                 d_row_out_of_bounds,
+                vjp: CsrVjpMapping {
+                    edge_capacity: row_cap,
+                    d_num_edges: vjp_d_num_edges,
+                    orig_edge_indices,
+                },
             },
         })
+    }
+
+    /// Copy the device-resident stable edge permutation (`[edge_capacity] u32`,
+    /// valid prefix `0..nnz`) from a packed [`DeviceCsrMatrix`] into a fresh
+    /// owned slice on `launch_stream` with zero D2H transfers and zero host sync.
+    ///
+    /// Returns `Ok(None)` when packing took the zero-copy identity fast path or
+    /// had zero edge capacity. Copying preserves the immutability of the
+    /// internal VJP mapping inside `csr`.
+    pub fn copy_csr_orig_edge_indices_on_stream(
+        &self,
+        csr: &DeviceCsrMatrix,
+        launch_stream: StreamId,
+    ) -> Result<Option<TrackedCudaSlice<u32>>> {
+        const OP: &str = "copy_csr_orig_edge_indices_on_stream";
+        let (runtime, cu_stream) = self.resolve_csr_runtime_stream(launch_stream, OP)?;
+        let Some(perm) = csr.vjp.orig_edge_indices.as_ref() else {
+            return Ok(None);
+        };
+        let len = perm.len();
+        let copy = self.memory.alloc::<u32>(len)?;
+        if len == 0 {
+            return Ok(Some(copy));
+        }
+
+        let mut rec = LaunchRecorder::new_strict(launch_stream);
+        rec.read(perm);
+        rec.write(&copy);
+        rec.preflight(runtime)
+            .map_err(|e| XlogError::Kernel(format!("{OP}: preflight failed: {e}")))?;
+
+        let enqueue = |_enqueue: &crate::launch::CudaEnqueue<'_>| -> Result<()> {
+            copy_u32_slice_async(&copy, perm, len, &cu_stream, OP)
+        };
+        // SAFETY: preflight retained both allocations for launch_stream.
+        let rec = unsafe { rec.enqueue_prepared_with(&cu_stream, enqueue) }
+            .map_err(LaunchEnqueueError::into_xlog_error)?;
+        rec.commit()
+            .map_err(|e| XlogError::Kernel(format!("{OP}: commit failed: {e}")))?;
+
+        Ok(Some(copy))
     }
 
     /// Scatter reverse-mode FP32 edge-weight gradients from packed CSR order
@@ -405,8 +530,7 @@ impl CudaKernelProvider {
     ///
     /// Works identically for single-graph [`DeviceCsrMatrix`] and
     /// [`DeviceBatchedCsrMatrix::csr`], supporting both sorted permutations
-    /// (`orig_edge_indices = Some(...)`) and canonical identity fast-path CSRs
-    /// (`orig_edge_indices = None`). Unused padded tail slots
+    /// and canonical identity fast-path CSRs. Unused padded tail slots
     /// `[nnz..edge_capacity)` are deterministically zeroed (`0.0f32`).
     pub fn scatter_csr_weights_vjp_on_stream(
         &self,
@@ -415,19 +539,7 @@ impl CudaKernelProvider {
         launch_stream: StreamId,
     ) -> Result<TrackedCudaSlice<f32>> {
         const OP: &str = "scatter_csr_weights_vjp_on_stream";
-        if csr.edge_capacity > u32::MAX as u64 {
-            return Err(XlogError::Kernel(format!(
-                "{OP}: edge_capacity {} exceeds u32::MAX",
-                csr.edge_capacity
-            )));
-        }
-        if csr.d_num_edges.len() != 1 {
-            return Err(XlogError::Kernel(format!(
-                "{OP}: d_num_edges must have length 1, got {}",
-                csr.d_num_edges.len()
-            )));
-        }
-        let edge_cap = csr.edge_capacity as usize;
+        let edge_cap = csr.vjp.edge_capacity as usize;
         if grad_csr_weights.len() < edge_cap {
             return Err(XlogError::Kernel(format!(
                 "{OP}: grad_csr_weights length {} is smaller than edge_capacity {}",
@@ -435,15 +547,12 @@ impl CudaKernelProvider {
                 edge_cap
             )));
         }
-        if let Some(perm) = csr.orig_edge_indices.as_ref() {
-            if perm.len() < edge_cap {
-                return Err(XlogError::Kernel(format!(
-                    "{OP}: orig_edge_indices length {} is smaller than edge_capacity {}",
-                    perm.len(),
-                    edge_cap
-                )));
-            }
-        }
+        debug_assert_eq!(csr.vjp.d_num_edges.len(), 1);
+        debug_assert!(csr
+            .vjp
+            .orig_edge_indices
+            .as_ref()
+            .is_none_or(|p| p.len() == edge_cap));
 
         let (runtime, cu_stream) = self.resolve_csr_runtime_stream(launch_stream, OP)?;
         if edge_cap == 0 {
@@ -452,9 +561,9 @@ impl CudaKernelProvider {
 
         let mut grad_input_weights = self.memory.alloc::<f32>(edge_cap)?;
         let mut rec = LaunchRecorder::new_strict(launch_stream);
-        rec.read(&csr.d_num_edges);
+        rec.read(&csr.vjp.d_num_edges);
         rec.read(grad_csr_weights);
-        if let Some(perm) = csr.orig_edge_indices.as_ref() {
+        if let Some(perm) = csr.vjp.orig_edge_indices.as_ref() {
             rec.read(perm);
         }
         rec.write(&grad_input_weights);
@@ -471,11 +580,13 @@ impl CudaKernelProvider {
             })?;
 
         let enqueue = |enqueue: &crate::launch::CudaEnqueue<'_>| -> Result<()> {
-            let (perm_slice, has_permutation) = match csr.orig_edge_indices.as_ref() {
+            let (perm_slice, has_permutation) = match csr.vjp.orig_edge_indices.as_ref() {
                 Some(perm) => (perm, 1u32),
-                None => (&csr.d_num_edges, 0u32),
+                None => (&csr.vjp.d_num_edges, 0u32),
             };
             // SAFETY: preflight retained every accessed slice for launch_stream;
+            // vjp mapping is immutable and sealed inside DeviceCsrMatrix so
+            // orig_edge_indices[0..actual] is a bijection onto 0..actual, and
             // when has_permutation == 0 the kernel never reads perm_slice.
             unsafe {
                 scatter_fn.clone().launch_in(
@@ -484,8 +595,8 @@ impl CudaKernelProvider {
                     (
                         grad_csr_weights,
                         perm_slice,
-                        &csr.d_num_edges,
-                        edge_cap as u32,
+                        &csr.vjp.d_num_edges,
+                        csr.vjp.edge_capacity,
                         has_permutation,
                         &mut grad_input_weights,
                     ),
@@ -577,6 +688,34 @@ impl CudaKernelProvider {
         })?;
         self.column_as_u32_view(col_buf, row_cap)
     }
+}
+
+fn copy_u32_slice_async(
+    dst: &TrackedCudaSlice<u32>,
+    src: &TrackedCudaSlice<u32>,
+    len: usize,
+    cu_stream: &CudaStream,
+    op_name: &str,
+) -> Result<()> {
+    let bytes = len
+        .checked_mul(std::mem::size_of::<u32>())
+        .ok_or_else(|| XlogError::Kernel(format!("{op_name}: copy byte length overflow")))?;
+    // SAFETY: caller retained live src/dst allocations of at least `len` u32 elements
+    // through LaunchRecorder::preflight for cu_stream.
+    let res = unsafe {
+        cudarc::driver::sys::cuMemcpyDtoDAsync_v2(
+            dst.device_ptr_value(),
+            src.device_ptr_value(),
+            bytes,
+            cu_stream.cu_stream(),
+        )
+    };
+    if res != cudarc::driver::sys::cudaError_enum::CUDA_SUCCESS {
+        return Err(XlogError::Kernel(format!(
+            "{op_name}: cuMemcpyDtoDAsync_v2 failed: {res:?}"
+        )));
+    }
+    Ok(())
 }
 
 fn csr_launch_config(num_threads: u32) -> LaunchConfig {
