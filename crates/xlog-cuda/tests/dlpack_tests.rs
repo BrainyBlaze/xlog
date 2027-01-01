@@ -385,3 +385,294 @@ fn test_export_dlpack_column_for_stream_preserves_zero_dtoh_when_cached() {
     let got = provider.download_column::<u32>(&imported, 0).unwrap();
     assert_eq!(got, ids);
 }
+
+mod stream_import {
+    use super::*;
+    use cudarc::driver::{sys, CudaSlice, DevicePtr};
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+    use xlog_cuda::dlpack::{DLDevice, DLManagedTensor, DLTensor, DlpackStreamTensor};
+    use xlog_cuda::launch::LaunchRecorder;
+    use xlog_cuda::{CudaColumn, CudaStream};
+
+    #[derive(Clone)]
+    struct Foreign {
+        _allocation: Arc<CudaSlice<u32>>,
+        base: u64,
+        shape: [i64; 1],
+        _lifetime: Arc<()>,
+    }
+
+    unsafe extern "C" fn release(raw: *mut DLManagedTensor) {
+        // SAFETY: exactly one DLPack token owns these two boxes.
+        let tensor = unsafe { Box::from_raw(raw) };
+        drop(unsafe { Box::from_raw(tensor.manager_ctx.cast::<Foreign>()) });
+    }
+
+    // Allocate on the external stream so no existing XLOG tracker can supply
+    // the dependency that the import must publish.
+    impl Foreign {
+        fn new(producer: &Arc<CudaStream>, lifetime: &Arc<()>) -> Self {
+            let allocation = producer.alloc_zeros::<u32>(2).unwrap();
+            let (base, record) = allocation.device_ptr(producer);
+            drop(record);
+            Self {
+                base,
+                _allocation: Arc::new(allocation),
+                shape: [1],
+                _lifetime: Arc::clone(lifetime),
+            }
+        }
+
+        fn descriptor(self) -> *mut DLManagedTensor {
+            let mut owner = Box::new(self);
+            let tensor = Box::new(DLManagedTensor {
+                dl_tensor: DLTensor {
+                    data: owner.base as usize as *mut std::ffi::c_void,
+                    device: DLDevice {
+                        device_type: dlpack::K_DLCUDA,
+                        device_id: 0,
+                    },
+                    ndim: 1,
+                    dtype: dlpack::DLDataType {
+                        code: dlpack::K_DLUINT,
+                        bits: 32,
+                        lanes: 1,
+                    },
+                    shape: owner.shape.as_mut_ptr(),
+                    strides: std::ptr::null_mut(),
+                    byte_offset: if owner.shape == [1] { 4 } else { 0 },
+                },
+                manager_ctx: Box::into_raw(owner).cast(),
+                deleter: Some(release),
+            });
+            Box::into_raw(tensor)
+        }
+
+        fn input(self, ready_on: u64) -> DlpackStreamTensor {
+            // SAFETY: the unique token retains a stable descriptor and storage.
+            // Its allocating stream retires the allocation after its last write.
+            unsafe { DlpackStreamTensor::from_raw(self.descriptor(), ready_on) }
+        }
+    }
+
+    unsafe extern "C" fn hold_until_read_submitted(raw: *mut std::ffi::c_void) {
+        // SAFETY: one callback owns the receiver. A timeout releases the GPU
+        // and makes the sender fail if the import inadvertently blocked.
+        let gate = unsafe { Box::from_raw(raw.cast::<mpsc::Receiver<()>>()) };
+        let _ = gate.recv_timeout(Duration::from_secs(15));
+    }
+
+    fn hold_producer(producer: &CudaStream) -> mpsc::Sender<()> {
+        let (release, wait) = mpsc::channel::<()>();
+        let gate = Box::into_raw(Box::new(wait));
+        // SAFETY: the callback only touches its receiver and never calls CUDA.
+        let status = unsafe {
+            sys::cuLaunchHostFunc(
+                producer.cu_stream(),
+                Some(hold_until_read_submitted),
+                gate.cast(),
+            )
+        };
+        if status != sys::CUresult::CUDA_SUCCESS {
+            // SAFETY: the callback was not submitted.
+            drop(unsafe { Box::from_raw(gate) });
+            panic!("failed to enqueue producer gate: {status:?}");
+        }
+        release
+    }
+
+    fn first_read(
+        provider: &CudaKernelProvider,
+        source: &CudaColumn,
+        ptr: u64,
+        destination: &CudaColumn,
+        reader: xlog_cuda::device_runtime::StreamId,
+    ) {
+        let mut recorder = LaunchRecorder::new_strict(reader);
+        recorder.read_column(source).write_column(destination);
+        let runtime = provider.memory().runtime().unwrap();
+        // SAFETY: both full u32 ranges are registered on this stream, distinct,
+        // and retained until the reader has completed.
+        let work = unsafe {
+            recorder.enqueue(runtime, |launch| {
+                sys::cuMemcpyDtoDAsync_v2(
+                    *destination.device_ptr(),
+                    ptr,
+                    4,
+                    launch.stream().cu_stream(),
+                )
+                .result()
+            })
+        }
+        .unwrap();
+        work.commit().unwrap();
+    }
+
+    fn check_handoff(provider: &CudaKernelProvider, via_default: bool, index: usize, alias: bool) {
+        let default = provider.device().inner().stream();
+        let producer = default.context().new_stream().unwrap();
+        let pool = provider.memory().runtime().unwrap().stream_pool();
+        let id = pool.acquire().unwrap();
+        let reader = pool.resolve(id).unwrap();
+        assert_ne!(reader.cu_stream(), producer.cu_stream());
+        assert_ne!(reader.cu_stream(), default.cu_stream());
+        assert_ne!(producer.cu_stream(), default.cu_stream());
+        let lifetime = Arc::new(());
+        let inputs = [0, 1].map(|_| Foreign::new(&producer, &lifetime));
+        let pointers = inputs.each_ref().map(|column| column.base + 4);
+        let mut target = CudaColumn::Owned(provider.memory().alloc::<u8>(4).unwrap());
+        provider.memset_column_recorded(&mut target, 0, id).unwrap();
+        reader.synchronize().unwrap();
+        producer.synchronize().unwrap();
+
+        // A pre-existing two-element view starts four bytes earlier than
+        // the new import. Both owners must inherit the same producer fence.
+        let prior = alias.then(|| {
+            let mut view = inputs[index].clone();
+            view.shape = [2];
+            // SAFETY: the producer was synchronized before creating this view.
+            let tensor = unsafe { dlpack::DlpackManagedTensor::from_raw(view.descriptor()) };
+            provider.from_dlpack_tensors(vec![tensor]).unwrap()
+        });
+
+        let release = hold_producer(&producer);
+        for (ptr, value) in pointers.into_iter().zip([7, 9]) {
+            // SAFETY: only the producer writes the second element of this allocation.
+            unsafe { sys::cuMemsetD32Async(ptr, value, 1, producer.cu_stream()).result() }.unwrap();
+        }
+        let ready_on = if via_default {
+            // As with a Python producer that received __dlpack__(stream=1).
+            default.wait(&producer.record_event(None).unwrap()).unwrap();
+            if alias {
+                1
+            } else {
+                default.cu_stream() as u64
+            }
+        } else {
+            producer.cu_stream() as u64
+        };
+        let tensors = inputs.map(|input| input.input(ready_on)).into();
+        let before = provider.untracked_metadata_dtoh_count();
+        let buffer = if via_default {
+            let schema = Schema::new(vec![
+                ("a".into(), ScalarType::U32),
+                ("b".into(), ScalarType::U32),
+            ]);
+            provider.from_dlpack_tensors_with_schema_for_stream(schema, tensors, ready_on)
+        } else {
+            provider.from_dlpack_tensors_for_stream(tensors, ready_on)
+        }
+        .unwrap();
+        assert_eq!(Arc::strong_count(&lifetime), 3 + usize::from(alias));
+        assert_eq!(buffer.cached_row_count(), Some(1));
+        let source = &buffer.columns()[index];
+        assert_eq!(*source.device_ptr(), pointers[index]);
+        // SAFETY: nonblocking queries on the live reader cannot add an ordering edge.
+        assert_eq!(
+            unsafe { sys::cuStreamQuery(reader.cu_stream()) },
+            sys::CUresult::CUDA_SUCCESS
+        );
+        let view = prior.as_ref().map_or(source, |buf| &buf.columns()[0]);
+        first_read(provider, view, pointers[index], &target, id);
+        let pending = unsafe { sys::cuStreamQuery(reader.cu_stream()) };
+        release
+            .send(())
+            .expect("host waited for queued device work");
+        assert_eq!(pending, sys::CUresult::CUDA_ERROR_NOT_READY);
+        assert_eq!(provider.untracked_metadata_dtoh_count(), before);
+        reader.synchronize().unwrap();
+
+        let mut got = 0u32;
+        // SAFETY: the single recorded u32 copy has finished and both ranges are live.
+        unsafe {
+            sys::cuMemcpyDtoH_v2(std::ptr::addr_of_mut!(got).cast(), *target.device_ptr(), 4)
+                .result()
+        }
+        .unwrap();
+        assert_eq!(got, [7, 9][index]);
+        drop((buffer, prior));
+        assert_eq!(Arc::strong_count(&lifetime), 1);
+    }
+
+    #[test]
+    fn first_independent_read_waits_for_each_external_column() {
+        let Some(provider) = setup_provider() else {
+            return;
+        };
+        for via_default in [false, true] {
+            for index in 0..2 {
+                check_handoff(&provider, via_default, index, false);
+            }
+            check_handoff(&provider, via_default, 1, true);
+        }
+    }
+
+    #[test]
+    fn empty_columns_keep_their_owners_and_reject_mixed_lengths() {
+        let Some(provider) = setup_provider() else {
+            return;
+        };
+        let default = provider.device().inner().stream();
+        let other = default.context().new_stream().unwrap();
+        let stream = other.cu_stream() as u64;
+        let lifetime = Arc::new(());
+        let empty = || {
+            let mut view = Foreign::new(&other, &lifetime);
+            view.base = 0;
+            view.shape = [0];
+            view.input(stream)
+        };
+        let buffer = provider
+            .from_dlpack_tensors_for_stream(vec![empty(), empty()], stream)
+            .unwrap();
+        assert_eq!(buffer.cached_row_count(), Some(0));
+        assert_eq!(buffer.columns().len(), 2);
+        assert!(buffer.columns().iter().all(CudaColumn::is_external));
+        assert_eq!(Arc::strong_count(&lifetime), 3);
+        drop(buffer);
+        assert_eq!(Arc::strong_count(&lifetime), 1);
+
+        let one = Foreign::new(&other, &lifetime).input(stream);
+        let error = provider
+            .from_dlpack_tensors_for_stream(vec![empty(), one], stream)
+            .err()
+            .expect("an empty first column fixes the required length to zero");
+        assert!(error.to_string().contains("row counts do not match"));
+        assert_eq!(Arc::strong_count(&lifetime), 1);
+    }
+
+    #[test]
+    fn mismatched_stream_and_schema_release_all_foreign_owners() {
+        let Some(provider) = setup_provider() else {
+            return;
+        };
+        let default = provider.device().inner().stream();
+        let other = default.context().new_stream().unwrap();
+        let stream = other.cu_stream() as u64;
+        let lifetime = Arc::new(());
+        let a = Foreign::new(&other, &lifetime);
+        let b = Foreign::new(default, &lifetime);
+        let error = provider
+            .from_dlpack_tensors_for_stream(
+                vec![a.input(stream), b.input(default.cu_stream() as u64)],
+                stream,
+            )
+            .err()
+            .expect("one producer stream is required");
+        assert!(error.to_string().contains("producer stream"));
+        assert_eq!(Arc::strong_count(&lifetime), 1);
+
+        let columns = [0, 1].map(|_| Foreign::new(&other, &lifetime).input(stream));
+        let schema = Schema::new(vec![
+            ("a".into(), ScalarType::U32),
+            ("b".into(), ScalarType::F64),
+        ]);
+        let error = provider
+            .from_dlpack_tensors_with_schema_for_stream(schema, columns.into(), stream)
+            .err()
+            .expect("the second column has the wrong dtype");
+        assert!(error.to_string().contains("column 1 dtype"));
+        assert_eq!(Arc::strong_count(&lifetime), 1);
+    }
+}

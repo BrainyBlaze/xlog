@@ -3759,8 +3759,10 @@ impl CudaColumn {
     ///
     /// # Safety
     /// The byte range must be live in `stream`'s CUDA context and retained by
-    /// `tensor`. The producer must have completed its work before handoff and
-    /// must coordinate subsequent non-XLOG accesses for the whole import lifetime.
+    /// `tensor`. The producer must have completed its work or the importer must
+    /// register the pending writes before making the column available for use.
+    /// In the latter case the owner must also support retirement on failed
+    /// import. Coordinate non-XLOG accesses throughout the imported lifetime.
     pub unsafe fn dlpack(
         ptr: cudarc::driver::sys::CUdeviceptr,
         len_bytes: usize,
