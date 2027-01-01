@@ -5509,7 +5509,14 @@ mod tests {
             "op.left_key != 0 || op.right_key != 0",
             "static_cast<uint64_t>(in0.capacity) + in1.capacity >",
             "header->set_candidate_capacity",
-            "expected_arity > kMaxArity",
+            "out.arity > kMaxArity || in0.arity > kMaxArity",
+            "input_one.relation.arity > kMaxArity",
+            "join_columns_match(left, right, op.left_key, op.right_key)",
+            "op.aux_count >= kMaxArity",
+            "op.aux_count > header->filter_comparison_count - op.aux_offset",
+            "join_output_matches(left, op.join_omit_left, output, column)",
+            "join_output_matches(right, op.join_omit_right, output, column)",
+            "return column == output.arity;",
         ] {
             assert!(
                 source.contains(required),
@@ -5738,11 +5745,17 @@ mod tests {
     fn schedule_metadata_manifest_uses_exact_flattened_table_bytes() {
         assert_eq!(
             super::resident_schedule_metadata_device_bytes(0, 0, 0, 0, 0, 0, 0).unwrap(),
-            724
+            732
         );
         assert_eq!(
             super::resident_schedule_metadata_device_bytes(2, 3, 4, 5, 6, 0, 2).unwrap(),
-            1_328
+            1_352
+        );
+        // Sixteen additional key pairs share the comparison table, whose
+        // empty representation already reserves one descriptor.
+        assert_eq!(
+            super::resident_schedule_metadata_device_bytes(2, 3, 4, 5, 6, 16, 2).unwrap(),
+            1_352 + 15 * 48
         );
         let generation_count = 6;
         let schema_default_count = 2;
@@ -5757,7 +5770,7 @@ mod tests {
                 2,
             )
             .unwrap(),
-            1_336
+            1_360
         );
         assert!(
             super::resident_schedule_metadata_device_bytes(usize::MAX, 1, 1, 1, 1, 1, 1).is_err()
