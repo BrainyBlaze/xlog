@@ -1713,6 +1713,46 @@ def test_native_logic_inputs_preserve_prefix_and_column_order():
     assert (99, 99) in _exported_rows(session, "raw")
 
 
+def test_logic_negotiates_each_external_stream_for_queries_and_updates():
+    class Producer:
+        def __init__(self, first, second):
+            self.stream = torch.cuda.Stream()
+            self.requests = []
+            self.data = torch.zeros(3, device="cuda", dtype=torch.int32)
+            self.stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(self.stream):
+                torch.cuda._sleep(20_000_000)
+                self.data[1].fill_(first)
+                self.data[2].fill_(second)
+
+        def __dlpack_device__(self):
+            return self.data.__dlpack_device__()
+
+        def __dlpack__(self, *, stream=None):
+            self.requests.append(stream)
+            with torch.cuda.stream(self.stream):
+                return self.data[1:].__dlpack__(stream=stream)
+
+    context, table, columns, count = _padded_pairs()
+    del columns, count
+    program = context.compile_logic(_COPY_PAIRS)
+    left, right = Producer(3, 5), Producer(8, 9)
+    assert left.stream != right.stream
+    assert _evaluated_pairs(program, raw=[left, right]) == [(3, 8), (5, 9)]
+    assert left.requests == right.requests == [1]
+
+    session = program.session()
+    session.put_relation("raw", table)
+    incoming = Producer(4, 4)
+    session.apply_relation_delta_batch(
+        [{"name": "raw", "insert_columns": [incoming, table.columns[1]]}]
+    )
+    assert incoming.requests == [1]
+    del incoming, table
+    gc.collect()
+    assert _exported_rows(session, "raw") == [(4, 1), (4, 2), (7, 1), (7, 2)]
+
+
 def test_native_join_replay_replaces_both_inputs_sharing_a_row_count():
     context, table, columns, count = _padded_pairs()
     program = context.compile_logic("""

@@ -7,9 +7,10 @@ use std::ffi::c_void;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
+use cudarc::driver::{result, sys};
 use xlog_core::{Result, ScalarType, Schema, XlogError};
 
-use crate::device_runtime::Access;
+use crate::device_runtime::{Access, ResourceResult};
 use crate::memory::{
     validate_logical_row_count, with_memory_access, CudaBuffer, CudaColumn, DeviceMemoryAccess,
     DeviceRead,
@@ -202,6 +203,36 @@ impl Drop for DlpackManagedTensor {
     }
 }
 
+/// An owned DLPack input whose writes are ordered on a particular CUDA stream.
+///
+/// The host descriptor is ready to inspect, but the device data may still be
+/// in flight. Only the stream-aware provider imports can consume this owner.
+pub struct DlpackStreamTensor {
+    tensor: DlpackManagedTensor,
+    producer_stream: u64,
+}
+
+impl DlpackStreamTensor {
+    /// Take ownership after the producer has submitted all writes or a wait
+    /// for them on `producer_stream`. Use a raw CUDA handle, not a pool index.
+    ///
+    /// # Safety
+    /// The ownership, metadata and thread-safety requirements of
+    /// [`DlpackManagedTensor::from_raw`] apply. Device writes may be pending
+    /// on the specified stream. Keep that stream live in the allocation's
+    /// context and exclude capture through import. The deleter must be safe
+    /// even if the tensor is dropped before import or validation fails.
+    /// Order producer writes after earlier uses of overlapping storage before
+    /// submission. Import only orders subsequent recorded XLOG accesses.
+    /// Coordinate external accesses throughout the imported lifetime.
+    pub unsafe fn from_raw(ptr: *mut DLManagedTensor, producer_stream: u64) -> Self {
+        Self {
+            tensor: DlpackManagedTensor { ptr },
+            producer_stream,
+        }
+    }
+}
+
 unsafe fn dlpack_tensor_info(
     provider: &CudaKernelProvider,
     tensor: &DlpackManagedTensor,
@@ -302,6 +333,9 @@ pub(crate) unsafe fn dlpack_tensor_metadata(
         .ok()
         .and_then(|n| n.checked_mul(elem_size))
         .ok_or_else(|| XlogError::Kernel("DLPack tensor length overflow".to_string()))?;
+    ptr_with_offset
+        .checked_add(len_bytes)
+        .ok_or_else(|| XlogError::Kernel("DLPack tensor address range overflow".into()))?;
 
     Ok((num_rows, scalar, ptr_with_offset as u64, len_bytes))
 }
@@ -326,6 +360,28 @@ fn dlpack_logical_row_count(
     validate_logical_row_count(buffer.num_rows(), host_rows[0] as usize)
 }
 
+fn order_streams(producer: sys::CUstream, consumer: sys::CUstream) -> ResourceResult<()> {
+    if producer == consumer {
+        return Ok(());
+    }
+    // SAFETY: the live streams are outside capture. CUDA defers reclamation
+    // of a destroyed event until the submitted work no longer needs it.
+    unsafe {
+        let event = result::event::create(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING)?;
+        let wait = result::event::record(event, producer).and_then(|()| {
+            result::stream::wait_event(
+                consumer,
+                event,
+                sys::CUevent_wait_flags::CU_EVENT_WAIT_DEFAULT,
+            )
+        });
+        let destroy = result::event::destroy(event);
+        wait?;
+        destroy?;
+    }
+    Ok(())
+}
+
 fn record_producer_to_consumer_stream_handoff(
     producer_stream: &Arc<CudaStream>,
     access: DeviceMemoryAccess,
@@ -334,36 +390,59 @@ fn record_producer_to_consumer_stream_handoff(
     let _ordinary = crate::cuda_graph::reserve_uncaptured_stream(producer_stream)
         .map_err(|error| XlogError::Kernel(format!("DLPack export stream admission: {error}")))?;
     with_memory_access(Arc::clone(producer_stream), vec![access], |_| {
-        let producer_raw = producer_stream.cu_stream() as u64;
-        if consumer_stream == producer_raw {
-            return Ok(());
-        }
-        // SAFETY: event is created on the current CUDA context, recorded on
-        // the live producer stream, waited on by the caller-supplied consumer
-        // stream (0 denotes the CUDA legacy default stream), and destroyed
-        // immediately (CUDA defers actual release until the wait completes).
-        unsafe {
-            let event = cudarc::driver::result::event::create(
-                cudarc::driver::sys::CUevent_flags::CU_EVENT_DISABLE_TIMING,
-            )?;
-            if let Err(e) =
-                cudarc::driver::result::event::record(event, producer_stream.cu_stream())
-            {
-                let _ = cudarc::driver::result::event::destroy(event);
-                return Err(e.into());
-            }
-            let wait = cudarc::driver::result::stream::wait_event(
-                consumer_stream as cudarc::driver::sys::CUstream,
-                event,
-                cudarc::driver::sys::CUevent_wait_flags::CU_EVENT_WAIT_DEFAULT,
-            );
-            let destroy = cudarc::driver::result::event::destroy(event);
-            wait?;
-            destroy?;
-        }
-        Ok(())
+        order_streams(
+            producer_stream.cu_stream(),
+            consumer_stream as sys::CUstream,
+        )
     })
     .map_err(|error| XlogError::Kernel(format!("DLPack producer stream handoff: {error}")))
+}
+
+fn check_producer_stream(stream: sys::CUstream, consumer: &CudaStream) -> Result<()> {
+    if stream.is_null() || stream == consumer.cu_stream() {
+        return Ok(());
+    }
+    let mut context = std::ptr::null_mut();
+    let mut status = sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
+    // SAFETY: the import verified this handle against each transferred
+    // owner. Admission bound the consumer context and excludes managed capture.
+    unsafe {
+        sys::cuStreamGetCtx(stream, &mut context)
+            .result()
+            .map_err(|e| XlogError::Kernel(format!("DLPack producer stream context: {e}")))?;
+        if context != consumer.context().cu_ctx() {
+            return Err(XlogError::Kernel(
+                "DLPack producer stream belongs to another CUDA context".into(),
+            ));
+        }
+        sys::cuStreamIsCapturing(stream, &mut status)
+            .result()
+            .map_err(|e| XlogError::Kernel(format!("DLPack producer stream capture: {e}")))?;
+    }
+    if status != sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE {
+        return Err(XlogError::Kernel(
+            "DLPack producer stream must be outside capture".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn record_imported_writes(
+    producer: sys::CUstream,
+    consumer: &Arc<CudaStream>,
+    columns: &[CudaColumn],
+) -> Result<()> {
+    // Publish a writer even for a same-stream handoff. A first read on an
+    // unrelated stream must wait for the producer of every aliased range.
+    let writes = columns
+        .iter()
+        .map(|column| column.device_view().access(Access::Write))
+        .collect::<ResourceResult<Vec<_>>>()
+        .map_err(|error| XlogError::Kernel(format!("DLPack import range: {error}")))?;
+    with_memory_access(Arc::clone(consumer), writes, |_| {
+        order_streams(producer, consumer.cu_stream())
+    })
+    .map_err(|error| XlogError::Kernel(format!("DLPack import stream handoff: {error}")))
 }
 
 fn wrap_buffer_1d_managed_tensor(
@@ -680,46 +759,130 @@ impl CudaKernelProvider {
         }
     }
 
-    /// Import one DLPack tensor per column as a zero-copy `CudaBuffer`.
+    /// Import one producer-ready tensor per column without copying device data.
     ///
-    /// The returned buffer owns the DLPack tensors and will call their deleters on drop.
+    /// The buffer retains the tensors and calls their deleters on retirement.
+    /// For pending writes, use [`Self::from_dlpack_tensors_for_stream`].
     pub fn from_dlpack_tensors(&self, tensors: Vec<DlpackManagedTensor>) -> Result<CudaBuffer> {
-        if tensors.is_empty() {
-            return self.create_empty_buffer(Schema::new(vec![]));
+        self.import_dlpack_columns(None, tensors.into_iter())
+    }
+
+    /// Import producer-ready columns with an explicit, type-checked schema.
+    pub fn from_dlpack_tensors_with_schema(
+        &self,
+        schema: Schema,
+        tensors: Vec<DlpackManagedTensor>,
+    ) -> Result<CudaBuffer> {
+        self.import_dlpack_columns(Some(schema), tensors.into_iter())
+    }
+
+    /// Import columns ordered on the same raw producer `CUstream`.
+    ///
+    /// Use the handle passed to [`DlpackStreamTensor::from_raw`] for each
+    /// column. Zero denotes the legacy default stream. Per-thread defaults
+    /// cannot carry a handoff between host threads. A different producer
+    /// stream in this context is joined with one device event. Subsequent
+    /// recorded reads on other XLOG streams inherit the dependency.
+    ///
+    /// No host wait or data copy is needed to order the writes. Dropping
+    /// the last owner can wait for outstanding GPU accesses.
+    pub fn from_dlpack_tensors_for_stream(
+        &self,
+        tensors: Vec<DlpackStreamTensor>,
+        producer_stream: u64,
+    ) -> Result<CudaBuffer> {
+        self.import_stream_tensors(None, tensors, producer_stream)
+    }
+
+    /// As [`Self::from_dlpack_tensors_for_stream`], with a type-checked schema.
+    pub fn from_dlpack_tensors_with_schema_for_stream(
+        &self,
+        schema: Schema,
+        tensors: Vec<DlpackStreamTensor>,
+        producer_stream: u64,
+    ) -> Result<CudaBuffer> {
+        self.import_stream_tensors(Some(schema), tensors, producer_stream)
+    }
+
+    fn import_stream_tensors(
+        &self,
+        schema: Option<Schema>,
+        tensors: Vec<DlpackStreamTensor>,
+        producer_stream: u64,
+    ) -> Result<CudaBuffer> {
+        if producer_stream == 2 || producer_stream == u64::MAX {
+            return Err(XlogError::Kernel(
+                "DLPack import requires a shareable CUDA stream".into(),
+            ));
         }
+        if tensors.iter().any(|t| t.producer_stream != producer_stream) {
+            return Err(XlogError::Kernel(
+                "DLPack producer stream does not match the input".into(),
+            ));
+        }
+        if tensors.is_empty() {
+            return self.import_dlpack_columns(schema, std::iter::empty());
+        }
+        let consumer = self.device().inner().stream();
+        let _ordinary =
+            crate::cuda_graph::reserve_uncaptured_stream(consumer).map_err(|error| {
+                XlogError::Kernel(format!("DLPack import stream admission: {error}"))
+            })?;
+        // Both raw zero and CUDA's explicit legacy handle refer to this default.
+        let producer = if producer_stream == 1 {
+            0
+        } else {
+            producer_stream
+        } as sys::CUstream;
+        check_producer_stream(producer, consumer)?;
+        let buffer = self.import_dlpack_columns(schema, tensors.into_iter().map(|t| t.tensor))?;
+        record_imported_writes(producer, consumer, buffer.columns())?;
+        Ok(buffer)
+    }
 
+    fn import_dlpack_columns(
+        &self,
+        schema: Option<Schema>,
+        tensors: impl ExactSizeIterator<Item = DlpackManagedTensor>,
+    ) -> Result<CudaBuffer> {
+        if let Some(schema) = &schema {
+            check_column_count(schema, tensors.len())?;
+        }
+        if tensors.len() == 0 {
+            return self.create_empty_buffer(schema.unwrap_or_else(|| Schema::new(vec![])));
+        }
         let mut columns = Vec::with_capacity(tensors.len());
-        let mut schema_cols = Vec::with_capacity(tensors.len());
-        let mut num_rows: Option<u64> = None;
-
-        for (i, tensor) in tensors.into_iter().enumerate() {
-            // SAFETY: kernel arguments match the PTX signature; device buffers were allocated with sufficient size
+        let mut inferred = Vec::new();
+        let mut num_rows = None;
+        for (i, tensor) in tensors.enumerate() {
+            // SAFETY: the owner retains the host descriptor. No device cells are read.
             let (rows, ty, ptr, len_bytes) = unsafe { dlpack_tensor_info(self, &tensor)? };
-            if let Some(n) = num_rows {
-                if rows != n {
-                    return Err(XlogError::Kernel(
-                        "DLPack column row counts do not match".to_string(),
-                    ));
-                }
+            if let Some(schema) = &schema {
+                check_column_type(schema, i, ty)?;
             } else {
-                num_rows = Some(rows);
+                inferred.push((format!("col_{i}"), ty));
             }
-
-            schema_cols.push((format!("col_{}", i), ty));
-            // SAFETY: tensor_info checked this range; tensor retains the
-            // producer allocation under from_raw's completed-handoff contract.
+            if *num_rows.get_or_insert(rows) != rows {
+                return Err(XlogError::Kernel(
+                    "DLPack column row counts do not match".into(),
+                ));
+            }
+            // SAFETY: metadata covers this range. Stream imports keep the
+            // buffer private until all pending writes have been registered.
             columns.push(unsafe {
                 CudaColumn::dlpack(
                     ptr,
                     len_bytes,
-                    self.device().inner().stream().clone(),
+                    Arc::clone(self.device().inner().stream()),
                     tensor,
                 )
             });
         }
-
-        let schema = xlog_core::Schema::new(schema_cols);
-        self.buffer_from_columns(columns, num_rows.unwrap_or(0), schema)
+        self.buffer_from_columns(
+            columns,
+            num_rows.unwrap_or(0),
+            schema.unwrap_or_else(|| Schema::new(inferred)),
+        )
     }
 
     /// Borrow selected columns and the live row count of a table from this provider.
@@ -744,51 +907,6 @@ impl CudaKernelProvider {
             ));
         }
         table.retain_projection(indices, schema)
-    }
-
-    /// Import DLPack column tensors with an explicit schema (type-checked).
-    pub fn from_dlpack_tensors_with_schema(
-        &self,
-        schema: xlog_core::Schema,
-        tensors: Vec<DlpackManagedTensor>,
-    ) -> Result<CudaBuffer> {
-        check_column_count(&schema, tensors.len())?;
-
-        if tensors.is_empty() {
-            return self.create_empty_buffer(schema);
-        }
-
-        let mut columns = Vec::with_capacity(tensors.len());
-        let mut num_rows: Option<u64> = None;
-
-        for (i, tensor) in tensors.into_iter().enumerate() {
-            // SAFETY: kernel arguments match the PTX signature; device buffers were allocated with sufficient size
-            let (rows, ty, ptr, len_bytes) = unsafe { dlpack_tensor_info(self, &tensor)? };
-            check_column_type(&schema, i, ty)?;
-
-            if let Some(n) = num_rows {
-                if rows != n {
-                    return Err(XlogError::Kernel(
-                        "DLPack column row counts do not match".to_string(),
-                    ));
-                }
-            } else {
-                num_rows = Some(rows);
-            }
-
-            // SAFETY: tensor_info checked this range and the owned tensor
-            // supplies the completed, thread-safe producer handoff.
-            columns.push(unsafe {
-                CudaColumn::dlpack(
-                    ptr,
-                    len_bytes,
-                    self.device().inner().stream().clone(),
-                    tensor,
-                )
-            });
-        }
-
-        self.buffer_from_columns(columns, num_rows.unwrap_or(0), schema)
     }
 }
 

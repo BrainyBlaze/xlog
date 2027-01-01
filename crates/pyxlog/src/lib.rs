@@ -477,6 +477,18 @@ pub(crate) fn dlpack_from_py_for_stream_guarded(
     consumer_stream: i64,
     check: &dyn Fn() -> PyResult<()>,
 ) -> PyResult<DlpackManagedTensor> {
+    let ptr = take_dlpack_pointer_guarded(obj, consumer_stream, check)?;
+    // SAFETY: the capsule was consumed exactly once, transferring its owner.
+    Ok(unsafe { DlpackManagedTensor::from_raw(ptr) })
+}
+
+/// Transfer the capsule exactly once. Immediately wrap the returned pointer
+/// in the owner matching the producer's stream contract.
+fn take_dlpack_pointer_guarded(
+    obj: &Bound<'_, PyAny>,
+    consumer_stream: i64,
+    check: &dyn Fn() -> PyResult<()>,
+) -> PyResult<*mut xlog_cuda::DLManagedTensor> {
     if consumer_stream <= 0 || consumer_stream == 2 {
         return Err(PyValueError::new_err(
             "DLPack requires an explicit supported consumer stream",
@@ -542,8 +554,7 @@ pub(crate) fn dlpack_from_py_for_stream_guarded(
         ));
     }
 
-    // SAFETY: ptr is non-null (checked above) and points to a DLManagedTensor matching the DLPack specification layout
-    Ok(unsafe { DlpackManagedTensor::from_raw(ptr as *mut xlog_cuda::DLManagedTensor) })
+    Ok(ptr.cast())
 }
 
 #[cfg(test)]

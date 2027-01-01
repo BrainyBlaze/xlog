@@ -8,12 +8,13 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PySequence, PyTuple};
 use xlog_core::{ScalarType, Schema};
 use xlog_cuda::{
-    dlpack::K_DLCUDA, CudaBuffer, CudaKernelProvider, DlpackManagedTensor, DlpackTable,
+    dlpack::{DlpackStreamTensor, K_DLCUDA},
+    CudaBuffer, CudaKernelProvider, DlpackTable,
 };
 use xlog_runtime::RelationStore;
 
 use crate::{
-    dlpack_capsule_from_tensor, dlpack_from_py, types, LogicRelationSession,
+    dlpack_capsule_from_tensor, take_dlpack_pointer_guarded, types, LogicRelationSession,
     DLPACK_CUDA_LEGACY_DEFAULT_STREAM,
 };
 
@@ -198,13 +199,14 @@ impl RelationInput {
             return self.import_table(provider, schema, table, &indices);
         }
 
+        let stream = provider.device().inner().stream().cu_stream() as u64;
         let tensors = items
             .iter()
             .zip(&schema.columns)
-            .map(|(item, column)| input_tensor(provider, item, column))
+            .map(|(item, column)| input_tensor(provider, item, column, stream))
             .collect::<PyResult<_>>()?;
         let buffer = provider
-            .from_dlpack_tensors_with_schema(schema.clone(), tensors)
+            .from_dlpack_tensors_with_schema_for_stream(schema.clone(), tensors, stream)
             .map_err(types::xlog_err)?;
         if matches!(self, Self::Replacement) {
             return provider.clone_buffer(&buffer).map_err(types::xlog_err);
@@ -275,24 +277,33 @@ fn input_tensor(
     provider: &CudaKernelProvider,
     item: &Bound<'_, PyAny>,
     target: &(String, ScalarType),
-) -> PyResult<DlpackManagedTensor> {
-    if let Ok(column) = item.cast::<DeviceColumn>() {
-        let column = column.get();
-        if let Some(index) = column.index {
-            let view = provider
-                .from_dlpack_table_with_schema(
-                    Schema::new(vec![target.clone()]),
-                    &column.table,
-                    &[index],
-                )
-                .map_err(types::xlog_err)?;
-            return provider
-                .to_dlpack_table(view)
-                .column_for_stream(0, 0)
-                .map_err(types::xlog_err);
-        }
-    }
-    dlpack_from_py(item)
+    stream: u64,
+) -> PyResult<DlpackStreamTensor> {
+    let native = item.cast::<DeviceColumn>().ok().map(|column| column.get());
+    let ptr = if let Some((column, index)) = native.and_then(|c| c.index.map(|i| (c, i))) {
+        let view = provider
+            .from_dlpack_table_with_schema(
+                Schema::new(vec![target.clone()]),
+                &column.table,
+                &[index],
+            )
+            .map_err(types::xlog_err)?;
+        provider
+            .to_dlpack_table(view)
+            .column_for_stream(0, stream)
+            .map_err(types::xlog_err)?
+            .into_raw()
+    } else {
+        let consumer = if stream == 0 {
+            DLPACK_CUDA_LEGACY_DEFAULT_STREAM
+        } else {
+            i64::try_from(stream).map_err(|_| PyValueError::new_err("Invalid CUDA stream"))?
+        };
+        take_dlpack_pointer_guarded(item, consumer, &|| Ok(()))?
+    };
+    // SAFETY: each branch transfers one owner with producer writes ordered
+    // onto the provider stream. A raw capsule must already carry that order.
+    Ok(unsafe { DlpackStreamTensor::from_raw(ptr, stream) })
 }
 
 /// Device-resident lower (true) and upper (possible) relation bounds.
