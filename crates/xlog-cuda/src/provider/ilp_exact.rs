@@ -90,7 +90,7 @@ pub struct IlpSoftEnsembleVjpRequest<'a> {
     pub queries: &'a CudaBuffer,
     /// Upstream loss cotangents `∂L / ∂pred[q]` on device (`len == num_queries`).
     pub upstream_grad_pred: &'a TrackedCudaSlice<f64>,
-    /// Rule topology tags (`0=Chain, 1=Star, 2=Fanout, 3=Fanin`), length `M`.
+    /// Rule topology tags (`0=Chain, 1=Star, 2=Fanout, 3=Fanin, 4=DiagProj`), length `M`.
     pub rule_topologies: &'a [u32],
     /// Left relation index per rule (`< candidate_buffers.len()`), length `M`.
     pub rule_left_idx: &'a [u32],
@@ -123,6 +123,64 @@ pub struct IlpSoftEnsembleVjpDevice {
     /// Exclusive prefix offsets into `grad_fact_probs` per input relation (`len == C + 1`).
     pub relation_offsets: Vec<u32>,
 }
+
+/// Device-resident request for [`CudaKernelProvider::ilp_soft_ensemble_fit_device_f64`].
+pub struct IlpSoftEnsembleFitRequest<'a> {
+    /// Candidate binary relations with schema `(U64, U64, F64)` (`arg0, arg1, prob`).
+    pub candidate_buffers: &'a [&'a CudaBuffer],
+    /// Query pairs with schema `(U64, U64)` (`arg0, arg1`) and populated `cached_row_count()`.
+    pub queries: &'a CudaBuffer,
+    /// Target query labels in `[0.0, 1.0]` on device (`len == num_queries`).
+    pub query_labels: &'a TrackedCudaSlice<f64>,
+    /// Rule topology tags (`0=Chain, 1=Star, 2=Fanout, 3=Fanin, 4=DiagProj`), length `M`.
+    pub rule_topologies: &'a [u32],
+    /// Left relation index per rule (`< candidate_buffers.len()`), length `M`.
+    pub rule_left_idx: &'a [u32],
+    /// Right relation index per rule (`< candidate_buffers.len()`), length `M`.
+    pub rule_right_idx: &'a [u32],
+    /// Initial rule logits `z_0` on device (`len == M`); never mutated in place.
+    pub initial_rule_logits: &'a TrackedCudaSlice<f64>,
+    /// Differentiable conjunction/disjunction semantics.
+    pub semantics: IlpSoftSemantics,
+    /// Adam learning rate (must be finite and `> 0.0`).
+    pub learning_rate: f64,
+    /// Number of Adam optimization steps executed on GPU.
+    pub steps: usize,
+    /// Non-negative L1 sparsity penalty on rule weights `sigmoid(rule_logits)`.
+    pub l1_penalty: f64,
+}
+
+/// Device-resident outputs from [`CudaKernelProvider::ilp_soft_ensemble_fit_device_f64`].
+///
+/// Zero device-to-host transfers are performed during training.
+pub struct IlpSoftEnsembleFitDevice {
+    /// Learned rule logits on device (`len == num_rules`).
+    pub rule_logits: TrackedCudaSlice<f64>,
+    /// Final rule weights `sigmoid(rule_logits)` on device (`len == num_rules`).
+    pub rule_weights: TrackedCudaSlice<f64>,
+    /// Scalar initial objective `bce_loss + l1_loss` on device (`len == 1`).
+    pub initial_loss: TrackedCudaSlice<f64>,
+    /// Scalar final objective `bce_loss + l1_loss` on device (`len == 1`).
+    pub final_loss: TrackedCudaSlice<f64>,
+}
+
+#[repr(C)]
+struct IlpSoftAdamKernelParams {
+    learning_rate: f64,
+    l1_penalty: f64,
+    beta1: f64,
+    beta2: f64,
+    adam_eps: f64,
+    b1_corr: f64,
+    b2_corr: f64,
+    num_rules: u32,
+    mode: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<IlpSoftAdamKernelParams>() == 64);
+
+const ILP_SOFT_BCE_FLAG_COMPUTE_GRAD: u32 = 1;
+const ILP_SOFT_BCE_FLAG_ACCUMULATE_LOSS: u32 = 2;
 
 #[repr(C)]
 struct IlpSoftEnsembleKernelParams {
@@ -1093,11 +1151,441 @@ impl super::CudaKernelProvider {
         .map_err(|e| XlogError::Kernel(format!("{op}: stage 4 launch: {e}")))?;
         Ok(())
     }
+
+    /// Optimize rule logits of a soft-rule ensemble end-to-end on GPU with Adam
+    /// over the smoothed BCE + L1 objective, performing zero D2H transfers.
+    ///
+    /// Rule activations `a[q, r]` are precomputed once on GPU and reused across
+    /// all `request.steps` Adam updates without redundant fact scans or
+    /// fact-gradient backpropagation.
+    pub fn ilp_soft_ensemble_fit_device_f64(
+        &self,
+        request: &IlpSoftEnsembleFitRequest<'_>,
+    ) -> Result<IlpSoftEnsembleFitDevice> {
+        const OP: &str = "ilp_soft_ensemble_fit_device_f64";
+        let (num_queries, num_rules) = validate_soft_ensemble_fit_request(request, OP)?;
+        let device = self.device.inner();
+        let num_rules_usize = num_rules as usize;
+
+        let mut rule_logits = self.memory.alloc::<f64>(num_rules_usize)?;
+        let mut rule_weights = self.memory.alloc::<f64>(num_rules_usize)?;
+        let mut initial_loss = self.memory.alloc::<f64>(1)?;
+        let mut final_loss = self.memory.alloc::<f64>(1)?;
+        let mut grad_rule_weights = self.memory.alloc::<f64>(num_rules_usize.max(1))?;
+        let mut adam_m = self.memory.alloc::<f64>(num_rules_usize.max(1))?;
+        let mut adam_v = self.memory.alloc::<f64>(num_rules_usize.max(1))?;
+
+        if num_rules > 0 {
+            device
+                .dtod_copy(request.initial_rule_logits, &mut rule_logits)
+                .map_err(|e| XlogError::Kernel(format!("{OP}: copy initial_rule_logits: {e}")))?;
+        }
+        device
+            .memset_zeros(&mut initial_loss)
+            .map_err(|e| XlogError::Kernel(format!("{OP}: memset initial_loss: {e}")))?;
+        device
+            .memset_zeros(&mut final_loss)
+            .map_err(|e| XlogError::Kernel(format!("{OP}: memset final_loss: {e}")))?;
+        device
+            .memset_zeros(&mut grad_rule_weights)
+            .map_err(|e| XlogError::Kernel(format!("{OP}: memset grad_rule_weights: {e}")))?;
+        device
+            .memset_zeros(&mut adam_m)
+            .map_err(|e| XlogError::Kernel(format!("{OP}: memset adam_m: {e}")))?;
+        device
+            .memset_zeros(&mut adam_v)
+            .map_err(|e| XlogError::Kernel(format!("{OP}: memset adam_v: {e}")))?;
+
+        let activations =
+            self.precompute_soft_ensemble_activations_f64(request, num_queries, num_rules, OP)?;
+
+        // Initial evaluation: initial_loss = bce_loss + l1_loss, plus initial grad_rule_weights.
+        let initial_flags = if request.steps > 0 && num_rules > 0 {
+            ILP_SOFT_BCE_FLAG_COMPUTE_GRAD | ILP_SOFT_BCE_FLAG_ACCUMULATE_LOSS
+        } else {
+            ILP_SOFT_BCE_FLAG_ACCUMULATE_LOSS
+        };
+        if num_queries > 0 {
+            self.launch_soft_ensemble_bce_step(
+                &activations,
+                &rule_logits,
+                request.query_labels,
+                (num_queries, num_rules, initial_flags),
+                &mut initial_loss,
+                &mut grad_rule_weights,
+            )?;
+        }
+        if num_rules > 0 {
+            self.launch_soft_ensemble_adam_kernel(
+                IlpSoftAdamKernelParams {
+                    learning_rate: request.learning_rate,
+                    l1_penalty: request.l1_penalty,
+                    beta1: 0.9,
+                    beta2: 0.999,
+                    adam_eps: 1e-8,
+                    b1_corr: 1.0,
+                    b2_corr: 1.0,
+                    num_rules,
+                    mode: 1,
+                },
+                &grad_rule_weights,
+                &mut rule_logits,
+                &mut adam_m,
+                &mut adam_v,
+                &mut rule_weights,
+                &mut initial_loss,
+                OP,
+            )?;
+        }
+
+        if request.steps == 0 {
+            device
+                .dtod_copy(&initial_loss, &mut final_loss)
+                .map_err(|e| XlogError::Kernel(format!("{OP}: copy initial_loss: {e}")))?;
+            return Ok(IlpSoftEnsembleFitDevice {
+                rule_logits,
+                rule_weights,
+                initial_loss,
+                final_loss,
+            });
+        }
+
+        let beta1 = 0.9f64;
+        let beta2 = 0.999f64;
+        for step in 1..=request.steps {
+            if num_rules > 0 {
+                let b1_corr = 1.0 - beta1.powi(step as i32);
+                let b2_corr = 1.0 - beta2.powi(step as i32);
+                self.launch_soft_ensemble_adam_kernel(
+                    IlpSoftAdamKernelParams {
+                        learning_rate: request.learning_rate,
+                        l1_penalty: request.l1_penalty,
+                        beta1,
+                        beta2,
+                        adam_eps: 1e-8,
+                        b1_corr,
+                        b2_corr,
+                        num_rules,
+                        mode: 0,
+                    },
+                    &grad_rule_weights,
+                    &mut rule_logits,
+                    &mut adam_m,
+                    &mut adam_v,
+                    &mut rule_weights,
+                    &mut final_loss,
+                    OP,
+                )?;
+            }
+            if step < request.steps && num_rules > 0 {
+                device
+                    .memset_zeros(&mut grad_rule_weights)
+                    .map_err(|e| XlogError::Kernel(format!("{OP}: zero grad_rule_weights: {e}")))?;
+                if num_queries > 0 {
+                    self.launch_soft_ensemble_bce_step(
+                        &activations,
+                        &rule_logits,
+                        request.query_labels,
+                        (num_queries, num_rules, ILP_SOFT_BCE_FLAG_COMPUTE_GRAD),
+                        &mut final_loss,
+                        &mut grad_rule_weights,
+                    )?;
+                }
+            }
+        }
+
+        // Final evaluation: final_loss = bce_loss + l1_loss, plus final sigmoid rule_weights.
+        if num_queries > 0 {
+            self.launch_soft_ensemble_bce_step(
+                &activations,
+                &rule_logits,
+                request.query_labels,
+                (num_queries, num_rules, ILP_SOFT_BCE_FLAG_ACCUMULATE_LOSS),
+                &mut final_loss,
+                &mut grad_rule_weights,
+            )?;
+        }
+        if num_rules > 0 {
+            self.launch_soft_ensemble_adam_kernel(
+                IlpSoftAdamKernelParams {
+                    learning_rate: request.learning_rate,
+                    l1_penalty: request.l1_penalty,
+                    beta1,
+                    beta2,
+                    adam_eps: 1e-8,
+                    b1_corr: 1.0,
+                    b2_corr: 1.0,
+                    num_rules,
+                    mode: 1,
+                },
+                &grad_rule_weights,
+                &mut rule_logits,
+                &mut adam_m,
+                &mut adam_v,
+                &mut rule_weights,
+                &mut final_loss,
+                OP,
+            )?;
+        }
+
+        Ok(IlpSoftEnsembleFitDevice {
+            rule_logits,
+            rule_weights,
+            initial_loss,
+            final_loss,
+        })
+    }
+
+    fn precompute_soft_ensemble_activations_f64(
+        &self,
+        request: &IlpSoftEnsembleFitRequest<'_>,
+        num_queries: u32,
+        num_rules: u32,
+        op: &str,
+    ) -> Result<TrackedCudaSlice<f64>> {
+        let qm_total = (num_queries as usize)
+            .checked_mul(num_rules as usize)
+            .ok_or_else(|| XlogError::Kernel(format!("{op}: query * rule count overflow")))?;
+        if qm_total == 0 {
+            return self.memory.alloc::<f64>(1);
+        }
+        let packed = self.pack_soft_candidate_relations(request.candidate_buffers, op)?;
+        let num_rules_usize = num_rules as usize;
+        let mut rule_meta_host: Vec<u32> = Vec::with_capacity(num_rules_usize * 3);
+        rule_meta_host.extend_from_slice(request.rule_topologies);
+        rule_meta_host.extend_from_slice(request.rule_left_idx);
+        rule_meta_host.extend_from_slice(request.rule_right_idx);
+        let mut rule_meta_buf = self.memory.alloc::<u32>(rule_meta_host.len())?;
+        self.htod_sync_copy_into_tracked(&rule_meta_host, &mut rule_meta_buf)
+            .map_err(|e| XlogError::Kernel(format!("{op}: h2d rule metadata: {e}")))?;
+        let d_rule_topos = rule_meta_buf.slice(0..num_rules_usize);
+        let d_rule_left = rule_meta_buf.slice(num_rules_usize..num_rules_usize * 2);
+        let d_rule_right = rule_meta_buf.slice(num_rules_usize * 2..num_rules_usize * 3);
+
+        let mut activations = self.memory.alloc::<f64>(qm_total)?;
+        let cand_arg0_view = unsafe { packed.cand_arg0_buf.device_view().cast::<u64>() }
+            .and_then(|view| view.try_slice(..packed.total_rows))
+            .ok_or_else(|| XlogError::Kernel(format!("{op}: invalid cand_arg0 view")))?;
+        let cand_arg1_view = unsafe { packed.cand_arg1_buf.device_view().cast::<u64>() }
+            .and_then(|view| view.try_slice(..packed.total_rows))
+            .ok_or_else(|| XlogError::Kernel(format!("{op}: invalid cand_arg1 view")))?;
+        let cand_probs_view = unsafe { packed.cand_probs_buf.device_view().cast::<f64>() }
+            .and_then(|view| view.try_slice(..packed.total_rows))
+            .ok_or_else(|| XlogError::Kernel(format!("{op}: invalid cand_probs view")))?;
+
+        let q_col0 = request
+            .queries
+            .column(0)
+            .ok_or_else(|| XlogError::Kernel(format!("{op}: queries missing column 0")))?;
+        let q_col1 = request
+            .queries
+            .column(1)
+            .ok_or_else(|| XlogError::Kernel(format!("{op}: queries missing column 1")))?;
+        let q_arg0_view = self.column_as_u64_view(q_col0, num_queries as usize)?;
+        let q_arg1_view = self.column_as_u64_view(q_col1, num_queries as usize)?;
+
+        let mut kernel_params = IlpSoftEnsembleKernelParams {
+            cand_arg0: *cand_arg0_view.device_ptr(),
+            cand_arg1: *cand_arg1_view.device_ptr(),
+            cand_probs: *cand_probs_view.device_ptr(),
+            cand_offsets: *packed.cand_offsets_buf.device_ptr(),
+            rule_topologies: *d_rule_topos.device_ptr(),
+            rule_left_idx: *d_rule_left.device_ptr(),
+            rule_right_idx: *d_rule_right.device_ptr(),
+            query_arg0: *q_arg0_view.device_ptr(),
+            query_arg1: *q_arg1_view.device_ptr(),
+            beta: request.semantics.beta(),
+            num_rules,
+            num_queries,
+            semantics: request.semantics.tag(),
+            _pad0: 0,
+        };
+        let fwd_fn = self
+            .device
+            .inner()
+            .get_func(
+                ILP_EXACT_MODULE,
+                ilp_exact_kernels::ILP_SOFT_ENSEMBLE_FORWARD_ACTIVATIONS_F64,
+            )
+            .ok_or_else(|| {
+                XlogError::Kernel(format!(
+                    "{} kernel not loaded",
+                    ilp_exact_kernels::ILP_SOFT_ENSEMBLE_FORWARD_ACTIVATIONS_F64
+                ))
+            })?;
+        let qm_grid = capped_1d_grid(qm_total as u64, ILP_EXACT_BLOCK_SIZE);
+        let s1_out = (&mut activations).into_kernel_param_storage();
+        let mut s1_params: Vec<*mut c_void> = vec![
+            (&mut kernel_params as *mut IlpSoftEnsembleKernelParams).cast(),
+            s1_out.as_kernel_param(),
+        ];
+        // SAFETY: all device pointers in kernel_params and s1_out are live owned slices
+        // matching ilp_soft_ensemble_forward_activations_f64 in ilp_exact.cu.
+        unsafe {
+            fwd_fn.clone().launch(
+                LaunchConfig {
+                    grid_dim: (qm_grid, 1, 1),
+                    block_dim: (ILP_EXACT_BLOCK_SIZE, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                &mut s1_params,
+            )
+        }
+        .map_err(|e| XlogError::Kernel(format!("{op}: forward activations launch: {e}")))?;
+        Ok(activations)
+    }
+
+    fn launch_soft_ensemble_bce_step(
+        &self,
+        activations: &TrackedCudaSlice<f64>,
+        rule_logits: &TrackedCudaSlice<f64>,
+        query_labels: &TrackedCudaSlice<f64>,
+        dims_and_flags: (u32, u32, u32),
+        out_loss: &mut TrackedCudaSlice<f64>,
+        out_grad_rule_weights: &mut TrackedCudaSlice<f64>,
+    ) -> Result<()> {
+        let (num_queries, num_rules, flags) = dims_and_flags;
+        let bce_fn = self
+            .device
+            .inner()
+            .get_func(
+                ILP_EXACT_MODULE,
+                ilp_exact_kernels::ILP_SOFT_ENSEMBLE_BCE_STEP_F64,
+            )
+            .ok_or_else(|| {
+                XlogError::Kernel(format!(
+                    "{} kernel not loaded",
+                    ilp_exact_kernels::ILP_SOFT_ENSEMBLE_BCE_STEP_F64
+                ))
+            })?;
+        let q_grid = capped_1d_grid(num_queries as u64, ILP_EXACT_BLOCK_SIZE);
+        // SAFETY: all slices are live owned allocations matching ilp_soft_ensemble_bce_step_f64.
+        unsafe {
+            bce_fn.clone().launch(
+                LaunchConfig {
+                    grid_dim: (q_grid, 1, 1),
+                    block_dim: (ILP_EXACT_BLOCK_SIZE, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                (
+                    activations,
+                    rule_logits,
+                    query_labels,
+                    num_queries,
+                    num_rules,
+                    flags,
+                    out_loss,
+                    out_grad_rule_weights,
+                ),
+            )
+        }
+        .map_err(|e| {
+            XlogError::Kernel(format!(
+                "ilp_soft_ensemble_fit_device_f64: bce step launch: {e}"
+            ))
+        })?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_soft_ensemble_adam_kernel(
+        &self,
+        mut params: IlpSoftAdamKernelParams,
+        grad_rule_weights: &TrackedCudaSlice<f64>,
+        rule_logits: &mut TrackedCudaSlice<f64>,
+        adam_m: &mut TrackedCudaSlice<f64>,
+        adam_v: &mut TrackedCudaSlice<f64>,
+        out_rule_weights: &mut TrackedCudaSlice<f64>,
+        out_loss: &mut TrackedCudaSlice<f64>,
+        op: &str,
+    ) -> Result<()> {
+        let adam_fn = self
+            .device
+            .inner()
+            .get_func(
+                ILP_EXACT_MODULE,
+                ilp_exact_kernels::ILP_SOFT_ENSEMBLE_ADAM_STEP_F64,
+            )
+            .ok_or_else(|| {
+                XlogError::Kernel(format!(
+                    "{} kernel not loaded",
+                    ilp_exact_kernels::ILP_SOFT_ENSEMBLE_ADAM_STEP_F64
+                ))
+            })?;
+        let r_grid = capped_1d_grid(params.num_rules as u64, ILP_EXACT_BLOCK_SIZE);
+        let p_grad = grad_rule_weights.into_kernel_param_storage();
+        let p_logits = rule_logits.into_kernel_param_storage();
+        let p_m = adam_m.into_kernel_param_storage();
+        let p_v = adam_v.into_kernel_param_storage();
+        let p_w = out_rule_weights.into_kernel_param_storage();
+        let p_loss = out_loss.into_kernel_param_storage();
+        let mut args: Vec<*mut c_void> = vec![
+            (&mut params as *mut IlpSoftAdamKernelParams).cast(),
+            p_grad.as_kernel_param(),
+            p_logits.as_kernel_param(),
+            p_m.as_kernel_param(),
+            p_v.as_kernel_param(),
+            p_w.as_kernel_param(),
+            p_loss.as_kernel_param(),
+        ];
+        // SAFETY: ABI layout matches IlpSoftAdamParams and all slices are live owned allocations.
+        unsafe {
+            adam_fn.clone().launch(
+                LaunchConfig {
+                    grid_dim: (r_grid, 1, 1),
+                    block_dim: (ILP_EXACT_BLOCK_SIZE, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                &mut args,
+            )
+        }
+        .map_err(|e| XlogError::Kernel(format!("{op}: adam step launch: {e}")))?;
+        Ok(())
+    }
 }
 
 fn capped_1d_grid(total: u64, block_size: u32) -> u32 {
     let blocks = total.div_ceil(u64::from(block_size));
     blocks.clamp(1, 65_535) as u32
+}
+
+fn validate_soft_rule_metadata(
+    rule_topologies: &[u32],
+    rule_left_idx: &[u32],
+    rule_right_idx: &[u32],
+    logits_len: usize,
+    candidate_count: usize,
+    op: &str,
+) -> Result<u32> {
+    let m = rule_topologies.len();
+    if rule_left_idx.len() != m || rule_right_idx.len() != m || logits_len != m {
+        return Err(XlogError::Kernel(format!(
+            "{op}: rule array lengths must match (topologies={}, left={}, right={}, logits={})",
+            m,
+            rule_left_idx.len(),
+            rule_right_idx.len(),
+            logits_len
+        )));
+    }
+    let num_rules = u32::try_from(m)
+        .map_err(|_| XlogError::Kernel(format!("{op}: rule count {m} exceeds u32::MAX")))?;
+    for r in 0..m {
+        if rule_topologies[r] >= 5 {
+            return Err(XlogError::Kernel(format!(
+                "{op}: rule[{r}] topology tag {} out of range 0..5",
+                rule_topologies[r]
+            )));
+        }
+        if rule_left_idx[r] as usize >= candidate_count
+            || rule_right_idx[r] as usize >= candidate_count
+        {
+            return Err(XlogError::Kernel(format!(
+                "{op}: rule[{r}] relation indices ({}, {}) out of bounds for {} relations",
+                rule_left_idx[r], rule_right_idx[r], candidate_count
+            )));
+        }
+    }
+    Ok(num_rules)
 }
 
 fn validate_soft_ensemble_vjp_request(
@@ -1120,36 +1608,57 @@ fn validate_soft_ensemble_vjp_request(
             num_queries
         )));
     }
-    let m = request.rule_topologies.len();
-    if request.rule_left_idx.len() != m
-        || request.rule_right_idx.len() != m
-        || request.rule_logits.len() != m
-    {
+    let num_rules = validate_soft_rule_metadata(
+        request.rule_topologies,
+        request.rule_left_idx,
+        request.rule_right_idx,
+        request.rule_logits.len(),
+        request.candidate_buffers.len(),
+        op,
+    )?;
+    Ok((num_queries, num_rules))
+}
+
+fn validate_soft_ensemble_fit_request(
+    request: &IlpSoftEnsembleFitRequest<'_>,
+    op: &str,
+) -> Result<(u32, u32)> {
+    request.semantics.validate()?;
+    if !request.learning_rate.is_finite() || request.learning_rate <= 0.0 {
         return Err(XlogError::Kernel(format!(
-            "{op}: rule array lengths must match (topologies={}, left={}, right={}, logits={})",
-            m,
-            request.rule_left_idx.len(),
-            request.rule_right_idx.len(),
-            request.rule_logits.len()
+            "{op}: learning_rate must be finite and > 0, got {}",
+            request.learning_rate
         )));
     }
-    let num_rules = u32::try_from(m)
-        .map_err(|_| XlogError::Kernel(format!("{op}: rule count {m} exceeds u32::MAX")))?;
-    let c = request.candidate_buffers.len();
-    for r in 0..m {
-        if request.rule_topologies[r] >= 4 {
-            return Err(XlogError::Kernel(format!(
-                "{op}: rule[{r}] topology tag {} out of range 0..4",
-                request.rule_topologies[r]
-            )));
-        }
-        if request.rule_left_idx[r] as usize >= c || request.rule_right_idx[r] as usize >= c {
-            return Err(XlogError::Kernel(format!(
-                "{op}: rule[{r}] relation indices ({}, {}) out of bounds for {} relations",
-                request.rule_left_idx[r], request.rule_right_idx[r], c
-            )));
-        }
+    if !request.l1_penalty.is_finite() || request.l1_penalty < 0.0 {
+        return Err(XlogError::Kernel(format!(
+            "{op}: l1_penalty must be finite and >= 0, got {}",
+            request.l1_penalty
+        )));
     }
+    if i32::try_from(request.steps).is_err() {
+        return Err(XlogError::Kernel(format!(
+            "{op}: steps {} exceeds i32::MAX",
+            request.steps
+        )));
+    }
+    require_exact_pair_layout(request.queries, "queries", ExactPairLayout::U64)?;
+    let num_queries = cached_rows(request.queries, "queries")?;
+    if request.query_labels.len() != num_queries as usize {
+        return Err(XlogError::Kernel(format!(
+            "{op}: query_labels len {} != queries row count {}",
+            request.query_labels.len(),
+            num_queries
+        )));
+    }
+    let num_rules = validate_soft_rule_metadata(
+        request.rule_topologies,
+        request.rule_left_idx,
+        request.rule_right_idx,
+        request.initial_rule_logits.len(),
+        request.candidate_buffers.len(),
+        op,
+    )?;
     Ok((num_queries, num_rules))
 }
 

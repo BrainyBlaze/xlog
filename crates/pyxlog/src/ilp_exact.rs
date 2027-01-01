@@ -1193,6 +1193,7 @@ fn parse_topology_str(raw: &str, label: &str) -> PyResult<Topology> {
         "star" => Ok(Topology::Star),
         "fanout" => Ok(Topology::Fanout),
         "fanin" => Ok(Topology::Fanin),
+        "diag_proj" => Ok(Topology::DiagProj),
         other => Err(PyValueError::new_err(format!(
             "{label}: unsupported topology {other:?}; expected 'chain', 'star', 'fanout', or 'fanin'"
         ))),

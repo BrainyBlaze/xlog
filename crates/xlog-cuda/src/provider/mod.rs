@@ -52,8 +52,8 @@ pub use csr::{DeviceBatchedCsrMatrix, DeviceCsrMatrix};
 pub use fj::{FjNode, FjPlan, FjSubAtom};
 pub use fj_delta::{FjDeltaCols, FJ_DELTA_MAX_DOMAIN};
 pub use ilp_exact::{
-    IlpExactTopkCandidate, IlpSoftEnsembleVjpDevice, IlpSoftEnsembleVjpRequest, IlpSoftScores,
-    IlpSoftSemantics,
+    IlpExactTopkCandidate, IlpSoftEnsembleFitDevice, IlpSoftEnsembleFitRequest,
+    IlpSoftEnsembleVjpDevice, IlpSoftEnsembleVjpRequest, IlpSoftScores, IlpSoftSemantics,
 };
 pub use ilp_exact_nary::{IlpExactNaryPatterns, IlpExactNaryRequest};
 
@@ -609,6 +609,8 @@ pub mod ilp_exact_kernels {
     pub const ILP_SOFT_ENSEMBLE_BACKPROP_FACTS_F64: &str = "ilp_soft_ensemble_backprop_facts_f64";
     pub const ILP_SOFT_ENSEMBLE_FINALIZE_RULE_GRADS_F64: &str =
         "ilp_soft_ensemble_finalize_rule_grads_f64";
+    pub const ILP_SOFT_ENSEMBLE_BCE_STEP_F64: &str = "ilp_soft_ensemble_bce_step_f64";
+    pub const ILP_SOFT_ENSEMBLE_ADAM_STEP_F64: &str = "ilp_soft_ensemble_adam_step_f64";
 }
 
 /// Kernel function names in the n-ary exact-induction module.

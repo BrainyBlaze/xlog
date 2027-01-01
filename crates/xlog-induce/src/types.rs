@@ -9,7 +9,12 @@ use std::hash::{Hash, Hasher};
 
 use xlog_core::RelId;
 
-/// The four canonical 2-body topologies scored by the engine.
+/// Canonical rule topologies supported by bounded exact and differentiable induction.
+///
+/// The first four (`Chain`, `Star`, `Fanout`, `Fanin`, listed in [`Self::ALL`])
+/// are the 2-body binary topologies scored by `induce_exact` and `induce_soft_gpu`.
+/// [`Self::DiagProj`] is a 1-body existential projection onto the diagonal
+/// `H(X, X) :- L(X, Y)` supported by Soft-ILP ensemble evaluation, VJP, and fitting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Topology {
     /// `H(X,Y) :- L(X,Z), R(Z,Y)` — join on intermediate `Z`.
@@ -20,10 +25,12 @@ pub enum Topology {
     Fanout,
     /// `H(X,Y) :- L(X,Y), R(Z,Y)` — right introduces `Z`.
     Fanin,
+    /// `H(X,X) :- L(X,Y)` — unary/diagonal existential projection onto `arg0 == arg1`.
+    DiagProj,
 }
 
 impl Topology {
-    /// All four topologies, in the scoring order used by the engine.
+    /// All four canonical 2-body topologies, in the scoring order used by the binary engine.
     pub const ALL: [Topology; 4] = [
         Topology::Chain,
         Topology::Star,
@@ -38,6 +45,7 @@ impl Topology {
             Topology::Star => "star",
             Topology::Fanout => "fanout",
             Topology::Fanin => "fanin",
+            Topology::DiagProj => "diag_proj",
         }
     }
 }
