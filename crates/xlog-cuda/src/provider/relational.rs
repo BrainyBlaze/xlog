@@ -65,6 +65,86 @@ fn scalar_type_code_dedup(ty: ScalarType) -> u8 {
     }
 }
 
+const COPY_COLUMNS_PER_GROUP: usize = 16;
+
+// Mirrors kernels/column_copy.cuh. The pointers refer to buffers owned by the
+// caller on the default stream or retained by the recorder on its stream.
+#[derive(Default)]
+#[repr(C)]
+pub(super) struct ColumnCopies {
+    src: [u64; COPY_COLUMNS_PER_GROUP],
+    dst: [u64; COPY_COLUMNS_PER_GROUP],
+    widths: [u8; COPY_COLUMNS_PER_GROUP],
+}
+
+const _: () = {
+    assert!(size_of::<ColumnCopies>() == 272);
+    assert!(align_of::<ColumnCopies>() == 8);
+    assert!(std::mem::offset_of!(ColumnCopies, src) == 0);
+    assert!(std::mem::offset_of!(ColumnCopies, dst) == 128);
+    assert!(std::mem::offset_of!(ColumnCopies, widths) == 256);
+};
+
+impl crate::cuda_compat::KernelParamStorage for ColumnCopies {
+    fn as_kernel_param(&self) -> *mut c_void {
+        std::ptr::from_ref(self).cast_mut().cast()
+    }
+}
+
+impl crate::cuda_compat::IntoKernelParamStorage for ColumnCopies {
+    type Storage = Self;
+
+    fn into_kernel_param_storage(self) -> Self {
+        self
+    }
+}
+
+pub(super) enum CopySource {
+    Permutation,
+    MaskedPrefix(u32),
+}
+
+impl ColumnCopies {
+    pub(super) fn record(rec: &mut LaunchRecorder, input: &CudaBuffer, output: &[CudaColumn]) {
+        for src in input.columns() {
+            rec.read_column(src);
+        }
+        for dst in output {
+            rec.write_column(dst);
+        }
+    }
+
+    pub(super) fn for_each_group(
+        input: &CudaBuffer,
+        output: &mut [CudaColumn],
+        rows: u32,
+        mut launch: impl FnMut(LaunchConfig, Self) -> Result<()>,
+    ) -> Result<()> {
+        debug_assert_eq!(input.arity(), output.len());
+        let block = super::CudaKernelProvider::SORT_BLOCK_SIZE;
+        for (group, destinations) in output.chunks_mut(COPY_COLUMNS_PER_GROUP).enumerate() {
+            let mut columns = Self::default();
+            for (slot, dst) in destinations.iter().enumerate() {
+                let col = group * COPY_COLUMNS_PER_GROUP + slot;
+                let ty = input
+                    .schema()
+                    .column_type(col)
+                    .expect("validated before allocation");
+                columns.src[slot] = *input.columns()[col].device_ptr();
+                columns.dst[slot] = *dst.device_ptr();
+                columns.widths[slot] = ty.size_bytes() as u8;
+            }
+            let config = LaunchConfig {
+                grid_dim: (rows.div_ceil(block), destinations.len() as u32, 1),
+                block_dim: (block, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            launch(config, columns)?;
+        }
+        Ok(())
+    }
+}
+
 // Launch arguments carry one group of keys. Arbitrary widths use successive
 // groups on the same stream, without staging any device pointer tables.
 const SORT_COLUMNS_PER_GROUP: usize = 16;
@@ -2536,14 +2616,21 @@ impl super::CudaKernelProvider {
             .ok_or_else(|| {
                 XlogError::Kernel("apply_permutation_bytes kernel not found".to_string())
             })?;
-        let d_num_rows = self.upload_device_row_count(n)?;
-        // SAFETY: apply_permutation_bytes(input, output, permutation, num_rows_device, row_cap, elem_size)
-        unsafe {
-            gather_fn
-                .clone()
-                .launch(config, (input, output, indices, &d_num_rows, n, 1u32))
+        if n as usize > indices.len() {
+            return Err(XlogError::Kernel(format!(
+                "gather_u8_by_indices: {n} rows exceed {} indices",
+                indices.len()
+            )));
         }
-        .map_err(|e| XlogError::Kernel(format!("gather_u8_by_indices failed: {}", e)))?;
+        let d_num_rows = self.upload_device_row_count(n)?;
+        let mut columns = ColumnCopies::default();
+        columns.src[0] = *input.device_ptr();
+        columns.dst[0] = *output.device_ptr();
+        columns.widths[0] = 1;
+        // SAFETY: the single byte column uses the first descriptor slot.
+        // The caller supplies source indices and the output holds n rows.
+        unsafe { gather_fn.launch(config, (columns, indices, &d_num_rows, n)) }
+            .map_err(|e| XlogError::Kernel(format!("gather_u8_by_indices failed: {e}")))?;
         Ok(())
     }
 
@@ -2805,76 +2892,97 @@ impl super::CudaKernelProvider {
 
         Ok(())
     }
+    pub(super) fn allocate_copy_columns(
+        &self,
+        input: &CudaBuffer,
+        output_rows: u32,
+        source: CopySource,
+    ) -> Result<Vec<CudaColumn>> {
+        let mut output = Vec::with_capacity(input.arity());
+        for (index, column) in input.columns().iter().enumerate() {
+            let width = input
+                .schema()
+                .column_type(index)
+                .ok_or_else(|| XlogError::Kernel(format!("Missing column type at {index}")))?
+                .size_bytes();
+            let bytes = column.num_bytes();
+            let valid = match source {
+                CopySource::Permutation => {
+                    input.num_rows().checked_mul(width as u64) == Some(bytes as u64)
+                }
+                CopySource::MaskedPrefix(n) => bytes >= n as usize * width,
+            };
+            if !valid {
+                return Err(XlogError::Kernel(format!(
+                    "Column {index} has {bytes} bytes for {} rows of width {width}",
+                    input.num_rows()
+                )));
+            }
+            output.push(
+                self.memory
+                    .alloc::<u8>(output_rows as usize * width)?
+                    .into(),
+            );
+        }
+        Ok(output)
+    }
+
+    fn launch_permutation(
+        &self,
+        input: &CudaBuffer,
+        output: &mut [CudaColumn],
+        indices: &impl DeviceRead<u32>,
+        num_rows: &TrackedCudaSlice<u32>,
+        row_cap: u32,
+        enqueue: Option<&crate::launch::CudaEnqueue<'_>>,
+    ) -> Result<()> {
+        if row_cap == 0 || output.is_empty() {
+            return Ok(());
+        }
+        let indices = indices.device_view();
+        if indices.len() < row_cap as usize {
+            return Err(XlogError::Kernel(format!(
+                "Permutation has {} indices for {row_cap} rows",
+                indices.len()
+            )));
+        }
+        let kernel = self
+            .device
+            .inner()
+            .get_func(SORT_MODULE, sort_kernels::APPLY_PERMUTATION_BYTES)
+            .ok_or_else(|| XlogError::Kernel("apply_permutation_bytes kernel not found".into()))?;
+        ColumnCopies::for_each_group(input, output, row_cap, |config, columns| {
+            let args = (columns, &indices, num_rows, row_cap);
+            // SAFETY: sort and join construct in-range source indices. The
+            // device count caps writes. Recorded calls retain all columns,
+            // the index array and the count through stream completion.
+            unsafe {
+                match enqueue {
+                    Some(stream) => kernel.clone().launch_in(stream, config, args),
+                    None => kernel.clone().launch(config, args),
+                }
+            }
+            .map_err(|e| XlogError::Kernel(format!("apply_permutation_bytes failed: {e}")))
+        })
+    }
+
     /// Apply permutation to reorder all columns in buffer using GPU
     fn apply_permutation_gpu(
         &self,
         input: &CudaBuffer,
         permutation: &impl DeviceRead<u32>,
     ) -> Result<CudaBuffer> {
-        let permutation = &permutation.device_view();
         let row_cap = input.num_rows() as u32;
-        let d_num_rows = input.num_rows_device();
-        let device = self.device.inner();
-
-        let grid_size = row_cap.div_ceil(Self::SORT_BLOCK_SIZE);
-        let launch_config = LaunchConfig {
-            grid_dim: (grid_size, 1, 1),
-            block_dim: (Self::SORT_BLOCK_SIZE, 1, 1),
-            shared_mem_bytes: 0,
-        };
-
-        let apply_perm_fn = device
-            .get_func(SORT_MODULE, sort_kernels::APPLY_PERMUTATION_BYTES)
-            .ok_or_else(|| {
-                XlogError::Kernel("apply_permutation_bytes kernel not found".to_string())
-            })?;
-
-        let mut new_columns = Vec::with_capacity(input.columns.len());
-
-        for col_idx in 0..input.columns.len() {
-            let src_col = input
-                .column(col_idx)
-                .ok_or_else(|| XlogError::Kernel(format!("Column {} not found", col_idx)))?;
-
-            let elem_size = input
-                .schema
-                .column_type(col_idx)
-                .ok_or_else(|| {
-                    XlogError::Kernel(format!("Schema type for column {} not found", col_idx))
-                })?
-                .size_bytes() as u32;
-
-            let output_bytes = (row_cap as usize) * (elem_size as usize);
-            if src_col.num_bytes() != output_bytes {
-                return Err(XlogError::Kernel(format!(
-                    "Column {} has {} bytes but expected {} (num_rows={}, elem_size={})",
-                    col_idx,
-                    src_col.num_bytes(),
-                    output_bytes,
-                    row_cap,
-                    elem_size
-                )));
-            }
-            let dst_col = self.memory.alloc::<u8>(output_bytes)?;
-
-            // SAFETY: Kernel signature matches: apply_permutation_bytes(input, output, permutation, num_rows_device, row_cap, elem_size)
-            unsafe {
-                apply_perm_fn.clone().launch(
-                    launch_config,
-                    (
-                        src_col,
-                        &dst_col,
-                        permutation,
-                        d_num_rows,
-                        row_cap,
-                        elem_size,
-                    ),
-                )
-            }
-            .map_err(|e| XlogError::Kernel(format!("apply_permutation_bytes failed: {}", e)))?;
-
-            new_columns.push(dst_col.into());
-        }
+        let mut new_columns =
+            self.allocate_copy_columns(input, row_cap, CopySource::Permutation)?;
+        self.launch_permutation(
+            input,
+            &mut new_columns,
+            permutation,
+            input.num_rows_device(),
+            row_cap,
+            None,
+        )?;
 
         let d_num_rows_copy = self.clone_device_row_count_async(input)?;
         if !(self.memory.uses_stream_ordered_async_mempool() && input.has_only_owned_columns()) {
@@ -2900,7 +3008,6 @@ impl super::CudaKernelProvider {
         indices: &impl DeviceRead<u32>,
         output_rows: u32,
     ) -> Result<CudaBuffer> {
-        let indices = &indices.device_view();
         if output_rows == 0 {
             return self.create_empty_buffer(input.schema().clone());
         }
@@ -2918,68 +3025,16 @@ impl super::CudaKernelProvider {
         } else {
             self.upload_device_row_count(output_rows)?
         };
-        let device = self.device.inner();
-        let block_size = 256u32;
-        let grid_size = output_rows.div_ceil(block_size);
-        let launch_config = LaunchConfig {
-            grid_dim: (grid_size, 1, 1),
-            block_dim: (block_size, 1, 1),
-            shared_mem_bytes: 0,
-        };
-
-        let gather_fn = device
-            .get_func(SORT_MODULE, sort_kernels::APPLY_PERMUTATION_BYTES)
-            .ok_or_else(|| {
-                XlogError::Kernel("apply_permutation_bytes kernel not found".to_string())
-            })?;
-
-        let mut new_columns = Vec::with_capacity(input.columns.len());
-        for col_idx in 0..input.columns.len() {
-            let src_col = input
-                .column(col_idx)
-                .ok_or_else(|| XlogError::Kernel(format!("Column {} not found", col_idx)))?;
-
-            let elem_size = input
-                .schema
-                .column_type(col_idx)
-                .ok_or_else(|| {
-                    XlogError::Kernel(format!("Schema type for column {} not found", col_idx))
-                })?
-                .size_bytes() as u32;
-
-            let expected_src_bytes = (input.num_rows() as usize) * (elem_size as usize);
-            if src_col.num_bytes() != expected_src_bytes {
-                return Err(XlogError::Kernel(format!(
-                    "Column {} has {} bytes but expected {} (num_rows={}, elem_size={})",
-                    col_idx,
-                    src_col.num_bytes(),
-                    expected_src_bytes,
-                    input.num_rows(),
-                    elem_size
-                )));
-            }
-
-            let dst_bytes = (output_rows as usize) * (elem_size as usize);
-            let dst_col = self.memory.alloc::<u8>(dst_bytes)?;
-
-            // SAFETY: Kernel signature matches: apply_permutation_bytes(input, output, permutation, num_rows_device, row_cap, elem_size)
-            unsafe {
-                gather_fn.clone().launch(
-                    launch_config,
-                    (
-                        src_col,
-                        &dst_col,
-                        indices,
-                        &d_output_rows,
-                        output_rows,
-                        elem_size,
-                    ),
-                )
-            }
-            .map_err(|e| XlogError::Kernel(format!("apply_permutation_bytes failed: {}", e)))?;
-
-            new_columns.push(dst_col.into());
-        }
+        let mut new_columns =
+            self.allocate_copy_columns(input, output_rows, CopySource::Permutation)?;
+        self.launch_permutation(
+            input,
+            &mut new_columns,
+            indices,
+            &d_output_rows,
+            output_rows,
+            None,
+        )?;
 
         if !(self.memory.uses_stream_ordered_async_mempool() && input.has_only_owned_columns()) {
             self.device.synchronize()?;
@@ -3010,8 +3065,6 @@ impl super::CudaKernelProvider {
         if output_rows == 0 {
             return self.create_empty_buffer(combined_schema);
         }
-        let left_indices = &left_indices.device_view();
-        let right_indices = &right_indices.device_view();
         if left.num_rows() > u32::MAX as u64 || right.num_rows() > u32::MAX as u64 {
             return Err(XlogError::Kernel(format!(
                 "GPU gather supports at most {} input rows (left={}, right={})",
@@ -3025,64 +3078,29 @@ impl super::CudaKernelProvider {
             Some(existing) => existing,
             None => self.upload_device_row_count(output_rows)?,
         };
-        let device = self.device.inner();
-        let block_size = 256u32;
-        let grid_size = output_rows.div_ceil(block_size);
-        let launch_config = LaunchConfig {
-            grid_dim: (grid_size, 1, 1),
-            block_dim: (block_size, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let gather_fn = device
-            .get_func(SORT_MODULE, sort_kernels::APPLY_PERMUTATION_BYTES)
-            .ok_or_else(|| {
-                XlogError::Kernel("apply_permutation_bytes kernel not found".to_string())
-            })?;
-
-        let mut result_columns = Vec::with_capacity(combined_schema.arity());
-        for (side, indices) in [(left, left_indices), (right, right_indices)] {
-            for col_idx in 0..side.columns.len() {
-                let src_col = side
-                    .column(col_idx)
-                    .ok_or_else(|| XlogError::Kernel(format!("Column {} not found", col_idx)))?;
-                let elem_size = side
-                    .schema
-                    .column_type(col_idx)
-                    .ok_or_else(|| {
-                        XlogError::Kernel(format!("Schema type for column {} not found", col_idx))
-                    })?
-                    .size_bytes() as u32;
-                let expected_src_bytes = (side.num_rows() as usize) * (elem_size as usize);
-                if src_col.num_bytes() != expected_src_bytes {
-                    return Err(XlogError::Kernel(format!(
-                        "Column {} has {} bytes but expected {} (num_rows={}, elem_size={})",
-                        col_idx,
-                        src_col.num_bytes(),
-                        expected_src_bytes,
-                        side.num_rows(),
-                        elem_size
-                    )));
-                }
-                let dst_bytes = (output_rows as usize) * (elem_size as usize);
-                let dst_col = self.memory.alloc::<u8>(dst_bytes)?;
-                // SAFETY: Kernel signature matches apply_permutation_bytes(input, output, permutation, num_rows_device, row_cap, elem_size)
-                unsafe {
-                    gather_fn.clone().launch(
-                        launch_config,
-                        (
-                            src_col,
-                            &dst_col,
-                            indices,
-                            &d_output_rows,
-                            output_rows,
-                            elem_size,
-                        ),
-                    )
-                }
-                .map_err(|e| XlogError::Kernel(format!("apply_permutation_bytes failed: {}", e)))?;
-                result_columns.push(dst_col.into());
-            }
-        }
+        // Allocate and validate both sides before the first launch. Each
+        // side uses a different index array but shares the same live count.
+        let mut result_columns =
+            self.allocate_copy_columns(left, output_rows, CopySource::Permutation)?;
+        let mut right_columns =
+            self.allocate_copy_columns(right, output_rows, CopySource::Permutation)?;
+        self.launch_permutation(
+            left,
+            &mut result_columns,
+            left_indices,
+            &d_output_rows,
+            output_rows,
+            None,
+        )?;
+        self.launch_permutation(
+            right,
+            &mut right_columns,
+            right_indices,
+            &d_output_rows,
+            output_rows,
+            None,
+        )?;
+        result_columns.append(&mut right_columns);
 
         if !(self.memory.uses_stream_ordered_async_mempool()
             && left.has_only_owned_columns()
@@ -6802,88 +6820,6 @@ impl super::CudaKernelProvider {
         Ok(())
     }
 
-    /// Stream-aware variant of
-    /// [`Self::apply_permutation_gpu`]. Permutes every input
-    /// column on `launch_stream` into caller-allocated
-    /// `dst_cols`. No internal sync; caller records both the
-    /// permutation slice and `dst_cols`.
-    fn apply_permutation_gpu_on_stream(
-        &self,
-        input: &CudaBuffer,
-        permutation: &TrackedCudaSlice<u32>,
-        dst_cols: &mut [TrackedCudaSlice<u8>],
-        enqueue: &crate::launch::CudaEnqueue<'_>,
-    ) -> Result<()> {
-        let row_cap = input.num_rows() as u32;
-        let d_num_rows = input.num_rows_device();
-        let device = self.device.inner();
-
-        let grid_size = row_cap.div_ceil(Self::SORT_BLOCK_SIZE);
-        let launch_config = LaunchConfig {
-            grid_dim: (grid_size, 1, 1),
-            block_dim: (Self::SORT_BLOCK_SIZE, 1, 1),
-            shared_mem_bytes: 0,
-        };
-
-        let apply_perm_fn = device
-            .get_func(SORT_MODULE, sort_kernels::APPLY_PERMUTATION_BYTES)
-            .ok_or_else(|| {
-                XlogError::Kernel("apply_permutation_bytes kernel not found".to_string())
-            })?;
-
-        if dst_cols.len() != input.columns.len() {
-            return Err(XlogError::Kernel(format!(
-                "apply_permutation_gpu_on_stream: dst_cols.len()={} mismatches input.cols={}",
-                dst_cols.len(),
-                input.columns.len()
-            )));
-        }
-
-        for (col_idx, dst_col) in dst_cols.iter_mut().enumerate() {
-            let src_col = input
-                .column(col_idx)
-                .ok_or_else(|| XlogError::Kernel(format!("Column {} not found", col_idx)))?;
-            let elem_size = input
-                .schema
-                .column_type(col_idx)
-                .ok_or_else(|| {
-                    XlogError::Kernel(format!("Schema type for column {} not found", col_idx))
-                })?
-                .size_bytes() as u32;
-            let output_bytes = (row_cap as usize) * (elem_size as usize);
-            if src_col.num_bytes() != output_bytes {
-                return Err(XlogError::Kernel(format!(
-                    "Column {} has {} bytes but expected {} (num_rows={}, elem_size={})",
-                    col_idx,
-                    src_col.num_bytes(),
-                    output_bytes,
-                    row_cap,
-                    elem_size
-                )));
-            }
-            // SAFETY: apply_permutation_bytes(input, output, permutation,
-            // num_rows_device, row_cap, elem_size)
-            unsafe {
-                apply_perm_fn.clone().launch_in(
-                    enqueue,
-                    launch_config,
-                    (
-                        src_col,
-                        &mut *dst_col,
-                        permutation,
-                        d_num_rows,
-                        row_cap,
-                        elem_size,
-                    ),
-                )
-            }
-            .map_err(|e| {
-                XlogError::Kernel(format!("apply_permutation_bytes (on_stream) failed: {}", e))
-            })?;
-        }
-        Ok(())
-    }
-
     /// Strict-recorder variant of [`Self::sort`] — narrow to
     /// `u32` / `Symbol` key columns. The whole sort chain
     /// (init → LSD radix passes → multi-column gather) runs on
@@ -6984,27 +6920,12 @@ impl super::CudaKernelProvider {
         // consumers see the correct logical count.
         let output_d_num_rows = self.memory.alloc::<u32>(1)?;
 
-        let mut dst_cols: Vec<TrackedCudaSlice<u8>> = Vec::with_capacity(input.columns.len());
-        for col_idx in 0..input.columns.len() {
-            let elem_size = input
-                .schema
-                .column_type(col_idx)
-                .ok_or_else(|| {
-                    XlogError::Kernel(format!("Schema type for column {} not found", col_idx))
-                })?
-                .size_bytes();
-            dst_cols.push(self.memory.alloc::<u8>((n as usize) * elem_size)?);
-        }
+        let mut new_columns = self.allocate_copy_columns(input, n, CopySource::Permutation)?;
 
         let mut scan_scratch = self.multiblock_scan_u32_scratch_for_len(grid_size)?;
         let mut rec = LaunchRecorder::new_strict(launch_stream);
         rec.read(input.num_rows_device());
-        for col_idx in 0..input.columns.len() {
-            let c = input
-                .column(col_idx)
-                .ok_or_else(|| XlogError::Kernel(format!("Column {} not found", col_idx)))?;
-            rec.read_column(c);
-        }
+        ColumnCopies::record(&mut rec, input, &new_columns);
         // Pre-launch fresh writes: the recorder snapshots block
         // identity at record time and drops the slice borrow,
         // so kernel `&mut` borrows after preflight are unaffected.
@@ -7016,9 +6937,6 @@ impl super::CudaKernelProvider {
         rec.write(&d_prefix);
         rec.write(&d_ranks);
         rec.write(&output_d_num_rows);
-        for dst_col in &dst_cols {
-            rec.write(dst_col);
-        }
         for level in scan_scratch.levels() {
             rec.read_write(level);
         }
@@ -7152,8 +7070,15 @@ impl super::CudaKernelProvider {
                 }
             }
 
-            // Step 3: gather all input columns by the final permutation.
-            self.apply_permutation_gpu_on_stream(input, &indices_a, &mut dst_cols, enqueue)?;
+            // The final index array is produced and read on the admitted stream.
+            self.launch_permutation(
+                input,
+                &mut new_columns,
+                &indices_a,
+                input.num_rows_device(),
+                n,
+                Some(enqueue),
+            )?;
 
             // Step 4: copy input's logical d_num_rows into the
             // output's slot via dtod-async on launch_stream.
@@ -7184,7 +7109,6 @@ impl super::CudaKernelProvider {
         rec.commit()
             .map_err(|e| XlogError::Kernel(format!("sort_recorded: commit failed: {}", e)))?;
 
-        let new_columns: Vec<CudaColumn> = dst_cols.into_iter().map(|s| s.into()).collect();
         Ok(CudaBuffer::from_columns(
             new_columns,
             input.num_rows(),
@@ -7544,86 +7468,27 @@ impl super::CudaKernelProvider {
         let d_output_rows = self.upload_device_row_count(output_rows)?;
         // The synchronous upload finishes its default-stream copy before returning.
         // The recorder below prepares the scalar's first tracked read on launch_stream.
-        let device = self.device.inner();
-        let block_size = 256u32;
-        let grid_size = output_rows.div_ceil(block_size);
-        let launch_config = LaunchConfig {
-            grid_dim: (grid_size, 1, 1),
-            block_dim: (block_size, 1, 1),
-            shared_mem_bytes: 0,
-        };
-
-        let gather_fn = device
-            .get_func(SORT_MODULE, sort_kernels::APPLY_PERMUTATION_BYTES)
-            .ok_or_else(|| {
-                XlogError::Kernel("apply_permutation_bytes kernel not found".to_string())
-            })?;
-
-        let mut dst_cols: Vec<TrackedCudaSlice<u8>> = Vec::with_capacity(input.columns.len());
-        let mut elem_sizes: Vec<u32> = Vec::with_capacity(input.columns.len());
-        for col_idx in 0..input.columns.len() {
-            let elem_size = input
-                .schema
-                .column_type(col_idx)
-                .ok_or_else(|| {
-                    XlogError::Kernel(format!("Schema type for column {} not found", col_idx))
-                })?
-                .size_bytes() as u32;
-            input
-                .column(col_idx)
-                .ok_or_else(|| XlogError::Kernel(format!("Column {} not found", col_idx)))?;
-            let dst_bytes = (output_rows as usize) * (elem_size as usize);
-            let dst = self.memory.alloc::<u8>(dst_bytes)?;
-            dst_cols.push(dst);
-            elem_sizes.push(elem_size);
-        }
-
+        let mut new_columns =
+            self.allocate_copy_columns(input, output_rows, CopySource::Permutation)?;
         let mut rec = LaunchRecorder::new_strict(launch_stream);
-        for col_idx in 0..input.columns.len() {
-            rec.read_column(
-                input
-                    .column(col_idx)
-                    .expect("input column validated before preflight"),
-            );
-        }
+        ColumnCopies::record(&mut rec, input, &new_columns);
         rec.read(indices);
         rec.read(&d_output_rows);
-        for dst_col in &dst_cols {
-            rec.write(dst_col);
-        }
         rec.preflight(runtime).map_err(|e| {
             XlogError::Kernel(format!(
                 "gather_buffer_by_indices_on_stream: preflight failed: {}",
                 e
             ))
         })?;
-        let enqueue = |enqueue: &crate::launch::CudaEnqueue<'_>| -> Result<()> {
-            for (col_idx, dst_col) in dst_cols.iter_mut().enumerate() {
-                let src_col = input
-                    .column(col_idx)
-                    .expect("input column validated before enqueue boundary");
-                let elem_size = elem_sizes[col_idx];
-                // SAFETY: apply_permutation_bytes(input, output, permutation,
-                // num_rows_device, row_cap, elem_size).
-                unsafe {
-                    gather_fn.clone().launch_in(
-                        enqueue,
-                        launch_config,
-                        (
-                            src_col,
-                            &mut *dst_col,
-                            indices,
-                            &d_output_rows,
-                            output_rows,
-                            elem_size,
-                        ),
-                    )
-                }
-                .map_err(|e| {
-                    XlogError::Kernel(format!("apply_permutation_bytes (on_stream) failed: {}", e))
-                })?;
-            }
-            Ok(())
+        let enqueue = |enqueue: &crate::launch::CudaEnqueue<'_>| {
+            self.launch_permutation(
+                input,
+                &mut new_columns,
+                indices,
+                &d_output_rows,
+                output_rows,
+                Some(enqueue),
+            )
         };
         // SAFETY: preflight retained every accessed allocation for this exact stream.
         let rec = unsafe { rec.enqueue_prepared_with(cu_stream, enqueue) }
@@ -7635,7 +7500,6 @@ impl super::CudaKernelProvider {
             ))
         })?;
 
-        let new_columns: Vec<CudaColumn> = dst_cols.into_iter().map(|s| s.into()).collect();
         Ok(CudaBuffer::from_columns(
             new_columns,
             output_rows as u64,
