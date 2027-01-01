@@ -7028,8 +7028,9 @@ impl super::CudaKernelProvider {
 
     /// Strict-recorder radix sort returning both the sorted [`CudaBuffer`] and
     /// the device-resident stable permutation `orig_indices` (`[row_cap] u32`,
-    /// valid prefix `0..logical_rows`, where `orig_indices[k]` is the input row
-    /// index placed at sorted position `k`).
+    /// where `orig_indices[k]` is the input row index placed at sorted position
+    /// `k` for `k < logical_rows` and padded tail slots `[logical_rows..row_cap)`
+    /// are deterministically zero-filled).
     pub fn sort_recorded_with_permutation(
         &self,
         input: &CudaBuffer,

@@ -484,8 +484,9 @@ impl CudaKernelProvider {
     }
 
     /// Copy the device-resident stable edge permutation (`[edge_capacity] u32`,
-    /// valid prefix `0..nnz`) from a packed [`DeviceCsrMatrix`] into a fresh
-    /// owned slice on `launch_stream` with zero D2H transfers and zero host sync.
+    /// valid prefix `0..nnz` and zero-filled padded tail `[nnz..edge_capacity)`)
+    /// from a packed [`DeviceCsrMatrix`] into a fresh owned slice on
+    /// `launch_stream` with zero D2H transfers and zero host sync.
     ///
     /// Returns `Ok(None)` when packing took the zero-copy identity fast path or
     /// had zero edge capacity. Copying preserves the immutability of the

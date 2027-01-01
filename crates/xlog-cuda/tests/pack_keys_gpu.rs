@@ -691,17 +691,51 @@ fn csr_vjp_and_batched_csr_cover_duplicates_fast_path_padding_cross_stream_and_o
         weighted_schema,
     );
     let pad_grad = upload_f32(&[11.0, 22.0, 33.0, 999.0, 999.0, 999.0]);
-    let pad_vjp = run_zero_host_io(&provider, || {
+    let (pad_vjp, pad_perm) = run_zero_host_io(&provider, || {
         let csr_pad = provider
             .pack_csr_on_stream(&padded_buf, 3, 0, 1, Some(2), stream_a)
             .unwrap();
-        provider
+        let vjp = provider
             .scatter_csr_weights_vjp_on_stream(&csr_pad, &pad_grad, stream_b)
+            .unwrap();
+        let perm = provider
+            .copy_csr_orig_edge_indices_on_stream(&csr_pad, stream_b)
             .unwrap()
+            .expect("unsorted padded CSR must record permutation");
+        (vjp, perm)
     });
     assert_eq!(
         sync_read_f32(stream_b, &pad_vjp),
         vec![33.0, 11.0, 22.0, 0.0, 0.0, 0.0]
+    );
+    assert_eq!(sync_read_u32(stream_b, &pad_perm), vec![1, 2, 0, 0, 0, 0]);
+    // Also read all 6 words of the copied permutation in a GPU kernel so initcheck
+    // verifies that the padded tail [3..6) is initialized on device.
+    let mut full_perm_cnt = provider.memory().alloc::<u32>(1).unwrap();
+    provider
+        .device()
+        .inner()
+        .htod_sync_copy_into(&[6u32], &mut full_perm_cnt)
+        .unwrap();
+    let perm_bytes = pad_perm.into_bytes();
+    let perm_check_buf = CudaBuffer::from_columns(
+        vec![perm_bytes.into()],
+        6,
+        full_perm_cnt,
+        Schema::new(vec![("idx".to_string(), ScalarType::U32)]),
+    );
+    let perm_check_csr = run_zero_host_io(&provider, || {
+        provider
+            .pack_csr_on_stream(&perm_check_buf, 3, 0, 0, None, stream_b)
+            .unwrap()
+    });
+    assert_eq!(
+        sync_read_u32(stream_b, perm_check_csr.row_offsets()),
+        vec![0, 4, 5, 6]
+    );
+    assert_eq!(
+        sync_read_u32(stream_b, perm_check_csr.d_row_out_of_bounds()),
+        vec![0]
     );
 
     // 4. Batched CSR: 4 batches x 3 rows (total 12 rows, batch 2 empty, duplicate edge in batch 1)
