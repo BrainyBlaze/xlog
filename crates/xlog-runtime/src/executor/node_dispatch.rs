@@ -1333,6 +1333,13 @@ impl Executor {
                         candidate_order.len()
                     )));
                 }
+                let flags = self.provider.validated_logical_row_count(active_flags)?;
+                if flags != candidate_order.len() {
+                    return Err(XlogError::Execution(format!(
+                        "Device mask has {flags} flags for {} candidates",
+                        candidate_order.len()
+                    )));
+                }
                 if *selected_count != 0 {
                     for (index, &entry) in candidate_order.iter().enumerate() {
                         visit(entry, Some((active_flags, index)))?;

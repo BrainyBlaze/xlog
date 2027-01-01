@@ -170,8 +170,7 @@ impl super::CudaKernelProvider {
         ids_buf: &CudaBuffer,
         candidate_count: usize,
     ) -> Result<()> {
-        let selected_len = usize::try_from(ids_buf.num_rows())
-            .map_err(|_| XlogError::Kernel("selected id row count overflow".to_string()))?;
+        let selected_len = self.validated_logical_row_count(ids_buf)?;
         let candidate_count_u32 = u32::try_from(candidate_count).map_err(|_| {
             XlogError::Kernel(format!(
                 "candidate count {} exceeds u32::MAX for strict sparse mask",
@@ -404,21 +403,20 @@ impl super::CudaKernelProvider {
         candidate_flags: &CudaBuffer,
         candidate_idx: usize,
     ) -> Result<CudaBuffer> {
+        let flag_count = self.validated_logical_row_count(candidate_flags)?;
+        if candidate_idx >= flag_count {
+            return Err(XlogError::Kernel(format!(
+                "candidate flag index {candidate_idx} out of range [0, {flag_count})"
+            )));
+        }
         if input.is_empty() {
             return self.create_empty_buffer(input.schema().clone());
-        }
-        if candidate_idx >= candidate_flags.num_rows() as usize {
-            return Err(XlogError::Kernel(format!(
-                "candidate flag index {} out of range [0, {})",
-                candidate_idx,
-                candidate_flags.num_rows()
-            )));
         }
 
         let flag_col = candidate_flags
             .column(0)
             .ok_or_else(|| XlogError::Kernel("candidate flag buffer has no column".to_string()))?;
-        let flag_view = self.column_as_u32_view(flag_col, candidate_flags.num_rows() as usize)?;
+        let flag_view = self.column_as_u32_view(flag_col, flag_count)?;
         let row_count = u32::try_from(input.num_rows()).map_err(|_| {
             XlogError::Kernel(format!(
                 "strict sparse row count {} exceeds u32::MAX",
