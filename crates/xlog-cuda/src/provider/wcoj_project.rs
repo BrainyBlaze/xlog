@@ -52,16 +52,19 @@ fn plan_projected_column_copy(
     cached_row_count: Option<u32>,
     op_name: &str,
 ) -> Result<ProjectedColumnCopyPlan> {
-    if row_cap == 0 || cached_row_count == Some(0) {
-        return Ok(ProjectedColumnCopyPlan::Empty);
-    }
     if let Some(live_rows) = cached_row_count {
         if u64::from(live_rows) > row_cap {
             return Err(XlogError::Kernel(format!(
                 "{op_name}: cached row count {live_rows} exceeds row capacity {row_cap}"
             )));
         }
+        if live_rows == 0 {
+            return Ok(ProjectedColumnCopyPlan::Empty);
+        }
         return Ok(ProjectedColumnCopyPlan::HostCountedPrefix { live_rows });
+    }
+    if row_cap == 0 {
+        return Ok(ProjectedColumnCopyPlan::Empty);
     }
     let row_cap = u32::try_from(row_cap).map_err(|_| {
         XlogError::Kernel(format!(
@@ -468,6 +471,10 @@ mod tests {
             ProjectedColumnCopyPlan::Empty
         );
         assert_eq!(
+            plan_projected_column_copy(0, Some(0), "test").unwrap(),
+            ProjectedColumnCopyPlan::Empty
+        );
+        assert_eq!(
             plan_projected_column_copy(8, Some(0), "test").unwrap(),
             ProjectedColumnCopyPlan::Empty
         );
@@ -479,6 +486,7 @@ mod tests {
             plan_projected_column_copy(8, None, "test").unwrap(),
             ProjectedColumnCopyPlan::DeviceCounted { row_cap: 8 }
         );
+        assert!(plan_projected_column_copy(0, Some(1), "test").is_err());
         assert!(plan_projected_column_copy(2, Some(3), "test").is_err());
         assert!(plan_projected_column_copy(u64::from(u32::MAX) + 1, None, "test").is_err());
     }
