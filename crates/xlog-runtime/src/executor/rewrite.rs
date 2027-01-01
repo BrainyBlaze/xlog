@@ -12,14 +12,31 @@ use xlog_ir::{ExecutionPlan, RirNode};
 use crate::RelationStore;
 
 use super::dred::{classify_affected_sccs, dred_ivm_enabled, is_pure_changed_edb_carry_scc};
-use super::RelationDelta;
-use super::{DeltaRecomputeStats, Executor};
+use super::{DeltaRecomputeStats, Executor, RelationDelta, RelationDeltaInput};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SmallU64SetRelation {
+pub(crate) enum SetRelation {
     Identical,
     Disjoint,
     Overlapping,
+}
+
+struct AppliedRelationDelta {
+    old: CudaBuffer,
+    updated: CudaBuffer,
+    empty_before_insert: bool,
+}
+
+impl AppliedRelationDelta {
+    fn is_disjoint_replacement(&self, updates: RelationDeltaInput<'_>) -> bool {
+        // If A ∖ D is empty, A is contained in D. Ordered cancellation proves
+        // I and D are disjoint, so the resulting I has no tuple in common with A.
+        matches!(updates, RelationDeltaInput::Coalesced(_))
+            && self.empty_before_insert
+            && self.old.schema() == self.updated.schema()
+            && self.old.canonical_full_row_set_certified()
+            && self.updated.canonical_full_row_set_certified()
+    }
 }
 
 fn triangle_delta_var_order(leader_idx: u8) -> VariableOrder {
@@ -193,20 +210,17 @@ impl Executor {
     /// Pure-CPU helper classifying two small `u64` sets into identical,
     /// strictly disjoint, or overlapping so disjoint singleton swaps avoid
     /// GPU `diff_gpu` pipelines.
-    pub(crate) fn classify_small_u64_set_change(
-        old_vals: &[u64],
-        new_vals: &[u64],
-    ) -> SmallU64SetRelation {
+    pub(crate) fn classify_small_u64_set_change(old_vals: &[u64], new_vals: &[u64]) -> SetRelation {
         let any_shared = old_vals.iter().any(|v| new_vals.contains(v));
         if !any_shared {
-            return SmallU64SetRelation::Disjoint;
+            return SetRelation::Disjoint;
         }
         let all_old_in_new = old_vals.iter().all(|v| new_vals.contains(v));
         let all_new_in_old = new_vals.iter().all(|v| old_vals.contains(v));
         if all_old_in_new && all_new_in_old {
-            SmallU64SetRelation::Identical
+            SetRelation::Identical
         } else {
-            SmallU64SetRelation::Overlapping
+            SetRelation::Overlapping
         }
     }
 
@@ -265,12 +279,27 @@ impl Executor {
         deltas: &HashMap<String, RelationDelta>,
         base_facts: Option<&RelationStore>,
     ) -> Result<(DeltaRecomputeStats, HashMap<String, CudaBuffer>)> {
+        self.apply_relation_updates_with_base_facts(
+            plan,
+            RelationDeltaInput::Raw(deltas),
+            base_facts,
+        )
+    }
+
+    /// Apply either raw updates or ordered cancellations, retaining hybrid
+    /// base facts under the same quotas and recomputation rules.
+    pub fn apply_relation_updates_with_base_facts(
+        &mut self,
+        plan: &ExecutionPlan,
+        updates: RelationDeltaInput<'_>,
+        base_facts: Option<&RelationStore>,
+    ) -> Result<(DeltaRecomputeStats, HashMap<String, CudaBuffer>)> {
         self.config.validate_execution_quotas()?;
         let owns_timer = self.eval_started_at.is_none();
         if owns_timer {
             self.eval_started_at = Some(std::time::Instant::now());
         }
-        let result = self.apply_deltas_and_recompute_body(plan, deltas, base_facts);
+        let result = self.apply_deltas_and_recompute_body(plan, updates, base_facts);
         if owns_timer {
             self.eval_started_at = None;
         }
@@ -348,7 +377,7 @@ impl Executor {
         existing: Option<&CudaBuffer>,
         delta: &RelationDelta,
         name: &str,
-    ) -> Result<(CudaBuffer, CudaBuffer)> {
+    ) -> Result<AppliedRelationDelta> {
         let base_schema = existing
             .map(|b| b.schema().clone())
             .or_else(|| delta.insert.as_ref().map(|b| b.schema().clone()))
@@ -375,9 +404,11 @@ impl Executor {
                 }
             }
         }
+        let mut empty_before_insert = false;
         if let Some(insert_buf) = &delta.insert {
             if self.buffer_row_count(insert_buf)? > 0 {
                 if self.buffer_row_count(&updated)? == 0 {
+                    empty_before_insert = true;
                     updated = if insert_buf.canonical_full_row_set_certified() {
                         self.provider.retain_buffer_shallow(insert_buf)?
                     } else {
@@ -388,7 +419,32 @@ impl Executor {
                 }
             }
         }
-        Ok((old_buf, updated))
+        Ok(AppliedRelationDelta {
+            old: old_buf,
+            updated,
+            empty_before_insert,
+        })
+    }
+
+    fn net_base_changes(
+        &self,
+        name: &str,
+        applied: &AppliedRelationDelta,
+        updates: RelationDeltaInput<'_>,
+    ) -> Result<(RelationDelta, Option<Vec<u64>>)> {
+        let (relation, new_values) = if applied.is_disjoint_replacement(updates) {
+            (Some(SetRelation::Disjoint), None)
+        } else if let Some(old) = self.try_read_small_u64_set(Some(name), &applied.old)? {
+            let new = self.try_read_small_u64_set(None, &applied.updated)?;
+            let relation = new
+                .as_deref()
+                .map(|values| Self::classify_small_u64_set_change(&old, values));
+            (relation, new)
+        } else {
+            (None, None)
+        };
+        let net = self.net_relation_delta(&applied.old, &applied.updated, relation)?;
+        Ok((net, new_values))
     }
 
     /// Compute the exact deletions and insertions for a base or derived relation.
@@ -396,16 +452,16 @@ impl Executor {
         &self,
         old: &CudaBuffer,
         new: &CudaBuffer,
-        small_relation: Option<SmallU64SetRelation>,
+        relation: Option<SetRelation>,
     ) -> Result<RelationDelta> {
         let old_rows = self.buffer_row_count(old)?;
         let new_rows = self.buffer_row_count(new)?;
-        if small_relation == Some(SmallU64SetRelation::Identical)
+        if relation == Some(SetRelation::Identical)
             || (Self::buffers_share_identical_storage(old, new) && old.schema() == new.schema())
         {
             return Ok(RelationDelta::new(None, None));
         }
-        if old_rows == 0 || new_rows == 0 || small_relation == Some(SmallU64SetRelation::Disjoint) {
+        if old_rows == 0 || new_rows == 0 || relation == Some(SetRelation::Disjoint) {
             let retain = |rows: u32, buffer: &CudaBuffer| {
                 (rows != 0)
                     .then(|| self.provider.retain_buffer_shallow(buffer))
@@ -453,9 +509,10 @@ impl Executor {
     fn apply_deltas_and_recompute_body(
         &mut self,
         plan: &ExecutionPlan,
-        deltas: &HashMap<String, RelationDelta>,
+        updates: RelationDeltaInput<'_>,
         base_facts: Option<&RelationStore>,
     ) -> Result<(DeltaRecomputeStats, HashMap<String, CudaBuffer>)> {
+        let deltas = updates.deltas();
         if deltas.is_empty() {
             return Ok((DeltaRecomputeStats::default(), HashMap::new()));
         }
@@ -481,51 +538,37 @@ impl Executor {
             } else {
                 self.store.get(name)
             };
-            let (old_buf, updated) = self.apply_delta_to_relation_buffer(existing, delta, name)?;
+            let applied = self.apply_delta_to_relation_buffer(existing, delta, name)?;
             if is_hybrid_idb_with_base {
                 self.record_hybrid_base_update(
                     name,
-                    &old_buf,
-                    updated,
+                    &applied.old,
+                    applied.updated,
                     use_dred,
                     &mut actually_changed_preds,
                     &mut updated_hybrid_bases,
                 )?;
                 continue;
             }
-            let old_small_vals = if use_dred {
-                self.try_read_small_u64_set(Some(name), &old_buf)?
-            } else {
-                None
-            };
-
-            let new_small_vals = if use_dred && old_small_vals.is_some() {
-                self.try_read_small_u64_set(None, &updated)?
-            } else {
-                None
-            };
-
-            if use_dred {
-                let small_relation = match (&old_small_vals, &new_small_vals) {
-                    (Some(ov), Some(nv)) => Some(Self::classify_small_u64_set_change(ov, nv)),
-                    _ => None,
-                };
-                let net = self.net_relation_delta(&old_buf, &updated, small_relation)?;
+            let new_small_vals = if use_dred {
+                let (net, new_values) = self.net_base_changes(name, &applied, updates)?;
                 if net.delete.is_some() || net.insert.is_some() {
                     actually_changed_preds.insert(name.clone());
                 }
                 if let Some(removed) = net.delete {
                     del_deltas.insert(name.clone(), removed);
-                    old_snapshots.insert(name.clone(), old_buf);
+                    old_snapshots.insert(name.clone(), applied.old);
                 }
                 if let Some(added) = net.insert {
                     ins_deltas.insert(name.clone(), added);
                 }
+                new_values
             } else {
                 actually_changed_preds.insert(name.clone());
-            }
+                None
+            };
 
-            self.store_put_checked(name, updated)?;
+            self.store_put_checked(name, applied.updated)?;
             if let Some(vals) = new_small_vals {
                 if let Some(version) = self.store.version(name) {
                     self.small_u64_set_cache
@@ -1044,6 +1087,77 @@ fn delta_test_provider() -> Result<Option<std::sync::Arc<xlog_cuda::CudaKernelPr
         }
         Err(error) => Err(error),
     }
+}
+
+#[test]
+fn net_changes_raw_reinsertion_produces_no_changes() -> Result<()> {
+    let Some(provider) = delta_test_provider()? else {
+        return Ok(());
+    };
+    let executor = Executor::new(provider.clone());
+    let schema = xlog_core::Schema::new(vec![("value".to_owned(), ScalarType::U32)]);
+    let row =
+        || provider.dedup_full_row(&provider.create_buffer_from_slice(&[1u32], schema.clone())?);
+    let old = row()?;
+    // Separate allocations force the ordinary delete-then-insert path.
+    let deltas = HashMap::from([(
+        "fact".to_owned(),
+        RelationDelta::new(Some(row()?), Some(row()?)),
+    )]);
+    let input = RelationDeltaInput::Raw(&deltas);
+    let applied = executor.apply_delta_to_relation_buffer(Some(&old), &deltas["fact"], "fact")?;
+    assert!(applied.empty_before_insert);
+    assert!(!applied.is_disjoint_replacement(input));
+    let (net, _) = executor.net_base_changes("fact", &applied, input)?;
+    assert!(net.insert.is_none() && net.delete.is_none());
+    assert_eq!(
+        provider.download_column::<u32>(&applied.updated, 0)?,
+        vec![1]
+    );
+    Ok(())
+}
+
+#[test]
+fn net_changes_coalesced_replacements_require_empty_survivors() -> Result<()> {
+    let Some(provider) = delta_test_provider()? else {
+        return Ok(());
+    };
+    let executor = Executor::new(provider.clone());
+    let schema = xlog_core::Schema::new(vec![("value".to_owned(), ScalarType::U32)]);
+    let raw = |values: &[u32]| provider.create_buffer_from_slice(values, schema.clone());
+    let old = provider.dedup_full_row(&raw(&[1, 2])?)?;
+    let check = |insert: &[u32],
+                 delete: &[u32],
+                 removed: &[u32],
+                 added: &[u32],
+                 reads|
+     -> Result<()> {
+        let delta = RelationDelta::new(Some(raw(insert)?), Some(raw(delete)?));
+        let (batch, _) = super::CoalescedRelationDeltas::from_ordered(
+            &provider,
+            vec![("fact".to_owned(), delta)],
+            &Default::default(),
+        )?;
+        assert_eq!(batch.canceled_rows(), 1);
+        let input = RelationDeltaInput::Coalesced(&batch);
+        let applied =
+            executor.apply_delta_to_relation_buffer(Some(&old), &input.deltas()["fact"], "fact")?;
+        provider.reset_untracked_metadata_dtoh_count();
+        provider.enable_strict_deterministic_d2h();
+        let (net, _) = executor.net_base_changes("fact", &applied, input)?;
+        provider.disable_strict_deterministic_d2h();
+        assert_eq!(provider.deterministic_d2h_violation_count(), 0);
+        assert_eq!(provider.untracked_metadata_dtoh_count(), reads);
+        let read = |rows: Option<CudaBuffer>| provider.download_column::<u32>(&rows.unwrap(), 0);
+        assert_eq!(read(net.delete)?, removed);
+        assert_eq!(read(net.insert)?, added);
+        Ok(())
+    };
+    // Cancel 9, ignore the absent 7 and deduplicate 3. No old rows survive.
+    check(&[4, 3, 9, 3], &[2, 1, 7, 9], &[1, 2], &[3, 4], 0)?;
+    // The surviving 1 is also inserted. Neither side of the change contains it.
+    check(&[1, 3, 9, 3], &[2, 7, 9], &[2], &[3], 2)?;
+    Ok(())
 }
 
 #[test]

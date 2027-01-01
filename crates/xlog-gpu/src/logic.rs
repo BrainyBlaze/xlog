@@ -30,7 +30,10 @@ use xlog_logic::{
     format_constraint_body, Atom, BodyLiteral, Compiler, Constraint, EpistemicLiteral, EpistemicOp,
     Program, Query, Rule, Term,
 };
-use xlog_runtime::executor::{JoinIndexCacheStats, PreparedResidentGraph};
+use xlog_runtime::executor::{
+    CoalescedRelationDeltas, JoinIndexCacheStats, PreparedResidentGraph, RelationDeltaInput,
+};
+pub use xlog_runtime::executor::{RelationDeltaCancellation, RelationDeltaDirection};
 use xlog_runtime::resident_graph::{
     ResidentGraphCertifiedPlan, ResidentGraphCoreTransferStats, ResidentGraphDeclineReason,
     ResidentGraphDeferredProfile, ResidentGraphExecutionError, ResidentGraphExecutionStats,
@@ -1035,39 +1038,6 @@ pub struct LogicDeltaReport {
     pub debug_trace: Vec<String>,
 }
 
-/// Direction of an incoming relation-delta occurrence.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RelationDeltaDirection {
-    /// Tuples supplied on the insertion side of an update.
-    Insert,
-    /// Tuples supplied on the deletion side of an update.
-    Delete,
-}
-
-/// Tuples canceled at one ordered merge step of a relation-delta batch.
-pub struct RelationDeltaCancellation {
-    update_index: usize,
-    incoming_direction: RelationDeltaDirection,
-    tuples: CudaBuffer,
-}
-
-impl RelationDeltaCancellation {
-    /// Return the zero-based position of the incoming update in the original batch.
-    pub fn update_index(&self) -> usize {
-        self.update_index
-    }
-
-    /// Return the direction of the incoming occurrence that caused the cancellation.
-    pub fn incoming_direction(&self) -> RelationDeltaDirection {
-        self.incoming_direction
-    }
-
-    /// Borrow the GPU-resident tuples canceled at this merge step.
-    pub fn tuples(&self) -> &CudaBuffer {
-        &self.tuples
-    }
-}
-
 #[derive(Clone, Copy)]
 struct PreparedRelationDeltaReportSeed {
     input_delta_count: usize,
@@ -1091,7 +1061,7 @@ struct WfsDeltaCommitMeta<'a> {
 /// buffers without changing any relation store.
 #[must_use = "prepared relation deltas have no effect until they are committed"]
 pub struct PreparedRelationDeltaBatch {
-    deltas: HashMap<String, RelationDelta>,
+    deltas: CoalescedRelationDeltas,
     cancellations: HashMap<String, Vec<RelationDeltaCancellation>>,
     report_seed: PreparedRelationDeltaReportSeed,
 }
@@ -1099,7 +1069,7 @@ pub struct PreparedRelationDeltaBatch {
 impl PreparedRelationDeltaBatch {
     /// Borrow the final net relation deltas produced by the device coalescer.
     pub fn net_deltas(&self) -> &HashMap<String, RelationDelta> {
-        &self.deltas
+        self.deltas.net_deltas()
     }
 
     /// Borrow per-relation cancellation traces in global update order.
@@ -1107,12 +1077,7 @@ impl PreparedRelationDeltaBatch {
         &self.cancellations
     }
 
-    fn into_application_parts(
-        self,
-    ) -> (
-        HashMap<String, RelationDelta>,
-        PreparedRelationDeltaReportSeed,
-    ) {
+    fn into_application_parts(self) -> (CoalescedRelationDeltas, PreparedRelationDeltaReportSeed) {
         (self.deltas, self.report_seed)
     }
 }
@@ -4308,7 +4273,7 @@ impl LogicProgram {
             relation_store,
             cached_store,
             &mut session_runtime,
-            deltas,
+            RelationDeltaInput::Raw(&deltas),
             None,
         )?;
         Ok(prepared.commit())
@@ -4333,7 +4298,7 @@ impl LogicProgram {
             relation_store,
             cached_store,
             session_runtime,
-            deltas,
+            RelationDeltaInput::Raw(&deltas),
             None,
         )?;
         Ok(prepared.commit())
@@ -4364,7 +4329,7 @@ impl LogicProgram {
             relation_store,
             cached_store,
             session_runtime,
-            deltas,
+            RelationDeltaInput::Raw(&deltas),
             None,
         )
     }
@@ -4381,11 +4346,26 @@ impl LogicProgram {
             delta_batch.iter().map(|(name, _)| name.as_str()),
             "caller delta",
         )?;
-        coalesce_relation_delta_batch_with_cancellation_capture(
+        let input_delta_count = delta_batch.len();
+        let (deltas, cancellations) = CoalescedRelationDeltas::from_ordered(
             provider,
             delta_batch,
             cancellation_capture_relations,
-        )
+        )?;
+        let (coalesced_insert_rows, coalesced_delete_rows) =
+            delta_row_counts(provider, deltas.net_deltas())?;
+        let report_seed = PreparedRelationDeltaReportSeed {
+            input_delta_count,
+            changed_relations: deltas.net_deltas().len(),
+            coalesced_insert_rows,
+            coalesced_delete_rows,
+            canceled_rows: deltas.canceled_rows(),
+        };
+        Ok(PreparedRelationDeltaBatch {
+            deltas,
+            cancellations,
+            report_seed,
+        })
     }
 
     /// Build the prospective authoritative base store for an independent
@@ -4502,7 +4482,7 @@ impl LogicProgram {
             relation_store,
             cached_store,
             session_runtime,
-            deltas,
+            RelationDeltaInput::Coalesced(&deltas),
             Some(report_seed),
         )
     }
@@ -4529,7 +4509,7 @@ impl LogicProgram {
             relation_store,
             cached_store,
             session_runtime,
-            deltas,
+            RelationDeltaInput::Coalesced(&deltas),
             Some(report_seed),
             true,
         )
@@ -4569,7 +4549,7 @@ impl LogicProgram {
         relation_store: &'a mut RelationStore,
         cached_store: &'a mut Option<LogicMaterializedStore>,
         session_runtime: &'a mut Option<LogicSessionRuntime>,
-        deltas: HashMap<String, RelationDelta>,
+        updates: RelationDeltaInput<'_>,
         report_seed: Option<PreparedRelationDeltaReportSeed>,
     ) -> Result<PreparedRelationDeltaCommit<'a>> {
         match self.stage_relation_delta_commit(
@@ -4577,7 +4557,7 @@ impl LogicProgram {
             relation_store,
             cached_store,
             session_runtime,
-            deltas,
+            updates,
             report_seed,
             false,
         )? {
@@ -4593,10 +4573,11 @@ impl LogicProgram {
         relation_store: &'a mut RelationStore,
         cached_store: &'a mut Option<LogicMaterializedStore>,
         session_runtime: &'a mut Option<LogicSessionRuntime>,
-        deltas: HashMap<String, RelationDelta>,
+        updates: RelationDeltaInput<'_>,
         report_seed: Option<PreparedRelationDeltaReportSeed>,
         preserve_cache_on_violation: bool,
     ) -> Result<StagedRelationDeltaOutcome<'a>> {
+        let deltas = updates.deltas();
         self.validate_reusable_state_slots(cached_store.as_ref(), session_runtime.as_ref())?;
         self.reject_compiler_generated_query_relation_names(
             relation_store.names(),
@@ -4607,7 +4588,7 @@ impl LogicProgram {
             "caller delta",
         )?;
         let (insert_rows, delete_rows) = report_seed.map_or_else(
-            || delta_row_counts(&provider, &deltas),
+            || delta_row_counts(&provider, deltas),
             |seed| Ok((seed.coalesced_insert_rows, seed.coalesced_delete_rows)),
         )?;
         let cache_reused = session_runtime.is_some() || cached_store.is_some();
@@ -4641,7 +4622,7 @@ impl LogicProgram {
 
         if let LogicExecutionPlan::EpistemicWfsGpu(wfs) = &self.plan {
             let meta = WfsDeltaCommitMeta {
-                deltas: &deltas,
+                deltas,
                 changed_relation_names,
                 insert_rows,
                 delete_rows,
@@ -4683,11 +4664,7 @@ impl LogicProgram {
         let ordinary_plan = self.ordinary_plan("session relation-delta recompute")?;
         let (delta_stats, updated_hybrid_bases) = working_runtime
             .executor
-            .apply_deltas_and_recompute_with_base_facts(
-                ordinary_plan,
-                &deltas,
-                Some(relation_store),
-            )?;
+            .apply_relation_updates_with_base_facts(ordinary_plan, updates, Some(relation_store))?;
         let violations = self.collect_violated_constraints_in_store(
             provider.as_ref(),
             working_runtime.executor.store(),
@@ -9845,106 +9822,6 @@ fn delta_row_counts(
         }
     }
     Ok((inserts, deletes))
-}
-
-fn coalesce_relation_delta_batch_with_cancellation_capture(
-    provider: &CudaKernelProvider,
-    delta_batch: Vec<(String, RelationDelta)>,
-    cancellation_capture_relations: &BTreeSet<String>,
-) -> Result<PreparedRelationDeltaBatch> {
-    let input_delta_count = delta_batch.len();
-    let mut deltas = HashMap::new();
-    let mut cancellations: HashMap<String, Vec<RelationDeltaCancellation>> = HashMap::new();
-    let mut canceled_rows = 0u64;
-
-    for (update_index, (name, delta)) in delta_batch.into_iter().enumerate() {
-        let capture = cancellation_capture_relations.get(&name);
-        let mut trace = Vec::new();
-        let pending = deltas
-            .entry(name)
-            .or_insert_with(|| RelationDelta::new(None, None));
-        for (direction, incoming) in [
-            (RelationDeltaDirection::Insert, delta.insert),
-            (RelationDeltaDirection::Delete, delta.delete),
-        ] {
-            if let Some(buffer) = incoming {
-                canceled_rows += merge_relation_delta(
-                    provider,
-                    pending,
-                    buffer,
-                    direction,
-                    update_index,
-                    capture.map(|_| &mut trace),
-                )?;
-            }
-        }
-        if let Some(key) = capture.filter(|_| !trace.is_empty()) {
-            cancellations
-                .entry(key.clone())
-                .or_default()
-                .append(&mut trace);
-        }
-    }
-
-    deltas.retain(|_, delta| delta.insert.is_some() || delta.delete.is_some());
-    let (coalesced_insert_rows, coalesced_delete_rows) = delta_row_counts(provider, &deltas)?;
-    let changed_relations = deltas.len();
-    Ok(PreparedRelationDeltaBatch {
-        deltas,
-        cancellations,
-        report_seed: PreparedRelationDeltaReportSeed {
-            input_delta_count,
-            changed_relations,
-            coalesced_insert_rows,
-            coalesced_delete_rows,
-            canceled_rows,
-        },
-    })
-}
-
-// A pending side is present only while its logical set is nonempty. A device
-// difference can retain the entire input allocation even after full cancellation.
-fn merge_relation_delta(
-    provider: &CudaKernelProvider,
-    pending: &mut RelationDelta,
-    buffer: CudaBuffer,
-    direction: RelationDeltaDirection,
-    update_index: usize,
-    trace: Option<&mut Vec<RelationDeltaCancellation>>,
-) -> Result<u64> {
-    let (same, opposite) = match direction {
-        RelationDeltaDirection::Insert => (&mut pending.insert, &mut pending.delete),
-        RelationDeltaDirection::Delete => (&mut pending.delete, &mut pending.insert),
-    };
-    let mut incoming = provider.dedup_full_row(&buffer)?;
-    let mut canceled = 0;
-    if let Some(previous) = opposite.as_ref() {
-        let before = provider.validated_logical_row_count(previous)?;
-        let remaining = provider.diff_full_row(previous, &incoming)?;
-        let after = provider.validated_logical_row_count(&remaining)?;
-        canceled = before.checked_sub(after).ok_or_else(|| {
-            XlogError::Execution("Set difference increased the delta row count".into())
-        })?;
-        if canceled != 0 {
-            let survivors = provider.diff_full_row(&incoming, previous)?;
-            if let Some(trace) = trace {
-                trace.push(RelationDeltaCancellation {
-                    update_index,
-                    incoming_direction: direction,
-                    tuples: provider.diff_full_row(&incoming, &survivors)?,
-                });
-            }
-            *opposite = (after != 0).then_some(remaining);
-            incoming = survivors;
-        }
-    }
-    if provider.validated_logical_row_count(&incoming)? != 0 {
-        *same = Some(match same.take() {
-            Some(existing) => provider.union_gpu(&existing, &incoming)?,
-            None => incoming,
-        });
-    }
-    Ok(canceled as u64)
 }
 
 fn ensure_schema_type_compatible(expected: &Schema, actual: &Schema) -> Result<()> {
@@ -16338,14 +16215,13 @@ mod relation_delta_coalesce_tests {
             ),
         ];
 
-        let report = coalesce_relation_delta_batch_with_cancellation_capture(
-            provider.as_ref(),
-            batch,
-            &BTreeSet::new(),
-        )
-        .expect("coalesce relation delta batch");
+        let program = LogicProgram::compile("pred streamed_fact(u32). ?- streamed_fact(X).")
+            .expect("compile streamed relation");
+        let report = program
+            .prepare_relation_delta_batch(provider.as_ref(), batch, &BTreeSet::new())
+            .expect("coalesce relation delta batch");
         let delta = report
-            .deltas
+            .net_deltas()
             .get("streamed_fact")
             .expect("coalesced relation");
         let insert = delta.insert.as_ref().expect("coalesced insert");
@@ -16742,6 +16618,98 @@ mod relation_delta_preparation_tests {
                 sorted_u32(&provider, relations.get("fact").unwrap()),
                 vec![2, 3, 5]
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn coalesced_replacements_preserve_derived_rows_on_rollback_and_restore() -> Result<()> {
+        let Some(provider) = test_provider() else {
+            return Ok(());
+        };
+        let program = LogicProgram::compile(
+            r#"
+                pred fact(u32).
+                pred forbidden(u32).
+                pred out(u32).
+                forbidden(7).
+                out(X) :- fact(X).
+                :- out(X), forbidden(X).
+                ?- out(X).
+            "#,
+        )?;
+        let mut store = program.create_relation_store(provider.clone())?;
+        let mut cache = None;
+        let mut runtime = None;
+        let batch = |insert: &[u32], delete: &[u32]| {
+            vec![(
+                "fact".to_owned(),
+                RelationDelta::new(
+                    Some(test_buffer(&provider, insert)),
+                    (!delete.is_empty()).then(|| test_buffer(&provider, delete)),
+                ),
+            )]
+        };
+        program.apply_relation_delta_batch_with_session_runtime(
+            provider.clone(),
+            &mut store,
+            &mut cache,
+            &mut runtime,
+            batch(&[1, 2], &[]),
+        )?;
+        let initial_version = store.version("fact");
+        {
+            let prepared = program.prepare_relation_delta_batch(
+                &provider,
+                batch(&[3, 4, 9], &[1, 2, 9]),
+                &BTreeSet::from(["fact".to_owned()]),
+            )?;
+            let trace = &prepared.cancellations()["fact"];
+            assert_eq!(trace.len(), 1);
+            assert_eq!(sorted_u32(&provider, trace[0].tuples()), vec![9]);
+            let staged = program.prepare_relation_delta_commit_with_session_runtime(
+                provider.clone(),
+                &mut store,
+                &mut cache,
+                &mut runtime,
+                prepared,
+            )?;
+            assert_eq!(
+                sorted_u32(
+                    &provider,
+                    staged.prospective_derived_store().get("out").unwrap()
+                ),
+                vec![3, 4]
+            );
+        }
+        assert_eq!(store.version("fact"), initial_version);
+        assert_eq!(
+            sorted_u32(&provider, store.get("fact").unwrap()),
+            vec![1, 2]
+        );
+
+        for (insert, delete) in [([3, 4], [1, 2]), ([7, 8], [3, 4]), ([1, 2], [3, 4])] {
+            let version = store.version("fact");
+            let result = program.apply_relation_delta_batch_with_session_runtime(
+                provider.clone(),
+                &mut store,
+                &mut cache,
+                &mut runtime,
+                batch(&insert, &delete),
+            );
+            if insert.contains(&7) {
+                let Err(error) = result else {
+                    panic!("forbidden derived row was accepted")
+                };
+                assert!(error.constraint_violation_details().is_some());
+                assert_eq!(store.version("fact"), version);
+                assert_eq!(sorted_u32(&provider, store.get("fact").unwrap()), delete);
+                continue;
+            }
+            result?;
+            assert_eq!(sorted_u32(&provider, store.get("fact").unwrap()), insert);
+            let derived = cache.as_ref().unwrap().as_relation_store();
+            assert_eq!(sorted_u32(&provider, derived.get("out").unwrap()), insert);
         }
         Ok(())
     }
