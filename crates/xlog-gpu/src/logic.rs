@@ -1627,6 +1627,7 @@ pub struct LogicProgram {
     schemas: HashMap<String, Schema>,
     rel_ids: HashMap<String, RelId>,
     fact_arity_qualifications: OnceLock<BTreeSet<String>>,
+    fact_relation_names: OnceLock<HashSet<String>>,
     /// `Some` iff the source program contained epistemic literals (regardless of
     /// whether the executable plan ended up epistemic or ordinary).
     epistemic_provenance: Option<EpistemicProvenance>,
@@ -3045,6 +3046,7 @@ impl LogicProgram {
                 schemas,
                 rel_ids: clone_compilation_rel_ids(compiler.rel_ids(), scope)?,
                 fact_arity_qualifications: OnceLock::new(),
+                fact_relation_names: OnceLock::new(),
                 epistemic_provenance: None,
             }
         };
@@ -3232,6 +3234,7 @@ impl LogicProgram {
                 schemas,
                 rel_ids,
                 fact_arity_qualifications: OnceLock::new(),
+                fact_relation_names: OnceLock::new(),
                 epistemic_provenance: Some(EpistemicProvenance {
                     reduction: "g91_tuple_compatibility",
                     literals: provenance_literals,
@@ -3339,6 +3342,7 @@ impl LogicProgram {
                 schemas,
                 rel_ids,
                 fact_arity_qualifications: OnceLock::new(),
+                fact_relation_names: OnceLock::new(),
                 epistemic_provenance: Some(EpistemicProvenance {
                     reduction: "stratified",
                     literals: provenance_literals,
@@ -3383,6 +3387,7 @@ impl LogicProgram {
                     schemas,
                     rel_ids,
                     fact_arity_qualifications: OnceLock::new(),
+                    fact_relation_names: OnceLock::new(),
                     epistemic_provenance: Some(EpistemicProvenance {
                         reduction: "wfs_gpu_recursive",
                         literals: provenance_literals,
@@ -3403,6 +3408,7 @@ impl LogicProgram {
                 schemas: clone_compilation_schemas(compiler.schemas(), scope)?,
                 rel_ids: clone_compilation_rel_ids(compiler.rel_ids(), scope)?,
                 fact_arity_qualifications: OnceLock::new(),
+                fact_relation_names: OnceLock::new(),
                 epistemic_provenance: Some(EpistemicProvenance {
                     reduction: "ordinary_recursive_modal_reduction",
                     literals: provenance_literals,
@@ -3475,6 +3481,7 @@ impl LogicProgram {
             schemas,
             rel_ids,
             fact_arity_qualifications: OnceLock::new(),
+            fact_relation_names: OnceLock::new(),
             epistemic_provenance: Some(EpistemicProvenance {
                 reduction: "epistemic_executable",
                 literals: provenance_literals,
@@ -5323,14 +5330,12 @@ impl LogicProgram {
             .map(|(name, buffer)| (name.clone(), buffer.schema().clone(), buffer.num_rows()))
             .collect::<Vec<_>>();
         input_shape.sort_by(|left, right| left.0.cmp(&right.0));
-        // Fixed authored facts need no replacement when there are no external
-        // inputs. With external inputs, fact merging can change captured source
-        // geometry, so reuse is limited to programs without authored facts.
-        // Custom iteration caps also disable cached resident owner reuse so the
-        // captured SCC iteration limit always matches `runtime_config`.
-        let reusable_source_shape = (input_shape.is_empty()
-            || self.program.facts().next().is_none())
-            && runtime_config.max_iterations == RuntimeConfig::default().max_iterations;
+        // Replacing a merged source would discard its authored rows, and its
+        // union can change size even when the caller supplies the same shape.
+        // The iteration limit is also fixed at capture time.
+        let reusable_source_shape = runtime_config.max_iterations
+            == RuntimeConfig::default().max_iterations
+            && self.resident_inputs_disjoint_from_facts(&input_shape);
 
         if let Some(diagnostic) = latency_diagnostic.as_mut() {
             diagnostic.input_setup_ns = resident_latency_elapsed_ns(input_setup_started);
@@ -5879,8 +5884,7 @@ impl LogicProgram {
             executor.register_relation(*rel_id, name);
         }
 
-        let arity_qualified_predicates = self.arity_qualified_fact_predicates();
-        let fact_rows = self.fact_rows_by_relation(arity_qualified_predicates);
+        let fact_rows = self.fact_rows_by_relation();
         // Multi-row fact-only sources must be sorted and certified before
         // resident capture. Caller inputs still need a device union.
         let directly_loaded_fact_names = fact_rows
@@ -6671,22 +6675,36 @@ impl LogicProgram {
         })
     }
 
-    fn fact_rows_by_relation<'program>(
-        &'program self,
-        arity_qualified_predicates: &BTreeSet<String>,
-    ) -> HashMap<String, Vec<&'program [Term]>> {
-        let mut rows_by_pred = HashMap::new();
-        for fact in self.program.facts() {
+    fn named_facts(&self) -> impl Iterator<Item = (String, &[Term])> {
+        let arity_qualified_predicates = self.arity_qualified_fact_predicates();
+        self.program.facts().map(move |fact| {
             let predicate = fact.head.predicate.as_str();
             let relation = if arity_qualified_predicates.contains(predicate) {
                 arity_qualified_name(predicate, fact.head.terms.len())
             } else {
                 predicate.to_string()
             };
+            (relation, fact.head.terms.as_slice())
+        })
+    }
+
+    fn resident_inputs_disjoint_from_facts(&self, input_shape: &[(String, Schema, u64)]) -> bool {
+        if input_shape.is_empty() {
+            return true;
+        }
+        let facts = self
+            .fact_relation_names
+            .get_or_init(|| self.named_facts().map(|(name, _)| name).collect());
+        input_shape.iter().all(|(name, _, _)| !facts.contains(name))
+    }
+
+    fn fact_rows_by_relation(&self) -> HashMap<String, Vec<&[Term]>> {
+        let mut rows_by_pred = HashMap::new();
+        for (relation, row) in self.named_facts() {
             rows_by_pred
                 .entry(relation)
                 .or_insert_with(Vec::new)
-                .push(fact.head.terms.as_slice());
+                .push(row);
         }
         rows_by_pred
     }
@@ -6696,8 +6714,7 @@ impl LogicProgram {
         provider: &CudaKernelProvider,
         store: &mut RelationStore,
     ) -> Result<()> {
-        let arity_qualified_predicates = self.arity_qualified_fact_predicates();
-        let rows_by_pred = self.fact_rows_by_relation(arity_qualified_predicates);
+        let rows_by_pred = self.fact_rows_by_relation();
         self.load_grouped_facts_into_store(provider, store, rows_by_pred, &BTreeSet::new())
     }
 
@@ -13411,6 +13428,169 @@ mod tests {
         );
         assert_eq!(graph.conditional_graph_launches, 1);
         Ok(())
+    }
+
+    const DISJOINT_FACT_SOURCE: &str = "
+        pred input(u32). pred fixed(u32). pred output(u32).
+        fixed(5). output(X) :- input(X). output(X) :- fixed(X). ?- output(X).
+    ";
+    const OVERLOADED_FACT_SOURCE: &str = "
+        pred item(u32). pred item(u32,u32). pred answer(u32).
+        item(5). answer(X) :- item(X). answer(X) :- item(X,Y). ?- answer(X).
+    ";
+
+    #[test]
+    fn resident_source_names_match_fact_loading_for_each_arity() -> Result<()> {
+        for (source, fixed, external) in [
+            (OVERLOADED_FACT_SOURCE, "item/1", "item/2"),
+            (
+                "pred item(u32). pred item(u32,u32). item(5,2). ?- item(X).",
+                "item/2",
+                "item/1",
+            ),
+            (DISJOINT_FACT_SOURCE, "fixed", "input"),
+        ] {
+            let program = LogicProgram::compile(source)?;
+            let shape = |name: &str| (name.to_owned(), program.schemas()[name].clone(), 2);
+            assert!(program.resident_inputs_disjoint_from_facts(&[]));
+            assert!(program.resident_inputs_disjoint_from_facts(&[shape(external)]));
+            assert!(!program.resident_inputs_disjoint_from_facts(&[shape(fixed)]));
+            assert!(!program.resident_inputs_disjoint_from_facts(&[shape(external), shape(fixed)]));
+            let names = program
+                .fact_relation_names
+                .get()
+                .expect("cached fact names");
+            assert_eq!(names.len(), 1);
+            assert!(names.contains(fixed));
+            assert_eq!(
+                names,
+                &program
+                    .fact_rows_by_relation()
+                    .into_keys()
+                    .collect::<HashSet<_>>()
+            );
+        }
+        Ok(())
+    }
+
+    fn with_resident_fact_provider(
+        check: impl FnOnce(&Arc<CudaKernelProvider>) -> Result<()>,
+    ) -> Result<()> {
+        let _lock = resident_env_lock().lock().expect("resident env lock");
+        let _env = ResidentEnvGuard::set(&[("XLOG_REQUIRE_RESIDENT_RECURSION", "1")]);
+        let Some(provider) = ground_term_encoding_test_provider() else {
+            return Ok(());
+        };
+        check(&provider)
+    }
+
+    /// Return the logical rows and number of graph executables created by this call.
+    fn resident_fact_query<const N: usize>(
+        provider: &Arc<CudaKernelProvider>,
+        program: &LogicProgram,
+        name: &str,
+        rows: &[[u32; N]],
+        config: Option<RuntimeConfig>,
+    ) -> Result<(Vec<u32>, u64)> {
+        let input = upload_u32_rows(provider, program.schemas()[name].clone(), rows)?;
+        let inputs = HashMap::from([(name.to_owned(), input)]);
+        let runtime = provider.memory().runtime().expect("CUDA runtime");
+        let captures = || {
+            runtime
+                .resident_graph_handle_lifecycle_stats()
+                .created_graph_execs
+        };
+        let before = captures();
+        let launches = runtime.conditional_graph_stats().launches;
+        let answer = match config {
+            Some(config) => program.evaluate_with_config(provider.clone(), inputs, config)?,
+            None => program.evaluate_with_options(provider.clone(), inputs, true)?,
+        };
+        assert_eq!(runtime.conditional_graph_stats().launches, launches + 1);
+        assert_eq!(answer.queries.len(), 1);
+        let mut result = provider.download_column::<u32>(&answer.queries[0].buffer, 0)?;
+        result.sort_unstable();
+        Ok((result, captures() - before))
+    }
+
+    #[test]
+    fn resident_replay_reuses_graph_for_disjoint_fact_sources() -> Result<()> {
+        with_resident_fact_provider(|provider| {
+            let program = LogicProgram::compile(DISJOINT_FACT_SOURCE)?;
+            let run =
+                |rows: &[[u32; 1]]| resident_fact_query(provider, &program, "input", rows, None);
+            assert_eq!(run(&[[2], [1]])?, (vec![1, 2, 5], 1));
+            assert_eq!(run(&[[3], [4]])?, (vec![3, 4, 5], 0));
+            assert_eq!(run(&[[4], [5]])?, (vec![4, 5], 0));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn resident_replay_rebuilds_only_for_overlapping_fact_arities() -> Result<()> {
+        with_resident_fact_provider(|provider| {
+            let program = LogicProgram::compile(OVERLOADED_FACT_SOURCE)?;
+            let binary =
+                |rows: &[[u32; 2]]| resident_fact_query(provider, &program, "item/2", rows, None);
+            let unary =
+                |rows: &[[u32; 1]]| resident_fact_query(provider, &program, "item/1", rows, None);
+            assert_eq!(binary(&[[1, 2], [3, 4]])?, (vec![1, 3, 5], 1));
+            assert_eq!(binary(&[[4, 2], [7, 4]])?, (vec![4, 5, 7], 0));
+            // Same input size, but the union with item(5) changes from two rows to three.
+            assert_eq!(unary(&[[5], [8]])?, (vec![5, 8], 1));
+            assert_eq!(unary(&[[7], [9]])?, (vec![5, 7, 9], 1));
+            assert_eq!(binary(&[[1, 2], [3, 4]])?, (vec![1, 3, 5], 0));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn resident_replay_restores_authored_rows_of_a_derived_head() -> Result<()> {
+        with_resident_fact_provider(|provider| {
+            let program = LogicProgram::compile(
+                "pred input(u32). pred output(u32). output(5). output(X) :- input(X). ?- output(X).",
+            )?;
+            for (value, created) in [(1, 1), (2, 0), (3, 0)] {
+                let step = resident_fact_query(provider, &program, "input", &[[value]], None)?;
+                assert_eq!(step, (vec![value, 5], created));
+                let cache = program
+                    .reusable_state_identity
+                    .resident_evaluation_owner
+                    .lock()
+                    .expect("resident cache lock");
+                let owner = cache.as_ref().expect("cached resident graph");
+                let seed = owner
+                    .executor
+                    .store()
+                    .get("output")
+                    .expect("restored facts");
+                assert_eq!(provider.download_column::<u32>(seed, 0)?, [5]);
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn resident_fact_replay_respects_shape_profile_and_iteration_limit() -> Result<()> {
+        with_resident_fact_provider(|provider| {
+            let program = LogicProgram::compile(DISJOINT_FACT_SOURCE)?;
+            let run = |rows: &[[u32; 1]], profile, limit| {
+                let mut config = RuntimeConfig::default();
+                config.profile = profile;
+                if let Some(limit) = limit {
+                    config = config.with_max_iterations(limit);
+                }
+                resident_fact_query(provider, &program, "input", rows, Some(config))
+            };
+            assert_eq!(run(&[[1]], false, None)?, (vec![1, 5], 1));
+            assert_eq!(run(&[[2]], false, None)?, (vec![2, 5], 0));
+            assert_eq!(run(&[[1], [2]], false, None)?, (vec![1, 2, 5], 1));
+            assert_eq!(run(&[[1], [2]], true, None)?, (vec![1, 2, 5], 1));
+            assert_eq!(run(&[[1], [2]], true, Some(9))?, (vec![1, 2, 5], 1));
+            assert_eq!(run(&[[3], [4]], true, Some(9))?, (vec![3, 4, 5], 1));
+            assert_eq!(run(&[[3], [4]], true, None)?, (vec![3, 4, 5], 0));
+            Ok(())
+        })
     }
 
     #[test]

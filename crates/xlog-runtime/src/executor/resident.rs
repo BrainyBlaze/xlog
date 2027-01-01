@@ -1612,26 +1612,24 @@ enum ResidentSourceBindingRoute {
     NormalizeEmpty,
 }
 
-fn resident_source_logical_count(cached: Option<u32>) -> Result<u64> {
-    cached.map(u64::from).ok_or_else(|| {
-        XlogError::Execution("resident source requires a cold-path cached logical row count".into())
-    })
-}
-
 fn resident_source_binding_route(
-    row_count: u64,
+    cached_count: Option<u32>,
     count_tracked: bool,
     columns_tracked: bool,
 ) -> Result<ResidentSourceBindingRoute> {
     if count_tracked && columns_tracked {
+        // The schedule reads the live count on the device, including on first capture.
         return Ok(ResidentSourceBindingRoute::Direct);
     }
-    if row_count == 0 {
-        return Ok(ResidentSourceBindingRoute::NormalizeEmpty);
+    match cached_count {
+        Some(0) => Ok(ResidentSourceBindingRoute::NormalizeEmpty),
+        Some(_) => Err(XlogError::Execution(
+            "nonempty resident source is not fully runtime tracked".into(),
+        )),
+        None => Err(XlogError::Execution(
+            "untracked resident source requires a known empty row count".into(),
+        )),
     }
-    Err(XlogError::Execution(
-        "nonempty resident source is not fully runtime tracked".into(),
-    ))
 }
 
 #[derive(Debug, Clone)]
@@ -3185,29 +3183,25 @@ impl ResidentBuild<'_> {
         if let Some(index) = self.source_aliases.get(name) {
             return Ok(ResidentBufferRef::Private(*index));
         }
-        let (row_count, count_tracked, columns_tracked, schema) = {
-            let source = self.executor.store.get(name).ok_or_else(|| {
-                XlogError::Execution(format!(
-                    "resident source {name} disappeared during planning"
-                ))
-            })?;
-            (
-                resident_source_logical_count(source.cached_row_count())?,
-                source.num_rows_device().runtime_block().is_some(),
-                source
-                    .columns()
-                    .iter()
-                    .all(|column| column.runtime_block().is_some()),
-                source.schema().clone(),
-            )
-        };
-        match resident_source_binding_route(row_count, count_tracked, columns_tracked)? {
+        let source = self.executor.store.get(name).ok_or_else(|| {
+            XlogError::Execution(format!(
+                "resident source {name} disappeared during planning"
+            ))
+        })?;
+        match resident_source_binding_route(
+            source.cached_row_count(),
+            source.num_rows_device().runtime_block().is_some(),
+            source
+                .columns()
+                .iter()
+                .all(|column| column.runtime_block().is_some()),
+        )? {
             ResidentSourceBindingRoute::Direct => {
                 self.source_names.insert(name.to_owned());
                 Ok(ResidentBufferRef::Source(name.to_owned()))
             }
             ResidentSourceBindingRoute::NormalizeEmpty => {
-                let index = self.allocate_permanent_relation(schema, 0)?;
+                let index = self.allocate_permanent_relation(source.schema().clone(), 0)?;
                 self.source_aliases.insert(name.to_owned(), index);
                 Ok(ResidentBufferRef::Private(index))
             }
@@ -7462,18 +7456,17 @@ mod tests {
         resident_phase_merge, resident_plan_relation_ids, resident_record_lifetimes,
         resident_record_scan_leaf, resident_record_schema_winner_mark, resident_record_unit_leaf,
         resident_register_schema_selection, resident_resolve_output_schema,
-        resident_semantic_trace_guard, resident_source_binding_route,
-        resident_source_logical_count, resident_source_slot_map, resident_union_fold_mode,
-        resident_validate_conditional_body_node_kinds, resident_validate_exact_reservation,
-        resident_validate_parent_graph_kinds, resident_validate_slot_assignments,
-        validate_compact_resident_node_envelope, CudaGraphNodeKind, ResidentAllocationManifest,
-        ResidentBufferRef, ResidentCapacityBound, ResidentCaptureParentKind, ResidentCapturePhase,
-        ResidentCompactDescriptorTables, ResidentCompactLogicalRegion, ResidentFilterPlan,
-        ResidentGraphDeclineReason, ResidentHeadSchemaSelection, ResidentLogicalRelation,
-        ResidentOpDescriptor, ResidentOutputSchemaPlan, ResidentOutputSchemaSelection,
-        ResidentPhaseMergeStep, ResidentPhysicalSlotPlan, ResidentProjectPlan, ResidentRecordedOp,
-        ResidentSlotAssignment, ResidentUnionFoldMode, ScalarType, Schema,
-        RESIDENT_DYNAMIC_SCHEMA_ID,
+        resident_semantic_trace_guard, resident_source_binding_route, resident_source_slot_map,
+        resident_union_fold_mode, resident_validate_conditional_body_node_kinds,
+        resident_validate_exact_reservation, resident_validate_parent_graph_kinds,
+        resident_validate_slot_assignments, validate_compact_resident_node_envelope,
+        CudaGraphNodeKind, ResidentAllocationManifest, ResidentBufferRef, ResidentCapacityBound,
+        ResidentCaptureParentKind, ResidentCapturePhase, ResidentCompactDescriptorTables,
+        ResidentCompactLogicalRegion, ResidentFilterPlan, ResidentGraphDeclineReason,
+        ResidentHeadSchemaSelection, ResidentLogicalRelation, ResidentOpDescriptor,
+        ResidentOutputSchemaPlan, ResidentOutputSchemaSelection, ResidentPhaseMergeStep,
+        ResidentPhysicalSlotPlan, ResidentProjectPlan, ResidentRecordedOp, ResidentSlotAssignment,
+        ResidentUnionFoldMode, ScalarType, Schema, RESIDENT_DYNAMIC_SCHEMA_ID,
     };
     use std::collections::{BTreeMap, HashMap, HashSet};
     use xlog_core::RelId;
@@ -8006,19 +7999,23 @@ mod tests {
     }
 
     #[test]
-    fn empty_untracked_sources_are_normalized_before_slot_binding() {
-        let logical_count = resident_source_logical_count(Some(0)).unwrap();
-        assert_eq!(
-            resident_source_binding_route(logical_count, false, false).unwrap(),
-            super::ResidentSourceBindingRoute::NormalizeEmpty
-        );
-        assert_eq!(
-            resident_source_binding_route(0, true, true).unwrap(),
-            super::ResidentSourceBindingRoute::Direct
-        );
-        assert!(resident_source_binding_route(1, false, true).is_err());
-        assert!(resident_source_binding_route(1, true, false).is_err());
-        assert!(resident_source_logical_count(None).is_err());
+    fn tracked_sources_bind_without_readback_and_untracked_sources_require_known_emptiness() {
+        use super::ResidentSourceBindingRoute::{Direct, NormalizeEmpty};
+
+        for cached in [None, Some(0), Some(1)] {
+            assert_eq!(
+                resident_source_binding_route(cached, true, true).unwrap(),
+                Direct
+            );
+        }
+        for (count, columns) in [(false, false), (true, false), (false, true)] {
+            assert_eq!(
+                resident_source_binding_route(Some(0), count, columns).unwrap(),
+                NormalizeEmpty
+            );
+            assert!(resident_source_binding_route(None, count, columns).is_err());
+            assert!(resident_source_binding_route(Some(1), count, columns).is_err());
+        }
     }
 
     #[test]

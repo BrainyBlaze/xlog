@@ -2093,6 +2093,18 @@ impl DeviceMemoryAccess {
     pub(crate) fn context(&self) -> usize {
         self.storage.stream.context().cu_ctx() as usize
     }
+
+    pub(crate) fn validate_copy_to(
+        &self,
+        destination: &Self,
+    ) -> crate::device_runtime::ResourceResult<()> {
+        self.range
+            .validate_copy_to(self.context(), destination.range, destination.context())
+    }
+
+    pub(crate) fn conflicts(&self, other: &Self) -> bool {
+        self.context() == other.context() && self.range.conflicts(other.range)
+    }
 }
 
 impl<T> DeviceMemoryView<T> {
@@ -2459,11 +2471,9 @@ impl MemoryEnqueue<'_> {
         self.validate_native_context(destination)?;
         let source_context = source.stream().context().cu_ctx();
         let destination_context = destination.stream().context().cu_ctx();
-        source.access(Access::Read)?.range.validate_copy_to(
-            source_context as usize,
-            destination.access(Access::Write)?.range,
-            destination_context as usize,
-        )?;
+        source
+            .access(Access::Read)?
+            .validate_copy_to(&destination.access(Access::Write)?)?;
         if source_context == destination_context {
             self.owner
                 .stream

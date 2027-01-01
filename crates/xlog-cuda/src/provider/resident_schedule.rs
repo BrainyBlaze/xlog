@@ -16,7 +16,8 @@ use crate::cuda_graph::{
 use crate::device_runtime::{StreamId, XlogDeviceRuntime};
 use crate::launch::{EnqueuedLaunch, LaunchEnqueueError, LaunchRecorder};
 use crate::memory::{
-    CudaBuffer, GpuMemoryReservation, RuntimeAllocationIdentity, TrackedCudaSlice,
+    validate_logical_row_count, CudaBuffer, GpuMemoryReservation, RuntimeAllocationIdentity,
+    TrackedCudaSlice,
 };
 
 const RESIDENT_SCHEDULE_MAX_ARITY: usize = 17;
@@ -288,6 +289,7 @@ pub struct ResidentRelationSlot {
     pub relation: ResidentRelationView,
     pub generation: u32,
     pub flags: u32,
+    /// Host metadata only. Source slots always read their device count.
     pub initial_count: u32,
     pub schema_tag: u32,
 }
@@ -643,18 +645,20 @@ pub enum ResidentScheduleSlotBinding<'a> {
     },
 }
 
+// Source slots are never initialized from the descriptor. Keep the known
+// count for host validation, and leave the initialization field zero when
+// only the device knows the length. The schedule checks the live count.
+fn source_initial_count(buffer: &CudaBuffer) -> Result<u32> {
+    let Some(count) = buffer.cached_row_count() else {
+        return Ok(0);
+    };
+    validate_logical_row_count(buffer.num_rows(), count as usize)?;
+    Ok(count)
+}
+
 impl<'a> ResidentScheduleSlotBinding<'a> {
     pub fn source(buffer: &'a CudaBuffer, generation: u32) -> Result<Self> {
-        let initial_count = buffer.cached_row_count().ok_or_else(|| {
-            XlogError::Kernel(
-                "resident schedule source requires a cold-path cached logical row count".into(),
-            )
-        })?;
-        if u64::from(initial_count) > buffer.num_rows() {
-            return Err(XlogError::Kernel(
-                "resident schedule source count exceeds capacity".into(),
-            ));
-        }
+        let initial_count = source_initial_count(buffer)?;
         Ok(Self::Source {
             buffer,
             generation,
@@ -777,17 +781,7 @@ impl<'a> ResidentScheduleExternalBindings<'a> {
 
 impl<'a> ResidentScheduleRelation<'a> {
     pub fn source(buffer: &'a CudaBuffer, generation: u32) -> Result<Self> {
-        let initial_count = buffer.cached_row_count().ok_or_else(|| {
-            XlogError::Kernel(
-                "resident schedule source requires a cold-path cached logical row count".into(),
-            )
-        })?;
-        if u64::from(initial_count) > buffer.num_rows() {
-            return Err(XlogError::Kernel(format!(
-                "resident schedule source count {initial_count} exceeds capacity {}",
-                buffer.num_rows()
-            )));
-        }
+        let initial_count = source_initial_count(buffer)?;
         Ok(Self::Source {
             buffer,
             generation,
@@ -6372,44 +6366,75 @@ mod tests {
         drop(unit_graph);
         assert_eq!(unit_output.cached_row_count(), Some(1));
 
-        let scan_schema = schema("scan", &[ScalarType::U32]);
-        let scan_source = buffer(&provider, scan_schema, &[vec![3, 5, 8]]);
-        let scan_relations =
-            vec![super::ResidentScheduleRelation::source(&scan_source, 9).expect("Scan source")];
-        let scan_op = super::ResidentOpDescriptor::scan(471, 0, 9);
-        let scan_schedule = provider
-            .prepare_resident_schedule(
-                scan_relations,
-                &[scan_op],
-                &[wave],
-                &[super::ResidentRegionDescriptor {
-                    op_id: 470,
-                    ..region
-                }],
-                &[],
-                &[],
-                &[0],
-            )
-            .expect("prepare Scan schedule");
-        let scan_stream = provider
-            .device()
-            .inner()
-            .stream()
-            .fork()
-            .expect("Scan stream");
-        let mut scan_graph = provider
-            .capture_resident_schedule(scan_schedule, 0, scan_stream)
-            .expect("capture Scan schedule");
-        scan_graph.launch().expect("launch Scan schedule");
-        let scan_receipt = scan_graph
-            .synchronize_and_observe()
-            .expect("observe Scan schedule");
-        assert_eq!(
-            scan_receipt.status.code,
-            ResidentTerminalCode::Success as u32
+        let scan = |scan_source: &CudaBuffer| {
+            let scan_relations =
+                vec![super::ResidentScheduleRelation::source(scan_source, 9).expect("Scan source")];
+            let scan_op = super::ResidentOpDescriptor::scan(471, 0, 9);
+            let scan_schedule = provider
+                .prepare_resident_schedule(
+                    scan_relations,
+                    &[scan_op],
+                    &[wave],
+                    &[super::ResidentRegionDescriptor {
+                        op_id: 470,
+                        ..region
+                    }],
+                    &[],
+                    &[],
+                    &[0],
+                )
+                .expect("prepare Scan schedule");
+            let scan_stream = provider
+                .device()
+                .inner()
+                .stream()
+                .fork()
+                .expect("Scan stream");
+            let mut scan_graph = provider
+                .capture_resident_schedule(scan_schedule, 0, scan_stream)
+                .expect("capture Scan schedule");
+            scan_graph.launch().expect("launch Scan schedule");
+            scan_graph
+                .synchronize_and_observe()
+                .expect("observe Scan schedule")
+        };
+
+        let mut source = buffer(
+            &provider,
+            schema("scan", &[ScalarType::U32]),
+            &[vec![3, 5, 8]],
         );
-        assert_eq!(scan_receipt.counts, vec![3]);
-        assert_eq!(scan_source.cached_row_count(), Some(3));
+        provider.reset_untracked_metadata_dtoh_count();
+        for cached in [Some(3), None] {
+            if cached.is_none() {
+                source.invalidate_cached_row_count();
+            }
+            super::ResidentScheduleSlotBinding::source(&source, 9).expect("tracked Scan source");
+            let receipt = scan(&source);
+            assert_eq!(receipt.status.code, ResidentTerminalCode::Success as u32);
+            assert_eq!(receipt.counts, vec![3]);
+            assert_eq!(source.cached_row_count(), cached);
+        }
+
+        // The device still holds three rows. Even a bare Scan must report
+        // overflow before a caller can mistake its count for a valid result.
+        source.set_row_capacity(2);
+        let receipt = scan(&source);
+        assert_eq!(
+            receipt.status.code,
+            ResidentTerminalCode::ResourceExhausted as u32
+        );
+        assert_eq!(
+            receipt.status.resource_code,
+            ResidentResourceCode::InputRows as u32
+        );
+        assert_eq!((receipt.status.required, receipt.status.capacity), (3, 2));
+        assert_eq!(source.cached_row_count(), None);
+        assert_eq!(provider.untracked_metadata_dtoh_count(), 0);
+
+        source.set_cached_row_count_if_unset(3);
+        assert!(super::ResidentScheduleSlotBinding::source(&source, 9).is_err());
+        assert!(super::ResidentScheduleRelation::source(&source, 9).is_err());
     }
 
     #[test]

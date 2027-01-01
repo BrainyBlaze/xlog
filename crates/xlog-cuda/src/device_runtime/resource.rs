@@ -1958,7 +1958,7 @@ impl MemoryUse {
             && other.start < self.end
     }
 
-    fn conflicts(self, other: Self) -> bool {
+    pub(crate) fn conflicts(self, other: Self) -> bool {
         self.overlaps(other) && (self.access.writes() || other.access.writes())
     }
 }

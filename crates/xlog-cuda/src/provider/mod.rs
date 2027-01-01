@@ -2671,30 +2671,7 @@ impl CudaKernelProvider {
                 "resident source replacement changes captured shape or set semantics".into(),
             ));
         }
-        for (source_column, target_column) in source.columns().iter().zip(target.columns_mut()) {
-            if source_column.num_bytes() == 0 {
-                continue;
-            }
-            self.device
-                .inner()
-                .dtod_copy(source_column, target_column)
-                .map_err(|error| {
-                    XlogError::Kernel(format!("resident source copy failed: {error}"))
-                })?;
-        }
-        self.device
-            .inner()
-            .dtod_copy(source.num_rows_device(), target.num_rows_device_mut())
-            .map_err(|error| {
-                XlogError::Kernel(format!("resident source count copy failed: {error}"))
-            })?;
-        if let Some(source_rows) = source.cached_row_count() {
-            target.set_cached_row_count_after_device_copy(source_rows);
-        } else {
-            target.invalidate_cached_row_count();
-        }
-        target.certify_canonical_full_row_set();
-        Ok(())
+        self.copy_buffer_contents(source, target)
     }
 
     fn upload_device_row_count(&self, row_count: u32) -> Result<TrackedCudaSlice<u32>> {
@@ -3506,6 +3483,289 @@ mod tests {
         assert_eq!(device_rows as u32, count);
     }
 
+    fn logical_copy_provider() -> Option<(CudaKernelProvider, Arc<XlogDeviceRuntime>)> {
+        let provider = create_test_provider_with_runtime();
+        if provider.is_none() {
+            assert_ne!(
+                std::env::var("XLOG_REQUIRE_CUDA").as_deref(),
+                Ok("1"),
+                "CUDA initialization failed"
+            );
+            eprintln!("Skipping test: no CUDA device available");
+        }
+        provider
+    }
+
+    // Leave spare capacity uninitialized so initcheck detects any tail read.
+    fn ordered_copy_input(provider: &CudaKernelProvider, ids: &[u64], cached: bool) -> CudaBuffer {
+        let flags: Vec<u8> = ids.iter().map(|id| (id & 1) as u8).collect();
+        let schema = Schema::new(vec![
+            ("id".to_string(), ScalarType::U64),
+            ("flag".to_string(), ScalarType::Bool),
+        ]);
+        let mut columns = Vec::new();
+        for (bytes, capacity) in [(bytemuck::cast_slice(ids), 32), (flags.as_slice(), 4)] {
+            let mut column = provider.memory().alloc::<u8>(capacity).unwrap();
+            if !bytes.is_empty() {
+                provider
+                    .device()
+                    .inner()
+                    .htod_sync_copy_into(bytes, &mut column)
+                    .unwrap();
+            }
+            columns.push(column.into());
+        }
+        let rows = ids.len() as u32;
+        let count = provider.upload_device_row_count(rows).unwrap();
+        let mut buffer = CudaBuffer::from_columns(columns, 4, count, schema);
+        if cached {
+            buffer.set_cached_row_count_if_unset(rows);
+        }
+        buffer.certify_canonical_col0_strictly_ascending();
+        buffer
+    }
+
+    fn assert_copied_rows(
+        provider: &CudaKernelProvider,
+        buffer: &CudaBuffer,
+        ids: &[u64],
+        cached: bool,
+    ) {
+        assert_eq!(buffer.num_rows(), 4);
+        assert_eq!(
+            buffer.cached_row_count(),
+            cached.then_some(ids.len() as u32)
+        );
+        assert!(buffer.canonical_col0_strictly_ascending());
+        assert!(buffer.canonical_full_row_set_certified());
+        let mut count = [0u32];
+        provider
+            .device()
+            .inner()
+            .dtoh_sync_copy_into(buffer.num_rows_device(), &mut count)
+            .unwrap();
+        assert_eq!(count[0] as usize, ids.len());
+        assert_eq!(provider.download_column::<u64>(buffer, 0).unwrap(), ids);
+        let flags: Vec<_> = ids.iter().map(|id| id & 1 != 0).collect();
+        assert_eq!(provider.download_column::<bool>(buffer, 1).unwrap(), flags);
+    }
+
+    #[test]
+    fn clone_and_overwrite_preserve_capacity_and_copy_only_live_rows() {
+        let Some((provider, _)) = logical_copy_provider() else {
+            return;
+        };
+        let mut expected = [10u64, 20, 30, 40];
+        let mut target = ordered_copy_input(&provider, &expected, true);
+        let addresses = |buffer: &CudaBuffer| {
+            [
+                *buffer.column(0).unwrap().device_ptr(),
+                *buffer.column(1).unwrap().device_ptr(),
+                *buffer.num_rows_device().device_ptr(),
+            ]
+        };
+        let original = addresses(&target);
+        for cached in [false, true] {
+            for ids in [&[7u64, u64::MAX][..], &[], &[2, 4, 9, 11], &[5]] {
+                let source = ordered_copy_input(&provider, ids, cached);
+                provider.reset_host_transfer_stats();
+                provider.reset_untracked_metadata_dtoh_count();
+                let cloned = provider.clone_buffer(&source).unwrap();
+                for (src, dst) in addresses(&source).iter().zip(addresses(&cloned)) {
+                    assert_ne!(*src, dst);
+                }
+                provider.memory().reset_alloc_count();
+                provider
+                    .overwrite_resident_source(&mut target, &source)
+                    .unwrap();
+                assert_eq!(addresses(&target), original);
+                assert_eq!(provider.memory().alloc_count(), 0);
+                assert_eq!(
+                    source.cached_row_count(),
+                    cached.then_some(ids.len() as u32)
+                );
+                assert_eq!(provider.host_transfer_stats().dtoh_calls, 0);
+                let verify = std::env::var("XLOG_DEBUG_VERIFY_CLONES").as_deref() == Ok("1");
+                assert_eq!(
+                    provider.untracked_metadata_dtoh_count(),
+                    u64::from(verify && !cached)
+                );
+                assert_copied_rows(&provider, &cloned, ids, cached);
+                assert_copied_rows(&provider, &target, ids, cached);
+
+                // All target rows were initialized before the first overwrite.
+                // Bytes beyond the replaced prefix must keep their old values.
+                expected[..ids.len()].copy_from_slice(ids);
+                let mut actual = [0u64; 4];
+                provider
+                    .device()
+                    .inner()
+                    .dtoh_sync_copy_into(
+                        target.column(0).unwrap(),
+                        bytemuck::cast_slice_mut(&mut actual),
+                    )
+                    .unwrap();
+                assert_eq!(actual, expected);
+            }
+        }
+        let alias = provider.retain_buffer_shallow(&target).unwrap();
+        assert_copy_alias_rejected(&provider, &mut target, &alias);
+        assert_copied_rows(&provider, &target, &[5], true);
+        let mut invalid = ordered_copy_input(&provider, &[1], false);
+        invalid.set_cached_row_count_if_unset(5);
+        assert!(provider.clone_buffer(&invalid).is_err());
+        assert!(provider
+            .overwrite_resident_source(&mut target, &invalid)
+            .is_err());
+        assert_eq!(addresses(&target), original);
+        assert_copied_rows(&provider, &target, &[5], true);
+        invalid.set_row_capacity(5);
+        assert!(provider.clone_buffer(&invalid).is_err());
+        invalid.set_row_capacity(0);
+        invalid.set_cached_row_count_if_unset(1);
+        assert!(provider.clone_buffer(&invalid).is_err());
+    }
+
+    fn assert_copy_alias_rejected(
+        provider: &CudaKernelProvider,
+        target: &mut CudaBuffer,
+        source: &CudaBuffer,
+    ) {
+        let count = target.cached_row_count().unwrap();
+        let ordered = target.canonical_col0_strictly_ascending();
+        for cached in [true, false] {
+            if !cached {
+                source.invalidate_cached_row_count();
+            }
+            assert_eq!(source.cached_row_count().is_some(), cached);
+            let error = provider
+                .overwrite_resident_source(target, source)
+                .unwrap_err();
+            assert!(error.to_string().contains("overlap"), "{error}");
+            assert_eq!(target.cached_row_count(), Some(count));
+            assert!(target.canonical_full_row_set_certified());
+            assert_eq!(target.canonical_col0_strictly_ascending(), ordered);
+        }
+    }
+
+    #[test]
+    fn resident_source_rejects_partial_aliases_before_the_first_write() {
+        let Some((provider, _)) = logical_copy_provider() else {
+            return;
+        };
+        let mut target = ordered_copy_input(&provider, &[10, 20], true);
+        let mut retained = provider.retain_buffer_shallow(&target).unwrap();
+        let mut late = ordered_copy_input(&provider, &[60, 70], true);
+        std::mem::swap(&mut late.columns_mut()[1], &mut retained.columns_mut()[1]);
+        late.certify_canonical_col0_strictly_ascending();
+        assert_copy_alias_rejected(&provider, &mut target, &late);
+        assert_copied_rows(&provider, &target, &[10, 20], true);
+
+        let mut count_only = ordered_copy_input(&provider, &[13, 17], true);
+        *count_only.num_rows_device_mut() = target.num_rows_device().retain();
+        count_only.set_cached_row_count_if_unset(2);
+        count_only.certify_canonical_col0_strictly_ascending();
+        assert_copy_alias_rejected(&provider, &mut target, &count_only);
+        assert_copied_rows(&provider, &target, &[10, 20], true);
+
+        let empty = ordered_copy_input(&provider, &[], true);
+        provider
+            .overwrite_resident_source(&mut target, &empty)
+            .unwrap();
+        let empty_alias = provider.retain_buffer_shallow(&target).unwrap();
+        assert_copy_alias_rejected(&provider, &mut target, &empty_alias);
+        assert_copied_rows(&provider, &target, &[], true);
+        let fresh = ordered_copy_input(&provider, &[9], false);
+        provider
+            .overwrite_resident_source(&mut target, &fresh)
+            .unwrap();
+        assert_copied_rows(&provider, &target, &[9], false);
+
+        let mut truth = provider
+            .buffer_from_columns(Vec::new(), 1, Schema::new(Vec::new()))
+            .unwrap();
+        let alias = provider.retain_buffer_shallow(&truth).unwrap();
+        assert_copy_alias_rejected(&provider, &mut truth, &alias);
+    }
+
+    #[test]
+    fn resident_source_distinguishes_crossed_columns_from_shared_reads() {
+        let Some((provider, _)) = logical_copy_provider() else {
+            return;
+        };
+        let columns = |a: u32, b: u32| {
+            let schema = Schema::new(vec![
+                ("a".into(), ScalarType::U32),
+                ("b".into(), ScalarType::U32),
+            ]);
+            provider
+                .create_buffer_from_u32_columns(&[&[a], &[b]], schema)
+                .unwrap()
+        };
+        let mut target = columns(1, 2);
+        let mut crossed = provider.retain_buffer_shallow(&target).unwrap();
+        crossed.columns_mut().swap(0, 1);
+        *crossed.num_rows_device_mut() = provider.upload_device_row_count(1).unwrap();
+        crossed.set_cached_row_count_if_unset(1);
+        crossed.certify_canonical_col0_strictly_ascending();
+        assert_copy_alias_rejected(&provider, &mut target, &crossed);
+        assert_eq!(read_buffer_u32(&provider, &target, 0), [1]);
+        assert_eq!(read_buffer_u32(&provider, &target, 1), [2]);
+
+        let mut source = columns(7, 8);
+        let mut repeated = provider.retain_buffer_shallow(&source).unwrap();
+        std::mem::swap(&mut source.columns_mut()[1], &mut repeated.columns_mut()[0]);
+        source.certify_canonical_col0_strictly_ascending();
+        provider
+            .overwrite_resident_source(&mut target, &source)
+            .unwrap();
+        assert_eq!(read_buffer_u32(&provider, &target, 0), [7]);
+        assert_eq!(read_buffer_u32(&provider, &target, 1), [7]);
+
+        // A shared read is valid, but that same layout cannot receive two writes.
+        assert_copy_alias_rejected(&provider, &mut source, &columns(8, 9));
+        assert_eq!(read_buffer_u32(&provider, &source, 0), [7]);
+        assert_eq!(read_buffer_u32(&provider, &source, 1), [7]);
+    }
+
+    #[test]
+    fn device_counted_clone_waits_for_column_and_count_producers() {
+        let Some((provider, runtime)) = logical_copy_provider() else {
+            return;
+        };
+        let pool = runtime.stream_pool();
+        let writer = pool.resolve(pool.acquire().unwrap()).unwrap();
+        assert_ne!(
+            writer.cu_stream(),
+            provider.device().inner().stream().cu_stream()
+        );
+        let mut source = ordered_copy_input(&provider, &[], false);
+        let ids = [2u64, u64::MAX];
+        let mut id_upload = provider
+            .htod_async_copy_into_tracked_on_stream(
+                &writer,
+                bytemuck::cast_slice(&ids),
+                &mut source.columns_mut()[0],
+            )
+            .unwrap();
+        let mut flag_upload = provider
+            .htod_async_copy_into_tracked_on_stream(
+                &writer,
+                &[0u8, 1],
+                &mut source.columns_mut()[1],
+            )
+            .unwrap();
+        let mut count_upload = provider
+            .htod_async_copy_into_tracked_on_stream(&writer, &[2u32], source.num_rows_device_mut())
+            .unwrap();
+        source.certify_canonical_col0_strictly_ascending();
+        let copy = provider.clone_buffer(&source).unwrap();
+        id_upload.resolve().unwrap();
+        flag_upload.resolve().unwrap();
+        count_upload.resolve().unwrap();
+        assert_copied_rows(&provider, &copy, &ids, false);
+    }
+
     #[test]
     fn test_clone_buffer_preserves_device_count() {
         let provider = match create_test_provider() {
@@ -3614,7 +3874,17 @@ mod tests {
         );
         assert_eq!(provider.host_transfer_stats().dtoh_calls, 0);
         assert_eq!(provider.untracked_metadata_dtoh_count(), 0);
-        assert_eq!(provider.memory().alloc_count(), 2);
+        assert_eq!(provider.memory().alloc_count(), 0);
+        assert_eq!(result.cached_row_count(), None);
+        assert_eq!(
+            result.column(0).unwrap().device_ptr(),
+            cold_set.column(0).unwrap().device_ptr()
+        );
+        assert_eq!(
+            result.num_rows_device().device_ptr(),
+            cold_set.num_rows_device().device_ptr()
+        );
+        drop(cold_set);
         assert!(result.canonical_full_row_set_certified());
         assert_eq!(read_buffer_u32(&provider, &result, 0), vec![1, 2, 3]);
     }

@@ -2144,54 +2144,13 @@ impl Executor {
             .create_empty_buffer_retaining(template, schema)
     }
 
-    /// Clone a buffer (device-to-device copy)
+    /// Empty buffers can reuse their backing. A contradictory host count
+    /// still has to go through the provider's bounds check.
     fn clone_buffer(&self, buffer: &CudaBuffer) -> Result<CudaBuffer> {
-        if buffer.is_empty() {
+        if buffer.is_empty() && matches!(buffer.cached_row_count(), None | Some(0)) {
             return self.create_empty_buffer(buffer.schema().clone());
         }
-
-        let mut result_columns = Vec::with_capacity(buffer.arity());
-
-        for col_idx in 0..buffer.arity() {
-            let col_type_size = buffer
-                .schema()
-                .column_type(col_idx)
-                .map(|t| t.size_bytes())
-                .unwrap_or(4);
-            let bytes = (buffer.num_rows() as usize) * col_type_size;
-
-            if let Some(src_col) = buffer.column(col_idx) {
-                let mut dst_col = self.provider.memory().alloc::<u8>(bytes)?;
-                if bytes > 0 {
-                    self.provider
-                        .device()
-                        .inner()
-                        .dtod_copy(src_col, &mut dst_col)
-                        .map_err(|e| {
-                            XlogError::Execution(format!("Failed to clone column on device: {}", e))
-                        })?;
-                }
-                result_columns.push(dst_col.into());
-            }
-        }
-
-        let d_num_rows = self.clone_device_row_count(buffer)?;
-        let cloned = match buffer.cached_row_count() {
-            Some(row_count) => CudaBuffer::from_columns_with_host_count(
-                result_columns,
-                buffer.num_rows(),
-                d_num_rows,
-                buffer.schema().clone(),
-                row_count,
-            ),
-            None => CudaBuffer::from_columns(
-                result_columns,
-                buffer.num_rows(),
-                d_num_rows,
-                buffer.schema().clone(),
-            ),
-        };
-        Ok(cloned)
+        self.provider.clone_buffer(buffer)
     }
 
     fn clone_device_row_count(&self, buffer: &CudaBuffer) -> Result<TrackedCudaSlice<u32>> {
@@ -2492,7 +2451,7 @@ mod tests {
         };
         let executor = Executor::new(provider);
         let schema = Schema::new(vec![("value".to_string(), ScalarType::U32)]);
-        let values = [10u32, 20, 99];
+        let values = [10u32, 20];
         let bytes: Vec<u8> = values
             .iter()
             .flat_map(|value| value.to_le_bytes())
@@ -2500,7 +2459,7 @@ mod tests {
         let mut column = executor
             .provider
             .memory()
-            .alloc::<u8>(bytes.len())
+            .alloc::<u8>(3 * std::mem::size_of::<u32>())
             .expect("column allocation");
         executor
             .provider
@@ -2508,30 +2467,47 @@ mod tests {
             .inner()
             .htod_sync_copy_into(&bytes, &mut column)
             .expect("column upload");
-        let source = CudaBuffer::from_columns_with_host_count(
+        let mut source = CudaBuffer::from_columns_with_host_count(
             vec![column.into()],
-            values.len() as u64,
+            3,
             device_row_count(&executor, 2),
             schema,
             2,
         );
+        source.certify_canonical_col0_strictly_ascending();
 
         executor.provider.reset_host_transfer_stats();
         let cloned = executor.clone_buffer(&source).expect("device clone");
         let clone_transfers = executor.provider.host_transfer_stats();
 
+        assert_eq!(cloned.num_rows(), 3);
+        assert!(cloned.canonical_col0_strictly_ascending());
         assert_eq!(cloned.cached_row_count(), Some(2));
         assert_eq!(clone_transfers.dtoh_calls, 0);
         assert_eq!(read_buffer_u32(&executor, &cloned, 0), vec![10, 20]);
 
-        let uncached = create_test_buffer(&executor, &[30, 40], "value");
+        let mut uncached = source;
+        uncached.set_row_capacity(3);
+        uncached.certify_canonical_col0_strictly_ascending();
         assert_eq!(uncached.cached_row_count(), None);
         executor.provider.reset_host_transfer_stats();
         let uncached_clone = executor
             .clone_buffer(&uncached)
             .expect("uncached device clone");
+        assert_eq!(uncached_clone.num_rows(), 3);
+        assert!(uncached_clone.canonical_col0_strictly_ascending());
         assert_eq!(uncached_clone.cached_row_count(), None);
         assert_eq!(executor.provider.host_transfer_stats().dtoh_calls, 0);
+        assert_eq!(read_buffer_u32(&executor, &uncached_clone, 0), vec![10, 20]);
+
+        let invalid = CudaBuffer::from_columns_with_host_count(
+            Vec::new(),
+            0,
+            device_row_count(&executor, 1),
+            Schema::new(Vec::new()),
+            1,
+        );
+        assert!(executor.clone_buffer(&invalid).is_err());
     }
 
     fn read_buffer_u32(executor: &Executor, buffer: &CudaBuffer, col: usize) -> Vec<u32> {
