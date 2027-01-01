@@ -124,6 +124,9 @@ pub struct IlpSoftEnsembleVjpDevice {
     pub grad_fact_probs: TrackedCudaSlice<f64>,
     /// Exclusive prefix offsets into `grad_fact_probs` per input relation (`len == C + 1`).
     pub relation_offsets: Vec<u32>,
+    /// Retained asynchronous H2D metadata upload; keep alive until outputs are consumed or dropped
+    /// so no host wait runs before the call returns.
+    pub metadata_upload: Option<crate::tensor::RetainedHostUpload>,
 }
 
 /// Device-resident request for [`CudaKernelProvider::ilp_soft_ensemble_fit_device_f64`].
@@ -164,6 +167,9 @@ pub struct IlpSoftEnsembleFitDevice {
     pub initial_loss: TrackedCudaSlice<f64>,
     /// Scalar final objective `bce_loss + l1_loss` on device (`len == 1`).
     pub final_loss: TrackedCudaSlice<f64>,
+    /// Retained asynchronous H2D metadata upload; keep alive until outputs are consumed or dropped
+    /// so no host wait runs before the call returns.
+    pub metadata_upload: Option<crate::tensor::RetainedHostUpload>,
 }
 
 #[derive(Clone, Copy)]
@@ -251,6 +257,7 @@ struct PreparedSoftEnsemblePack {
     cand_arg1_buf: TrackedCudaSlice<u8>,
     cand_probs_buf: TrackedCudaSlice<u8>,
     meta_buf: TrackedCudaSlice<u32>,
+    meta_upload: Option<crate::tensor::RetainedHostUpload>,
     cand_offsets_host: Vec<u32>,
     cand_rows: Vec<u32>,
     copies: Vec<SoftCandidateCopyViews>,
@@ -775,22 +782,31 @@ impl super::CudaKernelProvider {
             Vec::new()
         };
 
-        let mut meta_host = Vec::with_capacity(cand_offsets_host.len() + spec.topologies.len() * 3);
-        meta_host.extend_from_slice(&cand_offsets_host);
-        if include_copies {
+        let (meta_buf, meta_upload) = if include_copies {
+            let mut meta_host =
+                Vec::with_capacity(cand_offsets_host.len() + spec.topologies.len() * 3);
+            meta_host.extend_from_slice(&cand_offsets_host);
             meta_host.extend_from_slice(spec.topologies);
             meta_host.extend_from_slice(spec.left_idx);
             meta_host.extend_from_slice(spec.right_idx);
-        }
-        let mut meta_buf = self.memory.alloc::<u32>(meta_host.len())?;
-        self.htod_sync_copy_into_tracked_on_stream(cu_stream, &meta_host, &mut meta_buf)
-            .map_err(|e| XlogError::Kernel(format!("{op_name}: h2d metadata: {e}")))?;
+            let mut meta_buf = self.memory.alloc::<u32>(meta_host.len())?;
+            let upload = self
+                .htod_async_copy_into_tracked_on_stream(cu_stream, &meta_host, &mut meta_buf)
+                .map_err(|e| XlogError::Kernel(format!("{op_name}: h2d metadata: {e}")))?;
+            (
+                meta_buf,
+                Some(crate::tensor::RetainedHostUpload::from_u32(upload)),
+            )
+        } else {
+            (self.memory.alloc::<u32>(0)?, None)
+        };
 
         Ok(PreparedSoftEnsemblePack {
             cand_arg0_buf,
             cand_arg1_buf,
             cand_probs_buf,
             meta_buf,
+            meta_upload,
             cand_offsets_host,
             cand_rows,
             copies,
@@ -1104,6 +1120,7 @@ impl super::CudaKernelProvider {
                 grad_rule_logits,
                 grad_fact_probs,
                 relation_offsets: pack.cand_offsets_host,
+                metadata_upload: pack.meta_upload,
             });
         }
 
@@ -1269,6 +1286,7 @@ impl super::CudaKernelProvider {
             grad_rule_logits,
             grad_fact_probs,
             relation_offsets: pack.cand_offsets_host,
+            metadata_upload: pack.meta_upload,
         })
     }
 
@@ -1381,6 +1399,7 @@ impl super::CudaKernelProvider {
             rule_weights: bufs.rule_weights,
             initial_loss: bufs.initial_loss,
             final_loss: bufs.final_loss,
+            metadata_upload: pack.and_then(|p| p.meta_upload),
         })
     }
 

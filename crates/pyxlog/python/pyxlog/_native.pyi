@@ -3122,6 +3122,13 @@ class _SoftEnsembleKwargs(TypedDict, total=False):
 class _SoftEnsembleDeviceKwargs(_SoftEnsembleKwargs, total=False):
     device: int
 
+class _SoftEnsembleVjpKwargs(_SoftEnsembleKwargs, total=False):
+    return_dlpack_outputs: bool
+    backend: Literal["auto", "gpu", "cpu"]
+
+class _SoftEnsembleVjpDeviceKwargs(_SoftEnsembleVjpKwargs, total=False):
+    device: int
+
 class _FitSoftEnsembleKwargs(TypedDict, total=False):
     initial_logits: Any | None
     semantics: str
@@ -3129,6 +3136,8 @@ class _FitSoftEnsembleKwargs(TypedDict, total=False):
     learning_rate: float
     steps: int
     l1_penalty: float
+    return_dlpack_outputs: bool
+    backend: Literal["auto", "gpu", "cpu"]
 
 class _FitSoftEnsembleDeviceKwargs(_FitSoftEnsembleKwargs, total=False):
     device: int
@@ -3516,10 +3525,16 @@ class CompiledIlpProgram:
         rules: Any,
         rule_logits: Any,
         upstream_grad_pred: Any,
-        **kwargs: Unpack[_SoftEnsembleKwargs],
+        **kwargs: Unpack[_SoftEnsembleVjpKwargs],
     ) -> dict[str, Any]:
         """Evaluate a weighted Noisy-OR ensemble across ``(arg0, arg1)`` query pairs and
-        propagate an upstream cotangent ``dL/dpred[q]`` into rule and fact gradients."""
+        propagate an upstream cotangent ``dL/dpred[q]`` into rule and fact gradients.
+
+        ``backend="auto"`` selects GPU when any input is DLPack or ``return_dlpack_outputs=True``;
+        GPU strictly requires ``uint64`` entity IDs and ``float64`` floats (use ``backend="cpu"``
+        for host widening of ``i64/i32/u32`` or ``f32`` DLPack tensors). ``return_dlpack_outputs=True``
+        returns stream-ordered DLPack views and retains imported inputs until outputs drop.
+        """
         ...
 
     def fit_soft_rule_ensemble(
@@ -3529,7 +3544,14 @@ class CompiledIlpProgram:
         rules: Any,
         **kwargs: Unpack[_FitSoftEnsembleKwargs],
     ) -> dict[str, Any]:
-        """Optimize rule logits of a soft 2-body rule ensemble with Adam over smoothed BCE + L1."""
+        """Optimize rule logits of a soft rule ensemble (including ``"diag_proj"``) with Adam
+        over smoothed BCE + L1.
+
+        ``backend="auto"`` selects GPU when any input is DLPack or ``return_dlpack_outputs=True``;
+        GPU strictly requires ``uint64`` entity IDs and ``float64`` floats (use ``backend="cpu"``
+        for host widening of ``i64/i32/u32`` or ``f32`` DLPack tensors). ``return_dlpack_outputs=True``
+        returns stream-ordered DLPack views and retains imported inputs until outputs drop.
+        """
         ...
 
     # ------------------------------------------------------------------
@@ -3582,9 +3604,15 @@ def evaluate_soft_ensemble_vjp(
     rules: Any,
     rule_logits: Any,
     upstream_grad_pred: Any,
-    **kwargs: Unpack[_SoftEnsembleDeviceKwargs],
+    **kwargs: Unpack[_SoftEnsembleVjpDeviceKwargs],
 ) -> dict[str, Any]:
-    """Standalone soft-ILP ensemble reverse-mode VJP propagating upstream ``dL/dpred[q]``."""
+    """Standalone soft-ILP ensemble reverse-mode VJP propagating upstream ``dL/dpred[q]``.
+
+    ``backend="auto"`` selects GPU when any input is DLPack or ``return_dlpack_outputs=True``;
+    GPU strictly requires ``uint64`` entity IDs and ``float64`` floats (use ``backend="cpu"``
+    for host widening of ``i64/i32/u32`` or ``f32`` DLPack tensors). ``return_dlpack_outputs=True``
+    returns stream-ordered DLPack views and retains imported inputs until outputs drop.
+    """
     ...
 
 def fit_soft_rule_ensemble(
@@ -3593,7 +3621,13 @@ def fit_soft_rule_ensemble(
     rules: Any,
     **kwargs: Unpack[_FitSoftEnsembleDeviceKwargs],
 ) -> dict[str, Any]:
-    """Standalone Adam training of a soft 2-body rule ensemble over smoothed BCE + L1."""
+    """Standalone Adam training of a soft rule ensemble (including ``"diag_proj"``) over smoothed BCE + L1.
+
+    ``backend="auto"`` selects GPU when any input is DLPack or ``return_dlpack_outputs=True``;
+    GPU strictly requires ``uint64`` entity IDs and ``float64`` floats (use ``backend="cpu"``
+    for host widening of ``i64/i32/u32`` or ``f32`` DLPack tensors). ``return_dlpack_outputs=True``
+    returns stream-ordered DLPack views and retains imported inputs until outputs drop.
+    """
     ...
 
 # ---------------------------------------------------------------------------
