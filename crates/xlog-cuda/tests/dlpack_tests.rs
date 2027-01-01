@@ -47,6 +47,114 @@ fn buffer_with_row_cap(
 }
 
 #[test]
+fn native_projection_shares_the_live_count_and_selected_columns() {
+    let Some(provider) = setup_provider() else {
+        return;
+    };
+    let schema = Schema::new(vec![
+        ("a".into(), ScalarType::U32),
+        ("b".into(), ScalarType::U32),
+    ]);
+    let mut source = provider
+        .create_buffer_from_u32_columns(&[&[7, 9, 0], &[11, 12, 0]], schema)
+        .unwrap();
+    let pointers = [0, 1].map(|i| *source.column(i).unwrap().device_ptr());
+    provider
+        .device()
+        .inner()
+        .htod_sync_copy_into(&[2_u32], source.num_rows_device_mut())
+        .unwrap();
+    let count_ptr = *source.num_rows_device().device_ptr();
+    assert_eq!(provider.validated_logical_row_count(&source).unwrap(), 2);
+    let table = provider.to_dlpack_table(source);
+    let projected = Schema::new(vec![
+        ("right".into(), ScalarType::I32),
+        ("left".into(), ScalarType::U32),
+        ("again".into(), ScalarType::Symbol),
+    ]);
+    let before = provider.untracked_metadata_dtoh_count();
+    let bytes = provider.memory().allocated_bytes();
+    let view = provider
+        .from_dlpack_table_with_schema(projected.clone(), &table, &[1, 0, 1])
+        .unwrap();
+    let unary = table.retain_owned_column(0).unwrap();
+    assert_eq!(provider.untracked_metadata_dtoh_count(), before);
+    assert_eq!(provider.memory().allocated_bytes(), bytes);
+    drop(table);
+    assert_eq!(view.schema(), &projected);
+    assert_eq!(view.num_rows(), 3);
+    for (i, index) in [1, 0, 1].into_iter().enumerate() {
+        assert_eq!(*view.column(i).unwrap().device_ptr(), pointers[index]);
+    }
+    for buffer in [&view, &unary] {
+        assert_eq!(*buffer.num_rows_device().device_ptr(), count_ptr);
+        assert_eq!(buffer.cached_row_count(), None);
+        assert!(!buffer.canonical_full_row_set_certified());
+        assert_eq!(provider.validated_logical_row_count(buffer).unwrap(), 2);
+    }
+    assert_eq!(provider.download_column::<u32>(&view, 1).unwrap(), [7, 9]);
+}
+
+#[test]
+fn native_nullary_input_retains_truth_and_rejects_foreign_counts() {
+    let Some(provider) = setup_provider() else {
+        return;
+    };
+    let Some(other) = setup_provider() else {
+        return;
+    };
+    let schema = Schema::new(vec![]);
+    for rows in [0, 1] {
+        let input =
+            CudaBuffer::from_columns(vec![], 1, device_row_count(&provider, rows), schema.clone());
+        let table = provider.to_dlpack_table(input);
+        let before = provider.untracked_metadata_dtoh_count();
+        let view = provider
+            .from_dlpack_table_with_schema(schema.clone(), &table, &[])
+            .unwrap();
+        assert_eq!(provider.untracked_metadata_dtoh_count(), before);
+        assert_eq!(view.arity(), 0);
+        assert_eq!(
+            provider.validated_logical_row_count(&view).unwrap(),
+            rows as usize
+        );
+        assert!(other
+            .from_dlpack_table_with_schema(schema.clone(), &table, &[])
+            .is_err());
+        let relabeled = other.to_dlpack_table(view);
+        assert!(other
+            .from_dlpack_table_with_schema(schema.clone(), &relabeled, &[])
+            .is_err());
+    }
+}
+
+#[test]
+fn native_projection_rejects_invalid_layouts_and_external_storage() {
+    let Some(provider) = setup_provider() else {
+        return;
+    };
+    let schema = Schema::new(vec![("id".into(), ScalarType::U32)]);
+    let table =
+        provider.to_dlpack_table(buffer_with_row_cap(&provider, &[7], 1, 1, schema.clone()));
+    let import =
+        |table, cols: &[usize]| provider.from_dlpack_table_with_schema(schema.clone(), table, cols);
+    assert!(import(&table, &[]).is_err());
+    assert!(import(&table, &[1]).is_err());
+    let wrong = Schema::new(vec![("id".into(), ScalarType::F32)]);
+    assert!(provider
+        .from_dlpack_table_with_schema(wrong, &table, &[0])
+        .is_err());
+    let short =
+        provider.to_dlpack_table(buffer_with_row_cap(&provider, &[7], 2, 1, schema.clone()));
+    assert!(import(&short, &[0]).is_err());
+    let external = provider
+        .from_dlpack_tensors(vec![table.column(0).unwrap()])
+        .unwrap();
+    let external = provider.to_dlpack_table(external);
+    assert!(import(&external, &[0]).is_err());
+}
+
+#[test]
 fn test_export_u32_column_to_dlpack() {
     let Some(provider) = setup_provider() else {
         eprintln!("Skipping: no CUDA device");
