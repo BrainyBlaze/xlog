@@ -1594,93 +1594,21 @@ impl super::CudaKernelProvider {
         ))
     }
 
+    /// Compact with one mask byte per allocated row. Only live rows survive.
+    /// Use [`Self::filter_by_device_mask`] for a mask limited to the live prefix.
     pub fn compact_buffer_by_device_mask_counted(
         &self,
         input: &CudaBuffer,
         d_mask: &TrackedCudaSlice<u8>,
     ) -> Result<CudaBuffer> {
-        let n = input.num_rows() as u32;
-        if n == 0 {
-            return self.create_empty_buffer(input.schema.clone());
-        }
-        if n as usize > d_mask.len() {
+        if (d_mask.len() as u64) < input.num_rows() {
             return Err(XlogError::Kernel(format!(
                 "compact_buffer_by_device_mask_counted: mask len {} < rows {}",
                 d_mask.len(),
-                n
+                input.num_rows()
             )));
         }
-
-        let device = self.device.inner();
-        let block_size = 256u32;
-        let num_blocks = n.div_ceil(block_size);
-
-        let mut d_mask_clamped = self.memory.alloc::<u8>(n as usize)?;
-        let clamp_fn = device
-            .get_func(FILTER_MODULE, filter_kernels::MASK_CLAMP_ROWS)
-            .ok_or_else(|| XlogError::Kernel("mask_clamp_rows kernel not found".to_string()))?;
-
-        // SAFETY: mask_clamp_rows(in_mask, num_rows_device, row_cap, out_mask)
-        unsafe {
-            clamp_fn.clone().launch(
-                LaunchConfig {
-                    grid_dim: (num_blocks, 1, 1),
-                    block_dim: (block_size, 1, 1),
-                    shared_mem_bytes: 0,
-                },
-                (d_mask, input.num_rows_device(), n, &mut d_mask_clamped),
-            )
-        }
-        .map_err(|e| XlogError::Kernel(format!("mask_clamp_rows failed: {}", e)))?;
-
-        let d_prefix_sum = self.memory.alloc::<u32>(n as usize)?;
-        let mut d_block_sums = self.memory.alloc::<u32>(num_blocks as usize)?;
-
-        let phase1_fn = device
-            .get_func(SCAN_MODULE, scan_kernels::MULTIBLOCK_SCAN_PHASE1)
-            .ok_or_else(|| {
-                XlogError::Kernel("Failed to get multiblock_scan_phase1 kernel".to_string())
-            })?;
-
-        // SAFETY: multiblock_scan_phase1(const uint8_t* mask, uint32_t* prefix_sum, uint32_t* block_sums, uint32_t n)
-        unsafe {
-            phase1_fn.clone().launch(
-                LaunchConfig {
-                    grid_dim: (num_blocks, 1, 1),
-                    block_dim: (block_size, 1, 1),
-                    shared_mem_bytes: 0,
-                },
-                (&d_mask_clamped, &d_prefix_sum, &d_block_sums, n),
-            )
-        }
-        .map_err(|e| XlogError::Kernel(format!("multiblock_scan_phase1 failed: {}", e)))?;
-
-        if num_blocks > 1 {
-            self.multiblock_scan_u32_inplace(&mut d_block_sums, num_blocks)?;
-
-            let phase3_fn = device
-                .get_func(SCAN_MODULE, scan_kernels::MULTIBLOCK_SCAN_PHASE3)
-                .ok_or_else(|| {
-                    XlogError::Kernel("Failed to get multiblock_scan_phase3 kernel".to_string())
-                })?;
-
-            // SAFETY: multiblock_scan_phase3(prefix_sum, block_offsets, n)
-            unsafe {
-                phase3_fn.clone().launch(
-                    LaunchConfig {
-                        grid_dim: (num_blocks, 1, 1),
-                        block_dim: (block_size, 1, 1),
-                        shared_mem_bytes: 0,
-                    },
-                    (&d_prefix_sum, &d_block_sums, n),
-                )
-            }
-            .map_err(|e| XlogError::Kernel(format!("multiblock_scan_phase3 failed: {}", e)))?;
-        }
-
-        let d_out_count = self.capture_compact_count(&d_prefix_sum, d_mask, n)?;
-
-        self.compact_buffer_by_device_mask_device_count(input, d_mask, &d_prefix_sum, d_out_count)
+        self.filter_by_device_mask(input, d_mask)
     }
 
     pub(crate) fn capture_compact_count(
@@ -1845,6 +1773,8 @@ impl super::CudaKernelProvider {
         self.buffer_from_columns(new_columns, output_count, input.schema.clone())
     }
 
+    /// Filter with a mask covering at least the logical rows. Bytes outside
+    /// that prefix never select rows, including bytes past the allocation.
     pub fn filter_by_device_mask(
         &self,
         input: &CudaBuffer,
@@ -1864,6 +1794,17 @@ impl super::CudaKernelProvider {
         }
 
         let n = input.num_rows() as u32;
+        // Semi, anti and outer joins allocate masks for the live prefix only.
+        // A capacity-sized mask never requires a host row-count read here.
+        if d_mask.len() < n as usize {
+            let live = self.validated_logical_row_count(input)?;
+            if d_mask.len() < live {
+                return Err(XlogError::Kernel(format!(
+                    "Device mask length {} does not cover {live} live rows",
+                    d_mask.len()
+                )));
+            }
+        }
         let device = self.device.inner();
 
         let block_size = 256u32;
@@ -1894,7 +1835,7 @@ impl super::CudaKernelProvider {
         let effective_mask = owned_clamped_mask
             .as_ref()
             .map(|m| m.device_view())
-            .unwrap_or_else(|| d_mask.clone());
+            .unwrap_or_else(|| d_mask.slice(..n as usize));
 
         let d_prefix_sum = self.memory.alloc::<u32>(n as usize)?;
         let mut d_block_sums = self.memory.alloc::<u32>(num_blocks as usize)?;
