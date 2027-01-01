@@ -3398,6 +3398,8 @@ class CompiledIlpProgram:
     ) -> list[dict[str, Any]]:
         """Return valid candidate dicts for *mask_name*.
 
+        Relations with a known schema are eligible only in positions whose
+        template arity they match. IDs follow catalog order after pruning.
         Each dict has keys ``{id, i, j, k, left_name, right_name, head_name}``.
         """
         ...

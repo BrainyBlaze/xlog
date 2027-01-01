@@ -423,6 +423,37 @@ fn test_tmj_referenced_relations_complete() {
     panic!("No TensorMaskedJoin found in compiled plan");
 }
 
+#[test]
+fn masked_join_preserves_both_body_arities_across_optimization() {
+    // All three templates join on the same pair of columns. Neither
+    // the keys nor the head projection determine both input widths.
+    for (body, widths) in [
+        ("b1(X,Z), b2(Z,Y)", [2, 2]),
+        ("b1(X,Z,T), b2(Z,Y)", [3, 2]),
+        ("b1(X,Z), b2(Z,Y,T)", [2, 3]),
+    ] {
+        let source = format!("edge(2,3). extended(1,2,99). learnable(W) :: reach(X,Y) :- {body}.");
+        let plan = Compiler::new()
+            .compile_program(&parse_program(&source).unwrap())
+            .unwrap();
+        let join = plan.rules_by_scc.iter().flatten().find_map(|rule| {
+            if let xlog_ir::rir::RirNode::TensorMaskedJoin {
+                body_arities,
+                head_projection,
+                ..
+            } = &rule.body
+            {
+                Some((*body_arities, head_projection.as_slice()))
+            } else {
+                None
+            }
+        });
+        let (actual, projection) = join.expect("missing masked join");
+        assert_eq!(actual, widths);
+        assert_eq!(projection, [0, widths[0] + 1]);
+    }
+}
+
 // Optimizer handles TensorMaskedJoin without panic.
 #[test]
 fn test_optimizer_handles_tmj() {

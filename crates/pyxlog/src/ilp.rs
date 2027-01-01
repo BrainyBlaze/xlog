@@ -384,6 +384,7 @@ pub(crate) fn load_facts_into_store(
 struct TmjMeta {
     max_active_rules: usize,
     schema_size: usize,
+    body_arities: [usize; 2],
     head_rel_name: String,
 }
 
@@ -393,6 +394,7 @@ fn walk_tmj(node: &RirNode, target_mask: Option<&str>) -> Option<TmjMeta> {
             mask_name,
             max_active_rules,
             schema_size,
+            body_arities,
             head_rel_name,
             ..
         } => {
@@ -400,6 +402,7 @@ fn walk_tmj(node: &RirNode, target_mask: Option<&str>) -> Option<TmjMeta> {
                 Some(TmjMeta {
                     max_active_rules: *max_active_rules,
                     schema_size: *schema_size,
+                    body_arities: *body_arities,
                     head_rel_name: head_rel_name.clone(),
                 })
             } else {
@@ -442,6 +445,7 @@ fn extract_tmj_meta_for_mask(plan: &ExecutionPlan, mask_name: Option<&str>) -> T
     TmjMeta {
         max_active_rules: 0,
         schema_size: 0,
+        body_arities: [0; 2],
         head_rel_name: String::new(),
     }
 }
@@ -1324,7 +1328,8 @@ impl CompiledIlpProgram {
             )));
         }
 
-        let expected_c = self.expected_candidate_count(&name, allow_recursive)?;
+        let candidate_triples = self.candidate_triples_for_mask(&name, allow_recursive)?;
+        let expected_c = candidate_triples.len();
         if candidate_ids.len() != expected_c {
             return Err(PyValueError::new_err(format!(
                 "candidate_ids length {} != expected candidate count {}",
@@ -1359,15 +1364,6 @@ impl CompiledIlpProgram {
                 "soft_probs tensor length {} != candidate_ids length {}",
                 soft_probs.len(),
                 candidate_ids.len()
-            )));
-        }
-
-        let candidate_triples = self.candidate_triples_for_mask(&name, allow_recursive)?;
-        if candidate_triples.len() != expected_c {
-            return Err(PyRuntimeError::new_err(format!(
-                "internal candidate count mismatch: triples={} expected={}",
-                candidate_triples.len(),
-                expected_c
             )));
         }
 
@@ -1857,6 +1853,7 @@ use train_only(..., strict_gpu_native=True) or export an explicit compatibility 
     ///
     /// Pruning rules:
     /// - k must be the head relation for this mask
+    /// - Each known body schema must match its template atom's arity
     /// - At least one of (i,j) must have nonzero tuples in the store
     /// - Template+template body pairs (both have zero tuples) are pruned
     /// - If allow_recursive is false: i==k_head or j==k_head are pruned
@@ -2512,33 +2509,37 @@ impl CompiledIlpProgram {
             })
             .collect();
 
-        let mut triples: Vec<(u32, u32, u32)> = Vec::new();
-        for i in 0..n as u32 {
-            for j in 0..n as u32 {
-                let k = k_head;
+        // Filter each axis before forming pairs. Template names without a
+        // declared schema can still be paired with a populated relation.
+        let [left, right] = tmj.body_arities.map(|expected| {
+            self.rel_index
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, name))| {
+                    self.schemas
+                        .get(name)
+                        .is_none_or(|schema| schema.arity() == expected)
+                })
+                .map(|(index, _)| index as u32)
+                .collect::<Vec<_>>()
+        });
 
-                // Prune template+template (both no tuples).
+        // Both axes are in catalog order. With a fixed head this yields
+        // contiguous candidate IDs in (k, i, j) order even after pruning.
+        let mut triples = Vec::new();
+        for i in left {
+            for &j in &right {
                 if !has_tuples[i as usize] && !has_tuples[j as usize] {
                     continue;
                 }
-
-                // Keep behavior aligned with existing alpha candidate pruning:
-                // recursive body refs are allowed only if head already has tuples.
-                if !allow_recursive && (i == k || j == k) && !has_tuples[k as usize] {
+                if !allow_recursive && (i == k_head || j == k_head) && !has_tuples[k_head as usize]
+                {
                     continue;
                 }
-
-                triples.push((i, j, k));
+                triples.push((i, j, k_head));
             }
         }
-        triples.sort_by_key(|&(i, j, k)| (k, i, j));
         Ok(triples)
-    }
-
-    fn expected_candidate_count(&self, mask_name: &str, allow_recursive: bool) -> PyResult<usize> {
-        Ok(self
-            .candidate_triples_for_mask(mask_name, allow_recursive)?
-            .len())
     }
 
     fn fact_exists_in_buffer(
