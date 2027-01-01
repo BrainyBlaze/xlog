@@ -21,6 +21,7 @@ use crate::profiler::{ExecutionStats, Profiler, WcojFallbackStats};
 use crate::RelationStore;
 
 mod delta;
+mod delta_batch;
 mod dred;
 mod epistemic_workspace;
 mod expression;
@@ -35,6 +36,10 @@ mod wcoj_cost_model;
 mod wcoj_dispatch;
 #[cfg(feature = "wcoj-phase-timing")]
 pub mod wcoj_phase_timing;
+pub use delta_batch::{
+    CoalescedRelationDeltas, RelationDeltaCancellation, RelationDeltaCancellations,
+    RelationDeltaDirection, RelationDeltaInput,
+};
 pub use dred::ENV_DISABLE_DRED_IVM;
 pub use epistemic_workspace::{
     EpistemicGpuBatchExecutionResult, EpistemicGpuBatchExecutionTrace,
@@ -4821,23 +4826,23 @@ mod tests {
 
     #[test]
     fn test_classify_small_u64_set_change() {
-        use super::rewrite::SmallU64SetRelation;
+        use super::rewrite::SetRelation;
 
         assert_eq!(
             Executor::classify_small_u64_set_change(&[1], &[2]),
-            SmallU64SetRelation::Disjoint
+            SetRelation::Disjoint
         );
         assert_eq!(
             Executor::classify_small_u64_set_change(&[1, 2], &[2, 1]),
-            SmallU64SetRelation::Identical
+            SetRelation::Identical
         );
         assert_eq!(
             Executor::classify_small_u64_set_change(&[0, 1, 2], &[0, 2]),
-            SmallU64SetRelation::Overlapping
+            SetRelation::Overlapping
         );
         assert_eq!(
             Executor::classify_small_u64_set_change(&[], &[3]),
-            SmallU64SetRelation::Disjoint
+            SetRelation::Disjoint
         );
     }
 
