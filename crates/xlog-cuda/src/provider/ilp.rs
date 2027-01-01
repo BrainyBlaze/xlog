@@ -170,8 +170,7 @@ impl super::CudaKernelProvider {
         ids_buf: &CudaBuffer,
         candidate_count: usize,
     ) -> Result<()> {
-        let selected_len = usize::try_from(ids_buf.num_rows())
-            .map_err(|_| XlogError::Kernel("selected id row count overflow".to_string()))?;
+        let selected_len = self.validated_logical_row_count(ids_buf)?;
         let candidate_count_u32 = u32::try_from(candidate_count).map_err(|_| {
             XlogError::Kernel(format!(
                 "candidate count {} exceeds u32::MAX for strict sparse mask",
@@ -404,34 +403,41 @@ impl super::CudaKernelProvider {
         candidate_flags: &CudaBuffer,
         candidate_idx: usize,
     ) -> Result<CudaBuffer> {
+        let flag_count = self.validated_logical_row_count(candidate_flags)?;
+        if candidate_idx >= flag_count {
+            return Err(XlogError::Kernel(format!(
+                "candidate flag index {candidate_idx} out of range [0, {flag_count})"
+            )));
+        }
         if input.is_empty() {
             return self.create_empty_buffer(input.schema().clone());
-        }
-        if candidate_idx >= candidate_flags.num_rows() as usize {
-            return Err(XlogError::Kernel(format!(
-                "candidate flag index {} out of range [0, {})",
-                candidate_idx,
-                candidate_flags.num_rows()
-            )));
         }
 
         let flag_col = candidate_flags
             .column(0)
             .ok_or_else(|| XlogError::Kernel("candidate flag buffer has no column".to_string()))?;
-        let flag_view = self.column_as_u32_view(flag_col, candidate_flags.num_rows() as usize)?;
-        let row_count = u32::try_from(input.num_rows()).map_err(|_| {
-            XlogError::Kernel(format!(
-                "strict sparse row count {} exceeds u32::MAX",
-                input.num_rows()
-            ))
-        })?;
-        let candidate_idx_u32 = u32::try_from(candidate_idx).map_err(|_| {
-            XlogError::Kernel(format!(
-                "candidate flag index {} exceeds u32::MAX",
-                candidate_idx
-            ))
-        })?;
+        let flag_view = self.column_as_u32_view(flag_col, flag_count)?;
+        let flag = flag_view.slice(candidate_idx..candidate_idx + 1);
+        let row_mask = self.broadcast_nonzero_mask(&flag, input.num_rows())?;
+        self.filter_by_device_mask(input, &row_mask)
+    }
 
+    /// Return one byte per row indicating whether the device scalar is nonzero.
+    pub(super) fn broadcast_nonzero_mask(
+        &self,
+        value: &DeviceMemoryView<u32>,
+        rows: u64,
+    ) -> Result<TrackedCudaSlice<u8>> {
+        if value.len() != 1 {
+            return Err(XlogError::Kernel(
+                "Expected one device scalar for mask broadcast".into(),
+            ));
+        }
+        let row_count = u32::try_from(rows)
+            .map_err(|_| XlogError::Kernel(format!("Mask row count {rows} exceeds u32::MAX")))?;
+        if row_count == 0 {
+            return self.memory.alloc::<u8>(0);
+        }
         let mut row_mask = self.memory.alloc::<u8>(row_count as usize)?;
         let func = self
             .device
@@ -442,7 +448,8 @@ impl super::CudaKernelProvider {
             })?;
         let block_size = 256u32;
         let grid_size = row_count.div_ceil(block_size);
-        // SAFETY: kernel arguments match the PTX signature; device buffers were allocated with sufficient size
+        // SAFETY: a single readable u32 supplies the flag at index zero.
+        // Each thread writes at most one byte within the allocated mask.
         unsafe {
             func.clone().launch(
                 LaunchConfig {
@@ -450,12 +457,12 @@ impl super::CudaKernelProvider {
                     block_dim: (block_size, 1, 1),
                     shared_mem_bytes: 0,
                 },
-                (&flag_view, candidate_idx_u32, row_count, &mut row_mask),
+                (value, 0u32, row_count, &mut row_mask),
             )
         }
-        .map_err(|e| XlogError::Kernel(format!("strict sparse flag broadcast failed: {}", e)))?;
+        .map_err(|e| XlogError::Kernel(format!("device flag broadcast failed: {e}")))?;
 
-        self.filter_by_device_mask(input, &row_mask)
+        Ok(row_mask)
     }
 
     // ─── ILP credit kernel launchers ───────────────────────────────────

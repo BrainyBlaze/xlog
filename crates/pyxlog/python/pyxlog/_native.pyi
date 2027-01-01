@@ -1925,6 +1925,9 @@ class GpuContext:
     def sat_session(
         self, clauses: Sequence[Sequence[int]], *, num_vars: Optional[int] = None
     ) -> GpuSatSession: ...
+    def host_transfer_stats(self) -> dict[str, int]:
+        """Shared payload, metadata, kernel launch and observation counters."""
+        ...
     def memory_stats(self) -> dict[str, Any]: ...
 
 class LogicProgram:
@@ -2153,8 +2156,9 @@ class LogicRelationSession:
         """Compute the upper bound minus the lower bound on CUDA without consuming the snapshot.
 
         Only the prefix selected by row_count is valid. The result owns its
-        storage independently of the session. Computing the difference can
-        read scalar counts. Exporting the columns leaves row_count on CUDA.
+        storage independently of the session. The difference keeps counts
+        on CUDA for certified sorted sets. Sorting other inputs can read
+        scalar counts. Exporting the columns leaves row_count on CUDA.
         """
         ...
 
@@ -3177,7 +3181,11 @@ class CompiledIlpProgram:
     # ------------------------------------------------------------------
 
     def set_candidate_map(self, candidates: list[tuple[int, int, int]]) -> None:
-        """Upload the ``(i, j, k)`` → candidate-index mapping.  Call once per attempt."""
+        """Assign candidate IDs in list order once per attempt.
+
+        A repeated ``(i, j, k)`` raises ``ValueError`` and leaves the previous
+        mapping and selection order intact.
+        """
         ...
 
     def candidate_map_len(self) -> int:
@@ -3274,6 +3282,7 @@ class CompiledIlpProgram:
     ) -> tuple[Any, Any]:
         """Compute ILP loss and gradient on the GPU.
 
+        Use ``(relation, [])`` for a single example with zero columns.
         Returns a ``(loss_capsule, grad_capsule)`` pair of DLPack tensors.
         """
         ...
@@ -3288,6 +3297,8 @@ class CompiledIlpProgram:
 
         *positives_by_relation* / *negatives_by_relation* are dicts mapping
         relation name → sequence of DLPack column capsules.
+        An empty column sequence has zero rows. Use
+        :meth:`compute_ilp_loss_grad_gpu` for explicit zero-column examples.
         """
         ...
 
@@ -3345,7 +3356,7 @@ class CompiledIlpProgram:
         relation: str,
         facts: list[list[int]],
     ) -> list[bool]:
-        """Return a boolean mask indicating which facts exist in *relation*."""
+        """Return one boolean per fact, including each zero-column row in ``[[], []]``."""
         ...
 
     def batch_fact_membership_device(

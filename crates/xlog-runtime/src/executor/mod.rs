@@ -2381,6 +2381,63 @@ mod tests {
         );
     }
 
+    #[test]
+    fn diff_profiler_records_logical_output_rows_for_canceled_self_diff() {
+        let Some((_memory, provider)) = create_manager_stats_fixture() else {
+            return;
+        };
+        let mut executor = Executor::new(provider);
+        executor.register_relation(RelId(1), "a");
+        let rel = create_test_buffer(&executor, &[10, 20, 30], "x");
+        executor.store.put("a", rel);
+        let diff_node = RirNode::Diff {
+            left: Box::new(RirNode::Scan { rel: RelId(1) }),
+            right: Box::new(RirNode::Scan { rel: RelId(1) }),
+        };
+
+        executor.set_profiling(true);
+        executor.profiler.begin_stratum(0, 1, false);
+        let profiled_out = executor
+            .execute_node(&diff_node)
+            .expect("profiled self-diff");
+        executor.profiler.end_stratum();
+        assert_eq!(
+            executor
+                .buffer_row_count(&profiled_out)
+                .expect("logical row count"),
+            0
+        );
+        let stats = executor.execution_stats(0);
+        let diff_op = stats
+            .strata
+            .iter()
+            .flat_map(|s| s.ops.iter())
+            .find(|op| op.op_name == "diff")
+            .expect("diff op must be recorded when profiling is enabled");
+        assert_eq!(diff_op.input_rows, 6);
+        assert_eq!(diff_op.output_rows, 0);
+
+        executor.set_profiling(false);
+        let unprofiled_out = executor
+            .execute_node(&diff_node)
+            .expect("unprofiled self-diff");
+        assert_eq!(
+            executor
+                .buffer_row_count(&unprofiled_out)
+                .expect("logical row count"),
+            0
+        );
+        let unprofiled_stats = executor.execution_stats(0);
+        assert!(
+            unprofiled_stats
+                .strata
+                .iter()
+                .flat_map(|s| s.ops.iter())
+                .all(|op| op.op_name != "diff"),
+            "no diff op should be recorded when profiling is disabled"
+        );
+    }
+
     fn device_row_count(executor: &Executor, rows: u64) -> TrackedCudaSlice<u32> {
         let rows_u32 = u32::try_from(rows).expect("row count fits u32");
         let mut d_num_rows = executor.provider.memory().alloc::<u32>(1).expect("alloc");

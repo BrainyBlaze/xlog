@@ -73,7 +73,13 @@ def test_runtime_methods_are_native_descriptors() -> None:
         "WhyProvenanceDag",
     ):
         assert getattr(pyxlog, name) is getattr(native, name)
-    for name in ("compile_logic", "compile_logic_file", "sat_session", "memory_stats"):
+    for name in (
+        "compile_logic",
+        "compile_logic_file",
+        "sat_session",
+        "host_transfer_stats",
+        "memory_stats",
+    ):
         method = vars(native.GpuContext)[name]
         assert inspect.ismethoddescriptor(method)
         assert method.__objclass__ is native.GpuContext
@@ -223,8 +229,11 @@ def test_context_shares_provider_settings_within_one_owner(tmp_path) -> None:
     assert a.memory_stats() == b.memory_stats() == context.memory_stats()
     independent.reset_host_transfer_stats()
     a.reset_host_transfer_stats()
+    before = other.host_transfer_stats()
     a.export_relation_rows("reach")
     assert b.host_transfer_stats()["dtoh_bytes"] > 0
+    assert context.host_transfer_stats()["dtoh_bytes"] == b.host_transfer_stats()["dtoh_bytes"]
+    assert other.host_transfer_stats() == before
     assert independent.host_transfer_stats()["dtoh_bytes"] == 0
 
 
@@ -239,6 +248,8 @@ def test_context_sat_uses_the_same_budget_and_owns_results_beyond_context() -> N
     sat = context.sat_session([[1], [-2, -3]], num_vars=4)
     assert program.memory_stats()["allocated_bytes"] > before
     assert program.memory_stats() == context.memory_stats()
+    assert sat.host_transfer_stats() == context.host_transfer_stats()
+    assert len(context.host_transfer_stats()) == 9
     with pytest.raises(MemoryError, match="per-call memory limit exceeded"):
         program.evaluate(memory_mb=1)
     del context
