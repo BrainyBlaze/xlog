@@ -29,8 +29,8 @@ use xlog_induce::{
     induce_soft_gpu, ExactInductionConfig, ExactInductionResult, InduceExactNaryRequest,
     InduceExactRequest, InduceSoftGpuRequest, LabeledPairQuery, NaryEnumerationConfig,
     NaryInductionConfig, NaryInductionResult, PatternVar, SoftCandidateRule,
-    SoftEnsembleTrainConfig, SoftLogicSemantics, SoftRuleEnsemble, SoftScoringConfig,
-    SoftScoringResult, Topology, WeightedPairFact, WeightedPairRelation,
+    SoftEnsembleTrainConfig, SoftLogicSemantics, SoftRuleEnsemble, SoftRuleTopology,
+    SoftScoringConfig, SoftScoringResult, WeightedPairFact, WeightedPairRelation,
 };
 use xlog_prob::exact::GpuConfig;
 
@@ -1187,15 +1187,15 @@ fn parse_query_pairs(
     Ok(out)
 }
 
-fn parse_topology_str(raw: &str, label: &str) -> PyResult<Topology> {
+fn parse_soft_topology_str(raw: &str, label: &str) -> PyResult<SoftRuleTopology> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "chain" => Ok(Topology::Chain),
-        "star" => Ok(Topology::Star),
-        "fanout" => Ok(Topology::Fanout),
-        "fanin" => Ok(Topology::Fanin),
-        "diag_proj" => Ok(Topology::DiagProj),
+        "chain" => Ok(SoftRuleTopology::Chain),
+        "star" => Ok(SoftRuleTopology::Star),
+        "fanout" => Ok(SoftRuleTopology::Fanout),
+        "fanin" => Ok(SoftRuleTopology::Fanin),
+        "diag_proj" => Ok(SoftRuleTopology::DiagProj),
         other => Err(PyValueError::new_err(format!(
-            "{label}: unsupported topology {other:?}; expected 'chain', 'star', 'fanout', or 'fanin'"
+            "{label}: unsupported topology {other:?}; expected 'chain', 'star', 'fanout', 'fanin', or 'diag_proj'"
         ))),
     }
 }
@@ -1255,7 +1255,7 @@ fn parse_soft_rules(
                     ))
                 })?
         };
-        let topology = parse_topology_str(&topo_str, label)?;
+        let topology = parse_soft_topology_str(&topo_str, label)?;
         let left_idx = resolve(&left_name, "left", rule_idx)?;
         let right_idx = resolve(&right_name, "right", rule_idx)?;
         out.push(SoftCandidateRule {

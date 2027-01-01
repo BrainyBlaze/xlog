@@ -194,16 +194,82 @@ pub struct InduceSoftGpuRequest<'a> {
     pub config: SoftScoringConfig,
 }
 
+/// Rule topologies supported by differentiable soft-rule ensembles.
+///
+/// Covers the four 2-body binary [`Topology`] forms plus [`Self::DiagProj`],
+/// the 1-body existential projection onto the diagonal `H(X, X) :- L(X, Y)`.
+/// Kept separate from [`Topology`] so exact binary/n-ary APIs such as
+/// [`crate::canonical_binary_pattern`] remain strictly 2-body, head-arity-2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SoftRuleTopology {
+    /// `H(X,Y) :- L(X,Z), R(Z,Y)` — join on intermediate `Z`.
+    Chain,
+    /// `H(X,Y) :- L(X,Y), R(X,Y)` — shared `X,Y`.
+    Star,
+    /// `H(X,Y) :- L(X,Z), R(X,Y)` — left introduces `Z`.
+    Fanout,
+    /// `H(X,Y) :- L(X,Y), R(Z,Y)` — right introduces `Z`.
+    Fanin,
+    /// `H(X,X) :- L(X,Y)` — 1-body existential projection onto the diagonal `arg0 == arg1`.
+    DiagProj,
+}
+
+impl SoftRuleTopology {
+    /// Stable string form exposed to pyxlog / Python.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Chain => "chain",
+            Self::Star => "star",
+            Self::Fanout => "fanout",
+            Self::Fanin => "fanin",
+            Self::DiagProj => "diag_proj",
+        }
+    }
+
+    /// Kernel topology tag matching `ILP_EXACT_TOPO_*` in `ilp_exact.cu`.
+    pub const fn kernel_tag(self) -> u32 {
+        match self {
+            Self::Chain => 0,
+            Self::Star => 1,
+            Self::Fanout => 2,
+            Self::Fanin => 3,
+            Self::DiagProj => 4,
+        }
+    }
+
+    /// Convert to the 2-body exact [`Topology`] if applicable (`None` for [`Self::DiagProj`]).
+    pub const fn as_binary_topology(self) -> Option<Topology> {
+        match self {
+            Self::Chain => Some(Topology::Chain),
+            Self::Star => Some(Topology::Star),
+            Self::Fanout => Some(Topology::Fanout),
+            Self::Fanin => Some(Topology::Fanin),
+            Self::DiagProj => None,
+        }
+    }
+}
+
+impl From<Topology> for SoftRuleTopology {
+    fn from(value: Topology) -> Self {
+        match value {
+            Topology::Chain => Self::Chain,
+            Topology::Star => Self::Star,
+            Topology::Fanout => Self::Fanout,
+            Topology::Fanin => Self::Fanin,
+        }
+    }
+}
+
 /// A candidate rule referencing indices into a `&[WeightedPairRelation]` slice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SoftCandidateRule {
-    /// Rule topology (`Chain`, `Star`, `Fanout`, `Fanin`, or `DiagProj`).
-    pub topology: Topology,
+    /// Soft ensemble rule topology (`Chain`, `Star`, `Fanout`, `Fanin`, or `DiagProj`).
+    pub topology: SoftRuleTopology,
     /// Target head relation identifier.
     pub head_rel_idx: RelId,
     /// Index of the left body relation in the relations slice.
     pub left_idx: usize,
-    /// Index of the right body relation in the relations slice (unused for [`Topology::DiagProj`]).
+    /// Index of the right body relation in the relations slice (unused for [`SoftRuleTopology::DiagProj`]).
     pub right_idx: usize,
     /// Left body relation identifier.
     pub left_rel_idx: RelId,
@@ -212,10 +278,10 @@ pub struct SoftCandidateRule {
 }
 
 impl SoftCandidateRule {
-    /// Construct a unary/diagonal existential projection rule `H(X, X) :- L(X, Y)`.
+    /// Construct a diagonal existential projection rule `H(X, X) :- L(X, Y)`.
     pub const fn diag_proj(head_rel_idx: RelId, left_idx: usize, left_rel_idx: RelId) -> Self {
         Self {
-            topology: Topology::DiagProj,
+            topology: SoftRuleTopology::DiagProj,
             head_rel_idx,
             left_idx,
             right_idx: left_idx,
@@ -233,10 +299,11 @@ pub fn enumerate_soft_candidate_rules(
     let c = relations.len();
     let mut rules = Vec::with_capacity(4 * c * c);
     for topology in Topology::ALL {
+        let soft_topology = SoftRuleTopology::from(topology);
         for (left_idx, left_rel) in relations.iter().enumerate() {
             for (right_idx, right_rel) in relations.iter().enumerate() {
                 rules.push(SoftCandidateRule {
-                    topology,
+                    topology: soft_topology,
                     head_rel_idx,
                     left_idx,
                     right_idx,
@@ -394,7 +461,7 @@ pub fn score_soft_candidate_rules(
 
                 for &(qx, qy) in positives {
                     let p = eval_rule_query_forward(
-                        topology,
+                        topology.into(),
                         &left_rel.facts,
                         &right_rel.facts,
                         qx,
@@ -406,7 +473,7 @@ pub fn score_soft_candidate_rules(
                 }
                 for &(qx, qy) in negatives {
                     let p = eval_rule_query_forward(
-                        topology,
+                        topology.into(),
                         &left_rel.facts,
                         &right_rel.facts,
                         qx,
@@ -572,14 +639,7 @@ fn encode_soft_rules(rules: &[SoftCandidateRule]) -> Result<(Vec<u32>, Vec<u32>,
                 rule.right_idx
             ))
         })?;
-        let topology_id = match rule.topology {
-            Topology::Chain => 0u32,
-            Topology::Star => 1u32,
-            Topology::Fanout => 2u32,
-            Topology::Fanin => 3u32,
-            Topology::DiagProj => 4u32,
-        };
-        rule_topologies.push(topology_id);
+        rule_topologies.push(rule.topology.kernel_tag());
         rule_left_idx.push(left);
         rule_right_idx.push(right);
     }
@@ -1406,7 +1466,7 @@ fn disj_backward(vals: &[f64], grad_out: f64, semantics: SoftLogicSemantics) -> 
 }
 
 fn eval_rule_query_forward(
-    topology: Topology,
+    topology: SoftRuleTopology,
     left_facts: &[WeightedPairFact],
     right_facts: &[WeightedPairFact],
     qx: u64,
@@ -1414,7 +1474,7 @@ fn eval_rule_query_forward(
     semantics: SoftLogicSemantics,
 ) -> f64 {
     match topology {
-        Topology::Chain => {
+        SoftRuleTopology::Chain => {
             let mut witnesses = Vec::new();
             for lf in left_facts {
                 if lf.arg0 != qx {
@@ -1429,7 +1489,7 @@ fn eval_rule_query_forward(
             }
             disj_forward(&witnesses, semantics)
         }
-        Topology::Star => {
+        SoftRuleTopology::Star => {
             let l_vals: Vec<f64> = left_facts
                 .iter()
                 .filter(|f| f.arg0 == qx && f.arg1 == qy)
@@ -1446,7 +1506,7 @@ fn eval_rule_query_forward(
                 semantics,
             )
         }
-        Topology::Fanout => {
+        SoftRuleTopology::Fanout => {
             let l_vals: Vec<f64> = left_facts
                 .iter()
                 .filter(|f| f.arg0 == qx)
@@ -1463,7 +1523,7 @@ fn eval_rule_query_forward(
                 semantics,
             )
         }
-        Topology::Fanin => {
+        SoftRuleTopology::Fanin => {
             let l_vals: Vec<f64> = left_facts
                 .iter()
                 .filter(|f| f.arg0 == qx && f.arg1 == qy)
@@ -1480,7 +1540,7 @@ fn eval_rule_query_forward(
                 semantics,
             )
         }
-        Topology::DiagProj => {
+        SoftRuleTopology::DiagProj => {
             if qx != qy {
                 return 0.0;
             }
@@ -1525,7 +1585,7 @@ fn backprop_diag_proj_query(
     reason = "internal backprop helper passes query coordinates and gradient accumulators directly"
 )]
 fn backprop_rule_query(
-    topology: Topology,
+    topology: SoftRuleTopology,
     left_idx: usize,
     right_idx: usize,
     relations: &[WeightedPairRelation],
@@ -1539,7 +1599,7 @@ fn backprop_rule_query(
     let right_facts = &relations[right_idx].facts;
 
     match topology {
-        Topology::Chain => {
+        SoftRuleTopology::Chain => {
             let mut witness_pairs: Vec<(usize, usize)> = Vec::new();
             let mut witness_vals: Vec<f64> = Vec::new();
             for (li, lf) in left_facts.iter().enumerate() {
@@ -1565,7 +1625,7 @@ fn backprop_rule_query(
                 grad_fact_probs[right_idx][ri] += d_r;
             }
         }
-        Topology::DiagProj => backprop_diag_proj_query(
+        SoftRuleTopology::DiagProj => backprop_diag_proj_query(
             left_facts,
             qx,
             qy,
@@ -1573,14 +1633,16 @@ fn backprop_rule_query(
             grad_out,
             &mut grad_fact_probs[left_idx],
         ),
-        Topology::Star | Topology::Fanout | Topology::Fanin => {
+        SoftRuleTopology::Star | SoftRuleTopology::Fanout | SoftRuleTopology::Fanin => {
             let (l_rows, l_vals): (Vec<usize>, Vec<f64>) = left_facts
                 .iter()
                 .enumerate()
                 .filter(|(_, f)| match topology {
-                    Topology::Fanout => f.arg0 == qx,
-                    Topology::Star | Topology::Fanin => f.arg0 == qx && f.arg1 == qy,
-                    Topology::Chain | Topology::DiagProj => unreachable!(),
+                    SoftRuleTopology::Fanout => f.arg0 == qx,
+                    SoftRuleTopology::Star | SoftRuleTopology::Fanin => {
+                        f.arg0 == qx && f.arg1 == qy
+                    }
+                    SoftRuleTopology::Chain | SoftRuleTopology::DiagProj => unreachable!(),
                 })
                 .map(|(i, f)| (i, f.prob))
                 .unzip();
@@ -1588,9 +1650,11 @@ fn backprop_rule_query(
                 .iter()
                 .enumerate()
                 .filter(|(_, f)| match topology {
-                    Topology::Fanin => f.arg1 == qy,
-                    Topology::Star | Topology::Fanout => f.arg0 == qx && f.arg1 == qy,
-                    Topology::Chain | Topology::DiagProj => unreachable!(),
+                    SoftRuleTopology::Fanin => f.arg1 == qy,
+                    SoftRuleTopology::Star | SoftRuleTopology::Fanout => {
+                        f.arg0 == qx && f.arg1 == qy
+                    }
+                    SoftRuleTopology::Chain | SoftRuleTopology::DiagProj => unreachable!(),
                 })
                 .map(|(i, f)| (i, f.prob))
                 .unzip();
@@ -1772,7 +1836,7 @@ mod tests {
             rel(1, &[(1, 2, 0.5), (99, 2, 1.0), (98, 2, 1.0)]),
         ];
         let p_fanout = eval_rule_query_forward(
-            Topology::Fanout,
+            SoftRuleTopology::Fanout,
             &relations[0].facts,
             &relations[1].facts,
             1,
@@ -1783,7 +1847,7 @@ mod tests {
 
         // Symmetric check for Fanin: L=(1,2,0.5), R has two witnesses for Y=2 with prob 1.0.
         let p_fanin = eval_rule_query_forward(
-            Topology::Fanin,
+            SoftRuleTopology::Fanin,
             &relations[1].facts,
             &relations[1].facts,
             1,
@@ -1824,7 +1888,7 @@ mod tests {
         ];
         let rules = vec![
             SoftCandidateRule {
-                topology: Topology::Chain,
+                topology: SoftRuleTopology::Chain,
                 head_rel_idx: RelId(10),
                 left_idx: 0,
                 right_idx: 1,
@@ -1832,7 +1896,7 @@ mod tests {
                 right_rel_idx: RelId(1),
             },
             SoftCandidateRule {
-                topology: Topology::Chain,
+                topology: SoftRuleTopology::Chain,
                 head_rel_idx: RelId(10),
                 left_idx: 0,
                 right_idx: 0,
@@ -1840,7 +1904,7 @@ mod tests {
                 right_rel_idx: RelId(0),
             },
             SoftCandidateRule {
-                topology: Topology::Star,
+                topology: SoftRuleTopology::Star,
                 head_rel_idx: RelId(10),
                 left_idx: 0,
                 right_idx: 1,
@@ -1848,7 +1912,7 @@ mod tests {
                 right_rel_idx: RelId(1),
             },
             SoftCandidateRule {
-                topology: Topology::Fanout,
+                topology: SoftRuleTopology::Fanout,
                 head_rel_idx: RelId(10),
                 left_idx: 0,
                 right_idx: 1,
@@ -1856,7 +1920,7 @@ mod tests {
                 right_rel_idx: RelId(1),
             },
             SoftCandidateRule {
-                topology: Topology::Fanin,
+                topology: SoftRuleTopology::Fanin,
                 head_rel_idx: RelId(10),
                 left_idx: 0,
                 right_idx: 1,
@@ -1950,7 +2014,7 @@ mod tests {
         let queries = vec![LabeledPairQuery::new(1, 4, 1.0)];
         let ensemble = SoftRuleEnsemble {
             rules: vec![SoftCandidateRule {
-                topology: Topology::Chain,
+                topology: SoftRuleTopology::Chain,
                 head_rel_idx: RelId(9),
                 left_idx: 0,
                 right_idx: 1,
@@ -1987,7 +2051,7 @@ mod tests {
         let queries = vec![LabeledPairQuery::new(1, 4, 1.0)];
         let ensemble = SoftRuleEnsemble {
             rules: vec![SoftCandidateRule {
-                topology: Topology::Chain,
+                topology: SoftRuleTopology::Chain,
                 head_rel_idx: RelId(9),
                 left_idx: 0,
                 right_idx: 1,
@@ -2111,7 +2175,7 @@ mod tests {
             .rules
             .iter()
             .position(|r| {
-                r.topology == Topology::Chain
+                r.topology == SoftRuleTopology::Chain
                     && r.left_rel_idx == RelId(0)
                     && r.right_rel_idx == RelId(0)
             })
@@ -2225,7 +2289,7 @@ mod tests {
         ];
         let rules = vec![
             SoftCandidateRule {
-                topology: Topology::Chain,
+                topology: SoftRuleTopology::Chain,
                 head_rel_idx: RelId(2),
                 left_idx: 0,
                 right_idx: 0,
@@ -2233,7 +2297,7 @@ mod tests {
                 right_rel_idx: RelId(0),
             },
             SoftCandidateRule {
-                topology: Topology::Fanout,
+                topology: SoftRuleTopology::Fanout,
                 head_rel_idx: RelId(2),
                 left_idx: 0,
                 right_idx: 1,
@@ -2241,7 +2305,7 @@ mod tests {
                 right_rel_idx: RelId(1),
             },
             SoftCandidateRule {
-                topology: Topology::Star,
+                topology: SoftRuleTopology::Star,
                 head_rel_idx: RelId(2),
                 left_idx: 0,
                 right_idx: 1,
@@ -2449,7 +2513,7 @@ mod tests {
         ];
         let rules = vec![
             SoftCandidateRule {
-                topology: Topology::Chain,
+                topology: SoftRuleTopology::Chain,
                 head_rel_idx: RelId(99),
                 left_idx: 0,
                 right_idx: 1,
@@ -2457,7 +2521,7 @@ mod tests {
                 right_rel_idx: RelId(2),
             },
             SoftCandidateRule {
-                topology: Topology::Star,
+                topology: SoftRuleTopology::Star,
                 head_rel_idx: RelId(99),
                 left_idx: 0,
                 right_idx: 1,
@@ -2465,7 +2529,7 @@ mod tests {
                 right_rel_idx: RelId(2),
             },
             SoftCandidateRule {
-                topology: Topology::Fanout,
+                topology: SoftRuleTopology::Fanout,
                 head_rel_idx: RelId(99),
                 left_idx: 0,
                 right_idx: 1,
@@ -2473,7 +2537,7 @@ mod tests {
                 right_rel_idx: RelId(2),
             },
             SoftCandidateRule {
-                topology: Topology::Fanin,
+                topology: SoftRuleTopology::Fanin,
                 head_rel_idx: RelId(99),
                 left_idx: 0,
                 right_idx: 1,
@@ -2481,7 +2545,7 @@ mod tests {
                 right_rel_idx: RelId(2),
             },
             SoftCandidateRule {
-                topology: Topology::Chain,
+                topology: SoftRuleTopology::Chain,
                 head_rel_idx: RelId(99),
                 left_idx: 0,
                 right_idx: 2,
@@ -2490,7 +2554,7 @@ mod tests {
             },
             // Diagonal projection with empty right_idx=2 to verify DiagProj ignores R.
             SoftCandidateRule {
-                topology: Topology::DiagProj,
+                topology: SoftRuleTopology::DiagProj,
                 head_rel_idx: RelId(99),
                 left_idx: 0,
                 right_idx: 2,
@@ -2657,7 +2721,7 @@ mod tests {
             },
         ];
         let rules = vec![SoftCandidateRule {
-            topology: Topology::DiagProj,
+            topology: SoftRuleTopology::DiagProj,
             head_rel_idx: RelId(99),
             left_idx: 0,
             right_idx: 1,
@@ -2739,7 +2803,7 @@ mod tests {
             .ensemble
             .rules
             .iter()
-            .position(|r| r.topology == Topology::DiagProj && r.left_idx == 0)
+            .position(|r| r.topology == SoftRuleTopology::DiagProj && r.left_idx == 0)
             .expect("DiagProj(0) rule present");
         let diag_w = fit.rule_weights[diag_idx];
         assert!(

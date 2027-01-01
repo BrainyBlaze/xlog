@@ -1617,6 +1617,31 @@ impl CudaKernelProvider {
         Ok(acquired)
     }
 
+    pub(super) fn resolve_runtime_stream(
+        &self,
+        launch_stream: crate::device_runtime::StreamId,
+        op_name: &str,
+    ) -> Result<(
+        &Arc<crate::device_runtime::XlogDeviceRuntime>,
+        Arc<crate::cuda_compat::CudaStream>,
+    )> {
+        let runtime = self.memory.runtime().ok_or_else(|| {
+            XlogError::Kernel(format!(
+                "{op_name} requires a runtime-backed GpuMemoryManager"
+            ))
+        })?;
+        let cu_stream = runtime
+            .stream_pool()
+            .resolve(launch_stream)
+            .ok_or_else(|| {
+                XlogError::Kernel(format!(
+                    "{op_name}: launch_stream StreamId({}) does not resolve",
+                    launch_stream.0
+                ))
+            })?;
+        Ok((runtime, cu_stream))
+    }
+
     /// Resolve or lazily acquire the provider-scoped non-default stream for
     /// WCOJ dispatch hooks. Returns `None` if no async runtime is attached or
     /// the stream pool is already at capacity.

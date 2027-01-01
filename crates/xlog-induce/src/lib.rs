@@ -31,8 +31,8 @@ pub use differentiable::{
     evaluate_ensemble_and_grads, evaluate_ensemble_vjp, fit_soft_rule_ensemble,
     score_soft_candidate_rules, LabeledPairQuery, SoftCandidateRule, SoftEnsembleFitResult,
     SoftEnsembleGradients, SoftEnsembleTrainConfig, SoftEnsembleVjp, SoftLogicSemantics,
-    SoftRuleEnsemble, SoftScoredCandidate, SoftScoringConfig, SoftScoringResult, WeightedPairFact,
-    WeightedPairRelation, SOFT_BCE_EPS,
+    SoftRuleEnsemble, SoftRuleTopology, SoftScoredCandidate, SoftScoringConfig, SoftScoringResult,
+    WeightedPairFact, WeightedPairRelation, SOFT_BCE_EPS,
 };
 #[cfg(feature = "cuda")]
 pub use differentiable::{

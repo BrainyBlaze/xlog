@@ -262,16 +262,6 @@ pub fn canonical_binary_pattern(
         Topology::Fanout => (vec![Head(0), Join(0)], vec![Head(0), Head(1)]),
         // H(X,Y) :- L(X,Y), R(Z,Y)
         Topology::Fanin => (vec![Head(0), Head(1)], vec![Join(0), Head(1)]),
-        // H(X) :- L(X,Y) — unary existential projection
-        Topology::DiagProj => {
-            return NaryRulePattern {
-                head_arity: 1,
-                body: vec![BodyAtomPattern {
-                    candidate_slot: left_slot,
-                    bindings: vec![Head(0), Join(0)],
-                }],
-            };
-        }
     };
     NaryRulePattern {
         head_arity: 2,
