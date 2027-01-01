@@ -1284,8 +1284,7 @@ pub struct IlpProgramFactory;
 
 #[pyclass]
 pub struct CompiledIlpProgram {
-    pub(crate) base_source: String,
-    pub(crate) _learnable_source: String,
+    pub(crate) source: String,
     pub(crate) ast: AstProgram,
     pub(crate) executor: Executor,
     pub(crate) provider: Arc<CudaKernelProvider>,
