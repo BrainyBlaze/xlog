@@ -838,6 +838,47 @@ fn child_plans_keep_overloads_visible_only_outside_the_child() {
 }
 
 #[test]
+fn validate_modal_keys_before_qualifying_or_partitioning_the_source() {
+    for (gate, layered) in [("a", true), ("aux", false)] {
+        let program = |key: &str| {
+            parse_program(&format!(
+                r#"
+                #pragma epistemic_mode = faeel
+                pred item(u64,u64). item(5,9). pred src(u64,u64). src(5,9).
+                pred a(u64). pred b(u64). pred aux(u64). aux(5).
+                a(X) :- src(X,Y), know item({key}).
+                b(X) :- src(X,Y), know {gate}(X). ?- b(X).
+                "#
+            ))
+            .unwrap()
+        };
+        let partition = |p: &xlog_logic::Program| {
+            if layered {
+                try_plan_stratified_epistemic_program(p).map(|plan| plan.unwrap().strata.len())
+            } else {
+                compile_epistemic_gpu_split_execution(p).map(|plan| plan.components.len())
+            }
+        };
+        assert_eq!(partition(&program("[X,Y]")).unwrap(), 2);
+
+        // A nested key can look valid after stripping the outer list. A
+        // width mismatch can look like a different predicate after renaming.
+        for key in ["[[X,Y]]", "wrap(pair(X,Y))", "[]", "[X,Y,X]", "X"] {
+            let invalid = program(key);
+            let expected = prepare_epistemic_program(&invalid).unwrap_err();
+            assert!(matches!(
+                expected,
+                XlogError::UnsupportedEpistemicConstruct { .. }
+            ));
+            let source = xlog_logic::epistemic::qualified_execution_source(&invalid);
+            for error in [partition(&invalid).unwrap_err(), source.unwrap_err()] {
+                assert_eq!(error.to_string(), expected.to_string(), "{gate}: {key}");
+            }
+        }
+    }
+}
+
+#[test]
 fn authored_constraint_identity_strata_preserve_reverse_order() {
     let mut program = parse_program(
         r#"

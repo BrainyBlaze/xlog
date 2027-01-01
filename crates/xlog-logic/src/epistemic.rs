@@ -4782,13 +4782,9 @@ fn qualified_execution_source_core(
             structured |= has_structured_terms(&epi.atom);
         }
     }
-    if structured {
-        drop(ephemeral_compilation(scope, |scope| {
-            validate_authored_modal_key_shapes_core(program, scope)
-        })?);
-    }
     let removed = ephemeral_compilation(scope, |scope| {
         if modal {
+            validate_authored_modal_key_shapes_core(program, scope)?;
             faeel_unfounded_exact_tuple_self_support_rule_indices_core(program, scope)
         } else {
             Ok(Vec::new())
@@ -6893,6 +6889,8 @@ fn try_plan_stratified_epistemic_program_core(
         return Ok(None);
     }
     let removed_indices = ephemeral_compilation(scope, |scope| {
+        // A child cannot validate a key against signatures lost during partitioning.
+        validate_authored_modal_key_shapes_core(program, scope)?;
         faeel_unfounded_exact_tuple_self_support_rule_indices_core(program, scope)
     })?;
     let _removed_owner = reserve_scratch(
@@ -7630,6 +7628,7 @@ fn compile_epistemic_gpu_split_execution_core(
     })?;
     let program = &prepared.value;
     drop(ephemeral_compilation(scope, |scope| {
+        validate_authored_modal_key_shapes_core(program, scope)?;
         validate_epistemic_relation_shapes_core(program, &BTreeSet::new(), scope)
     })?);
     reject_epistemic_constraints_for_boundary_core(
