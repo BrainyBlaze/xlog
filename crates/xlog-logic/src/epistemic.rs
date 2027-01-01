@@ -4707,6 +4707,20 @@ fn collect_epistemic_relation_identities_core(
     Ok((source_arities, derived_predicates))
 }
 
+/// Names with more than one live arity in an ordinary program. The schema
+/// registry and fact loader use the same census as rule qualification.
+pub fn multi_arity_predicates(program: &Program) -> BTreeSet<String> {
+    all_multi_arity_predicates_core(program, &mut None)
+        .expect("unbounded ordinary signature census has no owner refusal")
+}
+
+/// Whether a normalized predicate has a runtime signature suffix. The source
+/// grammar reserves `/` for the separator between a predicate and its arity.
+pub fn is_arity_qualified(name: &str) -> bool {
+    name.rsplit_once('/')
+        .is_some_and(|(_, arity)| arity.parse::<usize>().is_ok())
+}
+
 fn all_multi_arity_predicates_core(
     program: &Program,
     scope: &mut AllocationScope<'_, '_>,
@@ -4714,19 +4728,132 @@ fn all_multi_arity_predicates_core(
     let census = ephemeral_compilation(scope, |scope| {
         collect_epistemic_relation_identities_core(program, &BTreeSet::new(), scope)
     })?;
-    let identities = &census.value.0;
+    overloaded_names(&census.value.0, &BTreeSet::new(), scope)
+}
+
+fn overloaded_names(
+    signatures: &BTreeMap<String, BTreeSet<usize>>,
+    excluded: &BTreeSet<String>,
+    scope: &mut AllocationScope<'_, '_>,
+) -> Result<BTreeSet<String>> {
     acquire(
         scope,
-        tree_allocation_bytes::<String, ()>(identities.len())?,
+        tree_allocation_bytes::<String, ()>(signatures.len())?,
     )?;
-    let mut predicates = BTreeSet::new();
-    for (predicate, arities) in identities {
-        if arities.len() > 1 {
-            acquire(scope, predicate.len() as u64)?;
-            predicates.insert(predicate.clone());
+    let mut names = BTreeSet::new();
+    for (name, arities) in signatures {
+        if arities.len() > 1 && !excluded.contains(name) {
+            acquire(scope, name.len() as u64)?;
+            names.insert(name.clone());
         }
     }
-    Ok(predicates)
+    Ok(names)
+}
+
+/// Resolve a normalized source to the relation keys used by execution and
+/// provenance. Keep the modal operators and drop unfounded support before
+/// deciding which signatures are live. Return `None` if no change is needed.
+pub fn qualified_execution_source(program: &Program) -> Result<Option<Program>> {
+    qualified_execution_source_core(program, &mut None)
+}
+
+/// Resolve signatures, charging the retained source to the compilation owner.
+pub fn qualified_execution_source_with_allocation_owner(
+    program: &Program,
+    scope: &mut CompilationAllocationScope<'_>,
+) -> Result<Option<Program>> {
+    qualified_execution_source_core(program, &mut Some(scope))
+}
+
+fn qualified_execution_source_core(
+    program: &Program,
+    scope: &mut AllocationScope<'_, '_>,
+) -> Result<Option<Program>> {
+    let mut modal = false;
+    let mut structured = false;
+    for literal in program
+        .rules
+        .iter()
+        .flat_map(|r| &r.body)
+        .chain(program.constraints.iter().flat_map(|c| &c.body))
+    {
+        if let BodyLiteral::Epistemic(epi) = literal {
+            modal = true;
+            structured |= has_structured_terms(&epi.atom);
+        }
+    }
+    if structured {
+        drop(ephemeral_compilation(scope, |scope| {
+            validate_authored_modal_key_shapes_core(program, scope)
+        })?);
+    }
+    let removed = ephemeral_compilation(scope, |scope| {
+        if modal {
+            faeel_unfounded_exact_tuple_self_support_rule_indices_core(program, scope)
+        } else {
+            Ok(Vec::new())
+        }
+    })?;
+    let active = if removed.value.is_empty() {
+        None
+    } else {
+        Some(program_without_rule_indices_core(
+            program,
+            &removed.value,
+            scope,
+        )?)
+    };
+    let names = ephemeral_compilation(scope, |scope| {
+        let source = active.as_ref().unwrap_or(program);
+        if modal {
+            let signatures =
+                validate_epistemic_derived_relation_identity_core(source, &BTreeSet::new(), scope)?;
+            overloaded_names(&signatures, &BTreeSet::new(), scope)
+        } else {
+            all_multi_arity_predicates_core(source, scope)
+        }
+    })?;
+    if names.value.is_empty() && !structured {
+        return Ok(active);
+    }
+    let mut qualified = match active {
+        Some(active) => active,
+        None => clone_program(program, scope)?,
+    };
+    qualify_predicate_signatures_core(&mut qualified, &names.value, scope)?;
+    Ok(Some(qualified))
+}
+
+fn has_structured_terms(atom: &Atom) -> bool {
+    atom.terms
+        .iter()
+        .any(|t| matches!(t, Term::List(_) | Term::Compound { .. }))
+}
+
+/// Key validation has already ruled out nested or variable-width structures.
+/// Move the scalar fields into their execution order without cloning terms.
+fn flatten_modal_key(atom: &mut Atom, scope: &mut AllocationScope<'_, '_>) -> Result<()> {
+    if !has_structured_terms(atom) {
+        return Ok(());
+    }
+    let arity = atom
+        .terms
+        .iter()
+        .map(|term| match term {
+            Term::List(items) | Term::Compound { args: items, .. } => items.len(),
+            _ => 1,
+        })
+        .sum();
+    acquire_vector::<Term>(scope, arity)?;
+    let mut fields = Vec::with_capacity(arity);
+    for term in std::mem::take(&mut atom.terms) {
+        match term {
+            Term::List(items) | Term::Compound { args: items, .. } => fields.extend(items),
+            scalar => fields.push(scalar),
+        }
+    }
+    atom.terms = fields;
+    Ok(())
 }
 
 fn qualify_atom_for_extensional_multi_arity(
@@ -4777,6 +4904,7 @@ fn qualify_body_for_extensional_multi_arity_core(
                 qualify_atom_for_extensional_multi_arity_core(atom, predicates, scope)?;
             }
             BodyLiteral::Epistemic(modal) => {
+                flatten_modal_key(&mut modal.atom, scope)?;
                 qualify_atom_for_extensional_multi_arity_core(&mut modal.atom, predicates, scope)?;
             }
             BodyLiteral::Comparison(_) | BodyLiteral::IsExpr(_) | BodyLiteral::Univ(_) => {}
@@ -4840,19 +4968,7 @@ fn extensional_multi_arity_predicates_core(
     let census = ephemeral_compilation(scope, |scope| {
         collect_epistemic_relation_identities_core(program, removed_rules, scope)
     })?;
-    let (source_arities, derived_predicates) = &census.value;
-    acquire(
-        scope,
-        tree_allocation_bytes::<String, ()>(source_arities.len())?,
-    )?;
-    let mut predicates = BTreeSet::new();
-    for (predicate, arities) in source_arities {
-        if arities.len() > 1 && !derived_predicates.contains(predicate) {
-            acquire(scope, predicate.len() as u64)?;
-            predicates.insert(predicate.clone());
-        }
-    }
-    Ok(predicates)
+    overloaded_names(&census.value.0, &census.value.1, scope)
 }
 
 /// Give each extensional source signature the same arity-qualified runtime name
@@ -4896,10 +5012,6 @@ fn qualify_predicate_signatures_core(
     predicates: &BTreeSet<String>,
     scope: &mut AllocationScope<'_, '_>,
 ) -> Result<()> {
-    if predicates.is_empty() {
-        return Ok(());
-    }
-
     for declaration in &mut reduced.predicates {
         if predicates.contains(&declaration.name) {
             if scope.is_some() {
@@ -6792,9 +6904,13 @@ fn try_plan_stratified_epistemic_program_core(
         .iter()
         .copied()
         .collect::<BTreeSet<_>>();
-    drop(ephemeral_compilation(scope, |scope| {
-        validate_epistemic_derived_relation_identity_core(program, &removed_rules, scope)
-    })?);
+    // A child can see just one arity while another occurs in a sibling,
+    // a deferred constraint or a query. Resolve identities before partitioning.
+    let overloaded = ephemeral_compilation(scope, |scope| {
+        let signatures =
+            validate_epistemic_derived_relation_identity_core(program, &removed_rules, scope)?;
+        overloaded_names(&signatures, &BTreeSet::new(), scope)
+    })?;
 
     // Assign each epistemic-derived head a stratum level = longest modal-dependency
     // chain to a determined head it gates over. Heads not determined cannot be
@@ -6855,13 +6971,14 @@ fn try_plan_stratified_epistemic_program_core(
             }
         }
         let head_predicates: Vec<String> = heads.into_iter().collect();
-        let stratum_program = build_stratum_subprogram_core(
+        let mut stratum_program = build_stratum_subprogram_core(
             program,
             &rule_indices,
             &head_predicates,
             stratum_level,
             scope,
         )?;
+        qualify_predicate_signatures_core(&mut stratum_program, &overloaded.value, scope)?;
         strata.push(EpistemicStratum {
             head_predicates,
             rule_indices,
@@ -6896,7 +7013,9 @@ fn try_plan_stratified_epistemic_program_core(
         }
     }
 
-    let ordinary_post_program = build_post_stratification_ordinary_program_core(program, scope)?;
+    let mut ordinary_post_program =
+        build_post_stratification_ordinary_program_core(program, scope)?;
+    qualify_predicate_signatures_core(&mut ordinary_post_program, &overloaded.value, scope)?;
     validate_authored_constraint_identity_with_scope(&ordinary_post_program, scope)?;
 
     Ok(Some(EpistemicStratifiedPlan {
@@ -7520,6 +7639,9 @@ fn compile_epistemic_gpu_split_execution_core(
         scope,
     )?;
     let split_plan = split_epistemic_program_core(program, scope)?;
+    let overloaded = ephemeral_compilation(scope, |scope| {
+        epistemic_extensional_multi_arity_predicates_core(program, scope)
+    })?;
     let mut components = Vec::new();
 
     for component in &split_plan.components {
@@ -7541,7 +7663,9 @@ fn compile_epistemic_gpu_split_execution_core(
         .value;
 
         let component_program = ephemeral_compilation(scope, |scope| {
-            split_component_program_core(program, component, scope)
+            let mut child = split_component_program_core(program, component, scope)?;
+            qualify_predicate_signatures_core(&mut child, &overloaded.value, scope)?;
+            Ok(child)
         })?;
         let executable = compile_epistemic_gpu_execution_inner(
             &component_program.value,

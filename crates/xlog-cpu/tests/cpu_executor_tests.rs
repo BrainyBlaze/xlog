@@ -693,6 +693,102 @@ fn dred_differential_oracle_combined_wfs_faeel_and_stratified_graph() {
 }
 
 #[test]
+fn overloaded_predicates_keep_distinct_facts_updates_queries_and_proofs() -> XlogResult<()> {
+    let program = CpuProgram::compile(
+        r#"
+        pred item(symbol). pred item(symbol, symbol).
+        item("a"). item("a", "b").
+        result(X) :- item(X).
+        result(X, Y) :- item(X, Y).
+        ?- result(X). ?- result(X, Y).
+        "#,
+    )?;
+    for name in ["item", "result"] {
+        assert!(program.schema(name).is_none());
+        for arity in [1, 2] {
+            assert_eq!(program.schemas()[&format!("{name}/{arity}")].arity(), arity);
+        }
+    }
+    let mut session = CpuSession::new(program.clone())?;
+    assert!(session.insert_edb("item", vec![sym("ambiguous")]).is_err());
+    session.insert_edb("item/1", vec![sym("c")])?;
+    session.evaluate()?;
+    assert_eq!(sorted_symbols(&session, "result/1"), ["a", "c"]);
+    assert_eq!(sorted_symbols(&session, "result/2"), ["a,b"]);
+    assert!(session.query_results(0).unwrap().contains(&[sym("a")]));
+    assert!(session
+        .query_results(1)
+        .unwrap()
+        .contains(&[sym("a"), sym("b")]));
+    let delta = EdbDelta::new()
+        .delete("item/1", sym1("c"))
+        .insert("item/2", sym2("c", "d"));
+    session.apply_delta(&delta)?;
+    assert_eq!(sorted_symbols(&session, "result/1"), ["a"]);
+    assert_eq!(sorted_symbols(&session, "result/2"), ["a,b", "c,d"]);
+    assert_matches_fresh_oracle(
+        &program,
+        &session,
+        &["item/1", "item/2", "result/1", "result/2"],
+    );
+    for (name, args, fact) in [
+        ("result/1", vec![sym("a")], "item/1"),
+        ("result/2", vec![sym("c"), sym("d")], "item/2"),
+    ] {
+        let dag = session.explain(name, &args, 3)?;
+        assert!(dag.is_explained());
+        assert!(dag
+            .nodes
+            .iter()
+            .any(|node| node.is_edb && node.atom.predicate == fact));
+    }
+    Ok(())
+}
+
+#[test]
+fn overload_seen_only_in_a_query_or_constraint_keeps_its_schema() -> XlogResult<()> {
+    let program = CpuProgram::compile(
+        r#"
+        item(5). other(5).
+        ?- item(X). ?- item(X,Y).
+        :- other(X,Y).
+        "#,
+    )?;
+    assert_eq!(program.schemas()["item/2"].arity(), 2);
+    assert_eq!(program.schemas()["other/2"].arity(), 2);
+    let mut session = CpuSession::new(program)?;
+    session.evaluate()?;
+    assert_eq!(session.query_results(0).unwrap().len(), 1);
+    assert!(session.query_results(1).unwrap().is_empty());
+    assert!(CpuProgram::compile("item(5). ?- item(X,Y). ?- missing(X).").is_err());
+    Ok(())
+}
+
+#[test]
+fn structured_modal_keys_use_the_flat_signature_in_execution_and_proofs() -> XlogResult<()> {
+    for key in ["[X,Y]", "pair(X,Y)"] {
+        let program = CpuProgram::compile(&format!(
+            "#pragma epistemic_mode = faeel\n\
+             pred src(u32,u32). pred item(u32). pred item(u32,u32). pred seen(u32,u32). \
+             src(5,9). item(5,9). item(4). seen(X,Y) :- src(X,Y), know item({key})."
+        ))?;
+        let mut session = CpuSession::new(program)?;
+        session.evaluate()?;
+        let dag = session.explain("seen", &[ScalarValue::U32(5), ScalarValue::U32(9)], 3)?;
+        assert!(dag.is_explained());
+        assert!(dag.root().derivations[0]
+            .premises
+            .iter()
+            .any(|p| p.kind == PremiseKind::Know));
+        assert!(dag
+            .nodes
+            .iter()
+            .any(|n| n.is_edb && n.atom.predicate == "item/2"));
+    }
+    Ok(())
+}
+
+#[test]
 fn on_demand_why_provenance_dag_chains_modals_cycles_and_depth_limit() {
     let src = r#"
         #pragma epistemic_mode = faeel

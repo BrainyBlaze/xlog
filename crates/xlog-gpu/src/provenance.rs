@@ -428,24 +428,63 @@ mod tests {
         ?- active(X).
     "#;
 
-    #[test]
-    fn snapshot_explanations_share_downloads_but_keep_per_target_limits() -> Result<()> {
-        use std::sync::Arc;
+    fn snapshot_provider() -> Result<Option<std::sync::Arc<CudaKernelProvider>>> {
         use xlog_core::MemoryBudget;
 
-        let program = LogicProgram::compile(SNAPSHOT_PROGRAM)?;
-        let provider = match xlog_cuda::CudaProviderBuilder::new(
-            0,
-            MemoryBudget::with_limit(256 * 1024 * 1024),
-        )
-        .build()
+        match xlog_cuda::CudaProviderBuilder::new(0, MemoryBudget::with_limit(256 * 1024 * 1024))
+            .build()
         {
-            Ok(provider) => Arc::new(provider),
+            Ok(provider) => Ok(Some(std::sync::Arc::new(provider))),
             Err(error) if std::env::var("XLOG_REQUIRE_CUDA").as_deref() != Ok("1") => {
                 eprintln!("Skipping GPU provenance session test: {error}");
-                return Ok(());
+                Ok(None)
             }
-            Err(error) => return Err(error),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[test]
+    fn snapshot_proofs_link_the_exact_fact_arity_and_original_modal_kind() -> Result<()> {
+        let Some(provider) = snapshot_provider()? else {
+            return Ok(());
+        };
+        let ordinary = "pred item(u32). pred item(u32,u32). pred result(u32).
+             item(5). item(5,9). result(X) :- item(X), item(X,Y). ?- result(X).";
+        let recursive = "#pragma epistemic_mode = faeel\n\
+             pred item(u32). pred item(u32,u32). pred result(u32).
+             item(5). item(5,9). result(X) :- item(X), item(X,Y), not know result(Y). ?- result(X).";
+        for (source, wfs) in [(ordinary, false), (recursive, true)] {
+            let program = LogicProgram::compile(source)?;
+            assert_eq!(program.is_wfs_plan(), wfs);
+            let edb = program.create_relation_store(provider.clone())?;
+            let (_, snapshot) =
+                program.evaluate_with_relation_store_and_cache(provider.clone(), &edb, false)?;
+            let mut session = program.provenance_session(&provider, &edb, &snapshot)?;
+            assert!(session.schema("item").is_none());
+            let dag = session.explain("result", &[ScalarValue::U32(5)], 3)?;
+            assert_eq!(dag.target.truth, TruthValue::True);
+            assert!(dag.is_explained());
+            for predicate in ["item/1", "item/2"] {
+                assert!(dag
+                    .nodes
+                    .iter()
+                    .any(|n| n.is_edb && n.atom.predicate == predicate));
+            }
+            if wfs {
+                assert!(dag.root().derivations[0]
+                    .premises
+                    .iter()
+                    .any(|p| p.kind == xlog_provenance::PremiseKind::NotKnow));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_explanations_share_downloads_but_keep_per_target_limits() -> Result<()> {
+        let program = LogicProgram::compile(SNAPSHOT_PROGRAM)?;
+        let Some(provider) = snapshot_provider()? else {
+            return Ok(());
         };
         let edb = program.create_relation_store(provider.clone())?;
         let (_, snapshot) =

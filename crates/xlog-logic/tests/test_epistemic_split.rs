@@ -795,6 +795,49 @@ fn authored_constraint_identity_split_preserves_sparse_duplicate_bodies() {
 }
 
 #[test]
+fn child_plans_keep_overloads_visible_only_outside_the_child() {
+    let source = r#"
+        #pragma epistemic_mode = faeel
+        pred item(u32). item(5). pred src(u32). src(5).
+        pred a(u32). pred b(u32). pred aux(u32). aux(5).
+        a(X) :- src(X), know item(X).
+    "#;
+    let split = parse_program(&format!(
+        "{source} b(X) :- src(X), item(7,9), know aux(X). ?- b(X)."
+    ))
+    .unwrap();
+    let plan = compile_epistemic_gpu_split_execution(&split).unwrap();
+    assert_eq!(plan.components.len(), 2);
+    let mut signatures = std::collections::BTreeSet::new();
+    for component in &plan.components {
+        let ids = &component.executable.relation_ids;
+        assert!(!ids.contains_key("item"));
+        signatures.extend(ids.keys().map(String::as_str));
+    }
+    assert!(signatures.contains("item/1") && signatures.contains("item/2"));
+
+    let layered = parse_program(&format!(
+        "{source} b(X) :- src(X), know a(X). ?- item(X,Y)."
+    ))
+    .unwrap();
+    let plan = try_plan_stratified_epistemic_program(&layered)
+        .unwrap()
+        .unwrap();
+    let first = compile_epistemic_gpu_execution(&plan.strata[0].program).unwrap();
+    assert!(first.relation_ids.contains_key("item/1"));
+    assert!(!first.relation_ids.contains_key("item"));
+    assert_eq!(
+        plan.ordinary_post_program.queries[0].atom.predicate,
+        "item/2"
+    );
+    let mut compiler = Compiler::new();
+    compiler
+        .compile_prepared_program(&plan.ordinary_post_program)
+        .unwrap();
+    assert!(compiler.rel_ids().contains_key("item/2"));
+}
+
+#[test]
 fn authored_constraint_identity_strata_preserve_reverse_order() {
     let mut program = parse_program(
         r#"
