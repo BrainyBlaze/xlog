@@ -73,6 +73,13 @@ expected-status helpers that check the answer for you.
 - **`solve_expect_unsat`** asserts the instance is UNSAT (unsatisfiable). It
   returns `Ok(())` only when that expected result is actually observed.
 
+The gated variants use a device scalar to decide whether to search. With
+`compile_needed = 0` they skip both search and verification, even after a
+previous solve in the same workspace. Raw calls return
+`GpuCdclRawOutput::SKIPPED` (4) with zero error and learned count. The SAT
+assignment contains only unassigned values (0). Success on a disabled
+UNSAT check records a skipped check and provides no certificate.
+
 The expected-status helpers read scalar status and error values as *control-plane*
 checks — small signals about how the solve ended. That is different from moving
 the CNF, proof state, or circuit data through the host as a *data plane*; the

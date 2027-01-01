@@ -93,42 +93,6 @@ pub enum GpuCdclAssumptionOutcome {
     },
 }
 
-struct GpuCdclRun {
-    assignment: TrackedCudaSlice<i8>,
-    // Every buffer passed to the asynchronous sat_cdcl_solve launch must remain
-    // owned until the first status read or explicit synchronization completes.
-    _level: TrackedCudaSlice<u32>,
-    _reason: TrackedCudaSlice<i32>,
-    _var_activity: TrackedCudaSlice<u32>,
-    _var_phase: TrackedCudaSlice<i8>,
-    _decision_heap: TrackedCudaSlice<u32>,
-    _decision_heap_pos: TrackedCudaSlice<u32>,
-    _trail: TrackedCudaSlice<i32>,
-    _trail_lim: TrackedCudaSlice<u32>,
-    _seen: TrackedCudaSlice<u8>,
-    _learnt_tmp: TrackedCudaSlice<i32>,
-    _proof_vars_tmp: TrackedCudaSlice<u32>,
-    _proof_reason_tmp: TrackedCudaSlice<u32>,
-    _watch0_pos: TrackedCudaSlice<u32>,
-    _watch1_pos: TrackedCudaSlice<u32>,
-    _watch_head: TrackedCudaSlice<i32>,
-    _watch_next: TrackedCudaSlice<i32>,
-    _watch_prev: TrackedCudaSlice<i32>,
-
-    learned_offsets: TrackedCudaSlice<u32>,
-    learned_lits: TrackedCudaSlice<i32>,
-    _learned_deleted: TrackedCudaSlice<u8>,
-    _learned_lbd: TrackedCudaSlice<u32>,
-    _learned_activity: TrackedCudaSlice<u32>,
-    _learned_locked: TrackedCudaSlice<u8>,
-    proof_offsets: TrackedCudaSlice<u32>,
-    proof_data: TrackedCudaSlice<u32>,
-
-    out_status: TrackedCudaSlice<i32>,
-    out_error: TrackedCudaSlice<i32>,
-    out_learned_count: TrackedCudaSlice<u32>,
-}
-
 /// Configuration for the GPU CDCL (Conflict-Driven Clause Learning) solver.
 ///
 /// Controls arena sizes for learned clauses, proof traces, and the
@@ -203,9 +167,8 @@ pub struct GpuCdclSolver {
 ///
 /// Created via [`GpuCdclSolver::new_workspace`]. Passed as `&mut` to `_ws` solver methods.
 ///
-/// `reset_for_solve()` is intentionally a no-op: the `sat_cdcl_solve` kernel initializes
-/// mutable state at launch. The learned-import path preserves the learned/proof arenas
-/// below `out_learned_count[0]` and initializes the remaining workspace buffers.
+/// Each solve initializes its own mutable state. A learned import preserves the
+/// learned and proof arenas below `out_learned_count[0]`.
 pub struct GpuCdclWorkspace {
     // Capacity limits (used for overflow checks)
     pub(crate) var_cap: usize,
@@ -258,12 +221,6 @@ pub struct GpuCdclWorkspace {
 }
 
 impl GpuCdclWorkspace {
-    /// No-op: the sat_cdcl_solve kernel initializes mutable state at launch.
-    #[inline]
-    pub(crate) fn reset_for_solve(&mut self) {
-        // Intentionally empty; launch flags decide whether learned/proof arenas are imported.
-    }
-
     /// Device pointer of the assignment buffer (for diagnostics / reuse verification).
     #[inline]
     pub fn assign_device_ptr(&self) -> cudarc::driver::sys::CUdeviceptr {
@@ -276,9 +233,9 @@ impl GpuCdclWorkspace {
 /// Production verifier paths should prefer `solve_expect_sat*` / `solve_expect_unsat*`,
 /// which validate results on GPU and return typed errors for status mismatches.
 pub struct GpuCdclRawOutput {
-    /// Device-resident variable assignment indexed by one-based SAT variable identifier.
+    /// One-based assignment. All entries are unassigned (zero) on a skipped search.
     pub assignment: TrackedCudaSlice<i8>,
-    /// Device-resident terminal solver status.
+    /// Device-resident terminal solver status, including [`Self::SKIPPED`].
     pub out_status: TrackedCudaSlice<i32>,
     /// Device-resident kernel error code; zero indicates no kernel error.
     pub out_error: TrackedCudaSlice<i32>,
@@ -286,10 +243,9 @@ pub struct GpuCdclRawOutput {
     pub out_learned_count: TrackedCudaSlice<u32>,
 }
 
-fn checked_solver_len_add_one(context: &str, value: usize) -> Result<usize> {
-    value
-        .checked_add(1)
-        .ok_or_else(|| XlogError::Kernel(format!("{context} length overflow")))
+impl GpuCdclRawOutput {
+    /// A zero compilation gate skipped the search. No SAT or UNSAT evidence exists.
+    pub const SKIPPED: i32 = 4;
 }
 
 fn checked_solver_len_double(context: &str, value: usize) -> Result<usize> {
@@ -299,26 +255,27 @@ fn checked_solver_len_double(context: &str, value: usize) -> Result<usize> {
 }
 
 impl GpuCdclSolver {
-    fn require_expected_status(
+    /// Only a completed search with the expected status may enter the model or proof checker.
+    fn check_search_status(
         &self,
-        out_status: &TrackedCudaSlice<i32>,
-        out_error: &TrackedCudaSlice<i32>,
+        ws: &GpuCdclWorkspace,
+        compile_needed: &TrackedCudaSlice<u32>,
         expected_status: i32,
         context: &'static str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let actual_status = self
             .provider
-            .dtoh_scalar_untracked(out_status, 0)
+            .dtoh_scalar_untracked(&ws.out_status, 0)
             .map_err(|e| XlogError::Kernel(format!("Failed to read {context} status: {e}")))?;
         let actual_error = self
             .provider
-            .dtoh_scalar_untracked(out_error, 0)
+            .dtoh_scalar_untracked(&ws.out_error, 0)
             .map_err(|e| XlogError::Kernel(format!("Failed to read {context} error: {e}")))?;
-        // A conflict-budget bail is not a solver error and not a proof: it is a
-        // fail-closed decline (the search was cut short on purpose to avoid a
-        // context-poisoning launch timeout). Surface it as the typed,
-        // catchable VerifyBudgetExceeded rather than a generic kernel error.
-        if actual_error == 0 && actual_status == SAT_STATUS_BUDGET_EXHAUSTED {
+        if actual_error == SAT_ERR_OK && actual_status == GpuCdclRawOutput::SKIPPED {
+            return Ok(false);
+        }
+        // Budget exhaustion leaves the answer unknown. Keep it catchable.
+        if actual_error == SAT_ERR_OK && actual_status == SAT_STATUS_BUDGET_EXHAUSTED {
             return Err(XlogError::VerifyBudgetExceeded {
                 context: context.to_string(),
                 detail: "CDCL conflict budget exhausted before the search \
@@ -326,11 +283,64 @@ impl GpuCdclSolver {
                     .to_string(),
             });
         }
-        if actual_error != 0 || actual_status != expected_status {
+        if actual_error != SAT_ERR_OK || actual_status != expected_status {
             return Err(XlogError::Kernel(format!(
                 "{context} expected status {expected_status}, got status {actual_status} error {actual_error}"
             )));
         }
+        let device = self.provider.device().inner();
+        let assert_status_fn = device
+            .get_func(SAT_MODULE, sat_kernels::SAT_ASSERT_STATUS)
+            .ok_or_else(|| XlogError::Kernel("sat_assert_status kernel not found".to_string()))?;
+        // SAFETY: all three buffers are same-provider scalars retained through synchronization.
+        unsafe {
+            assert_status_fn
+                .clone()
+                .launch(
+                    LaunchConfig {
+                        grid_dim: (1, 1, 1),
+                        block_dim: (1, 1, 1),
+                        shared_mem_bytes: 0,
+                    },
+                    (
+                        compile_needed,
+                        &ws.out_status,
+                        &ws.out_error,
+                        expected_status,
+                    ),
+                )
+                .map_err(|e| {
+                    XlogError::Kernel(format!("Failed to launch sat_assert_status: {}", e))
+                })?;
+        }
+        self.provider.device().synchronize()?;
+        Ok(true)
+    }
+
+    fn assert_verified(
+        &self,
+        compile_needed: &TrackedCudaSlice<u32>,
+        out_ok: &TrackedCudaSlice<i32>,
+    ) -> Result<()> {
+        let device = self.provider.device().inner();
+        let assert_ok_fn = device
+            .get_func(SAT_MODULE, sat_kernels::SAT_ASSERT_OK)
+            .ok_or_else(|| XlogError::Kernel("sat_assert_ok kernel not found".to_string()))?;
+        // SAFETY: the gate and checker result are live scalars on this device.
+        unsafe {
+            assert_ok_fn
+                .clone()
+                .launch(
+                    LaunchConfig {
+                        grid_dim: (1, 1, 1),
+                        block_dim: (1, 1, 1),
+                        shared_mem_bytes: 0,
+                    },
+                    (compile_needed, out_ok),
+                )
+                .map_err(|e| XlogError::Kernel(format!("Failed to launch sat_assert_ok: {}", e)))?;
+        }
+        self.provider.device().synchronize()?;
         Ok(())
     }
 
@@ -601,17 +611,15 @@ impl GpuCdclSolver {
         Ok(gate)
     }
 
-    fn launch_cdcl_with_decision_ranges_gated(
+    // Check foreign inputs before allocating a temporary workspace.
+    fn workspace_for_query(
         &self,
         cnf: &GpuCnf,
         compile_needed: &TrackedCudaSlice<u32>,
         decision_base_limit: &TrackedCudaSlice<u32>,
         decision_extra_base: &TrackedCudaSlice<u32>,
         decision_extra_count: &TrackedCudaSlice<u32>,
-    ) -> Result<GpuCdclRun> {
-        let num_vars_cap = cnf.var_cap as usize;
-        let num_clauses_cap = cnf.clause_cap as usize;
-
+    ) -> Result<GpuCdclWorkspace> {
         self.require_decision_inputs(
             cnf,
             compile_needed,
@@ -619,192 +627,37 @@ impl GpuCdclSolver {
             decision_extra_base,
             decision_extra_count,
         )?;
-        self.config.validate_arenas()?;
-
-        let max_learned_clauses = self.config.max_learned_clauses as usize;
-        let max_learned_lits = self.config.max_learned_lits as usize;
-        let max_proof_u32 = self.config.max_proof_u32 as usize;
-
-        let max_total_clauses = num_clauses_cap
-            .checked_add(max_learned_clauses)
-            .ok_or_else(|| XlogError::Kernel("SAT clause capacity overflow".to_string()))?;
-        let vars_plus_one = checked_solver_len_add_one("SAT variable arena", num_vars_cap)?;
-        let learned_offsets_len =
-            checked_solver_len_add_one("SAT learned offsets", max_learned_clauses)?;
-        let watch_head_len = checked_solver_len_double("SAT watch head", num_vars_cap)?;
-        let watch_clause_len = checked_solver_len_double("SAT watch clauses", max_total_clauses)?;
-
-        let memory = self.provider.memory();
-
-        // Variable state
-        let assign = memory.alloc::<i8>(vars_plus_one)?;
-        let level = memory.alloc::<u32>(vars_plus_one)?;
-        let reason = memory.alloc::<i32>(vars_plus_one)?;
-        let var_activity = memory.alloc::<u32>(vars_plus_one)?;
-        let var_phase = memory.alloc::<i8>(vars_plus_one)?;
-        let decision_heap = memory.alloc::<u32>(vars_plus_one)?;
-        let decision_heap_pos = memory.alloc::<u32>(vars_plus_one)?;
-
-        // Trail / levels
-        let trail = memory.alloc::<i32>(vars_plus_one)?;
-        let trail_lim = memory.alloc::<u32>(vars_plus_one)?;
-
-        // Analysis scratch
-        let seen = memory.alloc::<u8>(vars_plus_one)?;
-        let learnt_tmp = memory.alloc::<i32>(vars_plus_one)?;
-        let proof_vars_tmp = memory.alloc::<u32>(vars_plus_one)?;
-        let proof_reason_tmp = memory.alloc::<u32>(vars_plus_one)?;
-
-        // Watched literals
-        let watch0_pos = memory.alloc::<u32>(max_total_clauses)?;
-        let watch1_pos = memory.alloc::<u32>(max_total_clauses)?;
-        let watch_head = memory.alloc::<i32>(watch_head_len)?;
-        let watch_next = memory.alloc::<i32>(watch_clause_len)?;
-        let watch_prev = memory.alloc::<i32>(watch_clause_len)?;
-
-        // Learned clause arena
-        let learned_offsets = memory.alloc::<u32>(learned_offsets_len)?;
-        let learned_lits = memory.alloc::<i32>(max_learned_lits)?;
-        let learned_deleted = memory.alloc::<u8>(max_learned_clauses)?;
-        let learned_lbd = memory.alloc::<u32>(max_learned_clauses)?;
-        let learned_activity = memory.alloc::<u32>(max_learned_clauses)?;
-        let learned_locked = memory.alloc::<u8>(max_learned_clauses)?;
-
-        // Proof trace arena
-        let proof_offsets = memory.alloc::<u32>(learned_offsets_len)?;
-        let proof_data = memory.alloc::<u32>(max_proof_u32)?;
-
-        // Device-resident outputs
-        let out_status = memory.alloc::<i32>(1)?;
-        let out_error = memory.alloc::<i32>(1)?;
-        let mut out_learned_count = memory.alloc::<u32>(1)?;
-        self.provider
-            .htod_launch_metadata_sync_copy_into(&[0u32], &mut out_learned_count)
-            .map_err(|e| {
-                XlogError::Kernel(format!("Failed to init learned import count: {}", e))
-            })?;
-
-        let sat_fn = self
-            .provider
-            .device()
-            .inner()
-            .get_func(SAT_MODULE, sat_kernels::SAT_CDCL_SOLVE)
-            .ok_or_else(|| XlogError::Kernel("sat_cdcl_solve kernel not found".to_string()))?;
-
-        // IMPORTANT: When launching with an explicit `Vec<*mut c_void>` parameter list, scalar
-        // kernel arguments MUST be backed by stable host storage until `cuLaunchKernel` copies
-        // them. Do not pass temporaries like `self.config.restart_base.as_kernel_param()`.
-        let cnf_var_cap = cnf.var_cap;
-        let cnf_clause_cap = cnf.clause_cap;
-        let cfg_max_learned_clauses = self.config.max_learned_clauses;
-        let cfg_max_learned_lits = self.config.max_learned_lits;
-        let cfg_max_proof_u32 = self.config.max_proof_u32;
-        let cfg_restart_base = self.config.restart_base;
-        let cfg_reduce_interval = self.config.reduce_interval;
-        let cfg_max_conflicts = self.config.max_conflicts;
-        let learned_import_count_param = (&out_learned_count).as_kernel_param();
-
-        let mut params: Vec<*mut c_void> = vec![
-            compile_needed.as_kernel_param(),
-            (&cnf.clause_offsets).as_kernel_param(),
-            (&cnf.literals).as_kernel_param(),
-            (&cnf.num_vars).as_kernel_param(),
-            (&cnf.num_clauses).as_kernel_param(),
-            decision_base_limit.as_kernel_param(),
-            decision_extra_base.as_kernel_param(),
-            decision_extra_count.as_kernel_param(),
-            cnf_var_cap.as_kernel_param(),
-            cnf_clause_cap.as_kernel_param(),
-            cfg_max_learned_clauses.as_kernel_param(),
-            cfg_max_learned_lits.as_kernel_param(),
-            cfg_max_proof_u32.as_kernel_param(),
-            cfg_restart_base.as_kernel_param(),
-            cfg_reduce_interval.as_kernel_param(),
-            cfg_max_conflicts.as_kernel_param(),
-            learned_import_count_param,
-            (&assign).as_kernel_param(),
-            (&level).as_kernel_param(),
-            (&reason).as_kernel_param(),
-            (&var_activity).as_kernel_param(),
-            (&var_phase).as_kernel_param(),
-            (&decision_heap).as_kernel_param(),
-            (&decision_heap_pos).as_kernel_param(),
-            (&trail).as_kernel_param(),
-            (&trail_lim).as_kernel_param(),
-            (&seen).as_kernel_param(),
-            (&learnt_tmp).as_kernel_param(),
-            (&proof_vars_tmp).as_kernel_param(),
-            (&proof_reason_tmp).as_kernel_param(),
-            (&watch0_pos).as_kernel_param(),
-            (&watch1_pos).as_kernel_param(),
-            (&watch_head).as_kernel_param(),
-            (&watch_next).as_kernel_param(),
-            (&watch_prev).as_kernel_param(),
-            (&learned_offsets).as_kernel_param(),
-            (&learned_lits).as_kernel_param(),
-            (&learned_deleted).as_kernel_param(),
-            (&learned_lbd).as_kernel_param(),
-            (&learned_activity).as_kernel_param(),
-            (&learned_locked).as_kernel_param(),
-            (&proof_offsets).as_kernel_param(),
-            (&proof_data).as_kernel_param(),
-            (&out_status).as_kernel_param(),
-            (&out_error).as_kernel_param(),
-            (&out_learned_count).as_kernel_param(),
-        ];
-
-        // SAFETY: kernel arguments match the PTX signature; device buffers were allocated with sufficient size
-        unsafe {
-            sat_fn.clone().launch(
-                LaunchConfig {
-                    grid_dim: (1, 1, 1),
-                    // One block per SAT instance; use a full block so sat_cdcl_solve can do
-                    // block-parallel propagation and initialization.
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: 0,
-                },
-                &mut params,
-            )
-        }
-        .map_err(|e| XlogError::Kernel(format!("Failed to launch SAT solver kernel: {}", e)))?;
-
-        Ok(GpuCdclRun {
-            assignment: assign,
-            _level: level,
-            _reason: reason,
-            _var_activity: var_activity,
-            _var_phase: var_phase,
-            _decision_heap: decision_heap,
-            _decision_heap_pos: decision_heap_pos,
-            _trail: trail,
-            _trail_lim: trail_lim,
-            _seen: seen,
-            _learnt_tmp: learnt_tmp,
-            _proof_vars_tmp: proof_vars_tmp,
-            _proof_reason_tmp: proof_reason_tmp,
-            _watch0_pos: watch0_pos,
-            _watch1_pos: watch1_pos,
-            _watch_head: watch_head,
-            _watch_next: watch_next,
-            _watch_prev: watch_prev,
-            learned_offsets,
-            learned_lits,
-            _learned_deleted: learned_deleted,
-            _learned_lbd: learned_lbd,
-            _learned_activity: learned_activity,
-            _learned_locked: learned_locked,
-            proof_offsets,
-            proof_data,
-            out_status,
-            out_error,
-            out_learned_count,
-        })
+        self.new_workspace(cnf.var_cap, cnf.clause_cap)
     }
 
-    /// Launch CDCL using pre-allocated workspace buffers.
-    ///
-    /// Like `launch_cdcl_with_decision_ranges_gated` but uses `ws` buffers instead of
-    /// allocating per call. Returns `Result<()>` — the caller reads `ws.out_*` directly.
+    fn launch_cdcl_with_decision_ranges_gated(
+        &self,
+        cnf: &GpuCnf,
+        compile_needed: &TrackedCudaSlice<u32>,
+        decision_base_limit: &TrackedCudaSlice<u32>,
+        decision_extra_base: &TrackedCudaSlice<u32>,
+        decision_extra_count: &TrackedCudaSlice<u32>,
+    ) -> Result<GpuCdclWorkspace> {
+        let mut ws = self.workspace_for_query(
+            cnf,
+            compile_needed,
+            decision_base_limit,
+            decision_extra_base,
+            decision_extra_count,
+        )?;
+        self.launch_cdcl_with_workspace_gated(
+            &mut ws,
+            cnf,
+            compile_needed,
+            decision_base_limit,
+            decision_extra_base,
+            decision_extra_count,
+            false,
+        )?;
+        // Keep all kernel arguments alive through the status read or synchronization.
+        Ok(ws)
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "the kernel launch contract keeps its workspace, CNF, four device-side decision bounds, and learned-arena mode explicit"
@@ -864,8 +717,6 @@ impl GpuCdclSolver {
             });
         }
 
-        // No-op: the sat_cdcl_solve kernel initializes all mutable state at launch.
-        ws.reset_for_solve();
         if !import_existing_learned {
             self.provider
                 .htod_launch_metadata_sync_copy_into(&[0u32], &mut ws.out_learned_count)
@@ -893,7 +744,7 @@ impl GpuCdclSolver {
         let cfg_max_conflicts = max_conflicts;
         let learned_import_count_param = (&ws.out_learned_count).as_kernel_param();
 
-        // Parameter order MUST match launch_cdcl_with_decision_ranges_gated exactly.
+        // Parameter order MUST match sat_cdcl_solve in sat.cu.
         let mut params: Vec<*mut c_void> = vec![
             compile_needed.as_kernel_param(),
             (&cnf.clause_offsets).as_kernel_param(),
@@ -1084,7 +935,8 @@ impl GpuCdclSolver {
         self.solve_raw_with_branch_limit_gated(cnf, &compile_needed, branch_var_limit)
     }
 
-    /// Gated variant of `solve_raw_with_branch_limit`.
+    /// Gated variant of [`Self::solve_raw_with_branch_limit`].
+    /// A disabled search reports [`GpuCdclRawOutput::SKIPPED`].
     pub fn solve_raw_with_branch_limit_gated(
         &self,
         cnf: &GpuCnf,
@@ -1092,30 +944,13 @@ impl GpuCdclSolver {
         branch_var_limit: &TrackedCudaSlice<u32>,
     ) -> Result<GpuCdclRawOutput> {
         let zero = self.alloc_u32_scalar(0)?;
-        let run = self.launch_cdcl_with_decision_ranges_gated(
+        self.solve_raw_with_decision_ranges_gated(
             cnf,
             compile_needed,
             branch_var_limit,
             &zero,
             &zero,
-        )?;
-        // Ensure kernel completion so `out_*` are valid for inspection.
-        self.provider.device().synchronize()?;
-
-        let GpuCdclRun {
-            assignment,
-            out_status,
-            out_error,
-            out_learned_count,
-            ..
-        } = run;
-
-        Ok(GpuCdclRawOutput {
-            assignment,
-            out_status,
-            out_error,
-            out_learned_count,
-        })
+        )
     }
 
     /// Launch CDCL and return raw device outputs without enforcing SAT/UNSAT on device, using an
@@ -1123,8 +958,7 @@ impl GpuCdclSolver {
     /// - decision vars include all `v` in `1..=decision_base_limit[0]` and
     ///   `decision_extra_base[0]..(decision_extra_base[0] + decision_extra_count[0] - 1)`.
     ///
-    /// Production verifier paths should prefer `solve_expect_*` methods which enforce results on
-    /// GPU without host reads.
+    /// Use the expected-status methods for GPU validation of models and proofs.
     pub fn solve_raw_with_decision_ranges(
         &self,
         cnf: &GpuCnf,
@@ -1142,7 +976,8 @@ impl GpuCdclSolver {
         )
     }
 
-    /// Gated variant of `solve_raw_with_decision_ranges`.
+    /// Gated variant of [`Self::solve_raw_with_decision_ranges`].
+    /// A disabled search reports [`GpuCdclRawOutput::SKIPPED`].
     pub fn solve_raw_with_decision_ranges_gated(
         &self,
         cnf: &GpuCnf,
@@ -1161,30 +996,22 @@ impl GpuCdclSolver {
         // Ensure kernel completion so `out_*` are valid for inspection.
         self.provider.device().synchronize()?;
 
-        let GpuCdclRun {
-            assignment,
-            out_status,
-            out_error,
-            out_learned_count,
-            ..
-        } = run;
-
         Ok(GpuCdclRawOutput {
-            assignment,
-            out_status,
-            out_error,
-            out_learned_count,
+            assignment: run.assign,
+            out_status: run.out_status,
+            out_error: run.out_error,
+            out_learned_count: run.out_learned_count,
         })
     }
 
-    /// Solve and enforce SAT entirely on GPU (no device->host reads).
+    /// Solve and verify the SAT assignment on the GPU.
     pub fn solve_expect_sat(&self, cnf: &GpuCnf) -> Result<TrackedCudaSlice<i8>> {
         let compile_needed = self.alloc_u32_scalar(1)?;
         self.solve_expect_sat_gated(cnf, &compile_needed)
     }
 
-    /// Solve and enforce SAT entirely on GPU (no device->host reads),
-    /// skipping all GPU work if `compile_needed` is 0.
+    /// Solve and verify the SAT assignment on the GPU,
+    /// returning only unassigned values if `compile_needed` is zero.
     pub fn solve_expect_sat_gated(
         &self,
         cnf: &GpuCnf,
@@ -1193,7 +1020,7 @@ impl GpuCdclSolver {
         self.solve_expect_sat_with_branch_limit_gated(cnf, compile_needed, &cnf.num_vars)
     }
 
-    /// Solve and enforce SAT entirely on GPU (no device->host reads), using an explicit decision
+    /// Solve and verify the SAT assignment on the GPU, using an explicit decision
     /// variable set:
     /// - decision vars include all `v` in `1..=decision_base_limit[0]` and
     ///   `decision_extra_base[0]..(decision_extra_base[0] + decision_extra_count[0] - 1)`.
@@ -1214,7 +1041,7 @@ impl GpuCdclSolver {
         )
     }
 
-    /// Gated variant of `solve_expect_sat_with_decision_ranges`.
+    /// A zero gate skips the solve and returns only unassigned values.
     pub fn solve_expect_sat_with_decision_ranges_gated(
         &self,
         cnf: &GpuCnf,
@@ -1235,42 +1062,17 @@ impl GpuCdclSolver {
             decision_extra_base,
             decision_extra_count,
         )?;
-        self.require_expected_status(
-            &run.out_status,
-            &run.out_error,
+        if !self.check_search_status(
+            &run,
+            compile_needed,
             SAT_STATUS_SAT,
             "GPU CDCL SAT expectation",
-        )?;
+        )? {
+            return Ok(run.assign);
+        }
 
         let device = self.provider.device().inner();
         let memory = self.provider.memory();
-
-        let assert_status_fn = device
-            .get_func(SAT_MODULE, sat_kernels::SAT_ASSERT_STATUS)
-            .ok_or_else(|| XlogError::Kernel("sat_assert_status kernel not found".to_string()))?;
-        // SAFETY: kernel arguments match the PTX signature; device buffers were allocated with sufficient size
-        unsafe {
-            assert_status_fn
-                .clone()
-                .launch(
-                    LaunchConfig {
-                        grid_dim: (1, 1, 1),
-                        block_dim: (1, 1, 1),
-                        shared_mem_bytes: 0,
-                    },
-                    (
-                        compile_needed,
-                        &run.out_status,
-                        &run.out_error,
-                        SAT_STATUS_SAT,
-                    ),
-                )
-                .map_err(|e| {
-                    XlogError::Kernel(format!("Failed to launch sat_assert_status: {}", e))
-                })?;
-        }
-        // Fail-fast if the solver did not produce SAT.
-        self.provider.device().synchronize()?;
         #[cfg(debug_assertions)]
         if trace {
             eprintln!("[xlog-solve] cdcl(sat) time: {:?}", t0.elapsed());
@@ -1295,7 +1097,7 @@ impl GpuCdclSolver {
                         &cnf.clause_offsets,
                         &cnf.literals,
                         &cnf.num_clauses,
-                        &run.assignment,
+                        &run.assign,
                         &mut out_ok,
                     ),
                 )
@@ -1304,24 +1106,7 @@ impl GpuCdclSolver {
                 })?;
         }
 
-        let assert_ok_fn = device
-            .get_func(SAT_MODULE, sat_kernels::SAT_ASSERT_OK)
-            .ok_or_else(|| XlogError::Kernel("sat_assert_ok kernel not found".to_string()))?;
-        // SAFETY: kernel arguments match the PTX signature; device buffers were allocated with sufficient size
-        unsafe {
-            assert_ok_fn
-                .clone()
-                .launch(
-                    LaunchConfig {
-                        grid_dim: (1, 1, 1),
-                        block_dim: (1, 1, 1),
-                        shared_mem_bytes: 0,
-                    },
-                    (compile_needed, &out_ok),
-                )
-                .map_err(|e| XlogError::Kernel(format!("Failed to launch sat_assert_ok: {}", e)))?;
-        }
-        self.provider.device().synchronize()?;
+        self.assert_verified(compile_needed, &out_ok)?;
         #[cfg(debug_assertions)]
         if trace {
             eprintln!(
@@ -1330,10 +1115,10 @@ impl GpuCdclSolver {
             );
         }
 
-        Ok(run.assignment)
+        Ok(run.assign)
     }
 
-    /// Solve and enforce SAT entirely on GPU (no device->host reads),
+    /// Solve and verify the SAT assignment on the GPU,
     /// restricting branching to variables in `1..=branch_var_limit[0]`.
     pub fn solve_expect_sat_with_branch_limit(
         &self,
@@ -1344,8 +1129,8 @@ impl GpuCdclSolver {
         self.solve_expect_sat_with_branch_limit_gated(cnf, &compile_needed, branch_var_limit)
     }
 
-    /// Solve and enforce SAT entirely on GPU (no device->host reads),
-    /// skipping all GPU work if `compile_needed` is 0, and restricting branching to
+    /// Solve and verify the SAT assignment on the GPU,
+    /// returning unassigned values for a zero gate and otherwise branching on
     /// variables in `1..=branch_var_limit[0]`.
     pub fn solve_expect_sat_with_branch_limit_gated(
         &self,
@@ -1363,14 +1148,14 @@ impl GpuCdclSolver {
         )
     }
 
-    /// Solve and enforce UNSAT entirely on GPU (no device->host reads).
+    /// Solve and verify the UNSAT proof on the GPU.
     pub fn solve_expect_unsat(&self, cnf: &GpuCnf) -> Result<()> {
         let compile_needed = self.alloc_u32_scalar(1)?;
         self.solve_expect_unsat_gated(cnf, &compile_needed)
     }
 
-    /// Solve and enforce UNSAT entirely on GPU (no device->host reads),
-    /// skipping all GPU work if `compile_needed` is 0.
+    /// Solve and verify the UNSAT proof on the GPU,
+    /// skipping search and proof checks if `compile_needed` is zero.
     pub fn solve_expect_unsat_gated(
         &self,
         cnf: &GpuCnf,
@@ -1379,7 +1164,7 @@ impl GpuCdclSolver {
         self.solve_expect_unsat_with_branch_limit_gated(cnf, compile_needed, &cnf.num_vars)
     }
 
-    /// Solve and enforce UNSAT entirely on GPU (no device->host reads),
+    /// Solve and verify the UNSAT proof on the GPU,
     /// restricting branching to variables in `1..=branch_var_limit[0]`.
     pub fn solve_expect_unsat_with_branch_limit(
         &self,
@@ -1410,8 +1195,8 @@ impl GpuCdclSolver {
         )
     }
 
-    /// Solve and enforce UNSAT entirely on GPU (no device->host reads),
-    /// skipping all GPU work if `compile_needed` is 0, and restricting branching to
+    /// Solve and verify the UNSAT proof on the GPU,
+    /// skipping search and proof checks if `compile_needed` is zero, and restricting branching to
     /// variables in `1..=branch_var_limit[0]`.
     pub fn solve_expect_unsat_with_branch_limit_gated(
         &self,
@@ -1429,8 +1214,8 @@ impl GpuCdclSolver {
         )
     }
 
-    /// Solve and enforce UNSAT entirely on GPU (no device->host reads), using an explicit decision
-    /// variable set:
+    /// Solve and verify the UNSAT proof on the GPU, using an explicit decision
+    /// variable set. A zero gate skips the search and proof checks.
     /// - decision vars include all `v` in `1..=decision_base_limit[0]` and
     ///   `decision_extra_base[0]..(decision_extra_base[0] + decision_extra_count[0] - 1)`.
     pub fn solve_expect_unsat_with_decision_ranges_gated(
@@ -1441,261 +1226,26 @@ impl GpuCdclSolver {
         decision_extra_base: &TrackedCudaSlice<u32>,
         decision_extra_count: &TrackedCudaSlice<u32>,
     ) -> Result<()> {
-        #[cfg(debug_assertions)]
-        let trace = resolve_bool(None, "XLOG_CDCL_TRACE", false)?;
-        #[cfg(debug_assertions)]
-        let t0 = std::time::Instant::now();
-
-        let run = self.launch_cdcl_with_decision_ranges_gated(
+        let mut ws = self.workspace_for_query(
             cnf,
             compile_needed,
             decision_base_limit,
             decision_extra_base,
             decision_extra_count,
         )?;
-        self.require_expected_status(
-            &run.out_status,
-            &run.out_error,
-            SAT_STATUS_UNSAT,
-            "GPU CDCL UNSAT expectation",
-        )?;
-
-        let device = self.provider.device().inner();
-        let memory = self.provider.memory();
-
-        let assert_status_fn = device
-            .get_func(SAT_MODULE, sat_kernels::SAT_ASSERT_STATUS)
-            .ok_or_else(|| XlogError::Kernel("sat_assert_status kernel not found".to_string()))?;
-        // SAFETY: kernel arguments match the PTX signature; device buffers were allocated with sufficient size
-        unsafe {
-            assert_status_fn
-                .clone()
-                .launch(
-                    LaunchConfig {
-                        grid_dim: (1, 1, 1),
-                        block_dim: (1, 1, 1),
-                        shared_mem_bytes: 0,
-                    },
-                    (
-                        compile_needed,
-                        &run.out_status,
-                        &run.out_error,
-                        SAT_STATUS_UNSAT,
-                    ),
-                )
-                .map_err(|e| {
-                    XlogError::Kernel(format!("Failed to launch sat_assert_status: {}", e))
-                })?;
-        }
-        // Fail-fast if the solver did not produce UNSAT.
-        self.provider.device().synchronize()?;
-        #[cfg(debug_assertions)]
-        if trace {
-            eprintln!("[xlog-solve] cdcl(unsat) time: {:?}", t0.elapsed());
-        }
-
-        let mut out_ok = memory.alloc::<i32>(1)?;
-        self.provider
-            .htod_launch_metadata_sync_copy_into(&[1i32], &mut out_ok)
-            .map_err(|e| XlogError::Kernel(format!("Failed to init proof out_ok: {}", e)))?;
-
-        // sat_proof_check uses scratch buffers sized to `scratch_cap` per verifier block. To keep
-        // proof checking fast on large instances, allocate multiple scratch regions and verify
-        // learned clauses in parallel across blocks.
-        let scratch_cap_u32 = cnf
-            .var_cap
-            .checked_add(1)
-            .ok_or_else(|| XlogError::Kernel("Proof scratch capacity overflow".to_string()))?;
-        let scratch_cap = scratch_cap_u32 as usize;
-
-        let mut proof_blocks: usize = 1;
-        let mut scratch_a = None;
-        let mut scratch_b = None;
-        let mut scratch_map = None;
-        let mut last_alloc_err: Option<XlogError> = None;
-        for blocks in [512usize, 256, 128, 64, 32, 16, 8, 4, 2, 1] {
-            let len = match scratch_cap.checked_mul(blocks) {
-                Some(v) => v,
-                None => {
-                    last_alloc_err = Some(XlogError::Kernel(
-                        "Proof scratch allocation length overflow".to_string(),
-                    ));
-                    continue;
-                }
-            };
-
-            let a = match memory.alloc::<i32>(len) {
-                Ok(buf) => buf,
-                Err(e) => {
-                    last_alloc_err = Some(e);
-                    continue;
-                }
-            };
-            let b = match memory.alloc::<i32>(len) {
-                Ok(buf) => buf,
-                Err(e) => {
-                    last_alloc_err = Some(e);
-                    // Drop `a` before retrying with a smaller configuration.
-                    drop(a);
-                    continue;
-                }
-            };
-            let m = match memory.alloc::<u32>(len) {
-                Ok(buf) => buf,
-                Err(e) => {
-                    last_alloc_err = Some(e);
-                    drop(a);
-                    drop(b);
-                    continue;
-                }
-            };
-
-            proof_blocks = blocks;
-            scratch_a = Some(a);
-            scratch_b = Some(b);
-            scratch_map = Some(m);
-            break;
-        }
-        let scratch_a = scratch_a.ok_or_else(|| {
-            last_alloc_err.unwrap_or_else(|| {
-                XlogError::Kernel("Failed to allocate proof scratch buffers".to_string())
-            })
-        })?;
-        let scratch_b = scratch_b
-            .ok_or_else(|| XlogError::Kernel("Missing proof scratch buffer".to_string()))?;
-        let mut scratch_map = scratch_map
-            .ok_or_else(|| XlogError::Kernel("Missing proof scratch map buffer".to_string()))?;
-        device
-            .memset_zeros(&mut scratch_map)
-            .map_err(|e| XlogError::Kernel(format!("Failed to zero proof scratch map: {}", e)))?;
-        #[cfg(debug_assertions)]
-        if trace {
-            eprintln!("[xlog-solve] proof_check blocks: {}", proof_blocks);
-        }
-        #[cfg(debug_assertions)]
-        let t_mark = std::time::Instant::now();
-
-        let needed_cap_u32 = self.config.max_learned_clauses;
-        let needed_cap = needed_cap_u32 as usize;
-        let mut needed = memory.alloc::<u8>(needed_cap)?;
-        device
-            .memset_zeros(&mut needed)
-            .map_err(|e| XlogError::Kernel(format!("Failed to zero proof needed mask: {}", e)))?;
-
-        let mark_needed_fn = device
-            .get_func(SAT_MODULE, sat_kernels::SAT_PROOF_MARK_NEEDED)
-            .ok_or_else(|| {
-                XlogError::Kernel("sat_proof_mark_needed kernel not found".to_string())
-            })?;
-        let mut mark_params: Vec<*mut c_void> = vec![
-            compile_needed.as_kernel_param(),
-            (&cnf.num_clauses).as_kernel_param(),
-            (&run.out_learned_count).as_kernel_param(),
-            (&run.proof_offsets).as_kernel_param(),
-            (&run.proof_data).as_kernel_param(),
-            needed_cap_u32.as_kernel_param(),
-            (&needed).as_kernel_param(),
-        ];
-        // SAFETY: kernel arguments match the PTX signature; device buffers were allocated with sufficient size
-        unsafe {
-            mark_needed_fn
-                .clone()
-                .launch(
-                    LaunchConfig {
-                        grid_dim: (1, 1, 1),
-                        block_dim: (1, 1, 1),
-                        shared_mem_bytes: 0,
-                    },
-                    &mut mark_params,
-                )
-                .map_err(|e| {
-                    XlogError::Kernel(format!("Failed to launch sat_proof_mark_needed: {}", e))
-                })?;
-        }
-        self.provider.device().synchronize()?;
-        #[cfg(debug_assertions)]
-        if trace {
-            eprintln!(
-                "[xlog-solve] proof_mark_needed time: {:?}",
-                t_mark.elapsed()
-            );
-        }
-
-        let proof_fn = device
-            .get_func(SAT_MODULE, sat_kernels::SAT_PROOF_CHECK)
-            .ok_or_else(|| XlogError::Kernel("sat_proof_check kernel not found".to_string()))?;
-        #[cfg(debug_assertions)]
-        let t_proof = std::time::Instant::now();
-        let proof_blocks_u32 = u32::try_from(proof_blocks)
-            .map_err(|_| XlogError::Kernel("Proof check grid dim exceeds u32::MAX".to_string()))?;
-        let mut proof_params: Vec<*mut c_void> = vec![
-            compile_needed.as_kernel_param(),
-            (&cnf.clause_offsets).as_kernel_param(),
-            (&cnf.literals).as_kernel_param(),
-            (&cnf.num_clauses).as_kernel_param(),
-            (&run.learned_offsets).as_kernel_param(),
-            (&run.learned_lits).as_kernel_param(),
-            (&run.out_learned_count).as_kernel_param(),
-            (&run.proof_offsets).as_kernel_param(),
-            (&run.proof_data).as_kernel_param(),
-            (&needed).as_kernel_param(),
-            needed_cap_u32.as_kernel_param(),
-            (&scratch_a).as_kernel_param(),
-            (&scratch_b).as_kernel_param(),
-            (&scratch_map).as_kernel_param(),
-            scratch_cap_u32.as_kernel_param(),
-            (&out_ok).as_kernel_param(),
-        ];
-        // SAFETY: kernel arguments match the PTX signature; device buffers were allocated with sufficient size
-        unsafe {
-            proof_fn
-                .clone()
-                .launch(
-                    LaunchConfig {
-                        grid_dim: (proof_blocks_u32, 1, 1),
-                        block_dim: (128, 1, 1),
-                        shared_mem_bytes: 0,
-                    },
-                    &mut proof_params,
-                )
-                .map_err(|e| {
-                    XlogError::Kernel(format!("Failed to launch SAT proof check: {}", e))
-                })?;
-        }
-
-        let assert_ok_fn = device
-            .get_func(SAT_MODULE, sat_kernels::SAT_ASSERT_OK)
-            .ok_or_else(|| XlogError::Kernel("sat_assert_ok kernel not found".to_string()))?;
-        // SAFETY: kernel arguments match the PTX signature; device buffers were allocated with sufficient size
-        unsafe {
-            assert_ok_fn
-                .clone()
-                .launch(
-                    LaunchConfig {
-                        grid_dim: (1, 1, 1),
-                        block_dim: (1, 1, 1),
-                        shared_mem_bytes: 0,
-                    },
-                    (compile_needed, &out_ok),
-                )
-                .map_err(|e| XlogError::Kernel(format!("Failed to launch sat_assert_ok: {}", e)))?;
-        }
-        self.provider.device().synchronize()?;
-        #[cfg(debug_assertions)]
-        if trace {
-            eprintln!("[xlog-solve] proof_check time: {:?}", t_proof.elapsed());
-            eprintln!(
-                "[xlog-solve] cdcl(unsat)+proof_check time: {:?}",
-                t0.elapsed()
-            );
-        }
-
-        Ok(())
+        self.solve_expect_unsat_with_decision_ranges_gated_ws(
+            &mut ws,
+            cnf,
+            compile_needed,
+            decision_base_limit,
+            decision_extra_base,
+            decision_extra_count,
+        )
     }
 
     // ── Workspace-reuse variants ──────────────────────────────────────────
 
-    /// Solve and enforce UNSAT entirely on GPU using a pre-allocated workspace,
+    /// Solve and verify the UNSAT proof on the GPU using a pre-allocated workspace,
     /// restricting branching to variables in `1..=branch_var_limit[0]`.
     pub fn solve_expect_unsat_with_branch_limit_ws(
         &self,
@@ -1712,9 +1262,9 @@ impl GpuCdclSolver {
         )
     }
 
-    /// Gated workspace variant: solve and enforce UNSAT entirely on GPU,
+    /// Verify UNSAT in a reusable workspace,
     /// restricting branching to variables in `1..=branch_var_limit[0]`.
-    /// Skips all GPU work if `compile_needed` is 0.
+    /// A zero gate skips search and proof verification.
     pub fn solve_expect_unsat_with_branch_limit_gated_ws(
         &self,
         ws: &mut GpuCdclWorkspace,
@@ -1733,7 +1283,7 @@ impl GpuCdclSolver {
         )
     }
 
-    /// Solve and enforce UNSAT entirely on GPU using a pre-allocated workspace,
+    /// Solve and verify the UNSAT proof on the GPU using a pre-allocated workspace,
     /// with explicit decision variable ranges.
     pub fn solve_expect_unsat_with_decision_ranges_ws(
         &self,
@@ -1754,14 +1304,8 @@ impl GpuCdclSolver {
         )
     }
 
-    /// Gated workspace variant (LEAF): solve and enforce UNSAT entirely on GPU
-    /// using a pre-allocated workspace, with explicit decision variable ranges.
-    /// Skips all GPU work if `compile_needed` is 0.
-    ///
-    /// This is the leaf implementation for all `_ws` UNSAT methods. It:
-    /// 1. Launches CDCL via `launch_cdcl_with_workspace_gated`
-    /// 2. Asserts UNSAT status on GPU
-    /// 3. Verifies the UNSAT proof on GPU (sat_proof_mark_needed + sat_proof_check + sat_assert_ok)
+    /// Verify UNSAT in a reusable workspace with explicit decision ranges.
+    /// A zero gate skips search and proof verification.
     pub fn solve_expect_unsat_with_decision_ranges_gated_ws(
         &self,
         ws: &mut GpuCdclWorkspace,
@@ -1833,42 +1377,17 @@ impl GpuCdclSolver {
             decision_extra_count,
             import_existing_learned,
         )?;
-        self.require_expected_status(
-            &ws.out_status,
-            &ws.out_error,
+        if !self.check_search_status(
+            ws,
+            compile_needed,
             SAT_STATUS_UNSAT,
             "GPU CDCL workspace UNSAT expectation",
-        )?;
+        )? {
+            return Ok(());
+        }
 
         let device = self.provider.device().inner();
         let memory = self.provider.memory();
-
-        let assert_status_fn = device
-            .get_func(SAT_MODULE, sat_kernels::SAT_ASSERT_STATUS)
-            .ok_or_else(|| XlogError::Kernel("sat_assert_status kernel not found".to_string()))?;
-        // SAFETY: kernel arguments match the PTX signature; device buffers were allocated with sufficient size
-        unsafe {
-            assert_status_fn
-                .clone()
-                .launch(
-                    LaunchConfig {
-                        grid_dim: (1, 1, 1),
-                        block_dim: (1, 1, 1),
-                        shared_mem_bytes: 0,
-                    },
-                    (
-                        compile_needed,
-                        &ws.out_status,
-                        &ws.out_error,
-                        SAT_STATUS_UNSAT,
-                    ),
-                )
-                .map_err(|e| {
-                    XlogError::Kernel(format!("Failed to launch sat_assert_status: {}", e))
-                })?;
-        }
-        // Fail-fast if the solver did not produce UNSAT.
-        self.provider.device().synchronize()?;
         #[cfg(debug_assertions)]
         if trace {
             eprintln!("[xlog-solve] cdcl_ws(unsat) time: {:?}", t0.elapsed());
@@ -2043,24 +1562,7 @@ impl GpuCdclSolver {
                 })?;
         }
 
-        let assert_ok_fn = device
-            .get_func(SAT_MODULE, sat_kernels::SAT_ASSERT_OK)
-            .ok_or_else(|| XlogError::Kernel("sat_assert_ok kernel not found".to_string()))?;
-        // SAFETY: kernel arguments match the PTX signature; device buffers were allocated with sufficient size
-        unsafe {
-            assert_ok_fn
-                .clone()
-                .launch(
-                    LaunchConfig {
-                        grid_dim: (1, 1, 1),
-                        block_dim: (1, 1, 1),
-                        shared_mem_bytes: 0,
-                    },
-                    (compile_needed, &out_ok),
-                )
-                .map_err(|e| XlogError::Kernel(format!("Failed to launch sat_assert_ok: {}", e)))?;
-        }
-        self.provider.device().synchronize()?;
+        self.assert_verified(compile_needed, &out_ok)?;
         #[cfg(debug_assertions)]
         if trace {
             eprintln!("[xlog-solve] proof_check_ws time: {:?}", t_proof.elapsed());

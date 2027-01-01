@@ -8,8 +8,8 @@ use xlog_cuda::{CudaBuffer, CudaKernelProvider};
 use xlog_solve::GpuDeviceMus;
 
 use xlog_solve::{
-    Clause, GpuCdclAssumptionOutcome, GpuCdclConfig, GpuCdclOutcome, GpuCdclSolver, GpuCnf,
-    GpuMusOutcome, GpuSolverProductionAdapter, Literal, SolveInstance,
+    Clause, GpuCdclAssumptionOutcome, GpuCdclConfig, GpuCdclOutcome, GpuCdclRawOutput,
+    GpuCdclSolver, GpuCnf, GpuMusOutcome, GpuSolverProductionAdapter, Literal, SolveInstance,
 };
 
 /// Serializes the tests in this binary. Concurrent CDCL solves from
@@ -897,44 +897,88 @@ fn test_workspace_decision_ranges_ws() {
         .expect("decision_ranges_ws should return UNSAT");
 }
 
-/// When `compile_needed == 0`, the gated workspace variant early-returns
-/// without performing any CDCL work. The workspace buffers remain untouched.
 #[test]
-fn test_workspace_gated_ws_compile_not_needed() {
-    let _solver_test_guard = solver_test_lock();
+fn test_workspace_gated_ws_compile_not_needed() -> xlog_core::Result<()> {
+    let _guard = solver_test_lock();
     let Some(provider) = try_provider() else {
-        return;
+        return Ok(());
     };
 
-    // Trivially UNSAT: (x0) AND (NOT x0)
-    let instance = SolveInstance::new(
-        1,
-        vec![
-            Clause::new(vec![Literal::positive(0)]),
-            Clause::new(vec![Literal::negative(0)]),
-        ],
-    );
-    let cnf = GpuCnf::from_host(&instance, &provider).expect("GpuCnf upload");
+    let sat = GpuCnf::from_host(
+        &SolveInstance::new(1, vec![Clause::new(vec![Literal::positive(0)])]),
+        &provider,
+    )?;
+    let unsat = GpuCnf::from_host(&exclude_all_pairs(), &provider)?;
+    let solver = GpuCdclSolver::new(provider.clone(), GpuCdclConfig::default());
+    let mut ws = solver.new_workspace(3, 4)?;
+    let disabled = solver_alloc_u32(&provider, 0);
+    let enabled = solver_alloc_u32(&provider, 1);
+    let limit = solver_alloc_u32(&provider, 3);
 
-    let config = GpuCdclConfig::default();
+    // In particular, a fresh zero-filled status would look like UNSAT.
+    solver.solve_expect_unsat_with_branch_limit_gated_ws(&mut ws, &sat, &disabled, &enabled)?;
+    assert!(matches!(
+        solver.solve_cnf_ws(&mut ws, &sat, 1, 1, 0)?,
+        GpuCdclOutcome::Sat { .. }
+    ));
+    let before = provider.memory().alloc_count();
+    solver.solve_expect_unsat_with_decision_ranges_gated_ws(
+        &mut ws, &sat, &disabled, &enabled, &disabled, &disabled,
+    )?;
+    // A skip must not allocate the proof checker or consume the previous SAT.
+    assert_eq!(provider.memory().alloc_count(), before);
+    assert!(matches!(
+        solver.solve_cnf_ws(&mut ws, &unsat, 3, 3, 1)?,
+        GpuCdclOutcome::BudgetExhausted { .. }
+    ));
+    solver.solve_expect_unsat_with_branch_limit_gated_ws(&mut ws, &unsat, &disabled, &limit)?;
+    solver.solve_expect_unsat_with_branch_limit_gated_ws(&mut ws, &unsat, &enabled, &limit)?;
+    assert!(matches!(
+        solver.solve_expect_unsat_with_branch_limit_gated_ws(&mut ws, &sat, &enabled, &enabled),
+        Err(xlog_core::XlogError::Kernel(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn disabled_search_publishes_no_model_or_unsat_certificate() -> xlog_core::Result<()> {
+    let _guard = solver_test_lock();
+    let Some(provider) = try_provider() else {
+        return Ok(());
+    };
+    let cnf = GpuCnf::from_host(&exclude_all_pairs(), &provider)?;
+    let disabled = solver_alloc_u32(&provider, 0);
+    let mut config = GpuCdclConfig::default();
+    config.max_conflicts = 1;
     let solver = GpuCdclSolver::new(provider.clone(), config);
+    let raw = solver.solve_raw_with_branch_limit_gated(&cnf, &disabled, &cnf.num_vars)?;
+    assert_eq!(
+        provider.dtoh_scalar_untracked(&raw.out_status, 0)?,
+        GpuCdclRawOutput::SKIPPED
+    );
+    assert_eq!(provider.dtoh_scalar_untracked(&raw.out_error, 0)?, 0);
+    assert_eq!(
+        provider.dtoh_scalar_untracked(&raw.out_learned_count, 0)?,
+        0
+    );
 
-    let mut ws = solver
-        .new_workspace(cnf.var_cap, cnf.clause_cap)
-        .expect("new_workspace");
-
-    // compile_needed = 0 → kernel early-returns at sat.cu:1137
-    let compile_needed = solver_alloc_u32(&provider, 0);
-    let branch_limit = solver_alloc_u32(&provider, 1);
-
-    solver
-        .solve_expect_unsat_with_branch_limit_gated_ws(
-            &mut ws,
-            &cnf,
-            &compile_needed,
-            &branch_limit,
-        )
-        .expect("gated_ws with compile_needed=0 should succeed (early-return)");
+    let model = solver.solve_expect_sat_gated(&cnf, &disabled)?;
+    for assignment in [&raw.assignment, &model] {
+        assert_eq!(
+            provider
+                .device()
+                .inner()
+                .dtoh_sync_copy(assignment)
+                .unwrap(),
+            vec![0i8; cnf.var_cap as usize + 1]
+        );
+    }
+    solver.solve_expect_unsat_gated(&cnf, &disabled)?;
+    assert!(matches!(
+        solver.solve_expect_unsat(&cnf),
+        Err(xlog_core::XlogError::VerifyBudgetExceeded { .. })
+    ));
+    Ok(())
 }
 
 #[test]

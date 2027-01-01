@@ -42,6 +42,8 @@ static constexpr int32_t SAT_STATUS_SAT = 1;
 static constexpr int32_t SAT_STATUS_BUDGET_EXHAUSTED = 2;
 // A core is proven UNSAT but some deletion tests remain unresolved.
 static constexpr int32_t SAT_STATUS_TRIMMED = 3;
+// The gate suppressed the search. No model or proof was produced.
+static constexpr int32_t SAT_STATUS_SKIPPED = 4;
 static constexpr int32_t SAT_STATUS_ERROR = -1;
 
 // Reason encoding.
@@ -1144,6 +1146,15 @@ extern "C" __global__ void sat_cdcl_solve(
         return;
     }
     if (compile_needed[0] == 0u) {
+        // The CNF may itself be gated. Use only the host-validated capacity.
+        for (uint64_t v = threadIdx.x; v <= var_cap; v += blockDim.x) {
+            assign[v] = SAT_VAL_UNASSIGNED;
+        }
+        if (threadIdx.x == 0) {
+            out_status[0] = SAT_STATUS_SKIPPED;
+            out_error[0] = SAT_ERR_OK;
+            out_learned_count[0] = 0u;
+        }
         return;
     }
 
