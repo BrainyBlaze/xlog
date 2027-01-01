@@ -456,9 +456,9 @@ mod stream_import {
         }
     }
 
-    unsafe extern "C" fn hold_until_read_submitted(raw: *mut std::ffi::c_void) {
+    unsafe extern "C" fn hold_until_reader_wait(raw: *mut std::ffi::c_void) {
         // SAFETY: one callback owns the receiver. A timeout releases the GPU
-        // and makes the sender fail if the import inadvertently blocked.
+        // and makes the sender fail if queueing the dependency blocked.
         let gate = unsafe { Box::from_raw(raw.cast::<mpsc::Receiver<()>>()) };
         let _ = gate.recv_timeout(Duration::from_secs(15));
     }
@@ -470,7 +470,7 @@ mod stream_import {
         let status = unsafe {
             sys::cuLaunchHostFunc(
                 producer.cu_stream(),
-                Some(hold_until_read_submitted),
+                Some(hold_until_reader_wait),
                 gate.cast(),
             )
         };
@@ -488,7 +488,9 @@ mod stream_import {
         ptr: u64,
         destination: &CudaColumn,
         reader: xlog_cuda::device_runtime::StreamId,
-    ) {
+        release: mpsc::Sender<()>,
+    ) -> (sys::CUresult, bool) {
+        let mut readiness = None;
         let mut recorder = LaunchRecorder::new_strict(reader);
         recorder.read_column(source).write_column(destination);
         let runtime = provider.memory().runtime().unwrap();
@@ -496,6 +498,11 @@ mod stream_import {
         // and retained until the reader has completed.
         let work = unsafe {
             recorder.enqueue(runtime, |launch| {
+                // All dependencies have been submitted, but the copy itself
+                // cannot yet make the reader busy. Release the producer before
+                // any instrumented copy can wait for its source on the host.
+                let pending = sys::cuStreamQuery(launch.stream().cu_stream());
+                readiness = Some((pending, release.send(()).is_ok()));
                 sys::cuMemcpyDtoDAsync_v2(
                     *destination.device_ptr(),
                     ptr,
@@ -507,6 +514,7 @@ mod stream_import {
         }
         .unwrap();
         work.commit().unwrap();
+        readiness.expect("the first read was submitted")
     }
 
     fn check_handoff(provider: &CudaKernelProvider, via_default: bool, index: usize, alias: bool) {
@@ -536,6 +544,7 @@ mod stream_import {
             provider.from_dlpack_tensors(vec![tensor]).unwrap()
         });
 
+        let started = std::time::Instant::now();
         let release = hold_producer(&producer);
         for (ptr, value) in pointers.into_iter().zip([7, 9]) {
             // SAFETY: only the producer writes the second element of this allocation.
@@ -552,6 +561,7 @@ mod stream_import {
         } else {
             producer.cu_stream() as u64
         };
+        let submitted = started.elapsed();
         let tensors = inputs.map(|input| input.input(ready_on)).into();
         let before = provider.untracked_metadata_dtoh_count();
         let buffer = if via_default {
@@ -564,6 +574,7 @@ mod stream_import {
             provider.from_dlpack_tensors_for_stream(tensors, ready_on)
         }
         .unwrap();
+        let imported = started.elapsed();
         assert_eq!(Arc::strong_count(&lifetime), 3 + usize::from(alias));
         assert_eq!(buffer.cached_row_count(), Some(1));
         let source = &buffer.columns()[index];
@@ -574,11 +585,11 @@ mod stream_import {
             sys::CUresult::CUDA_SUCCESS
         );
         let view = prior.as_ref().map_or(source, |buf| &buf.columns()[0]);
-        first_read(provider, view, pointers[index], &target, id);
-        let pending = unsafe { sys::cuStreamQuery(reader.cu_stream()) };
-        release
-            .send(())
-            .expect("host waited for queued device work");
+        let (pending, released) = first_read(provider, view, pointers[index], &target, id, release);
+        assert!(released,
+            "producer gate expired before the first copy (writes queued at {submitted:?}, \
+             import finished at {imported:?}, via_default={via_default}, index={index}, alias={alias})"
+        );
         assert_eq!(pending, sys::CUresult::CUDA_ERROR_NOT_READY);
         assert_eq!(provider.untracked_metadata_dtoh_count(), before);
         reader.synchronize().unwrap();
