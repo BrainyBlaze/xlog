@@ -266,90 +266,6 @@ impl Executor {
         }
     }
 
-    fn compare_buffers_mask(
-        &self,
-        left: &CudaBuffer,
-        right: &CudaBuffer,
-        op: CompareOp,
-    ) -> Result<TrackedCudaSlice<u8>> {
-        if left.arity() != 1 || right.arity() != 1 {
-            return Err(XlogError::Execution(
-                "Compare requires single-column buffers".into(),
-            ));
-        }
-        if left.num_rows() != right.num_rows() {
-            return Err(XlogError::Execution(
-                "Compare requires matching row counts".into(),
-            ));
-        }
-        if left.num_rows() > u32::MAX as u64 {
-            return Err(XlogError::Execution(format!(
-                "Compare supports at most {} rows, got {}",
-                u32::MAX,
-                left.num_rows()
-            )));
-        }
-        if left.is_empty() {
-            return self.provider.memory().alloc::<u8>(0).map_err(|e| {
-                XlogError::execution_ctx("compare_buffers_mask", "allocate empty mask", &e)
-            });
-        }
-
-        let left_type = left
-            .schema()
-            .column_type(0)
-            .ok_or_else(|| XlogError::Execution("Missing left column type".into()))?;
-        let right_type = right
-            .schema()
-            .column_type(0)
-            .ok_or_else(|| XlogError::Execution("Missing right column type".into()))?;
-
-        if left_type != right_type {
-            return Err(XlogError::Execution(
-                "Compare requires matching column types".into(),
-            ));
-        }
-
-        let kernel = match left_type {
-            ScalarType::U32 | ScalarType::Symbol => filter_kernels::FILTER_COMPARE_U32_COL,
-            ScalarType::U64 => filter_kernels::FILTER_COMPARE_U64_COL,
-            ScalarType::I32 => filter_kernels::FILTER_COMPARE_I32_COL,
-            ScalarType::I64 => filter_kernels::FILTER_COMPARE_I64_COL,
-            ScalarType::F32 => filter_kernels::FILTER_COMPARE_F32_COL,
-            ScalarType::F64 => filter_kernels::FILTER_COMPARE_F64_COL,
-            ScalarType::Bool => filter_kernels::FILTER_COMPARE_U8_COL,
-        };
-
-        let left_col = left
-            .column(0)
-            .ok_or_else(|| XlogError::Execution("Missing left column".into()))?;
-        let right_col = right
-            .column(0)
-            .ok_or_else(|| XlogError::Execution("Missing right column".into()))?;
-
-        let num_rows = left.num_rows() as u32;
-        let mut d_mask = self.provider.memory().alloc::<u8>(num_rows as usize)?;
-
-        let func = self
-            .provider
-            .device()
-            .inner()
-            .get_func(FILTER_MODULE, kernel)
-            .ok_or_else(|| XlogError::Execution("filter compare kernel not found".into()))?;
-        let config = LaunchConfig::for_num_elems(num_rows);
-
-        // SAFETY: kernel arguments match the PTX signature; device buffers were allocated with sufficient size
-        unsafe {
-            func.clone().launch(
-                config,
-                (left_col, right_col, num_rows, op as u8, &mut d_mask),
-            )
-        }
-        .map_err(|e| XlogError::execution_ctx("compare_buffers_mask", "filter compare", &e))?;
-
-        Ok(d_mask)
-    }
-
     fn mask_and(
         &self,
         left: &TrackedCudaSlice<u8>,
@@ -641,14 +557,12 @@ impl Executor {
                                     ))
                                 })?;
                             let mask = if column_type == ScalarType::Bool {
-                                let column = self.wrap_single_column(input, *column_index)?;
-                                let zero = self.provider.create_constant_column_with_device_count(
-                                    &[0u8],
-                                    ScalarType::Bool,
-                                    input.num_rows(),
-                                    input.num_rows_device(),
-                                )?;
-                                self.compare_buffers_mask(&column, &zero, CompareOp::Ne)?
+                                self.provider.compare_column_const_mask(
+                                    input,
+                                    *column_index,
+                                    CompareOp::Ne as u8,
+                                    &[0],
+                                )?
                             } else {
                                 self.mask_filled(row_count, 1)?
                             };
@@ -762,7 +676,8 @@ impl Executor {
                         right = self.provider.cast_column(&right, ScalarType::F64)?;
                     }
                     values.push(ExpressionValue::Predicate(
-                        self.compare_buffers_mask(&left, &right, op)?,
+                        self.provider
+                            .compare_column_buffers_mask(&left, &right, op as u8)?,
                     ));
                 }
                 ExpressionTask::ContinueMaskFold {
