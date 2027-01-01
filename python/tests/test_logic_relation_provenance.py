@@ -1989,6 +1989,25 @@ def test_conflicting_scenario_rejects_the_whole_batch_before_a_filtered_retry(si
     assert _exported_rows(session, "anchor") == [(7, 42)]
 
 
+@pytest.mark.parametrize("delete_first", [False, True])
+def test_batch_partial_cancellation_counts_only_survivors(delete_first):
+    session = _session()
+    old, shared, first, second = [(1, 2, 3, time) for time in range(4)]
+    session.put_relation("transfer", _transfer_columns([old]))
+    updates = [
+        {"name": "transfer", "insert_columns": _transfer_columns([first, shared, second])},
+        {"name": "transfer", "delete_columns": _transfer_columns([shared, old])},
+    ]
+    if delete_first:
+        updates.reverse()
+    stats = session.apply_relation_delta_batch(updates)
+    assert stats["changed_relation_names"] == ["transfer"]
+    assert stats["canceled_rows"] == 1
+    assert stats["insert_rows"] == stats["coalesced_insert_rows"] == 2
+    assert stats["delete_rows"] == stats["coalesced_delete_rows"] == 1
+    assert _exported_rows(session, "transfer") == [first, second]
+
+
 def test_batch_complete_cancellation_is_a_data_metadata_generation_noop():
     session = _session()
     row = (1, 2, 3, 4)
