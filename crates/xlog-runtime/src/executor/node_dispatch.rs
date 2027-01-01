@@ -427,7 +427,8 @@ impl Executor {
 
             RirNode::Diff { left, right } => {
                 let left_buf = self.execute_node(left)?;
-                if self.buffer_row_count(&left_buf)? == 0 {
+                let left_rows = self.buffer_row_count(&left_buf)?;
+                if left_rows == 0 {
                     if let Some(right_schema) = self.infer_rir_schema(right) {
                         if Self::schemas_type_compatible(left_buf.schema(), &right_schema) {
                             let start = self.profiler.start_op();
@@ -442,13 +443,14 @@ impl Executor {
                     }
                 }
                 let right_buf = self.execute_node(right)?;
-                let input_rows = left_buf.num_rows() + right_buf.num_rows();
                 let start = self.profiler.start_op();
                 let result = self.execute_diff(&left_buf, &right_buf)?;
                 if let Some(start) = start {
+                    let input_rows = (left_rows + self.buffer_row_count(&right_buf)?) as u64;
+                    let output_rows = self.buffer_row_count(&result)? as u64;
                     let mem = self.provider.memory().allocated_bytes();
                     self.profiler
-                        .record_op("diff", input_rows, result.num_rows(), start, mem);
+                        .record_op("diff", input_rows, output_rows, start, mem);
                     self.profiler.record_peak_memory(mem);
                 }
                 Ok(result)
