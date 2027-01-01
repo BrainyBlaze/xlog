@@ -21,12 +21,13 @@
 #define ILP_CHAIN_FALLBACK_TILE 256u
 #define ILP_CHAIN_SERIAL_R_CACHE 32u
 
-// Topology IDs — must match `xlog_induce::Topology::ALL` ordering
-// (chain, star, fanout, fanin).
-#define ILP_EXACT_TOPO_CHAIN  0u
-#define ILP_EXACT_TOPO_STAR   1u
-#define ILP_EXACT_TOPO_FANOUT 2u
-#define ILP_EXACT_TOPO_FANIN  3u
+// Topology IDs — 0..3 match `xlog_induce::Topology::ALL` (chain, star, fanout, fanin);
+// 4 is unary/diagonal existential projection `H(X, X) :- L(X, Y)` used by Soft-ILP.
+#define ILP_EXACT_TOPO_CHAIN     0u
+#define ILP_EXACT_TOPO_STAR      1u
+#define ILP_EXACT_TOPO_FANOUT    2u
+#define ILP_EXACT_TOPO_FANIN     3u
+#define ILP_EXACT_TOPO_DIAG_PROJ 4u
 
 __device__ inline uint64_t ilp_mix64(uint64_t x) {
     x ^= x >> 33;
@@ -982,6 +983,23 @@ __device__ inline double ilp_soft_disj_filtered_f64(
     return (z > 0.0) ? (num / z) : 0.0;
 }
 
+__device__ inline double ilp_soft_eval_diag_proj_f64(
+    const uint64_t* L_a0,
+    const uint64_t* L_a1,
+    const double* L_p,
+    uint32_t L_rows,
+    uint64_t qx,
+    uint64_t qy,
+    uint32_t semantics,
+    double beta
+) {
+    if (L_rows == 0u || qx != qy) {
+        return 0.0;
+    }
+    return ilp_soft_disj_filtered_f64(
+        L_a0, L_a1, L_p, L_rows, 1u, qx, qy, semantics, beta);
+}
+
 __device__ inline double ilp_soft_eval_query_f64(
     uint32_t topology,
     const uint64_t* L_a0,
@@ -997,6 +1015,9 @@ __device__ inline double ilp_soft_eval_query_f64(
     uint32_t semantics,
     double beta
 ) {
+    if (topology == ILP_EXACT_TOPO_DIAG_PROJ) {
+        return ilp_soft_eval_diag_proj_f64(L_a0, L_a1, L_p, L_rows, qx, qy, semantics, beta);
+    }
     if (L_rows == 0u || R_rows == 0u) {
         return 0.0;
     }
@@ -1163,6 +1184,13 @@ __device__ inline double ilp_soft_bce_term_f64(double p, double label) {
     double p_clamped = fmin(fmax(p, 0.0), 1.0);
     double p_eff = (1.0 - 2.0 * ILP_SOFT_BCE_EPS) * p_clamped + ILP_SOFT_BCE_EPS;
     return -(label * log(p_eff) + (1.0 - label) * log(1.0 - p_eff));
+}
+
+__device__ inline double ilp_soft_bce_grad_f64(double p, double label) {
+    double p_clamped = fmin(fmax(p, 0.0), 1.0);
+    double scale = 1.0 - 2.0 * ILP_SOFT_BCE_EPS;
+    double p_eff = scale * p_clamped + ILP_SOFT_BCE_EPS;
+    return scale * ((1.0 - label) / (1.0 - p_eff) - label / p_eff);
 }
 
 // Batched differentiable soft-ILP candidate scoring kernel.
@@ -1935,6 +1963,13 @@ extern "C" __global__ void ilp_soft_ensemble_backprop_facts_f64(
         q_ctx.semantics = p.semantics;
         q_ctx.beta = p.beta;
 
+        if (topology == ILP_EXACT_TOPO_DIAG_PROJ) {
+            if (q_ctx.qx == q_ctx.qy && L.rows > 0u) {
+                ilp_soft_disj_filtered_backward_f64(
+                    L, 1u, q_ctx, grad_a, out_grad_fact_probs + l_off);
+            }
+            continue;
+        }
         if (topology == ILP_EXACT_TOPO_CHAIN) {
             ilp_soft_chain_backward_f64(
                 L, R, q_ctx, grad_a, out_grad_fact_probs + l_off, out_grad_fact_probs + r_off);
@@ -1979,5 +2014,111 @@ extern "C" __global__ void ilp_soft_ensemble_finalize_rule_grads_f64(
         out_rule_weights[r] = w;
         out_grad_rule_weights[r] = g_w;
         out_grad_rule_logits[r] = g_w * w * (1.0 - w);
+    }
+}
+
+#define ILP_SOFT_BCE_FLAG_COMPUTE_GRAD    1u
+#define ILP_SOFT_BCE_FLAG_ACCUMULATE_LOSS 2u
+
+// Device-only BCE loss & rule-weight gradient step over precomputed activations[Q * M].
+// Caller zeroes out_loss[0] (when FLAG_ACCUMULATE_LOSS is set) and
+// out_grad_rule_weights[0..M) (when FLAG_COMPUTE_GRAD is set) before launch.
+extern "C" __global__ void ilp_soft_ensemble_bce_step_f64(
+    const double* activations,
+    const double* rule_logits,
+    const double* query_labels,
+    uint32_t num_queries,
+    uint32_t num_rules,
+    uint32_t flags,
+    double* out_loss,
+    double* out_grad_rule_weights
+) {
+    if (num_queries == 0u) return;
+    const double inv_q = 1.0 / static_cast<double>(num_queries);
+    const bool compute_grad = (flags & ILP_SOFT_BCE_FLAG_COMPUTE_GRAD) != 0u;
+    const bool accumulate_loss = (flags & ILP_SOFT_BCE_FLAG_ACCUMULATE_LOSS) != 0u;
+    uint64_t stride = static_cast<uint64_t>(gridDim.x) * static_cast<uint64_t>(blockDim.x);
+
+    for (uint64_t q = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         q < static_cast<uint64_t>(num_queries);
+         q += stride) {
+        uint64_t base = q * static_cast<uint64_t>(num_rules);
+        double prod_not = 1.0;
+        uint32_t zero_count = 0u;
+        double sum_log = 0.0;
+        for (uint32_t r = 0u; r < num_rules; r++) {
+            double c = ilp_sigmoid_f64(rule_logits[r]) * activations[base + r];
+            double one_minus = 1.0 - c;
+            prod_not *= one_minus;
+            if (one_minus == 0.0) {
+                zero_count++;
+            } else {
+                sum_log += log(one_minus);
+            }
+        }
+        double pred = 1.0 - prod_not;
+        double label = query_labels[q];
+        if (accumulate_loss) {
+            ilp_atomic_add_f64(out_loss, inv_q * ilp_soft_bce_term_f64(pred, label));
+        }
+        if (!compute_grad || zero_count >= 2u || num_rules == 0u) {
+            continue;
+        }
+        double grad_pred = inv_q * ilp_soft_bce_grad_f64(pred, label);
+        if (grad_pred == 0.0) {
+            continue;
+        }
+        for (uint32_t r = 0u; r < num_rules; r++) {
+            double a = activations[base + r];
+            double c = ilp_sigmoid_f64(rule_logits[r]) * a;
+            double g_c = ilp_soft_noisy_or_grad_term_f64(zero_count, sum_log, c, grad_pred);
+            ilp_atomic_add_f64(out_grad_rule_weights + r, g_c * a);
+        }
+    }
+}
+
+// Packed parameter block for ilp_soft_ensemble_adam_step_f64.
+// Keep ABI layout strictly synchronized with IlpSoftAdamKernelParams in ilp_exact.rs.
+struct IlpSoftAdamParams {
+    double learning_rate;
+    double l1_penalty;
+    double beta1;
+    double beta2;
+    double adam_eps;
+    double b1_corr;
+    double b2_corr;
+    uint32_t num_rules;
+    uint32_t mode; // 0 = Adam parameter update; 1 = write sigmoid weights & add L1 term to out_loss[0]
+};
+
+extern "C" __global__ void ilp_soft_ensemble_adam_step_f64(
+    IlpSoftAdamParams p,
+    const double* grad_rule_weights,
+    double* rule_logits,
+    double* adam_m,
+    double* adam_v,
+    double* out_rule_weights,
+    double* out_loss
+) {
+    uint64_t stride = static_cast<uint64_t>(gridDim.x) * static_cast<uint64_t>(blockDim.x);
+    for (uint64_t r = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         r < static_cast<uint64_t>(p.num_rules);
+         r += stride) {
+        double w = ilp_sigmoid_f64(rule_logits[r]);
+        if (p.mode != 0u) {
+            out_rule_weights[r] = w;
+            if (p.l1_penalty > 0.0) {
+                ilp_atomic_add_f64(out_loss, p.l1_penalty * w);
+            }
+            continue;
+        }
+        double g = (grad_rule_weights[r] + p.l1_penalty) * w * (1.0 - w);
+        double m_new = p.beta1 * adam_m[r] + (1.0 - p.beta1) * g;
+        double v_new = p.beta2 * adam_v[r] + (1.0 - p.beta2) * g * g;
+        adam_m[r] = m_new;
+        adam_v[r] = v_new;
+        double m_hat = m_new / p.b1_corr;
+        double v_hat = v_new / p.b2_corr;
+        rule_logits[r] -= p.learning_rate * m_hat / (sqrt(v_hat) + p.adam_eps);
     }
 }

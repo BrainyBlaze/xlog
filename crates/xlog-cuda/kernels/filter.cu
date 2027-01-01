@@ -2,6 +2,7 @@
 #include <cstdint>
 #include "column_copy.cuh"
 #include "totalorder.cuh"
+#include "warp_primitives.cuh"
 
 /**
  * GPU Filter Kernels
@@ -18,357 +19,188 @@
  * - 5 = Ge (greater than or equal)
  */
 
-#define OP_EQ 0
-#define OP_NE 1
-#define OP_LT 2
-#define OP_LE 3
-#define OP_GT 4
-#define OP_GE 5
-
-#define BLOCK_SIZE 256
-
 static constexpr uint32_t FILTER_INVALID_BIT = 0xFFFFFFFFu;
 
 __device__ __forceinline__ void filter_trap() {
     asm("trap;");
 }
 
-/**
- * Compare i64 column against constant, output mask.
- * @param column Input column data
- * @param constant Value to compare against
- * @param num_rows Number of elements
- * @param op Comparison operator (0-5)
- * @param mask Output: 1 if comparison true, 0 otherwise
- */
+template <typename T>
+__device__ __forceinline__ bool filter_matches(T left, T right, uint8_t op) {
+    return xlog_total_order_compare_keys(left, right, op);
+}
+
+__device__ __forceinline__ bool filter_matches(float left, float right, uint8_t op) {
+    return xlog_f32_total_order_compare(left, right, op);
+}
+
+__device__ __forceinline__ bool filter_matches(double left, double right, uint8_t op) {
+    return xlog_f64_total_order_compare(left, right, op);
+}
+
+// The mask spans the allocation so Boolean mask operators can read every byte.
+// Input columns only define values in their logical prefixes.
+template <typename T>
+__device__ __forceinline__ uint8_t filter_constant_at(
+    const T* column, T constant, uint32_t row, const uint32_t* live, uint8_t op
+) {
+    return row < live[0] && filter_matches(column[row], constant, op);
+}
+
+template <typename T>
+__device__ __forceinline__ void filter_constant_mask(
+    const T* column, T constant, uint32_t capacity, const uint32_t* live,
+    uint8_t op, uint8_t* mask
+) {
+    const uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row < capacity) mask[row] = filter_constant_at(column, constant, row, live, op);
+}
+
+template <typename T>
+__device__ __forceinline__ void filter_columns_mask(
+    const T* left, const T* right, uint32_t capacity,
+    const uint32_t* left_live, const uint32_t* right_live,
+    uint8_t op, uint8_t* mask
+) {
+    const uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= capacity) return;
+    mask[row] = row < left_live[0] && row < right_live[0] &&
+                filter_matches(left[row], right[row], op);
+}
+
 extern "C" __global__ void filter_compare_i64(
-    const int64_t* __restrict__ column,
-    int64_t constant,
-    uint32_t num_rows,
-    uint8_t op,
-    uint8_t* __restrict__ mask
+    const int64_t* column, int64_t constant, uint32_t capacity, const uint32_t* live,
+    uint8_t op, uint8_t* __restrict__ mask
 ) {
-    uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (gid >= num_rows) return;
-
-    int64_t val = column[gid];
-    bool result;
-    switch (op) {
-        case OP_EQ: result = (val == constant); break;
-        case OP_NE: result = (val != constant); break;
-        case OP_LT: result = (val < constant); break;
-        case OP_LE: result = (val <= constant); break;
-        case OP_GT: result = (val > constant); break;
-        case OP_GE: result = (val >= constant); break;
-        default: result = false;
-    }
-    mask[gid] = result ? 1 : 0;
+    filter_constant_mask(column, constant, capacity, live, op, mask);
 }
 
-/** Compare u32 column against constant */
 extern "C" __global__ void filter_compare_u32(
-    const uint32_t* __restrict__ column,
-    uint32_t constant,
-    uint32_t num_rows,
-    uint8_t op,
-    uint8_t* __restrict__ mask
+    const uint32_t* column, uint32_t constant, uint32_t capacity, const uint32_t* live,
+    uint8_t op, uint8_t* __restrict__ mask
 ) {
-    uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (gid >= num_rows) return;
-
-    uint32_t val = column[gid];
-    bool result;
-    switch (op) {
-        case OP_EQ: result = (val == constant); break;
-        case OP_NE: result = (val != constant); break;
-        case OP_LT: result = (val < constant); break;
-        case OP_LE: result = (val <= constant); break;
-        case OP_GT: result = (val > constant); break;
-        case OP_GE: result = (val >= constant); break;
-        default: result = false;
-    }
-    mask[gid] = result ? 1 : 0;
+    filter_constant_mask(column, constant, capacity, live, op, mask);
 }
 
-/** Compare f64 column against constant using the relational total order. */
 extern "C" __global__ void filter_compare_f64(
-    const double* __restrict__ column,
-    double constant,
-    uint32_t num_rows,
-    uint8_t op,
-    uint8_t* __restrict__ mask
+    const double* column, double constant, uint32_t capacity, const uint32_t* live,
+    uint8_t op, uint8_t* __restrict__ mask
 ) {
-    uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (gid >= num_rows) return;
-
-    double val = column[gid];
-    bool result = xlog_f64_total_order_compare(val, constant, op);
-    mask[gid] = result ? 1 : 0;
+    filter_constant_mask(column, constant, capacity, live, op, mask);
 }
 
-/** Compare i32 column against constant */
 extern "C" __global__ void filter_compare_i32(
-    const int32_t* __restrict__ column,
-    int32_t constant,
-    uint32_t num_rows,
-    uint8_t op,
-    uint8_t* __restrict__ mask
+    const int32_t* column, int32_t constant, uint32_t capacity, const uint32_t* live,
+    uint8_t op, uint8_t* __restrict__ mask
 ) {
-    uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (gid >= num_rows) return;
-
-    int32_t val = column[gid];
-    bool result;
-    switch (op) {
-        case OP_EQ: result = (val == constant); break;
-        case OP_NE: result = (val != constant); break;
-        case OP_LT: result = (val < constant); break;
-        case OP_LE: result = (val <= constant); break;
-        case OP_GT: result = (val > constant); break;
-        case OP_GE: result = (val >= constant); break;
-        default: result = false;
-    }
-    mask[gid] = result ? 1 : 0;
+    filter_constant_mask(column, constant, capacity, live, op, mask);
 }
 
-/** Compare u64 column against constant */
 extern "C" __global__ void filter_compare_u64(
-    const uint64_t* __restrict__ column,
-    uint64_t constant,
-    uint32_t num_rows,
-    uint8_t op,
-    uint8_t* __restrict__ mask
+    const uint64_t* column, uint64_t constant, uint32_t capacity, const uint32_t* live,
+    uint8_t op, uint8_t* __restrict__ mask
 ) {
-    uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (gid >= num_rows) return;
-
-    uint64_t val = column[gid];
-    bool result;
-    switch (op) {
-        case OP_EQ: result = (val == constant); break;
-        case OP_NE: result = (val != constant); break;
-        case OP_LT: result = (val < constant); break;
-        case OP_LE: result = (val <= constant); break;
-        case OP_GT: result = (val > constant); break;
-        case OP_GE: result = (val >= constant); break;
-        default: result = false;
-    }
-    mask[gid] = result ? 1 : 0;
+    filter_constant_mask(column, constant, capacity, live, op, mask);
 }
 
-/** Compare f32 column against constant using the relational total order. */
 extern "C" __global__ void filter_compare_f32(
-    const float* __restrict__ column,
-    float constant,
-    uint32_t num_rows,
-    uint8_t op,
-    uint8_t* __restrict__ mask
+    const float* column, float constant, uint32_t capacity, const uint32_t* live,
+    uint8_t op, uint8_t* __restrict__ mask
 ) {
-    uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (gid >= num_rows) return;
-
-    float val = column[gid];
-    bool result = xlog_f32_total_order_compare(val, constant, op);
-    mask[gid] = result ? 1 : 0;
+    filter_constant_mask(column, constant, capacity, live, op, mask);
 }
 
-/** Compare u8 column against constant */
 extern "C" __global__ void filter_compare_u8(
-    const uint8_t* __restrict__ column,
-    uint8_t constant,
-    uint32_t num_rows,
-    uint8_t op,
-    uint8_t* __restrict__ mask
+    const uint8_t* column, uint8_t constant, uint32_t capacity, const uint32_t* live,
+    uint8_t op, uint8_t* __restrict__ mask
 ) {
-    uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (gid >= num_rows) return;
-
-    uint8_t val = column[gid];
-    bool result;
-    switch (op) {
-        case OP_EQ: result = (val == constant); break;
-        case OP_NE: result = (val != constant); break;
-        case OP_LT: result = (val < constant); break;
-        case OP_LE: result = (val <= constant); break;
-        case OP_GT: result = (val > constant); break;
-        case OP_GE: result = (val >= constant); break;
-        default: result = false;
-    }
-    mask[gid] = result ? 1 : 0;
+    filter_constant_mask(column, constant, capacity, live, op, mask);
 }
 
-/** Compare u32 column against column */
 extern "C" __global__ void filter_compare_u32_col(
-    const uint32_t* __restrict__ left,
-    const uint32_t* __restrict__ right,
-    uint32_t num_rows,
-    uint8_t op,
-    uint8_t* __restrict__ mask
+    const uint32_t* left, const uint32_t* right, uint32_t capacity,
+    const uint32_t* left_live, const uint32_t* right_live,
+    uint8_t op, uint8_t* __restrict__ mask
 ) {
-    uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (gid >= num_rows) return;
-
-    uint32_t lval = left[gid];
-    uint32_t rval = right[gid];
-    bool result;
-    switch (op) {
-        case OP_EQ: result = (lval == rval); break;
-        case OP_NE: result = (lval != rval); break;
-        case OP_LT: result = (lval < rval); break;
-        case OP_LE: result = (lval <= rval); break;
-        case OP_GT: result = (lval > rval); break;
-        case OP_GE: result = (lval >= rval); break;
-        default: result = false;
-    }
-    mask[gid] = result ? 1 : 0;
+    filter_columns_mask(left, right, capacity, left_live, right_live, op, mask);
 }
 
-/** Compare i32 column against column */
 extern "C" __global__ void filter_compare_i32_col(
-    const int32_t* __restrict__ left,
-    const int32_t* __restrict__ right,
-    uint32_t num_rows,
-    uint8_t op,
-    uint8_t* __restrict__ mask
+    const int32_t* left, const int32_t* right, uint32_t capacity,
+    const uint32_t* left_live, const uint32_t* right_live,
+    uint8_t op, uint8_t* __restrict__ mask
 ) {
-    uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (gid >= num_rows) return;
-
-    int32_t lval = left[gid];
-    int32_t rval = right[gid];
-    bool result;
-    switch (op) {
-        case OP_EQ: result = (lval == rval); break;
-        case OP_NE: result = (lval != rval); break;
-        case OP_LT: result = (lval < rval); break;
-        case OP_LE: result = (lval <= rval); break;
-        case OP_GT: result = (lval > rval); break;
-        case OP_GE: result = (lval >= rval); break;
-        default: result = false;
-    }
-    mask[gid] = result ? 1 : 0;
+    filter_columns_mask(left, right, capacity, left_live, right_live, op, mask);
 }
 
-/** Compare i64 column against column */
 extern "C" __global__ void filter_compare_i64_col(
-    const int64_t* __restrict__ left,
-    const int64_t* __restrict__ right,
-    uint32_t num_rows,
-    uint8_t op,
-    uint8_t* __restrict__ mask
+    const int64_t* left, const int64_t* right, uint32_t capacity,
+    const uint32_t* left_live, const uint32_t* right_live,
+    uint8_t op, uint8_t* __restrict__ mask
 ) {
-    uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (gid >= num_rows) return;
-
-    int64_t lval = left[gid];
-    int64_t rval = right[gid];
-    bool result;
-    switch (op) {
-        case OP_EQ: result = (lval == rval); break;
-        case OP_NE: result = (lval != rval); break;
-        case OP_LT: result = (lval < rval); break;
-        case OP_LE: result = (lval <= rval); break;
-        case OP_GT: result = (lval > rval); break;
-        case OP_GE: result = (lval >= rval); break;
-        default: result = false;
-    }
-    mask[gid] = result ? 1 : 0;
+    filter_columns_mask(left, right, capacity, left_live, right_live, op, mask);
 }
 
-/** Compare u64 column against column */
 extern "C" __global__ void filter_compare_u64_col(
-    const uint64_t* __restrict__ left,
-    const uint64_t* __restrict__ right,
-    uint32_t num_rows,
-    uint8_t op,
-    uint8_t* __restrict__ mask
+    const uint64_t* left, const uint64_t* right, uint32_t capacity,
+    const uint32_t* left_live, const uint32_t* right_live,
+    uint8_t op, uint8_t* __restrict__ mask
 ) {
-    uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (gid >= num_rows) return;
-
-    uint64_t lval = left[gid];
-    uint64_t rval = right[gid];
-    bool result;
-    switch (op) {
-        case OP_EQ: result = (lval == rval); break;
-        case OP_NE: result = (lval != rval); break;
-        case OP_LT: result = (lval < rval); break;
-        case OP_LE: result = (lval <= rval); break;
-        case OP_GT: result = (lval > rval); break;
-        case OP_GE: result = (lval >= rval); break;
-        default: result = false;
-    }
-    mask[gid] = result ? 1 : 0;
+    filter_columns_mask(left, right, capacity, left_live, right_live, op, mask);
 }
 
-/** Compare f32 column against column using the relational total order. */
 extern "C" __global__ void filter_compare_f32_col(
-    const float* __restrict__ left,
-    const float* __restrict__ right,
-    uint32_t num_rows,
-    uint8_t op,
-    uint8_t* __restrict__ mask
+    const float* left, const float* right, uint32_t capacity,
+    const uint32_t* left_live, const uint32_t* right_live,
+    uint8_t op, uint8_t* __restrict__ mask
 ) {
-    uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (gid >= num_rows) return;
-
-    float lval = left[gid];
-    float rval = right[gid];
-    bool result = xlog_f32_total_order_compare(lval, rval, op);
-    mask[gid] = result ? 1 : 0;
+    filter_columns_mask(left, right, capacity, left_live, right_live, op, mask);
 }
 
-/** Compare f64 column against column using the relational total order. */
 extern "C" __global__ void filter_compare_f64_col(
-    const double* __restrict__ left,
-    const double* __restrict__ right,
-    uint32_t num_rows,
-    uint8_t op,
-    uint8_t* __restrict__ mask
+    const double* left, const double* right, uint32_t capacity,
+    const uint32_t* left_live, const uint32_t* right_live,
+    uint8_t op, uint8_t* __restrict__ mask
 ) {
-    uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (gid >= num_rows) return;
-
-    double lval = left[gid];
-    double rval = right[gid];
-    bool result = xlog_f64_total_order_compare(lval, rval, op);
-    mask[gid] = result ? 1 : 0;
+    filter_columns_mask(left, right, capacity, left_live, right_live, op, mask);
 }
 
-/** Compare u8 column against column */
 extern "C" __global__ void filter_compare_u8_col(
-    const uint8_t* __restrict__ left,
-    const uint8_t* __restrict__ right,
-    uint32_t num_rows,
-    uint8_t op,
-    uint8_t* __restrict__ mask
+    const uint8_t* left, const uint8_t* right, uint32_t capacity,
+    const uint32_t* left_live, const uint32_t* right_live,
+    uint8_t op, uint8_t* __restrict__ mask
 ) {
-    uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (gid >= num_rows) return;
-
-    uint8_t lval = left[gid];
-    uint8_t rval = right[gid];
-    bool result;
-    switch (op) {
-        case OP_EQ: result = (lval == rval); break;
-        case OP_NE: result = (lval != rval); break;
-        case OP_LT: result = (lval < rval); break;
-        case OP_LE: result = (lval <= rval); break;
-        case OP_GT: result = (lval > rval); break;
-        case OP_GE: result = (lval >= rval); break;
-        default: result = false;
-    }
-    mask[gid] = result ? 1 : 0;
+    filter_columns_mask(left, right, capacity, left_live, right_live, op, mask);
 }
 
-/**
- * Fused compare + scan phase1 for u32 filters.
- *
- * Produces:
- * - mask[gid] (0/1)
- * - prefix_sum[gid] (exclusive scan within the block)
- * - block_sums[blockIdx] (number of kept rows in the block)
- */
+struct FilterScanOutputs {
+    uint8_t* mask;
+    uint32_t* prefix_sum;
+    uint32_t* block_sums;
+};
+
+// Only live rows contribute. All lanes participate in the block scan,
+// including lanes beyond the allocation in a partial final block.
+template <typename T>
+__device__ __forceinline__ void filter_scan_block(
+    const T* column, T constant, uint32_t capacity, const uint32_t* live,
+    uint8_t op, FilterScanOutputs out
+) {
+    const uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
+    const bool selected = row < capacity && filter_constant_at(column, constant, row, live, op);
+    uint32_t exclusive, inclusive, total;
+    // The scan samples the active mask. Rejoin the full warp after the guarded load.
+    __syncwarp();
+    xlog_block_scan_bit(selected, exclusive, inclusive, total);
+    if (row < capacity) {
+        out.mask[row] = static_cast<uint8_t>(selected);
+        out.prefix_sum[row] = exclusive;
+    }
+    if (threadIdx.x == blockDim.x - 1u) {
+        out.block_sums[blockIdx.x] = total;
+    }
+}
+
 extern "C" __global__ void filter_compare_u32_scan_phase1(
     const uint32_t* __restrict__ column,
     uint32_t constant,
@@ -379,71 +211,10 @@ extern "C" __global__ void filter_compare_u32_scan_phase1(
     uint32_t* __restrict__ prefix_sum,
     uint32_t* __restrict__ block_sums
 ) {
-    __shared__ uint32_t temp[BLOCK_SIZE];
-
-    uint32_t tid = threadIdx.x;
-    uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
-
-    uint32_t val = 0;
-    if (gid < num_rows) {
-        uint32_t actual = num_rows_device[0];
-        if (actual > num_rows) {
-            actual = num_rows;
-        }
-        uint8_t out = 0;
-        if (gid < actual) {
-            uint32_t col_val = column[gid];
-            bool result;
-            switch (op) {
-                case OP_EQ: result = (col_val == constant); break;
-                case OP_NE: result = (col_val != constant); break;
-                case OP_LT: result = (col_val < constant); break;
-                case OP_LE: result = (col_val <= constant); break;
-                case OP_GT: result = (col_val > constant); break;
-                case OP_GE: result = (col_val >= constant); break;
-                default: result = false;
-            }
-            out = result ? 1 : 0;
-        }
-        mask[gid] = out;
-        val = (uint32_t)out;
-    }
-
-    temp[tid] = val;
-    __syncthreads();
-
-    // Inclusive scan within block (Hillis-Steele style).
-    for (uint32_t stride = 1; stride < BLOCK_SIZE; stride *= 2) {
-        uint32_t left_val = 0;
-        if (tid >= stride) {
-            left_val = temp[tid - stride];
-        }
-        __syncthreads();
-        temp[tid] += left_val;
-        __syncthreads();
-    }
-
-    uint32_t inclusive = temp[tid];
-    uint32_t exclusive = (tid == 0) ? 0 : temp[tid - 1];
-
-    if (gid < num_rows) {
-        prefix_sum[gid] = exclusive;
-    }
-
-    if (tid == BLOCK_SIZE - 1) {
-        block_sums[blockIdx.x] = inclusive;
-    }
+    filter_scan_block(column, constant, num_rows, num_rows_device, op,
+                      {mask, prefix_sum, block_sums});
 }
 
-/**
- * Fused compare + scan phase1 for f64 filters.
- * All comparison operators use the relational total order.
- *
- * Produces:
- * - mask[gid] (0/1)
- * - prefix_sum[gid] (exclusive scan within the block)
- * - block_sums[blockIdx] (number of kept rows in the block)
- */
 extern "C" __global__ void filter_compare_f64_scan_phase1(
     const double* __restrict__ column,
     double constant,
@@ -454,56 +225,10 @@ extern "C" __global__ void filter_compare_f64_scan_phase1(
     uint32_t* __restrict__ prefix_sum,
     uint32_t* __restrict__ block_sums
 ) {
-    __shared__ uint32_t temp[BLOCK_SIZE];
-
-    uint32_t tid = threadIdx.x;
-    uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
-
-    uint32_t val = 0;
-    if (gid < num_rows) {
-        uint32_t actual = num_rows_device[0];
-        if (actual > num_rows) {
-            actual = num_rows;
-        }
-        uint8_t out = 0;
-        if (gid < actual) {
-            double col_val = column[gid];
-            bool result = xlog_f64_total_order_compare(col_val, constant, op);
-            out = result ? 1 : 0;
-        }
-        mask[gid] = out;
-        val = (uint32_t)out;
-    }
-
-    temp[tid] = val;
-    __syncthreads();
-
-    // Inclusive scan within block (Hillis-Steele style).
-    for (uint32_t stride = 1; stride < BLOCK_SIZE; stride *= 2) {
-        uint32_t left_val = 0;
-        if (tid >= stride) {
-            left_val = temp[tid - stride];
-        }
-        __syncthreads();
-        temp[tid] += left_val;
-        __syncthreads();
-    }
-
-    uint32_t inclusive = temp[tid];
-    uint32_t exclusive = (tid == 0) ? 0 : temp[tid - 1];
-
-    if (gid < num_rows) {
-        prefix_sum[gid] = exclusive;
-    }
-
-    if (tid == BLOCK_SIZE - 1) {
-        block_sums[blockIdx.x] = inclusive;
-    }
+    filter_scan_block(column, constant, num_rows, num_rows_device, op,
+                      {mask, prefix_sum, block_sums});
 }
 
-/**
- * Fused compare + scan phase1 for f32 filters.
- */
 extern "C" __global__ void filter_compare_f32_scan_phase1(
     const float* __restrict__ column,
     float constant,
@@ -514,50 +239,8 @@ extern "C" __global__ void filter_compare_f32_scan_phase1(
     uint32_t* __restrict__ prefix_sum,
     uint32_t* __restrict__ block_sums
 ) {
-    __shared__ uint32_t temp[BLOCK_SIZE];
-
-    uint32_t tid = threadIdx.x;
-    uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
-
-    uint32_t val = 0;
-    if (gid < num_rows) {
-        uint32_t actual = num_rows_device[0];
-        if (actual > num_rows) {
-            actual = num_rows;
-        }
-        uint8_t out = 0;
-        if (gid < actual) {
-            float col_val = column[gid];
-            bool result = xlog_f32_total_order_compare(col_val, constant, op);
-            out = result ? 1 : 0;
-        }
-        mask[gid] = out;
-        val = (uint32_t)out;
-    }
-
-    temp[tid] = val;
-    __syncthreads();
-
-    for (uint32_t stride = 1; stride < BLOCK_SIZE; stride *= 2) {
-        uint32_t left_val = 0;
-        if (tid >= stride) {
-            left_val = temp[tid - stride];
-        }
-        __syncthreads();
-        temp[tid] += left_val;
-        __syncthreads();
-    }
-
-    uint32_t inclusive = temp[tid];
-    uint32_t exclusive = (tid == 0) ? 0 : temp[tid - 1];
-
-    if (gid < num_rows) {
-        prefix_sum[gid] = exclusive;
-    }
-
-    if (tid == BLOCK_SIZE - 1) {
-        block_sums[blockIdx.x] = inclusive;
-    }
+    filter_scan_block(column, constant, num_rows, num_rows_device, op,
+                      {mask, prefix_sum, block_sums});
 }
 
 /** Clamp a mask to the device row count (rows >= actual count become 0). */

@@ -2,7 +2,10 @@ mod common;
 use common::setup_provider;
 
 use xlog_core::{ScalarType, Schema};
-use xlog_cuda::{memory::TrackedCudaSlice, CudaBuffer, CudaKernelProvider, JoinType};
+use xlog_cuda::{
+    device_runtime::StreamId, memory::TrackedCudaSlice, type_seam::GpuScalar, CompareOp,
+    CudaBuffer, CudaKernelProvider, JoinType,
+};
 
 fn id_buffer(provider: &CudaKernelProvider, rows: &[u32], live: u32) -> CudaBuffer {
     let schema = Schema::new(vec![("id".into(), ScalarType::U32)]);
@@ -37,6 +40,188 @@ fn check_compacted(provider: &CudaKernelProvider, result: &CudaBuffer, expected:
         provider.download_column::<u32>(result, 0).unwrap(),
         expected
     );
+}
+
+fn assert_mask(provider: &CudaKernelProvider, mask: &TrackedCudaSlice<u8>, expected: &[u8]) {
+    assert_eq!(mask.len(), expected.len());
+    let mut actual = vec![0u8; expected.len()];
+    provider
+        .device()
+        .inner()
+        .dtoh_sync_copy_into(mask, &mut actual)
+        .unwrap();
+    assert_eq!(actual, expected);
+}
+
+fn check_scalar_comparison<T: GpuScalar>(
+    provider: &CudaKernelProvider,
+    stream: StreamId,
+    ty: ScalarType,
+    value: T,
+    other: T,
+) {
+    // The padding equals the constant, so a capacity-only comparison
+    // returns a false positive even if the device data was initialized.
+    let mut input = provider
+        .create_buffer_from_slice(
+            &[value, other, value],
+            Schema::new(vec![("value".into(), ty)]),
+        )
+        .unwrap();
+    provider
+        .htod_sync_copy_into_tracked(&[2u32], input.num_rows_device_mut())
+        .unwrap();
+    let mut bytes = vec![0; T::BYTE_WIDTH];
+    value.to_le_bytes_into(&mut bytes);
+    let before = provider.untracked_metadata_dtoh_count();
+    let scalar = provider
+        .compare_column_const_mask(&input, 0, CompareOp::Eq as u8, &bytes)
+        .unwrap();
+    let pair = provider
+        .compare_column_buffers_mask(&input, &input, CompareOp::Eq as u8)
+        .unwrap();
+    let recorded_scalar = provider
+        .compare_const_mask_recorded(&input, 0, value, CompareOp::Eq, stream)
+        .unwrap();
+    let recorded_pair = provider
+        .compare_columns_mask_recorded::<T>(&input, 0, 0, CompareOp::Eq, stream)
+        .unwrap();
+    assert_eq!(provider.untracked_metadata_dtoh_count(), before);
+    drop(input);
+    provider
+        .memory()
+        .runtime()
+        .unwrap()
+        .stream_pool()
+        .resolve(stream)
+        .unwrap()
+        .synchronize()
+        .unwrap();
+    for mask in [&scalar, &recorded_scalar] {
+        assert_mask(provider, mask, &[1, 0, 0]);
+    }
+    for mask in [&pair, &recorded_pair] {
+        assert_mask(provider, mask, &[1, 1, 0]);
+    }
+}
+
+#[test]
+fn scalar_comparisons_ignore_padding_on_default_and_independent_streams() {
+    let Some(provider) = setup_provider() else {
+        return;
+    };
+    let stream = provider
+        .memory()
+        .runtime()
+        .unwrap()
+        .stream_pool()
+        .acquire()
+        .unwrap();
+    assert_ne!(stream, StreamId::DEFAULT);
+    check_scalar_comparison(&provider, stream, ScalarType::Bool, true, false);
+    check_scalar_comparison(&provider, stream, ScalarType::Symbol, 1u32, 2);
+    check_scalar_comparison(&provider, stream, ScalarType::U32, u32::MAX, 0);
+    check_scalar_comparison(&provider, stream, ScalarType::U64, u64::MAX, 0);
+    check_scalar_comparison(&provider, stream, ScalarType::I32, i32::MIN, 0);
+    check_scalar_comparison(&provider, stream, ScalarType::I64, i64::MIN, 0);
+    check_scalar_comparison(&provider, stream, ScalarType::F32, -0.0f32, 0.0);
+    check_scalar_comparison(&provider, stream, ScalarType::F64, f64::NAN, -f64::NAN);
+}
+
+fn check_fused_filter<T: GpuScalar + std::fmt::Debug + PartialEq>(
+    provider: &CudaKernelProvider,
+    ty: ScalarType,
+    encode: impl Fn(u32) -> T,
+) {
+    // The final physical block has both valid rows and excluded padding.
+    let values: Vec<_> = (0..777).map(|i| encode(i % 41)).collect();
+    let mut input = provider
+        .create_buffer_from_slice(&values, Schema::new(vec![("value".into(), ty)]))
+        .unwrap();
+    for live in [0u32, 31, 32, 255, 256, 257, 771, 777] {
+        provider
+            .htod_sync_copy_into_tracked(&[live], input.num_rows_device_mut())
+            .unwrap();
+        let actual = provider
+            .filter(&input, 0, encode(19), CompareOp::Ge)
+            .unwrap();
+        let expected: Vec<_> = (0..live)
+            .map(|i| i % 41)
+            .filter(|v| *v >= 19)
+            .map(&encode)
+            .collect();
+        assert_eq!(provider.download_column::<T>(&actual, 0).unwrap(), expected);
+    }
+}
+
+#[test]
+fn fused_comparisons_keep_prefix_offsets_across_warps_and_blocks() {
+    let Some(provider) = setup_provider() else {
+        return;
+    };
+    check_fused_filter(&provider, ScalarType::U32, |v| v);
+    check_fused_filter(&provider, ScalarType::F32, |v| v as f32);
+    check_fused_filter(&provider, ScalarType::F64, f64::from);
+}
+
+#[test]
+fn comparison_masks_respect_both_compacted_prefixes() {
+    let Some(provider) = setup_provider() else {
+        return;
+    };
+    let empty = provider
+        .create_empty_buffer(Schema::new(vec![("id".into(), ScalarType::U32)]))
+        .unwrap();
+    let eq = CompareOp::Eq as u8;
+    assert_eq!(
+        provider
+            .compare_column_buffers_mask(&empty, &empty, eq)
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        provider
+            .compare_column_const_mask(&empty, 0, eq, &0u32.to_le_bytes())
+            .unwrap()
+            .len(),
+        0
+    );
+    for (capacity, live) in [
+        (3usize, 0usize),
+        (255, 1),
+        (256, 255),
+        (257, 256),
+        (257, 257),
+    ] {
+        let full = id_buffer(&provider, &vec![7; capacity], capacity as u32);
+        let mut expected = vec![0; capacity];
+        expected[..live].fill(1);
+        let keep = upload_mask(&provider, &expected);
+        // Compaction writes only the selected rows. Compute Sanitizer can
+        // detect reads after this prefix even when the mask is later zeroed.
+        let partial = provider
+            .compact_buffer_by_device_mask_counted(&full, &keep)
+            .unwrap();
+        assert_eq!(partial.num_rows(), capacity as u64);
+        let before = provider.untracked_metadata_dtoh_count();
+        let scalar = provider
+            .compare_column_const_mask(&partial, 0, eq, &7u32.to_le_bytes())
+            .unwrap();
+        let left = provider
+            .compare_column_buffers_mask(&partial, &full, eq)
+            .unwrap();
+        let right = provider
+            .compare_column_buffers_mask(&full, &partial, eq)
+            .unwrap();
+        let same = provider
+            .compare_columns::<u32>(&partial, 0, 0, CompareOp::Eq)
+            .unwrap();
+        assert_eq!(provider.untracked_metadata_dtoh_count(), before);
+        for mask in [&scalar, &left, &right, &same] {
+            assert_mask(&provider, mask, &expected);
+        }
+    }
 }
 
 #[test]
