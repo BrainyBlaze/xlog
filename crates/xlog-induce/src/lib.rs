@@ -27,16 +27,18 @@ pub mod types;
 mod validate;
 
 pub use differentiable::{
-    enumerate_soft_candidate_rules, evaluate_ensemble_and_grads, evaluate_ensemble_vjp,
-    fit_soft_rule_ensemble, score_soft_candidate_rules, LabeledPairQuery, SoftCandidateRule,
-    SoftEnsembleFitResult, SoftEnsembleGradients, SoftEnsembleTrainConfig, SoftEnsembleVjp,
-    SoftLogicSemantics, SoftRuleEnsemble, SoftScoredCandidate, SoftScoringConfig,
-    SoftScoringResult, WeightedPairFact, WeightedPairRelation, SOFT_BCE_EPS,
+    enumerate_soft_candidate_rules, enumerate_soft_candidate_rules_with_diag_proj,
+    evaluate_ensemble_and_grads, evaluate_ensemble_vjp, fit_soft_rule_ensemble,
+    score_soft_candidate_rules, LabeledPairQuery, SoftCandidateRule, SoftEnsembleFitResult,
+    SoftEnsembleGradients, SoftEnsembleTrainConfig, SoftEnsembleVjp, SoftLogicSemantics,
+    SoftRuleEnsemble, SoftRuleTopology, SoftScoredCandidate, SoftScoringConfig, SoftScoringResult,
+    WeightedPairFact, WeightedPairRelation, SOFT_BCE_EPS,
 };
 #[cfg(feature = "cuda")]
 pub use differentiable::{
-    evaluate_ensemble_vjp_device_gpu, evaluate_ensemble_vjp_gpu, induce_soft_gpu,
-    EvaluateEnsembleVjpGpuRequest, InduceSoftGpuRequest,
+    evaluate_ensemble_vjp_device_gpu, evaluate_ensemble_vjp_gpu, fit_soft_rule_ensemble_device_gpu,
+    fit_soft_rule_ensemble_gpu, induce_soft_gpu, EvaluateEnsembleVjpGpuRequest,
+    FitSoftEnsembleGpuRequest, InduceSoftGpuRequest,
 };
 
 pub use nary::{

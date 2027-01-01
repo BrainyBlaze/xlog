@@ -1,12 +1,10 @@
 //! Zero-D2H stream-ordered GPU `CudaBuffer` → CSR (Compressed Sparse Row) packing
 //! and reverse-mode edge-weight VJP scattering.
 
-use std::sync::Arc;
-
 use xlog_core::{Result, ScalarType, XlogError};
 
 use crate::cuda_compat::{CudaStream, DeviceSlice, LaunchAsync, LaunchConfig};
-use crate::device_runtime::{StreamId, XlogDeviceRuntime};
+use crate::device_runtime::StreamId;
 use crate::launch::{LaunchEnqueueError, LaunchRecorder};
 use crate::memory::{CudaColumn, DeviceMemoryView, TrackedCudaSlice};
 use crate::provider::{pack_kernels, CudaKernelProvider, PACK_MODULE};
@@ -172,7 +170,7 @@ impl CudaKernelProvider {
         validate_csr_index_column(input, row_col, "row_col", OP)?;
         validate_csr_index_column(input, col_col, "col_col", OP)?;
 
-        let (runtime, cu_stream) = self.resolve_csr_runtime_stream(launch_stream, OP)?;
+        let (runtime, cu_stream) = self.resolve_runtime_stream(launch_stream, OP)?;
         let row_cap = input.num_rows() as u32;
         let can_fast_path = can_use_zero_copy_csr_fast_path(
             input,
@@ -335,7 +333,7 @@ impl CudaKernelProvider {
         validate_csr_index_column(input, row_col, "row_col", OP)?;
         validate_csr_index_column(input, col_col, "col_col", OP)?;
 
-        let (runtime, cu_stream) = self.resolve_csr_runtime_stream(launch_stream, OP)?;
+        let (runtime, cu_stream) = self.resolve_runtime_stream(launch_stream, OP)?;
         let row_cap = input.num_rows() as u32;
         let can_fast_path = can_use_zero_copy_csr_fast_path(
             input,
@@ -497,7 +495,7 @@ impl CudaKernelProvider {
         launch_stream: StreamId,
     ) -> Result<Option<TrackedCudaSlice<u32>>> {
         const OP: &str = "copy_csr_orig_edge_indices_on_stream";
-        let (runtime, cu_stream) = self.resolve_csr_runtime_stream(launch_stream, OP)?;
+        let (runtime, cu_stream) = self.resolve_runtime_stream(launch_stream, OP)?;
         let Some(perm) = csr.vjp.orig_edge_indices.as_ref() else {
             return Ok(None);
         };
@@ -555,7 +553,7 @@ impl CudaKernelProvider {
             .as_ref()
             .is_none_or(|p| p.len() == edge_cap));
 
-        let (runtime, cu_stream) = self.resolve_csr_runtime_stream(launch_stream, OP)?;
+        let (runtime, cu_stream) = self.resolve_runtime_stream(launch_stream, OP)?;
         if edge_cap == 0 {
             return self.memory.alloc::<f32>(0);
         }
@@ -616,28 +614,6 @@ impl CudaKernelProvider {
             .map_err(|e| XlogError::Kernel(format!("{OP}: commit failed: {e}")))?;
 
         Ok(grad_input_weights)
-    }
-
-    fn resolve_csr_runtime_stream(
-        &self,
-        launch_stream: StreamId,
-        op_name: &str,
-    ) -> Result<(&Arc<XlogDeviceRuntime>, Arc<CudaStream>)> {
-        let runtime = self.memory.runtime().ok_or_else(|| {
-            XlogError::Kernel(format!(
-                "{op_name} requires a runtime-backed GpuMemoryManager"
-            ))
-        })?;
-        let cu_stream = runtime
-            .stream_pool()
-            .resolve(launch_stream)
-            .ok_or_else(|| {
-                XlogError::Kernel(format!(
-                    "{op_name}: launch_stream StreamId({}) does not resolve",
-                    launch_stream.0
-                ))
-            })?;
-        Ok((runtime, cu_stream))
     }
 
     fn prepare_csr_source(

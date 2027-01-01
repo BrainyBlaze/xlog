@@ -1,18 +1,58 @@
 //! Filter and compare operations on GPU buffers.
 //!
-//! Generic versions of `filter`, `compare_columns`, plus the shared helpers
-//! `compare_const_mask` and `compare_columns_mask` (moved from mod.rs).
+//! Predicate masks compare only the logical prefixes of their operands.
 
-use crate::{DeviceRepr, DeviceSlice, KernelScalar, LaunchAsync, LaunchConfig};
+use crate::{DeviceSlice, LaunchAsync, LaunchConfig};
 use xlog_core::{Result, ScalarType, XlogError};
 
 use super::relational::{ColumnCopies, CopySource};
 use super::{filter_kernels, scan_kernels, FILTER_MODULE, SCAN_MODULE};
 use crate::device_runtime::StreamId;
-use crate::launch::LaunchRecorder;
+use crate::launch::{CudaEnqueue, LaunchRecorder};
 use crate::memory::{CudaColumn, DeviceMemoryView, DeviceRead, TrackedCudaSlice};
 use crate::type_seam::GpuScalar;
 use crate::{CompareOp, CudaBuffer};
+
+#[derive(Clone, Copy)]
+struct FilterColumn<'a> {
+    data: &'a CudaColumn,
+    live: &'a TrackedCudaSlice<u32>,
+}
+
+impl<'a> FilterColumn<'a> {
+    fn new<T: GpuScalar>(input: &'a CudaBuffer, index: usize) -> Result<Self> {
+        let ty = input
+            .schema()
+            .column_type(index)
+            .ok_or_else(|| XlogError::Kernel(format!("Missing filter column {index}")))?;
+        if !T::allowed_scalar_types().contains(&ty) {
+            return Err(XlogError::Kernel(format!(
+                "Column {index} is {ty:?} (expected {:?})",
+                T::allowed_scalar_types()
+            )));
+        }
+        let data = input.column(index).ok_or_else(|| {
+            XlogError::Kernel(format!("Missing filter storage for column {index}"))
+        })?;
+        let live = input.num_rows_device();
+        if live.len() != 1 || input.num_rows() > (data.num_bytes() / ty.size_bytes()) as u64 {
+            return Err(XlogError::Kernel(format!(
+                "Invalid filter storage for column {index}"
+            )));
+        }
+        Ok(Self { data, live })
+    }
+}
+
+fn comparison_capacity(input: &CudaBuffer) -> Result<u32> {
+    u32::try_from(input.num_rows()).map_err(|_| {
+        XlogError::Kernel(format!(
+            "Filter supports at most {} rows, got {}",
+            u32::MAX,
+            input.num_rows()
+        ))
+    })
+}
 
 impl super::CudaKernelProvider {
     // ------------------------------------------------------------------
@@ -31,20 +71,13 @@ impl super::CudaKernelProvider {
         right: usize,
         op: CompareOp,
     ) -> Result<TrackedCudaSlice<u8>> {
-        self.compare_columns_mask::<T>(
-            input,
-            left,
-            right,
-            op,
-            T::allowed_scalar_types(),
-            T::compare_col_kernel(),
-        )
+        self.compare_columns_mask::<T>((input, left), (input, right), op as u8, StreamId::DEFAULT)
     }
 
     /// Generic filter: keep rows where `column[col] <op> value`.
     ///
-    /// Dispatches between fused compare+scan+compact (u32, f64) and
-    /// mask+compact (all other types).
+    /// The u32, f32 and f64 kernels fuse comparison with the first scan.
+    /// Other types produce a separate mask for compaction.
     ///
     /// Replaces: `filter_u32`, `filter_f64`, `filter_i32`, `filter_u64`,
     /// `filter_f32`, `filter_bool`.
@@ -58,7 +91,6 @@ impl super::CudaKernelProvider {
         // Opt-in dispatch: route through the recorded filter path
         // when the env var is set AND the manager is runtime-backed
         // AND a launch stream can be acquired from the pool.
-        // Default behavior is unchanged (legacy fused / mask+compact).
         if Self::use_recorded_filters_env()? {
             if let Some(launch_stream) = self.recorded_op_stream_or_init() {
                 return self.filter_recorded::<T>(input, col, value, op, launch_stream);
@@ -70,18 +102,9 @@ impl super::CudaKernelProvider {
         }
 
         if T::filter_scan_phase1_kernel().is_some() {
-            // Fused compare+scan+compact path (u32, f64).
             self.filter_fused_scan::<T>(input, col, value, op)
         } else {
-            // Mask + compact path (i32, u64, f32, i64, u8, bool).
-            let mask = self.compare_const_mask::<T>(
-                input,
-                col,
-                value,
-                op,
-                T::allowed_scalar_types(),
-                T::filter_compare_kernel(),
-            )?;
+            let mask = self.compare_const_mask(input, col, value, op as u8, StreamId::DEFAULT)?;
             self.filter_by_device_mask(input, &mask)
         }
     }
@@ -144,8 +167,7 @@ impl super::CudaKernelProvider {
     }
 
     /// Strict-recorder variant of [`Self::filter_fused_scan`] —
-    /// the migrated fused compare+scan+compact fast path for
-    /// `u32` and `f64`.
+    /// the fused compare, scan and compact path for u32, f32 and f64.
     ///
     /// Mirrors the legacy chain on a single explicit
     /// `launch_stream`:
@@ -440,132 +462,8 @@ impl super::CudaKernelProvider {
         self.compact_buffer_by_device_mask_counted_recorded(input, &d_mask, launch_stream)
     }
 
-    // ------------------------------------------------------------------
-    // Private helpers (moved from mod.rs)
-    // ------------------------------------------------------------------
-
-    /// Generate a device mask by comparing a column against a constant value.
-    ///
-    /// Each output byte is 1 if the comparison holds, 0 otherwise.
-    pub(crate) fn compare_const_mask<T: KernelScalar>(
-        &self,
-        input: &CudaBuffer,
-        col: usize,
-        value: T,
-        op: CompareOp,
-        allowed_types: &[ScalarType],
-        kernel: &str,
-    ) -> Result<TrackedCudaSlice<u8>> {
-        if input.num_rows() > u32::MAX as u64 {
-            return Err(XlogError::Kernel(format!(
-                "Filter supports at most {} rows, got {}",
-                u32::MAX,
-                input.num_rows()
-            )));
-        }
-        if col >= input.arity() {
-            return Err(XlogError::Kernel(format!(
-                "Column index {} out of bounds (arity {})",
-                col,
-                input.arity()
-            )));
-        }
-
-        if input.is_empty() {
-            return self.memory.alloc::<u8>(0);
-        }
-
-        let col_type = input
-            .schema()
-            .column_type(col)
-            .ok_or_else(|| XlogError::Kernel("Missing column type".into()))?;
-        if !allowed_types.contains(&col_type) {
-            return Err(XlogError::Kernel(format!(
-                "Column {} is {:?} (expected {:?})",
-                col, col_type, allowed_types
-            )));
-        }
-
-        let num_rows = input.num_rows() as u32;
-        let expected_bytes = (num_rows as usize)
-            .checked_mul(std::mem::size_of::<T>())
-            .ok_or_else(|| XlogError::Kernel("filter compare size overflow".into()))?;
-        let col_data = input
-            .column(col)
-            .ok_or_else(|| XlogError::Kernel(format!("Column {} not found", col)))?;
-        if col_data.num_bytes() != expected_bytes {
-            return Err(XlogError::Kernel(format!(
-                "Column {} has {} bytes but expected {} for {} rows",
-                col,
-                col_data.num_bytes(),
-                expected_bytes,
-                input.num_rows()
-            )));
-        }
-
-        let block_size = 256u32;
-        let num_blocks = num_rows.div_ceil(block_size);
-        let config = LaunchConfig {
-            grid_dim: (num_blocks, 1, 1),
-            block_dim: (block_size, 1, 1),
-            shared_mem_bytes: 0,
-        };
-
-        let mut d_mask = self.memory.alloc::<u8>(num_rows as usize)?;
-        let func = self
-            .device
-            .inner()
-            .get_func(FILTER_MODULE, kernel)
-            .ok_or_else(|| XlogError::Kernel("filter compare kernel not found".into()))?;
-
-        // SAFETY: kernel arguments match the PTX signature; device buffers were allocated with sufficient size
-        unsafe {
-            func.clone()
-                .launch(config, (col_data, value, num_rows, op as u8, &mut d_mask))
-        }
-        .map_err(|e| XlogError::Kernel(format!("filter compare failed: {}", e)))?;
-
-        Ok(d_mask)
-    }
-
-    /// Strict-recorder variant of [`Self::compare_const_mask`].
-    ///
-    /// Runs the filter compare kernel on the caller-supplied
-    /// `launch_stream` and threads the column read through the
-    /// runtime via [`LaunchRecorder`]. This is the second
-    /// migrated launch path (after `memset_recorded`) and the
-    /// first kernel-driven one — it is intentionally a sibling
-    /// of the legacy [`Self::compare_const_mask`] rather than a
-    /// replacement. Existing callers stay on the legacy path
-    /// until the broader filter migration lands.
-    ///
-    /// # Strict-mode contract
-    /// * Requires the provider's manager to be built via
-    ///   [`crate::GpuMemoryManager::with_runtime`]; otherwise
-    ///   returns `XlogError::Kernel` before any allocation.
-    /// * `input.column(col)` is recorded as a read; external
-    ///   (`CudaColumn::Dlpack` / `CudaColumn::ArrowDevice`)
-    ///   columns are rejected at preflight, before the kernel
-    ///   is enqueued.
-    /// * `d_mask` is freshly allocated through the same
-    ///   runtime-backed manager. By construction its
-    ///   `runtime_block()` is `Some`. Its owning slice is
-    ///   registered as a write before preflight, which snapshots
-    ///   the allocation identity without retaining the borrow.
-    ///   Preflight queues its dependency waits, the kernel is
-    ///   then enqueued with `&mut d_mask`, and commit afterward
-    ///   finalizes the use by publishing the write event. Future
-    ///   recorded launchers must likewise register each owning
-    ///   slice or column before preflight.
-    ///
-    /// # Errors
-    ///   * `XlogError::Kernel` if the manager has no runtime,
-    ///     or if `launch_stream` does not resolve.
-    ///   * `XlogError::Kernel` from preflight (external column,
-    ///     unsupported active resource).
-    ///   * `XlogError::Kernel` from the underlying CUDA launch.
-    ///   * `XlogError::Kernel` from commit on transient
-    ///     `record_block_use` failure.
+    /// Compare a column with a scalar on the specified stream. Unused rows
+    /// produce a zero mask byte. Record both data and count before enqueue.
     pub fn compare_const_mask_recorded<T: GpuScalar>(
         &self,
         input: &CudaBuffer,
@@ -574,265 +472,11 @@ impl super::CudaKernelProvider {
         op: CompareOp,
         launch_stream: StreamId,
     ) -> Result<TrackedCudaSlice<u8>> {
-        let allowed_types = T::allowed_scalar_types();
-        let kernel = T::filter_compare_kernel();
-        let runtime = self.memory.runtime().ok_or_else(|| {
-            XlogError::Kernel(
-                "compare_const_mask_recorded requires a runtime-backed GpuMemoryManager \
-                 (constructed via with_runtime)"
-                    .to_string(),
-            )
-        })?;
-        let pool = runtime.stream_pool();
-        let cu_stream = pool.resolve(launch_stream).ok_or_else(|| {
-            XlogError::Kernel(format!(
-                "compare_const_mask_recorded: launch_stream StreamId({}) does not resolve",
-                launch_stream.0
-            ))
-        })?;
-
-        if input.num_rows() > u32::MAX as u64 {
-            return Err(XlogError::Kernel(format!(
-                "Filter supports at most {} rows, got {}",
-                u32::MAX,
-                input.num_rows()
-            )));
-        }
-        if col >= input.arity() {
-            return Err(XlogError::Kernel(format!(
-                "Column index {} out of bounds (arity {})",
-                col,
-                input.arity()
-            )));
-        }
-
-        if input.is_empty() {
-            return self.memory.alloc::<u8>(0);
-        }
-
-        let col_type = input
-            .schema()
-            .column_type(col)
-            .ok_or_else(|| XlogError::Kernel("Missing column type".into()))?;
-        if !allowed_types.contains(&col_type) {
-            return Err(XlogError::Kernel(format!(
-                "Column {} is {:?} (expected {:?})",
-                col, col_type, allowed_types
-            )));
-        }
-
-        let num_rows = input.num_rows() as u32;
-        let expected_bytes = (num_rows as usize)
-            .checked_mul(std::mem::size_of::<T>())
-            .ok_or_else(|| XlogError::Kernel("filter compare size overflow".into()))?;
-        let col_data = input
-            .column(col)
-            .ok_or_else(|| XlogError::Kernel(format!("Column {} not found", col)))?;
-        if col_data.num_bytes() != expected_bytes {
-            return Err(XlogError::Kernel(format!(
-                "Column {} has {} bytes but expected {} for {} rows",
-                col,
-                col_data.num_bytes(),
-                expected_bytes,
-                input.num_rows()
-            )));
-        }
-
-        let block_size = 256u32;
-        let num_blocks = num_rows.div_ceil(block_size);
-        let config = LaunchConfig {
-            grid_dim: (num_blocks, 1, 1),
-            block_dim: (block_size, 1, 1),
-            shared_mem_bytes: 0,
-        };
-
-        let mut d_mask = self.memory.alloc::<u8>(num_rows as usize)?;
-        let func = self
-            .device
-            .inner()
-            .get_func(FILTER_MODULE, kernel)
-            .ok_or_else(|| XlogError::Kernel("filter compare kernel not found".into()))?;
-
-        // Strict recorder + PREFLIGHT before the kernel queues.
-        // External columns (DLPack / Arrow) and unsupported
-        // active resources are caught here without any CUDA
-        // work in flight.
-        let mut rec = LaunchRecorder::new_strict(launch_stream);
-        rec.read_column(col_data);
-        rec.write(&d_mask);
-        rec.preflight(runtime).map_err(|e| {
-            XlogError::Kernel(format!(
-                "compare_const_mask_recorded: launch recorder preflight failed: {}",
-                e
-            ))
-        })?;
-
-        // SAFETY: PTX kernel signature matches the params tuple;
-        // col_data is validated above and lives through the
-        // launch (held by `input`); d_mask was allocated by the
-        // same runtime-backed manager and matches `num_rows`.
-        // launch_on_stream queues on `cu_stream` and returns
-        // immediately.
-        let rec = unsafe {
-            rec.enqueue_prepared_with(&cu_stream, |stream| {
-                func.clone()
-                    .launch_in(
-                        stream,
-                        config,
-                        (col_data, value, num_rows, op as u8, &mut d_mask),
-                    )
-                    .map_err(|e| {
-                        XlogError::Kernel(format!(
-                            "compare_const_mask_recorded launch failed: {}",
-                            e
-                        ))
-                    })
-            })
-        }
-        .map_err(|error| error.into_xlog_error())?;
-
-        // Finalize the preflighted write registration AFTER the
-        // launch enqueues: commit publishes the write event for
-        // future dependent uses. See the "Strict-mode contract"
-        // on this method.
-        rec.commit().map_err(|e| {
-            XlogError::Kernel(format!(
-                "compare_const_mask_recorded: launch recorder commit failed: {}",
-                e
-            ))
-        })?;
-
-        Ok(d_mask)
+        self.compare_const_mask(input, col, value, op as u8, launch_stream)
     }
 
-    /// Generate a device mask by comparing two columns element-wise.
-    pub(crate) fn compare_columns_mask<T: DeviceRepr>(
-        &self,
-        input: &CudaBuffer,
-        left: usize,
-        right: usize,
-        op: CompareOp,
-        allowed_types: &[ScalarType],
-        kernel: &str,
-    ) -> Result<TrackedCudaSlice<u8>> {
-        if input.num_rows() > u32::MAX as u64 {
-            return Err(XlogError::Kernel(format!(
-                "Filter supports at most {} rows, got {}",
-                u32::MAX,
-                input.num_rows()
-            )));
-        }
-        if left >= input.arity() || right >= input.arity() {
-            return Err(XlogError::Kernel(format!(
-                "Column indices {} or {} out of bounds (arity {})",
-                left,
-                right,
-                input.arity()
-            )));
-        }
-
-        if input.is_empty() {
-            return self.memory.alloc::<u8>(0);
-        }
-
-        let left_type = input
-            .schema()
-            .column_type(left)
-            .ok_or_else(|| XlogError::Kernel("Missing left column type".into()))?;
-        let right_type = input
-            .schema()
-            .column_type(right)
-            .ok_or_else(|| XlogError::Kernel("Missing right column type".into()))?;
-
-        if left_type != right_type {
-            return Err(XlogError::Kernel(
-                "Column-column compare requires matching types".into(),
-            ));
-        }
-        if !allowed_types.contains(&left_type) {
-            return Err(XlogError::Kernel(format!(
-                "Column type {:?} not supported for compare",
-                left_type
-            )));
-        }
-
-        let num_rows = input.num_rows() as u32;
-        let expected_bytes = (num_rows as usize)
-            .checked_mul(std::mem::size_of::<T>())
-            .ok_or_else(|| XlogError::Kernel("compare columns size overflow".into()))?;
-
-        let left_col = input
-            .column(left)
-            .ok_or_else(|| XlogError::Kernel(format!("Column {} not found", left)))?;
-        let right_col = input
-            .column(right)
-            .ok_or_else(|| XlogError::Kernel(format!("Column {} not found", right)))?;
-
-        if left_col.num_bytes() != expected_bytes || right_col.num_bytes() != expected_bytes {
-            return Err(XlogError::Kernel(format!(
-                "Compare columns expect {} bytes per column for {} rows",
-                expected_bytes,
-                input.num_rows()
-            )));
-        }
-
-        let block_size = 256u32;
-        let num_blocks = num_rows.div_ceil(block_size);
-        let config = LaunchConfig {
-            grid_dim: (num_blocks, 1, 1),
-            block_dim: (block_size, 1, 1),
-            shared_mem_bytes: 0,
-        };
-
-        let mut d_mask = self.memory.alloc::<u8>(num_rows as usize)?;
-        let func = self
-            .device
-            .inner()
-            .get_func(FILTER_MODULE, kernel)
-            .ok_or_else(|| XlogError::Kernel("filter compare kernel not found".into()))?;
-
-        // SAFETY: kernel arguments match the PTX signature; device buffers were allocated with sufficient size
-        unsafe {
-            func.clone().launch(
-                config,
-                (left_col, right_col, num_rows, op as u8, &mut d_mask),
-            )
-        }
-        .map_err(|e| XlogError::Kernel(format!("filter compare failed: {}", e)))?;
-
-        Ok(d_mask)
-    }
-
-    /// Strict-recorder variant of [`Self::compare_columns_mask`].
-    ///
-    /// Runs the column-column compare kernel on the
-    /// caller-supplied `launch_stream` and threads BOTH column
-    /// reads through the runtime via [`LaunchRecorder`]. Sibling
-    /// of the legacy [`Self::compare_columns_mask`]; existing
-    /// callers stay on the legacy path.
-    ///
-    /// # Strict-mode contract
-    /// * Requires the provider's manager to be built via
-    ///   [`crate::GpuMemoryManager::with_runtime`]; otherwise
-    ///   returns `XlogError::Kernel` before any allocation.
-    /// * `input.column(left)` and `input.column(right)` are both
-    ///   recorded as reads BEFORE preflight. External (DLPack /
-    ///   Arrow) columns on either side are rejected at preflight,
-    ///   before the kernel is enqueued.
-    /// * `d_mask` is freshly allocated by the same runtime-backed
-    ///   manager; its write is recorded via the standard `write`
-    ///   API BEFORE preflight (the recorder snapshots block
-    ///   identity, so the kernel `&mut d_mask` borrow after
-    ///   preflight is unaffected).
-    ///
-    /// # Errors
-    ///   * `XlogError::Kernel` if the manager has no runtime,
-    ///     or if `launch_stream` does not resolve.
-    ///   * `XlogError::Kernel` from preflight (external column
-    ///     on either side, unsupported active resource).
-    ///   * `XlogError::Kernel` from the underlying CUDA launch.
-    ///   * `XlogError::Kernel` from commit on transient
-    ///     `record_block_use` failure.
+    /// Compare two columns on the specified stream, retaining both inputs,
+    /// the device row count and the output mask through the launch.
     pub fn compare_columns_mask_recorded<T: GpuScalar>(
         &self,
         input: &CudaBuffer,
@@ -841,146 +485,121 @@ impl super::CudaKernelProvider {
         op: CompareOp,
         launch_stream: StreamId,
     ) -> Result<TrackedCudaSlice<u8>> {
-        let allowed_types = T::allowed_scalar_types();
-        let kernel = T::compare_col_kernel();
+        self.compare_columns_mask::<T>((input, left), (input, right), op as u8, launch_stream)
+    }
 
-        let runtime = self.memory.runtime().ok_or_else(|| {
-            XlogError::Kernel(
-                "compare_columns_mask_recorded requires a runtime-backed GpuMemoryManager \
-                 (constructed via with_runtime)"
-                    .to_string(),
-            )
-        })?;
-        let pool = runtime.stream_pool();
-        let cu_stream = pool.resolve(launch_stream).ok_or_else(|| {
-            XlogError::Kernel(format!(
-                "compare_columns_mask_recorded: launch_stream StreamId({}) does not resolve",
-                launch_stream.0
-            ))
-        })?;
+    fn compare_const_mask<T: GpuScalar>(
+        &self,
+        input: &CudaBuffer,
+        col: usize,
+        value: T,
+        op: u8,
+        stream: StreamId,
+    ) -> Result<TrackedCudaSlice<u8>> {
+        let column = FilterColumn::new::<T>(input, col)?;
+        let capacity = comparison_capacity(input)?;
+        self.launch_comparison(
+            capacity,
+            &[column],
+            stream,
+            T::filter_compare_kernel(),
+            |func, queue, config, mask| {
+                // SAFETY: the scalar type selects the matching ABI and both
+                // the column and the count have been checked and admitted.
+                unsafe {
+                    func.launch_in(
+                        queue,
+                        config,
+                        (column.data, value, capacity, column.live, op, mask),
+                    )
+                }
+                .map_err(|e| XlogError::Kernel(format!("Filter comparison failed: {e}")))?;
+                Ok(())
+            },
+        )
+    }
 
-        if input.num_rows() > u32::MAX as u64 {
-            return Err(XlogError::Kernel(format!(
-                "Filter supports at most {} rows, got {}",
-                u32::MAX,
-                input.num_rows()
-            )));
-        }
-        if left >= input.arity() || right >= input.arity() {
-            return Err(XlogError::Kernel(format!(
-                "Column indices {} or {} out of bounds (arity {})",
-                left,
-                right,
-                input.arity()
-            )));
-        }
-
-        if input.is_empty() {
-            return self.memory.alloc::<u8>(0);
-        }
-
-        let left_type = input
-            .schema()
-            .column_type(left)
-            .ok_or_else(|| XlogError::Kernel("Missing left column type".into()))?;
-        let right_type = input
-            .schema()
-            .column_type(right)
-            .ok_or_else(|| XlogError::Kernel("Missing right column type".into()))?;
-        if left_type != right_type {
+    fn compare_columns_mask<T: GpuScalar>(
+        &self,
+        (left, lhs): (&CudaBuffer, usize),
+        (right, rhs): (&CudaBuffer, usize),
+        op: u8,
+        stream: StreamId,
+    ) -> Result<TrackedCudaSlice<u8>> {
+        if left.num_rows() != right.num_rows()
+            || left.schema().column_type(lhs) != right.schema().column_type(rhs)
+        {
             return Err(XlogError::Kernel(
-                "Column-column compare requires matching types".into(),
+                "Column comparison requires matching capacities and types".into(),
             ));
         }
-        if !allowed_types.contains(&left_type) {
-            return Err(XlogError::Kernel(format!(
-                "Column type {:?} not supported for compare",
-                left_type
-            )));
-        }
+        let capacity = comparison_capacity(left)?;
+        let a = FilterColumn::new::<T>(left, lhs)?;
+        let b = FilterColumn::new::<T>(right, rhs)?;
+        self.launch_comparison(
+            capacity,
+            &[a, b],
+            stream,
+            T::compare_col_kernel(),
+            |func, queue, config, mask| {
+                // SAFETY: the two columns have matching types and capacities.
+                // Each has its own validated count, which may alias the other.
+                unsafe {
+                    func.launch_in(
+                        queue,
+                        config,
+                        (a.data, b.data, capacity, a.live, b.live, op, mask),
+                    )
+                }
+                .map_err(|e| XlogError::Kernel(format!("Filter comparison failed: {e}")))?;
+                Ok(())
+            },
+        )
+    }
 
-        let num_rows = input.num_rows() as u32;
-        let expected_bytes = (num_rows as usize)
-            .checked_mul(std::mem::size_of::<T>())
-            .ok_or_else(|| XlogError::Kernel("compare columns size overflow".into()))?;
-        let left_col = input
-            .column(left)
-            .ok_or_else(|| XlogError::Kernel(format!("Column {} not found", left)))?;
-        let right_col = input
-            .column(right)
-            .ok_or_else(|| XlogError::Kernel(format!("Column {} not found", right)))?;
-        if left_col.num_bytes() != expected_bytes || right_col.num_bytes() != expected_bytes {
-            return Err(XlogError::Kernel(format!(
-                "Compare columns expect {} bytes per column for {} rows",
-                expected_bytes,
-                input.num_rows()
-            )));
+    fn launch_comparison(
+        &self,
+        capacity: u32,
+        inputs: &[FilterColumn<'_>],
+        stream: StreamId,
+        kernel: &str,
+        operation: impl FnOnce(
+            crate::cuda_compat::CudaFunction,
+            &CudaEnqueue<'_>,
+            LaunchConfig,
+            &mut TrackedCudaSlice<u8>,
+        ) -> Result<()>,
+    ) -> Result<TrackedCudaSlice<u8>> {
+        let mut mask = self.memory.alloc::<u8>(capacity as usize)?;
+        if capacity == 0 {
+            return Ok(mask);
         }
-
-        let block_size = 256u32;
-        let num_blocks = num_rows.div_ceil(block_size);
+        let block_size = 256;
         let config = LaunchConfig {
-            grid_dim: (num_blocks, 1, 1),
+            grid_dim: (capacity.div_ceil(block_size), 1, 1),
             block_dim: (block_size, 1, 1),
             shared_mem_bytes: 0,
         };
-
-        let mut d_mask = self.memory.alloc::<u8>(num_rows as usize)?;
         let func = self
             .device
             .inner()
             .get_func(FILTER_MODULE, kernel)
-            .ok_or_else(|| XlogError::Kernel("filter compare kernel not found".into()))?;
-
-        // Record BOTH column reads BEFORE preflight. Strict mode
-        // catches external columns on either side here, before
-        // any CUDA work is queued.
-        let mut rec = LaunchRecorder::new_strict(launch_stream);
-        rec.read_column(left_col);
-        rec.read_column(right_col);
-        rec.write(&d_mask);
-        rec.preflight(runtime).map_err(|e| {
-            XlogError::Kernel(format!(
-                "compare_columns_mask_recorded: launch recorder preflight failed: {}",
-                e
-            ))
+            .ok_or_else(|| XlogError::Kernel(format!("Missing kernel {kernel}")))?;
+        let runtime = self.memory.runtime().ok_or_else(|| {
+            XlogError::Kernel("Filter comparison requires the provider runtime".into())
         })?;
-
-        // SAFETY: PTX kernel signature matches the params tuple;
-        // both columns are validated above and live through the
-        // launch (held by `input`); d_mask was allocated by the
-        // same runtime-backed manager and matches `num_rows`.
-        // launch_on_stream queues on `cu_stream` and returns
-        // immediately.
-        let rec = unsafe {
-            rec.enqueue_prepared_with(&cu_stream, |stream| {
-                func.clone()
-                    .launch_in(
-                        stream,
-                        config,
-                        (left_col, right_col, num_rows, op as u8, &mut d_mask),
-                    )
-                    .map_err(|e| {
-                        XlogError::Kernel(format!(
-                            "compare_columns_mask_recorded launch failed: {}",
-                            e
-                        ))
-                    })
-            })
+        let mut recorder = LaunchRecorder::new_strict(stream);
+        for input in inputs {
+            recorder.read_column(input.data).read(input.live);
         }
-        .map_err(|error| error.into_xlog_error())?;
-
-        // d_mask was registered as a write before preflight;
-        // preflight waited for dependencies, and the kernel is now
-        // enqueued. Commit publishes the write event for future uses.
-        rec.commit().map_err(|e| {
-            XlogError::Kernel(format!(
-                "compare_columns_mask_recorded: launch recorder commit failed: {}",
-                e
-            ))
-        })?;
-
-        Ok(d_mask)
+        recorder.write(&mask);
+        // SAFETY: all operand data, device counts and the fresh mask are
+        // registered. The closure launches only on this admission.
+        unsafe { recorder.enqueue(runtime, |queue| operation(func, queue, config, &mut mask)) }
+            .map_err(|error| error.into_xlog_error())?
+            .commit()
+            .map_err(|e| XlogError::Kernel(format!("Filter comparison commit failed: {e}")))?;
+        Ok(mask)
     }
 
     // ------------------------------------------------------------------
@@ -1865,9 +1484,8 @@ impl super::CudaKernelProvider {
         compacted
     }
 
-    /// Compare a single buffer column directly against a host scalar constant
-    /// using the scalar-immediate `filter_compare_*` kernels without allocating
-    /// a temporary constant column or synchronizing the stream.
+    /// Compare a column with a little-endian scalar. The mask spans the
+    /// allocation, with zeroes after the device row count.
     pub fn compare_column_const_mask(
         &self,
         input: &CudaBuffer,
@@ -1878,86 +1496,61 @@ impl super::CudaKernelProvider {
         let col_type = input
             .schema()
             .column_type(col_idx)
-            .ok_or_else(|| XlogError::Kernel(format!("Column {} not found", col_idx)))?;
-        if scalar_bytes.len() != col_type.size_bytes() {
-            return Err(XlogError::Kernel(format!(
-                "compare_column_const_mask: scalar byte len {} does not match {:?} ({})",
-                scalar_bytes.len(),
-                col_type,
-                col_type.size_bytes()
-            )));
-        }
-        if input.is_empty() {
-            return self.memory.alloc::<u8>(0);
-        }
-        let n = u32::try_from(input.num_rows()).map_err(|_| {
-            XlogError::Kernel(format!(
-                "compare_column_const_mask supports at most {} rows, got {}",
-                u32::MAX,
-                input.num_rows()
-            ))
-        })?;
-        let col = input
-            .column(col_idx)
-            .ok_or_else(|| XlogError::Kernel(format!("Column {} not found in buffer", col_idx)))?;
-        let expected_bytes = (n as usize)
-            .checked_mul(col_type.size_bytes())
-            .ok_or_else(|| XlogError::Kernel("compare_column_const_mask size overflow".into()))?;
-        if col.num_bytes() < expected_bytes {
-            return Err(XlogError::Kernel(format!(
-                "Column {} has {} bytes but expected at least {}",
-                col_idx,
-                col.num_bytes(),
-                expected_bytes
-            )));
-        }
-
-        let mut d_mask = self.memory.alloc::<u8>(n as usize)?;
-        let device = self.device.inner();
-        let config = LaunchConfig::for_num_elems(n);
-
-        macro_rules! launch_scalar_cmp {
-            ($kernel_name:expr, $val:expr) => {{
-                let func = device
-                    .get_func(FILTER_MODULE, $kernel_name)
-                    .ok_or_else(|| XlogError::Kernel(format!("{} kernel not found", $kernel_name)))?;
-                // SAFETY: kernel signature matches filter_compare_*(col, constant, num_rows, op, mask).
-                unsafe { func.clone().launch(config, (col, $val, n, op, &mut d_mask)) }
-                    .map_err(|e| XlogError::Kernel(format!("{} failed: {}", $kernel_name, e)))?;
+            .ok_or_else(|| XlogError::Kernel(format!("Column {col_idx} not found")))?;
+        macro_rules! compare {
+            ($ty:ty) => {{
+                let bytes = scalar_bytes.try_into().map_err(|_| {
+                    XlogError::Kernel(format!(
+                        "compare_column_const_mask: scalar byte len {} does not match {col_type:?} ({})",
+                        scalar_bytes.len(), col_type.size_bytes()
+                    ))
+                })?;
+                let value = <$ty>::from_le_bytes(bytes);
+                self.compare_const_mask(input, col_idx, value, op, StreamId::DEFAULT)
             }};
         }
-
         match col_type {
-            ScalarType::U32 | ScalarType::Symbol => {
-                let value = u32::from_le_bytes(scalar_bytes.try_into().unwrap());
-                launch_scalar_cmp!(filter_kernels::FILTER_COMPARE_U32, value);
-            }
-            ScalarType::I32 => {
-                let value = i32::from_le_bytes(scalar_bytes.try_into().unwrap());
-                launch_scalar_cmp!(filter_kernels::FILTER_COMPARE_I32, value);
-            }
-            ScalarType::U64 => {
-                let value = u64::from_le_bytes(scalar_bytes.try_into().unwrap());
-                launch_scalar_cmp!(filter_kernels::FILTER_COMPARE_U64, value);
-            }
-            ScalarType::I64 => {
-                let value = i64::from_le_bytes(scalar_bytes.try_into().unwrap());
-                launch_scalar_cmp!(filter_kernels::FILTER_COMPARE_I64, value);
-            }
-            ScalarType::F32 => {
-                let value = f32::from_le_bytes(scalar_bytes.try_into().unwrap());
-                launch_scalar_cmp!(filter_kernels::FILTER_COMPARE_F32, value);
-            }
-            ScalarType::F64 => {
-                let value = f64::from_le_bytes(scalar_bytes.try_into().unwrap());
-                launch_scalar_cmp!(filter_kernels::FILTER_COMPARE_F64, value);
-            }
-            ScalarType::Bool => {
-                launch_scalar_cmp!(filter_kernels::FILTER_COMPARE_U8, scalar_bytes[0]);
-            }
+            ScalarType::U32 | ScalarType::Symbol => compare!(u32),
+            ScalarType::I32 => compare!(i32),
+            ScalarType::U64 => compare!(u64),
+            ScalarType::I64 => compare!(i64),
+            ScalarType::F32 => compare!(f32),
+            ScalarType::F64 => compare!(f64),
+            ScalarType::Bool => compare!(u8),
         }
+    }
 
-        Ok(d_mask)
+    /// Compare two single-column expression results. Each byte outside
+    /// the intersection of their logical prefixes is false.
+    pub fn compare_column_buffers_mask(
+        &self,
+        left: &CudaBuffer,
+        right: &CudaBuffer,
+        op: u8,
+    ) -> Result<TrackedCudaSlice<u8>> {
+        if left.arity() != 1 || right.arity() != 1 {
+            return Err(XlogError::Execution(
+                "Compare requires single-column buffers".into(),
+            ));
+        }
+        macro_rules! compare {
+            ($ty:ty) => {
+                self.compare_columns_mask::<$ty>((left, 0), (right, 0), op, StreamId::DEFAULT)
+            };
+        }
+        match left
+            .schema()
+            .column_type(0)
+            .ok_or_else(|| XlogError::Execution("Missing left column type".into()))?
+        {
+            ScalarType::U32 | ScalarType::Symbol => compare!(u32),
+            ScalarType::I32 => compare!(i32),
+            ScalarType::U64 => compare!(u64),
+            ScalarType::I64 => compare!(i64),
+            ScalarType::F32 => compare!(f32),
+            ScalarType::F64 => compare!(f64),
+            ScalarType::Bool => compare!(u8),
+        }
     }
 
     /// Count active entries in `d_mask[..logical_rows]` on GPU without
