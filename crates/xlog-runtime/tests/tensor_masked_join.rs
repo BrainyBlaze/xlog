@@ -162,8 +162,15 @@ fn repeated_candidates_merge_projections_without_duplicate_credit() {
         }
     }
     let expected = vec![vec![1, 3], vec![2, 4], vec![3, 1], vec![4, 2]];
-    for _ in 0..2 {
-        executor.execute_plan(&plan).unwrap();
+    let before = executor.store().version("reach").unwrap();
+    for replay in [false, true] {
+        if replay {
+            executor.execute_plan_preserving_caches(&plan).unwrap();
+        } else {
+            executor.execute_plan(&plan).unwrap();
+        }
+        // Only the forward and reverse projections contribute new rows.
+        assert_eq!(executor.store().version("reach"), Some(before + 2));
         let tags = &executor.ilp_last_result().unwrap().entries;
         assert_eq!(tags.len(), 1);
         assert_eq!(tags[0].num_rows, 4);
@@ -173,6 +180,56 @@ fn repeated_candidates_merge_projections_without_duplicate_credit() {
             expected
         );
     }
+}
+
+#[test]
+fn full_plan_preserves_only_canonical_heads_across_empty_contributions() {
+    let Some(provider) = setup() else { return };
+    let (mut executor, plan) = plan_with_edges(
+        &provider,
+        "pred reach(u32, u32). reach(X, Y) :- edge(X, Y).",
+    );
+    let schema = executor.store().get("edge").unwrap().schema().clone();
+    let raw = provider
+        .create_buffer_from_u32_columns(&[&[1, 1], &[3, 3]], schema.clone())
+        .unwrap();
+    executor.store_mut().put("reach", raw);
+    let empty = provider.create_empty_buffer(schema.clone()).unwrap();
+    executor.store_mut().put("edge", empty);
+    let before = executor.store().version("reach").unwrap();
+    executor.execute_plan(&plan).unwrap();
+    let head = executor.store().get("reach").unwrap();
+    assert_eq!(rows(&provider, head), vec![vec![1, 3]]);
+    assert!(head.canonical_full_row_set_certified());
+    assert_eq!(executor.store().version("reach"), Some(before + 1));
+
+    // Allocated rows beyond a cold logical count must not invalidate the head.
+    let mut padded = provider
+        .create_buffer_from_u32_columns(&[&[4, 5], &[7, 8]], schema)
+        .unwrap();
+    provider
+        .device()
+        .inner()
+        .htod_sync_copy_into(&[0_u32], padded.num_rows_device_mut())
+        .unwrap();
+    assert_eq!(padded.cached_row_count(), None);
+    executor.store_mut().put("edge", padded);
+    executor.execute_plan_preserving_caches(&plan).unwrap();
+    assert_eq!(executor.store().version("reach"), Some(before + 1));
+
+    let incompatible = xlog_core::Schema::new(vec![
+        ("a".into(), xlog_core::ScalarType::U64),
+        ("b".into(), xlog_core::ScalarType::U32),
+    ]);
+    let invalid = provider.create_empty_buffer(incompatible).unwrap();
+    executor.store_mut().put("edge", invalid);
+    assert!(matches!(executor.execute_plan(&plan),
+        Err(XlogError::Kernel(message)) if message.contains("Union requires compatible schemas")));
+    assert_eq!(executor.store().version("reach"), Some(before + 1));
+    assert_eq!(
+        rows(&provider, executor.store().get("reach").unwrap()),
+        vec![vec![1, 3]]
+    );
 }
 
 #[test]

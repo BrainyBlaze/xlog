@@ -278,6 +278,16 @@ impl Executor {
             union_inputs.extend(results.iter().map(|(buf, _)| buf));
             let merged =
                 Self::union_batch_profiled(&self.provider, &mut self.profiler, &union_inputs)?;
+            // The union validates schemas and resolves any cold counts. Masked
+            // joins install their own rows and return empty contributions. Keep
+            // the head's version and indexes if it was already a canonical set.
+            if existing.canonical_full_row_set_certified()
+                && results
+                    .iter()
+                    .all(|(buf, _)| buf.cached_row_count() == Some(0))
+            {
+                return Ok(());
+            }
             self.store_put_checked(head, merged)?;
         } else if results.len() == 1 {
             let (result, already_deduped) = results.into_iter().next().expect("len checked");
