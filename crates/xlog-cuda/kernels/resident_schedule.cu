@@ -389,20 +389,106 @@ __device__ __forceinline__ int32_t compare_set_references(
     return left_row < right_row ? -1 : 1;
 }
 
+static_assert(kBlockSize == 256, "warp-level block primitives assume 256 threads per block");
+
+__device__ __forceinline__ uint32_t active_pow2_mask(
+    uint64_t desired_slots,
+    uint32_t max_mask
+) {
+    const uint64_t max_slots = static_cast<uint64_t>(max_mask) + 1ULL;
+    if ((max_slots & (max_slots - 1ULL)) != 0ULL) {
+        return max_mask;
+    }
+    uint64_t slots = 64ULL;
+    while (slots < desired_slots && slots < max_slots) {
+        slots <<= 1;
+    }
+    if (slots > max_slots) {
+        slots = max_slots;
+    }
+    return static_cast<uint32_t>(slots - 1ULL);
+}
+
+__device__ __forceinline__ void block_reduce_add_u64(
+    uint64_t value,
+    unsigned long long *global_acc
+) {
+    __shared__ uint64_t warp_sums[kBlockSize / 32];
+    const uint32_t lane = threadIdx.x;
+    const uint32_t warp_lane = lane & 31U;
+    const uint32_t warp_id = lane >> 5;
+    for (uint32_t offset = 16; offset > 0; offset >>= 1) {
+        value += __shfl_down_sync(0xffffffffU, value, offset);
+    }
+    if (warp_lane == 0) {
+        warp_sums[warp_id] = value;
+    }
+    __syncthreads();
+    if (warp_id == 0) {
+        uint64_t sum = warp_lane < (kBlockSize / 32) ? warp_sums[warp_lane] : 0ULL;
+        for (uint32_t offset = (kBlockSize / 64); offset > 0; offset >>= 1) {
+            sum += __shfl_down_sync(0xffffffffU, sum, offset);
+        }
+        if (warp_lane == 0 && sum != 0ULL) {
+            atomicAdd(global_acc, static_cast<unsigned long long>(sum));
+        }
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ uint32_t block_exclusive_scan_u32(
+    uint32_t input,
+    uint32_t *block_total_out
+) {
+    __shared__ uint32_t warp_totals[kBlockSize / 32];
+    __shared__ uint32_t warp_offsets[kBlockSize / 32];
+    __shared__ uint32_t shared_total;
+    const uint32_t lane = threadIdx.x;
+    const uint32_t warp_lane = lane & 31U;
+    const uint32_t warp_id = lane >> 5;
+    uint32_t val = input;
+    for (uint32_t offset = 1; offset < 32; offset <<= 1) {
+        const uint32_t shifted = __shfl_up_sync(0xffffffffU, val, offset);
+        if (warp_lane >= offset) val += shifted;
+    }
+    if (warp_lane == 31U) {
+        warp_totals[warp_id] = val;
+    }
+    __syncthreads();
+    if (warp_id == 0) {
+        const uint32_t orig = warp_lane < (kBlockSize / 32) ? warp_totals[warp_lane] : 0U;
+        uint32_t scan = orig;
+        for (uint32_t offset = 1; offset < (kBlockSize / 32); offset <<= 1) {
+            const uint32_t shifted = __shfl_up_sync(0xffffffffU, scan, offset);
+            if (warp_lane >= offset) scan += shifted;
+        }
+        if (warp_lane < (kBlockSize / 32)) {
+            warp_offsets[warp_lane] = scan - orig;
+        }
+        if (warp_lane == (kBlockSize / 32) - 1U) {
+            shared_total = scan;
+        }
+    }
+    __syncthreads();
+    const uint32_t exclusive = (val - input) + warp_offsets[warp_id];
+    *block_total_out = shared_total;
+    __syncthreads();
+    return exclusive;
+}
+
 __device__ void compact_set_winners_by_tile(
     cg::grid_group grid,
-    const ResidentScheduleHeader *header,
+    uint32_t active_slot_mask,
     bool is_union,
     uint64_t *hash_slots,
     uint32_t *references,
     unsigned long long *required
 ) {
-    __shared__ uint32_t scan[kBlockSize];
     __shared__ uint32_t block_base;
     const uint32_t lane = threadIdx.x;
     const uint32_t rank = global_rank();
     const uint32_t stride = global_stride();
-    const uint64_t hash_slot_count = static_cast<uint64_t>(header->set_slot_mask) + 1;
+    const uint64_t hash_slot_count = static_cast<uint64_t>(active_slot_mask) + 1ULL;
 
     for (uint64_t tile = 0; tile < hash_slot_count; tile += stride) {
         const uint64_t slot_index = tile + rank;
@@ -417,17 +503,9 @@ __device__ void compact_set_winners_by_tile(
         // Every hash entry in this tile is register-resident before compacted
         // u32 references begin overwriting the lower half of the u64 table.
         grid.sync();
-        scan[lane] = eligible;
-        __syncthreads();
-        for (uint32_t offset = 1; offset < kBlockSize; offset <<= 1) {
-            const uint32_t addend = lane >= offset ? scan[lane - offset] : 0;
-            __syncthreads();
-            scan[lane] += addend;
-            __syncthreads();
-        }
-        const uint32_t local_prefix = scan[lane] - eligible;
-        const uint32_t block_total = scan[kBlockSize - 1];
-        if (lane == 0) {
+        uint32_t block_total = 0;
+        const uint32_t local_prefix = block_exclusive_scan_u32(eligible, &block_total);
+        if (lane == 0 && block_total != 0) {
             block_base = static_cast<uint32_t>(atomicAdd(
                 required, static_cast<unsigned long long>(block_total)));
         }
@@ -453,15 +531,18 @@ __device__ void sort_set_reference_tiles(
         const uint32_t tile_rows = count - tile_start < kSetReferenceTileSize
             ? count - tile_start
             : kSetReferenceTileSize;
-        for (uint32_t offset = lane; offset < kSetReferenceTileSize;
+        if (tile_rows <= 1) continue;
+        uint32_t sort_len = 2;
+        while (sort_len < tile_rows) sort_len <<= 1;
+        for (uint32_t offset = lane; offset < sort_len;
              offset += blockDim.x) {
             tile[offset] = offset < tile_rows ? references[tile_start + offset] : 0;
         }
         __syncthreads();
 
-        for (uint32_t width = 2; width <= kSetReferenceTileSize; width <<= 1) {
+        for (uint32_t width = 2; width <= sort_len; width <<= 1) {
             for (uint32_t stride = width >> 1; stride > 0; stride >>= 1) {
-                for (uint32_t offset = lane; offset < kSetReferenceTileSize;
+                for (uint32_t offset = lane; offset < sort_len;
                      offset += blockDim.x) {
                     const uint32_t partner = offset ^ stride;
                     if (partner <= offset) continue;
@@ -642,6 +723,10 @@ __device__ void execute_filter(
     ResidentRelationView output,
     ResidentTerminalStatus *status
 ) {
+    if (status->code != kRunning) return;
+    const uint32_t rows = *device_ptr<const uint32_t>(input.num_rows);
+    if (rows == 0) return;
+
     uint32_t *mask = device_ptr<uint32_t>(header->filter_mask);
     uint32_t *prefix = device_ptr<uint32_t>(header->filter_prefix);
     uint32_t *block_sums = device_ptr<uint32_t>(header->filter_block_sums);
@@ -649,73 +734,46 @@ __device__ void execute_filter(
     const ResidentFilterComparisonDescriptor *comparisons =
         device_ptr<const ResidentFilterComparisonDescriptor>(header->filter_comparisons) +
         op.aux_offset;
-    const uint32_t block_count = (input.capacity + kBlockSize - 1) / kBlockSize;
-    if (global_rank() == 0 && status->code == kRunning) {
-        *device_ptr<uint32_t>(output.num_rows) = 0;
-    }
-    grid.sync();
-
-    __shared__ uint32_t scan[kBlockSize];
+    const uint32_t block_count = (rows + kBlockSize - 1) / kBlockSize;
     const uint32_t lane = threadIdx.x;
+
     for (uint32_t tile = blockIdx.x; tile < block_count; tile += gridDim.x) {
         const uint32_t row = tile * kBlockSize + lane;
-        const uint32_t rows = status->code == kRunning
-            ? bounded_rows(input, status, op.op_id)
-            : 0;
-        const uint32_t keep = row < rows && status->code == kRunning &&
+        const uint32_t keep = row < rows &&
             matches_all(input, comparisons, op.aux_count, row);
-        scan[lane] = keep;
-        __syncthreads();
-        for (uint32_t offset = 1; offset < kBlockSize; offset <<= 1) {
-            const uint32_t addend = lane >= offset ? scan[lane - offset] : 0;
-            __syncthreads();
-            scan[lane] += addend;
-            __syncthreads();
-        }
-        if (row < input.capacity) {
+        uint32_t block_total = 0;
+        const uint32_t local_prefix = block_exclusive_scan_u32(keep, &block_total);
+        if (row < rows) {
             mask[row] = keep;
-            prefix[row] = scan[lane] - keep;
+            prefix[row] = local_prefix;
         }
-        if (lane == kBlockSize - 1) block_sums[tile] = scan[lane];
-        __syncthreads();
+        if (lane == 0) block_sums[tile] = block_total;
     }
     grid.sync();
 
-    if (global_rank() == 0 && status->code == kRunning) {
-        uint32_t running = 0;
+    if (global_rank() == 0) {
+        uint64_t running = 0;
         for (uint32_t block = 0; block < block_count; ++block) {
-            block_offsets[block] = running;
+            block_offsets[block] = static_cast<uint32_t>(running);
             running += block_sums[block];
         }
-    }
-    grid.sync();
-
-    for (uint32_t row = global_rank(); row < input.capacity; row += global_stride()) {
-        if (status->code == kRunning) {
-            prefix[row] += block_offsets[row / kBlockSize];
-        }
-    }
-    grid.sync();
-
-    if (global_rank() == 0 && status->code == kRunning) {
-        const uint32_t rows = bounded_rows(input, status, op.op_id);
-        const uint64_t required = rows == 0 ? 0 :
-            static_cast<uint64_t>(prefix[rows - 1]) + mask[rows - 1];
-        if (required > output.capacity) {
+        if (running > output.capacity) {
+            *device_ptr<uint32_t>(output.num_rows) = 0;
             publish_terminal(status, kCapacityOverflow, op.op_id, kOutputRows,
-                             required, output.capacity);
+                             running, output.capacity);
         } else {
-            *device_ptr<uint32_t>(output.num_rows) = static_cast<uint32_t>(required);
+            *device_ptr<uint32_t>(output.num_rows) = static_cast<uint32_t>(running);
         }
     }
     grid.sync();
 
-    const uint32_t rows = status->code == kRunning
-        ? bounded_rows(input, status, op.op_id)
-        : 0;
+    if (status->code != kRunning || *device_ptr<const uint32_t>(output.num_rows) == 0) {
+        return;
+    }
+
     for (uint32_t row = global_rank(); row < rows; row += global_stride()) {
-        if (status->code != kRunning || mask[row] == 0) continue;
-        const uint32_t destination = prefix[row];
+        if (mask[row] == 0) continue;
+        const uint32_t destination = prefix[row] + block_offsets[row / kBlockSize];
         if (destination < output.capacity) copy_row(input, row, output, destination, 0);
     }
     grid.sync();
@@ -729,28 +787,13 @@ __device__ void execute_project(
     ResidentRelationView output,
     ResidentTerminalStatus *status
 ) {
-    if (global_rank() == 0 && status->code == kRunning) {
-        *device_ptr<uint32_t>(output.num_rows) = 0;
-    }
-    grid.sync();
-    if (global_rank() == 0 && status->code == kRunning) {
-        const uint32_t rows = bounded_rows(input, status, op.op_id);
-        if (rows > output.capacity) {
-            publish_terminal(status, kCapacityOverflow, op.op_id, kOutputRows,
-                             rows, output.capacity);
-        } else {
-            *device_ptr<uint32_t>(output.num_rows) = rows;
-        }
-    }
-    grid.sync();
+    if (status->code != kRunning) return;
+    const uint32_t rows = *device_ptr<const uint32_t>(input.num_rows);
+    if (rows == 0) return;
     const ResidentProjectExpressionDescriptor *expressions =
         device_ptr<const ResidentProjectExpressionDescriptor>(header->project_expressions) +
         op.aux_offset;
-    const uint32_t rows = status->code == kRunning
-        ? bounded_rows(input, status, op.op_id)
-        : 0;
     for (uint32_t row = global_rank(); row < rows; row += global_stride()) {
-        if (status->code != kRunning || row >= output.capacity) continue;
         for (uint32_t column = 0; column < op.aux_count; ++column) {
             const ResidentProjectExpressionDescriptor expression = expressions[column];
             const uint64_t value = expression.kind == 0
@@ -762,7 +805,7 @@ __device__ void execute_project(
     grid.sync();
 }
 
-__device__ bool insert_set_row(
+__device__ uint32_t insert_set_row(
     ResidentRelationView candidate,
     uint32_t row,
     ResidentRelationView relation_zero,
@@ -771,7 +814,6 @@ __device__ bool insert_set_row(
     bool emit,
     uint64_t *slots,
     uint32_t slot_mask,
-    unsigned long long *required,
     ResidentTerminalStatus *status,
     uint32_t op_id
 ) {
@@ -781,21 +823,48 @@ __device__ bool insert_set_row(
         const uint64_t previous = atomicCAS(
             reinterpret_cast<unsigned long long *>(&slots[slot]), 0ULL, encoded);
         if (previous == 0) {
-            if (emit) {
-                atomicAdd(required, 1ULL);
-            }
-            return true;
+            return emit ? 1U : 0U;
         }
         const uint32_t existing_tag = (previous & kTagBit) != 0;
         const uint32_t existing_row = static_cast<uint32_t>((previous & ~kTagBit) - 1);
         const ResidentRelationView existing = existing_tag ? relation_one : relation_zero;
-        if (rows_equal(candidate, row, existing, existing_row)) return true;
+        if (rows_equal(candidate, row, existing, existing_row)) return 0U;
         slot = (slot + 1) & slot_mask;
     }
     publish_terminal(status, kResourceExhausted, op_id, kHashWorkspace,
                      static_cast<uint64_t>(slot_mask) + 2,
                      static_cast<uint64_t>(slot_mask) + 1);
-    return false;
+    return 0U;
+}
+
+struct SetInsertContext {
+    ResidentRelationView left;
+    ResidentRelationView right;
+    uint64_t *slots;
+    unsigned long long *required;
+    ResidentTerminalStatus *status;
+    uint32_t active_slot_mask;
+    uint32_t op_id;
+};
+
+__device__ void insert_set_side(
+    cg::grid_group grid,
+    const SetInsertContext &ctx,
+    ResidentRelationView candidate,
+    uint32_t rows,
+    uint32_t source_tag,
+    bool emit
+) {
+    if (rows == 0) return;
+    uint64_t emitted = 0;
+    for (uint32_t row = global_rank(); row < rows; row += global_stride()) {
+        emitted += insert_set_row(candidate, row, ctx.left, ctx.right, source_tag, emit,
+                                  ctx.slots, ctx.active_slot_mask, ctx.status, ctx.op_id);
+    }
+    if (emit) {
+        block_reduce_add_u64(emitted, ctx.required);
+    }
+    grid.sync();
 }
 
 __device__ void execute_set(
@@ -808,87 +877,79 @@ __device__ void execute_set(
     ResidentTerminalStatus *status,
     bool is_union
 ) {
-    uint64_t *slots = device_ptr<uint64_t>(header->set_slots);
-    unsigned long long *required = device_ptr<unsigned long long>(header->set_required);
-    for (uint32_t slot = global_rank(); slot <= header->set_slot_mask; slot += global_stride()) {
-        if (status->code == kRunning) slots[slot] = 0;
-    }
-    if (global_rank() == 0 && status->code == kRunning) {
-        *required = 0;
-        *device_ptr<uint32_t>(output.num_rows) = 0;
-    }
-    grid.sync();
-
+    if (status->code != kRunning) return;
     const ResidentRelationView first = is_union ? left : right;
     const ResidentRelationView second = is_union ? right : left;
     const uint32_t first_tag = is_union ? 0 : 1;
     const uint32_t second_tag = is_union ? 1 : 0;
-    const bool first_emit = is_union;
-    const bool second_emit = true;
-    const uint32_t first_rows = status->code == kRunning
-        ? bounded_rows(first, status, op.op_id)
-        : 0;
-    for (uint32_t row = global_rank(); row < first_rows; row += global_stride()) {
-        if (status->code == kRunning) {
-            insert_set_row(first, row, left, right, first_tag, first_emit, slots,
-                           header->set_slot_mask, required, status, op.op_id);
-        }
-    }
-    grid.sync();
-
-    const uint32_t second_rows = status->code == kRunning
-        ? bounded_rows(second, status, op.op_id)
-        : 0;
-    for (uint32_t row = global_rank(); row < second_rows; row += global_stride()) {
-        if (status->code == kRunning) {
-            insert_set_row(second, row, left, right, second_tag, second_emit, slots,
-                           header->set_slot_mask, required, status, op.op_id);
-        }
-    }
-    grid.sync();
-
-    const uint64_t emitted_count_u64 = *required;
-    if (global_rank() == 0 && status->code == kRunning) {
-        if (emitted_count_u64 > output.capacity ||
-            emitted_count_u64 > header->set_candidate_capacity) {
-            publish_terminal(status, kCapacityOverflow, op.op_id, kOutputRows,
-                             emitted_count_u64, output.capacity);
-        } else {
-            *device_ptr<uint32_t>(output.num_rows) =
-                static_cast<uint32_t>(emitted_count_u64);
-        }
-    }
-    grid.sync();
-
-    if (status->code != kRunning || emitted_count_u64 == 0) {
-        if (global_rank() == 0) *required = 0;
-        grid.sync();
+    const uint32_t first_rows = *device_ptr<const uint32_t>(first.num_rows);
+    const uint32_t second_rows = *device_ptr<const uint32_t>(second.num_rows);
+    if ((!is_union && second_rows == 0) ||
+        (is_union && first_rows == 0 && second_rows == 0)) {
         return;
     }
 
-    const uint32_t count = static_cast<uint32_t>(emitted_count_u64);
+    uint64_t *slots = device_ptr<uint64_t>(header->set_slots);
+    unsigned long long *required = device_ptr<unsigned long long>(header->set_required);
+    const uint64_t total_inputs = static_cast<uint64_t>(first_rows) + second_rows;
+    const uint32_t active_slot_mask =
+        active_pow2_mask(2ULL * total_inputs, header->set_slot_mask);
+    for (uint32_t slot = global_rank(); slot <= active_slot_mask; slot += global_stride()) {
+        slots[slot] = 0;
+    }
+    grid.sync();
+
+    const SetInsertContext insert_ctx{
+        left, right, slots, required, status, active_slot_mask, op.op_id
+    };
+    insert_set_side(grid, insert_ctx, first, first_rows, first_tag, is_union);
+    insert_set_side(grid, insert_ctx, second, second_rows, second_tag, true);
+
+    if (global_rank() == 0) {
+        const uint64_t emitted_count_u64 = *required;
+        *required = 0;
+        if (status->code == kRunning) {
+            if (emitted_count_u64 > output.capacity ||
+                emitted_count_u64 > header->set_candidate_capacity) {
+                *device_ptr<uint32_t>(output.num_rows) = 0;
+                publish_terminal(status, kCapacityOverflow, op.op_id, kOutputRows,
+                                 emitted_count_u64, output.capacity);
+            } else {
+                *device_ptr<uint32_t>(output.num_rows) =
+                    static_cast<uint32_t>(emitted_count_u64);
+            }
+        } else {
+            *device_ptr<uint32_t>(output.num_rows) = 0;
+        }
+    }
+    grid.sync();
+
+    const uint32_t count = *device_ptr<const uint32_t>(output.num_rows);
+    if (status->code != kRunning || count == 0) return;
+
     uint32_t *references_a = reinterpret_cast<uint32_t *>(slots);
     uint32_t *references_b = references_a + header->set_candidate_capacity;
-    if (global_rank() == 0) *required = 0;
-    grid.sync();
     compact_set_winners_by_tile(
-        grid, header, is_union, slots, references_a, required);
-    if (global_rank() == 0 && *required != emitted_count_u64) {
-        *device_ptr<uint32_t>(output.num_rows) = 0;
-        publish_terminal(status, kResourceExhausted, op.op_id, kHashWorkspace,
-                         emitted_count_u64, *required);
+        grid, active_slot_mask, is_union, slots, references_a, required);
+    if (global_rank() == 0) {
+        const uint64_t compacted = *required;
+        *required = 0;
+        if (compacted != static_cast<uint64_t>(count)) {
+            *device_ptr<uint32_t>(output.num_rows) = 0;
+            publish_terminal(status, kResourceExhausted, op.op_id, kHashWorkspace,
+                             count, compacted);
+        }
     }
     grid.sync();
-    if (status->code != kRunning) {
-        if (global_rank() == 0) *required = 0;
-        grid.sync();
-        return;
-    }
+    if (status->code != kRunning) return;
 
-    sort_set_reference_tiles(references_a, count, left, right);
-    grid.sync();
-    uint32_t *ordered_references = merge_set_reference_runs(
-        grid, references_a, references_b, count, left, right);
+    uint32_t *ordered_references = references_a;
+    if (count > 1) {
+        sort_set_reference_tiles(references_a, count, left, right);
+        grid.sync();
+        ordered_references = merge_set_reference_runs(
+            grid, references_a, references_b, count, left, right);
+    }
     for (uint32_t destination = global_rank(); destination < count;
          destination += global_stride()) {
         const uint32_t encoded = ordered_references[destination];
@@ -898,14 +959,12 @@ __device__ void execute_set(
         copy_row(source, row, output, destination, 0);
     }
     grid.sync();
-    if (global_rank() == 0) *required = 0;
-    grid.sync();
 }
 
 // The first key pair is inline. Additional column equalities are part of
 // the prepared comparison table, so both probe passes use the same inputs.
 __device__ __forceinline__ uint32_t join_bucket(
-    const ResidentScheduleHeader *header,
+    uint32_t bucket_mask,
     const ResidentOpDescriptor &op,
     const ResidentFilterComparisonDescriptor *keys,
     const ResidentRelationView &input,
@@ -918,7 +977,7 @@ __device__ __forceinline__ uint32_t join_bucket(
         const uint64_t value = value_at(input, column, row);
         hash = key_hash(hash ^ (value + 0x9e3779b97f4a7c15ULL + (hash << 6) + (hash >> 2)));
     }
-    return static_cast<uint32_t>(hash) & header->join_bucket_mask;
+    return static_cast<uint32_t>(hash) & bucket_mask;
 }
 
 __device__ __forceinline__ bool join_matches(
@@ -957,6 +1016,96 @@ __device__ __forceinline__ uint32_t copy_join_columns(
     return next_column;
 }
 
+struct JoinEmitContext {
+    ResidentOpDescriptor op;
+    const ResidentFilterComparisonDescriptor *keys;
+    ResidentRelationView left;
+    ResidentRelationView right;
+    ResidentRelationView output;
+    const uint32_t *buckets;
+    const uint32_t *next;
+    unsigned long long *required;
+    uint32_t active_bucket_mask;
+    uint32_t left_rows;
+    bool semi;
+};
+
+__device__ __forceinline__ void write_join_pair(
+    const JoinEmitContext &ctx,
+    uint32_t left_row,
+    uint32_t right_row,
+    uint32_t target
+) {
+    if (target >= ctx.output.capacity) return;
+    const uint32_t first_right = copy_join_columns(
+        ctx.left, left_row, ctx.op.join_omit_left, ctx.output, target, 0);
+    if (!ctx.semi) {
+        copy_join_columns(
+            ctx.right, right_row, ctx.op.join_omit_right, ctx.output, target, first_right);
+    }
+}
+
+__device__ __forceinline__ void emit_join_row_group(
+    const JoinEmitContext &ctx,
+    uint32_t left_row,
+    uint32_t bucket,
+    uint32_t my_matches,
+    uint32_t first_match,
+    uint32_t target
+) {
+    if (my_matches == 1) {
+        write_join_pair(ctx, left_row, first_match, target);
+        return;
+    }
+    if (my_matches <= 1) return;
+    for (uint32_t right_row = ctx.buckets[bucket]; right_row != 0xffffffffU;
+         right_row = ctx.next[right_row]) {
+        if (!join_matches(ctx.op, ctx.keys, ctx.left, left_row, ctx.right, right_row)) continue;
+        write_join_pair(ctx, left_row, right_row, target++);
+    }
+}
+
+__device__ void emit_join_matches(
+    cg::grid_group grid,
+    const JoinEmitContext &ctx
+) {
+    __shared__ uint32_t block_base;
+    const uint32_t lane = threadIdx.x;
+    const uint32_t left_tiles = (ctx.left_rows + kBlockSize - 1) / kBlockSize;
+    for (uint32_t tile = blockIdx.x; tile < left_tiles; tile += gridDim.x) {
+        const uint32_t left_row = tile * kBlockSize + lane;
+        uint32_t my_matches = 0;
+        uint32_t first_match = 0xffffffffU;
+        uint32_t bucket = 0;
+        if (left_row < ctx.left_rows) {
+            bucket = join_bucket(
+                ctx.active_bucket_mask, ctx.op, ctx.keys, ctx.left, left_row, false);
+            for (uint32_t right_row = ctx.buckets[bucket]; right_row != 0xffffffffU;
+                 right_row = ctx.next[right_row]) {
+                if (!join_matches(ctx.op, ctx.keys, ctx.left, left_row, ctx.right, right_row)) {
+                    continue;
+                }
+                if (my_matches == 0) first_match = right_row;
+                ++my_matches;
+                if (ctx.semi) break;
+            }
+        }
+        uint32_t block_total = 0;
+        const uint32_t local_prefix = block_exclusive_scan_u32(my_matches, &block_total);
+        if (lane == 0 && block_total != 0) {
+            block_base = static_cast<uint32_t>(atomicAdd(
+                ctx.required, static_cast<unsigned long long>(block_total)));
+        }
+        __syncthreads();
+        if (my_matches != 0) {
+            emit_join_row_group(
+                ctx, left_row, bucket, my_matches, first_match, block_base + local_prefix);
+        }
+        __syncthreads();
+    }
+    grid.sync();
+}
+
 __device__ void execute_join(
     cg::grid_group grid,
     const ResidentScheduleHeader *header,
@@ -967,85 +1116,67 @@ __device__ void execute_join(
     ResidentTerminalStatus *status,
     bool semi
 ) {
+    if (status->code != kRunning) return;
+    const uint32_t right_rows = *device_ptr<const uint32_t>(right.num_rows);
+    const uint32_t left_rows = *device_ptr<const uint32_t>(left.num_rows);
+    if (right_rows == 0 || left_rows == 0) return;
+
     const auto *keys = op.aux_count == 0 ? nullptr :
         device_ptr<const ResidentFilterComparisonDescriptor>(header->filter_comparisons) +
             op.aux_offset;
     uint32_t *buckets = device_ptr<uint32_t>(header->join_buckets);
     uint32_t *next = device_ptr<uint32_t>(header->join_next);
     unsigned long long *required = device_ptr<unsigned long long>(header->join_required);
-    for (uint32_t bucket = global_rank(); bucket <= header->join_bucket_mask;
+    const uint32_t active_bucket_mask = active_pow2_mask(
+        2ULL * static_cast<uint64_t>(right_rows), header->join_bucket_mask);
+    for (uint32_t bucket = global_rank(); bucket <= active_bucket_mask;
          bucket += global_stride()) {
-        if (status->code == kRunning) buckets[bucket] = 0xffffffffU;
-    }
-    for (uint32_t row = global_rank(); row < header->join_right_capacity;
-         row += global_stride()) {
-        if (status->code == kRunning) next[row] = 0xffffffffU;
-    }
-    if (global_rank() == 0 && status->code == kRunning) {
-        *required = 0;
-        *device_ptr<uint32_t>(output.num_rows) = 0;
+        buckets[bucket] = 0xffffffffU;
     }
     grid.sync();
 
-    const uint32_t right_rows = status->code == kRunning
-        ? bounded_rows(right, status, op.op_id)
-        : 0;
     for (uint32_t row = global_rank(); row < right_rows; row += global_stride()) {
-        if (status->code != kRunning) continue;
-        const uint32_t bucket = join_bucket(header, op, keys, right, row, true);
+        const uint32_t bucket = join_bucket(active_bucket_mask, op, keys, right, row, true);
         next[row] = atomicExch(&buckets[bucket], row);
     }
     grid.sync();
 
-    const uint32_t left_rows = status->code == kRunning
-        ? bounded_rows(left, status, op.op_id)
-        : 0;
+    uint64_t thread_matches = 0;
     for (uint32_t left_row = global_rank(); left_row < left_rows;
          left_row += global_stride()) {
-        if (status->code != kRunning) continue;
-        const uint32_t bucket = join_bucket(header, op, keys, left, left_row, false);
+        const uint32_t bucket = join_bucket(active_bucket_mask, op, keys, left, left_row, false);
         for (uint32_t right_row = buckets[bucket]; right_row != 0xffffffffU;
              right_row = next[right_row]) {
             if (!join_matches(op, keys, left, left_row, right, right_row)) continue;
-            atomicAdd(required, 1ULL);
+            ++thread_matches;
             if (semi) break;
         }
     }
+    block_reduce_add_u64(thread_matches, required);
     grid.sync();
 
-    if (global_rank() == 0 && status->code == kRunning) {
+    if (global_rank() == 0) {
         const uint64_t count = *required;
+        *required = 0;
         if (count > output.capacity) {
+            *device_ptr<uint32_t>(output.num_rows) = 0;
             publish_terminal(status, kCapacityOverflow, op.op_id, kOutputRows,
                              count, output.capacity);
         } else {
             *device_ptr<uint32_t>(output.num_rows) = static_cast<uint32_t>(count);
-            *required = 0;
         }
     }
     grid.sync();
 
-    for (uint32_t left_row = global_rank(); left_row < left_rows;
-         left_row += global_stride()) {
-        if (status->code != kRunning) continue;
-        const uint32_t bucket = join_bucket(header, op, keys, left, left_row, false);
-        for (uint32_t right_row = buckets[bucket]; right_row != 0xffffffffU;
-             right_row = next[right_row]) {
-            if (!join_matches(op, keys, left, left_row, right, right_row)) continue;
-            const uint64_t destination = atomicAdd(required, 1ULL);
-            if (destination < output.capacity) {
-                const uint32_t target = static_cast<uint32_t>(destination);
-                const uint32_t first_right =
-                    copy_join_columns(left, left_row, op.join_omit_left, output, target, 0);
-                if (!semi) {
-                    copy_join_columns(right, right_row, op.join_omit_right,
-                                      output, target, first_right);
-                }
-            }
-            if (semi) break;
-        }
+    if (status->code != kRunning || *device_ptr<const uint32_t>(output.num_rows) == 0) {
+        return;
     }
-    grid.sync();
+
+    const JoinEmitContext emit_ctx{
+        op, keys, left, right, output, buckets, next, required,
+        active_bucket_mask, left_rows, semi
+    };
+    emit_join_matches(grid, emit_ctx);
 }
 
 __device__ bool op_uses_second_input(uint32_t kind) {
@@ -1405,6 +1536,84 @@ __device__ bool validate_operation(
     return op.kind <= kOpDiff;
 }
 
+__device__ bool validate_op_input_rows(
+    ResidentRelationView relation,
+    ResidentTerminalStatus *status,
+    uint32_t op_id,
+    uint32_t *rows_out
+) {
+    const uint32_t rows = *device_ptr<const uint32_t>(relation.num_rows);
+    if (rows > relation.capacity) {
+        publish_terminal(status, kResourceExhausted, op_id, kInputRows,
+                         rows, relation.capacity);
+        return false;
+    }
+    *rows_out = rows;
+    return true;
+}
+
+__device__ void prepare_unary_operation_rows(
+    const ResidentOpDescriptor &op,
+    const ResidentRelationSlot *slots,
+    ResidentTerminalStatus *status
+) {
+    const ResidentRelationView output = slots[op.out].relation;
+    uint32_t rows = 0;
+    if (!validate_op_input_rows(slots[op.in0].relation, status, op.op_id, &rows)) {
+        return;
+    }
+    if (op.kind != kOpProject) return;
+    if (rows > output.capacity) {
+        publish_terminal(status, kCapacityOverflow, op.op_id, kOutputRows,
+                         rows, output.capacity);
+        return;
+    }
+    *device_ptr<uint32_t>(output.num_rows) = rows;
+}
+
+__device__ void prepare_binary_operation_rows(
+    const ResidentScheduleHeader *header,
+    const ResidentOpDescriptor &op,
+    const ResidentRelationSlot *slots,
+    ResidentTerminalStatus *status
+) {
+    const bool is_union = op.kind == kOpUnion;
+    const ResidentRelationView first =
+        is_union ? slots[op.in0].relation : slots[op.in1].relation;
+    const ResidentRelationView second =
+        is_union ? slots[op.in1].relation : slots[op.in0].relation;
+    uint32_t first_rows = 0;
+    uint32_t second_rows = 0;
+    if (!validate_op_input_rows(first, status, op.op_id, &first_rows) ||
+        !validate_op_input_rows(second, status, op.op_id, &second_rows)) {
+        return;
+    }
+    if (op.kind == kOpJoinInner || op.kind == kOpJoinSemi) {
+        if (first_rows != 0 && second_rows != 0) {
+            *device_ptr<unsigned long long>(header->join_required) = 0;
+        }
+        return;
+    }
+    if (second_rows != 0 || (is_union && first_rows != 0)) {
+        *device_ptr<unsigned long long>(header->set_required) = 0;
+    }
+}
+
+__device__ void prepare_operation_rows(
+    const ResidentScheduleHeader *header,
+    const ResidentOpDescriptor &op,
+    const ResidentRelationSlot *slots,
+    ResidentTerminalStatus *status
+) {
+    if (op.kind < kOpFilter || op.kind > kOpDiff) return;
+    *device_ptr<uint32_t>(slots[op.out].relation.num_rows) = 0;
+    if (op.kind == kOpFilter || op.kind == kOpProject) {
+        prepare_unary_operation_rows(op, slots, status);
+    } else {
+        prepare_binary_operation_rows(header, op, slots, status);
+    }
+}
+
 extern "C" __global__ void resident_schedule_execute(
     const ResidentScheduleHeader *header,
     uint32_t region_index,
@@ -1547,11 +1756,13 @@ extern "C" __global__ void resident_schedule_execute(
         for (uint32_t op_offset = 0; op_offset < safe_op_count; ++op_offset) {
             const ResidentOpDescriptor op = ops[wave.first_op + op_offset];
             if (global_rank() == 0 && status->code == kRunning) {
-            if (!validate_operation(header, op, region, slots, status)) {
+                if (!validate_operation(header, op, region, slots, status)) {
                     if (status->code == kRunning) {
                         publish_terminal(status, kResourceExhausted, op.op_id,
                                          kScheduleDescriptor, 1, 0);
                     }
+                } else {
+                    prepare_operation_rows(header, op, slots, status);
                 }
             }
             grid.sync();
@@ -1608,7 +1819,7 @@ extern "C" __global__ void resident_schedule_execute(
                 }
                 grid.sync();
             } else if (op.kind == kOpScan) {
-                grid.sync();
+                // Scan validates slot readiness and emits no writes.
             } else if (op.kind == kOpFilter) {
                 execute_filter(grid, header, op, input_zero, output, status);
             } else if (op.kind == kOpProject) {
@@ -1650,7 +1861,6 @@ extern "C" __global__ void resident_schedule_execute(
             }
             grid.sync();
         }
-        grid.sync();
     }
 
     if (global_rank() == 0) {
