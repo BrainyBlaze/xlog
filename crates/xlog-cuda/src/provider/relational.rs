@@ -6986,25 +6986,12 @@ impl super::CudaKernelProvider {
         key_cols: &[usize],
         launch_stream: StreamId,
     ) -> Result<CudaBuffer> {
-        let runtime = self.memory.runtime().ok_or_else(|| {
-            XlogError::Kernel(
-                "sort_recorded requires a runtime-backed GpuMemoryManager (with_runtime)"
-                    .to_string(),
-            )
-        })?;
-        let cu_stream = runtime
-            .stream_pool()
-            .resolve(launch_stream)
-            .ok_or_else(|| {
-                XlogError::Kernel(format!(
-                    "sort_recorded: launch_stream StreamId({}) does not resolve",
-                    launch_stream.0
-                ))
-            })?;
+        Ok(self
+            .sort_recorded_with_permutation(input, key_cols, launch_stream)?
+            .0)
+    }
 
-        if input.num_rows() == 0 {
-            return self.create_empty_buffer(input.schema.clone());
-        }
+    fn validate_sort_recorded_inputs(input: &CudaBuffer, key_cols: &[usize]) -> Result<()> {
         if key_cols.is_empty() {
             return Err(XlogError::Kernel(
                 "Sort requires at least one key column".to_string(),
@@ -7036,6 +7023,42 @@ impl super::CudaKernelProvider {
                 )));
             }
         }
+        Ok(())
+    }
+
+    /// Strict-recorder radix sort returning both the sorted [`CudaBuffer`] and
+    /// the device-resident stable permutation `orig_indices` (`[row_cap] u32`,
+    /// valid prefix `0..logical_rows`, where `orig_indices[k]` is the input row
+    /// index placed at sorted position `k`).
+    pub fn sort_recorded_with_permutation(
+        &self,
+        input: &CudaBuffer,
+        key_cols: &[usize],
+        launch_stream: StreamId,
+    ) -> Result<(CudaBuffer, TrackedCudaSlice<u32>)> {
+        let runtime = self.memory.runtime().ok_or_else(|| {
+            XlogError::Kernel(
+                "sort_recorded requires a runtime-backed GpuMemoryManager (with_runtime)"
+                    .to_string(),
+            )
+        })?;
+        let cu_stream = runtime
+            .stream_pool()
+            .resolve(launch_stream)
+            .ok_or_else(|| {
+                XlogError::Kernel(format!(
+                    "sort_recorded: launch_stream StreamId({}) does not resolve",
+                    launch_stream.0
+                ))
+            })?;
+
+        if input.num_rows() == 0 {
+            return Ok((
+                self.create_empty_buffer(input.schema.clone())?,
+                self.memory.alloc::<u32>(0)?,
+            ));
+        }
+        Self::validate_sort_recorded_inputs(input, key_cols)?;
 
         let n = input.num_rows() as u32;
         let block_size = Self::SORT_BLOCK_SIZE;
@@ -7252,11 +7275,14 @@ impl super::CudaKernelProvider {
         rec.commit()
             .map_err(|e| XlogError::Kernel(format!("sort_recorded: commit failed: {}", e)))?;
 
-        Ok(CudaBuffer::from_columns(
-            new_columns,
-            input.num_rows(),
-            output_d_num_rows,
-            input.schema.clone(),
+        Ok((
+            CudaBuffer::from_columns(
+                new_columns,
+                input.num_rows(),
+                output_d_num_rows,
+                input.schema.clone(),
+            ),
+            indices_a,
         ))
     }
 

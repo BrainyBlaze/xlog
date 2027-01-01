@@ -355,6 +355,8 @@ pub const KERNEL_MODULES: &[KernelModuleSpec] = &[
             "compare_packed_keys",
             "pack_bools_to_bitmap",
             "pack_csr_row_offsets_u32",
+            "pack_batched_csr_row_offsets_u32",
+            "scatter_csr_weights_vjp_f32",
         ],
     },
     KernelModuleSpec {

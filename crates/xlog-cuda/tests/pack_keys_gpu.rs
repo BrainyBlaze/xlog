@@ -474,3 +474,359 @@ fn pack_csr_on_stream_covers_unsorted_canonical_padded_empty_and_oob_without_d2h
         .pack_csr_on_stream(&short_col_buf, 4, 0, 1, None, stream_id)
         .is_err());
 }
+
+fn run_zero_host_io<T>(provider: &xlog_cuda::CudaKernelProvider, f: impl FnOnce() -> T) -> T {
+    provider.reset_host_transfer_stats();
+    provider.reset_untracked_metadata_dtoh_count();
+    provider.reset_deterministic_d2h_violations();
+    provider.enable_strict_deterministic_d2h();
+    let out = f();
+    provider.disable_strict_deterministic_d2h();
+    let stats = provider.host_transfer_stats();
+    assert_eq!((stats.dtoh_calls, stats.dtoh_bytes), (0, 0), "{stats:?}");
+    assert_eq!((stats.htod_calls, stats.htod_bytes), (0, 0), "{stats:?}");
+    assert_eq!(provider.untracked_metadata_dtoh_count(), 0);
+    assert_eq!(provider.deterministic_d2h_violation_count(), 0);
+    out
+}
+
+#[test]
+fn csr_vjp_and_batched_csr_cover_duplicates_fast_path_padding_cross_stream_and_oob() {
+    use xlog_cuda::device_runtime::StreamId;
+    use xlog_cuda::CudaBuffer;
+
+    let Some(provider) = setup_provider() else {
+        eprintln!("Skipping: no CUDA device");
+        return;
+    };
+    let runtime = provider
+        .memory()
+        .runtime()
+        .expect("canonical provider must have a device runtime");
+    let stream_a = runtime.stream_pool().acquire().expect("acquire stream_a");
+    let stream_b = runtime.stream_pool().acquire().expect("acquire stream_b");
+    assert_ne!(stream_a, StreamId::DEFAULT);
+    assert_ne!(stream_b, StreamId::DEFAULT);
+
+    let sync_read_u32 =
+        |stream_id: StreamId, slice: &xlog_cuda::memory::TrackedCudaSlice<u32>| -> Vec<u32> {
+            runtime
+                .stream_pool()
+                .resolve(stream_id)
+                .expect("resolve stream")
+                .synchronize()
+                .expect("sync stream");
+            let mut host = vec![0u32; slice.len()];
+            if !host.is_empty() {
+                provider
+                    .device()
+                    .inner()
+                    .dtoh_sync_copy_into(slice, &mut host)
+                    .expect("dtoh u32");
+            }
+            host
+        };
+    let sync_read_f32 =
+        |stream_id: StreamId, slice: &xlog_cuda::memory::TrackedCudaSlice<f32>| -> Vec<f32> {
+            runtime
+                .stream_pool()
+                .resolve(stream_id)
+                .expect("resolve stream")
+                .synchronize()
+                .expect("sync stream");
+            let mut host = vec![0.0f32; slice.len()];
+            if !host.is_empty() {
+                provider
+                    .device()
+                    .inner()
+                    .dtoh_sync_copy_into(slice, &mut host)
+                    .expect("dtoh f32");
+            }
+            host
+        };
+    let upload_f32 = |vals: &[f32]| -> xlog_cuda::memory::TrackedCudaSlice<f32> {
+        let mut dst = provider.memory().alloc::<f32>(vals.len()).unwrap();
+        if !vals.is_empty() {
+            provider
+                .device()
+                .inner()
+                .htod_sync_copy_into(vals, &mut dst)
+                .unwrap();
+        }
+        dst
+    };
+
+    // 1. Single-graph unsorted weighted edges WITH duplicate (row, col) edges ->
+    //    stable permutation preserves distinct gradients, scattered on a DIFFERENT stream_b.
+    let weighted_schema = Schema::new(vec![
+        ("row".to_string(), ScalarType::U32),
+        ("col".to_string(), ScalarType::U32),
+        ("weight".to_string(), ScalarType::F32),
+    ]);
+    let u32_bytes = |v: &[u32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let dup_buf = provider
+        .create_buffer_from_slices(
+            &[
+                &u32_bytes(&[2, 1, 0, 1, 1]),
+                &u32_bytes(&[5, 3, 7, 3, 1]),
+                &f32_bytes(&[10.0, 20.0, 30.0, 40.0, 50.0]),
+            ],
+            weighted_schema.clone(),
+        )
+        .expect("upload duplicate edges");
+    let grad_csr = upload_f32(&[3.0, 5.0, 2.0, 4.0, 1.0]);
+    let (csr, vjp) = run_zero_host_io(&provider, || {
+        let csr = provider
+            .pack_csr_on_stream(&dup_buf, 3, 0, 1, Some(2), stream_a)
+            .expect("pack_csr_on_stream");
+        let vjp = provider
+            .scatter_csr_weights_vjp_on_stream(&csr, &grad_csr, stream_b)
+            .expect("scatter_csr_weights_vjp_on_stream cross-stream");
+        (csr, vjp)
+    });
+    assert_eq!(sync_read_u32(stream_a, &csr.row_offsets), vec![0, 1, 4, 5]);
+    assert_eq!(
+        sync_read_u32(stream_a, &csr.col_indices),
+        vec![7, 1, 3, 3, 5]
+    );
+    assert_eq!(
+        sync_read_f32(stream_a, csr.weights.as_ref().unwrap()),
+        vec![30.0, 50.0, 20.0, 40.0, 10.0]
+    );
+    assert_eq!(
+        sync_read_u32(stream_a, csr.orig_edge_indices.as_ref().expect("perm")),
+        vec![2, 4, 1, 3, 0]
+    );
+    assert_eq!(sync_read_f32(stream_b, &vjp), vec![1.0, 2.0, 3.0, 4.0, 5.0]);
+
+    // 2. Canonical zero-copy fast path -> orig_edge_indices == None, identity VJP scatter works.
+    let mut canon_buf = provider
+        .create_buffer_from_slices(
+            &[
+                &u32_bytes(&[0, 1, 1]),
+                &u32_bytes(&[2, 0, 4]),
+                &f32_bytes(&[1.5, 2.5, 3.5]),
+            ],
+            weighted_schema.clone(),
+        )
+        .unwrap();
+    canon_buf.certify_canonical_full_row_set();
+    let grad_canon = upload_f32(&[-1.25, 0.5, 7.75]);
+    let canon_vjp = run_zero_host_io(&provider, || {
+        let csr_fast = provider
+            .pack_csr_on_stream(&canon_buf, 2, 0, 1, Some(2), stream_a)
+            .unwrap();
+        assert!(csr_fast.orig_edge_indices.is_none());
+        provider
+            .scatter_csr_weights_vjp_on_stream(&csr_fast, &grad_canon, stream_b)
+            .unwrap()
+    });
+    assert_eq!(sync_read_f32(stream_b, &canon_vjp), vec![-1.25, 0.5, 7.75]);
+
+    // 3. Padded buffer VJP zeroes unused tail [nnz..edge_capacity) cleanly.
+    let pad_rows = u32_bytes(&[2, 0, 1, 999, 999, 999]);
+    let pad_cols = u32_bytes(&[4, 2, 6, 888, 888, 888]);
+    let pad_w = f32_bytes(&[1.0, 2.0, 3.0, -9.0, -9.0, -9.0]);
+    let mut pc0 = provider.memory().alloc::<u8>(pad_rows.len()).unwrap();
+    let mut pc1 = provider.memory().alloc::<u8>(pad_cols.len()).unwrap();
+    let mut pc2 = provider.memory().alloc::<u8>(pad_w.len()).unwrap();
+    let mut pcnt = provider.memory().alloc::<u32>(1).unwrap();
+    provider
+        .device()
+        .inner()
+        .htod_sync_copy_into(&pad_rows, &mut pc0)
+        .unwrap();
+    provider
+        .device()
+        .inner()
+        .htod_sync_copy_into(&pad_cols, &mut pc1)
+        .unwrap();
+    provider
+        .device()
+        .inner()
+        .htod_sync_copy_into(&pad_w, &mut pc2)
+        .unwrap();
+    provider
+        .device()
+        .inner()
+        .htod_sync_copy_into(&[3u32], &mut pcnt)
+        .unwrap();
+    let padded_buf = CudaBuffer::from_columns(
+        vec![pc0.into(), pc1.into(), pc2.into()],
+        6,
+        pcnt,
+        weighted_schema,
+    );
+    let pad_grad = upload_f32(&[11.0, 22.0, 33.0, 999.0, 999.0, 999.0]);
+    let pad_vjp = run_zero_host_io(&provider, || {
+        let csr_pad = provider
+            .pack_csr_on_stream(&padded_buf, 3, 0, 1, Some(2), stream_a)
+            .unwrap();
+        provider
+            .scatter_csr_weights_vjp_on_stream(&csr_pad, &pad_grad, stream_b)
+            .unwrap()
+    });
+    assert_eq!(
+        sync_read_f32(stream_b, &pad_vjp),
+        vec![33.0, 11.0, 22.0, 0.0, 0.0, 0.0]
+    );
+
+    // 4. Batched CSR: 4 batches x 3 rows (total 12 rows, batch 2 empty, duplicate edge in batch 1)
+    //    + end-to-end batched VJP scatter on stream_b.
+    let batched_schema = Schema::new(vec![
+        ("batch".to_string(), ScalarType::U32),
+        ("row".to_string(), ScalarType::U32),
+        ("col".to_string(), ScalarType::U32),
+        ("weight".to_string(), ScalarType::F32),
+    ]);
+    let batched_buf = provider
+        .create_buffer_from_slices(
+            &[
+                &u32_bytes(&[3, 1, 0, 1, 1, 0]),
+                &u32_bytes(&[1, 2, 0, 2, 0, 2]),
+                &u32_bytes(&[8, 4, 9, 4, 2, 1]),
+                &f32_bytes(&[0.5, 1.5, 2.5, 3.5, 4.5, 5.5]),
+            ],
+            batched_schema.clone(),
+        )
+        .unwrap();
+    let batched_grad = upload_f32(&[10.0, 20.0, 30.0, 40.0, 50.0, 60.0]);
+    let (bcsr, batched_vjp) = run_zero_host_io(&provider, || {
+        let bcsr = provider
+            .pack_batched_csr_on_stream(&batched_buf, 4, 3, 0, 1, 2, Some(3), stream_a)
+            .expect("pack_batched_csr_on_stream");
+        let bvjp = provider
+            .scatter_csr_weights_vjp_on_stream(&bcsr.csr, &batched_grad, stream_b)
+            .expect("batched scatter_csr_weights_vjp_on_stream");
+        (bcsr, bvjp)
+    });
+    assert_eq!(
+        (bcsr.num_batches, bcsr.rows_per_batch, bcsr.csr.num_rows),
+        (4, 3, 12)
+    );
+    assert_eq!(sync_read_u32(stream_a, &bcsr.csr.d_num_edges), vec![6]);
+    assert_eq!(
+        sync_read_u32(stream_a, &bcsr.csr.d_row_out_of_bounds),
+        vec![0]
+    );
+    assert_eq!(
+        sync_read_u32(stream_a, &bcsr.csr.row_offsets),
+        vec![0, 1, 1, 2, 3, 3, 5, 5, 5, 5, 5, 6, 6]
+    );
+    assert_eq!(
+        sync_read_u32(stream_a, &bcsr.csr.col_indices),
+        vec![9, 1, 2, 4, 4, 8]
+    );
+    assert_eq!(
+        sync_read_f32(stream_a, bcsr.csr.weights.as_ref().unwrap()),
+        vec![2.5, 5.5, 4.5, 1.5, 3.5, 0.5]
+    );
+    assert_eq!(
+        sync_read_u32(stream_a, bcsr.csr.orig_edge_indices.as_ref().unwrap()),
+        vec![2, 5, 4, 1, 3, 0]
+    );
+    assert_eq!(
+        sync_read_f32(stream_b, &batched_vjp),
+        vec![60.0, 40.0, 10.0, 50.0, 30.0, 20.0]
+    );
+
+    // 5. Batched canonical fast path shallow-retains col_indices & weights with orig_edge_indices == None.
+    let mut canon_batched = provider
+        .create_buffer_from_slices(
+            &[
+                &u32_bytes(&[0, 1]),
+                &u32_bytes(&[1, 0]),
+                &u32_bytes(&[3, 7]),
+                &f32_bytes(&[1.0, 2.0]),
+            ],
+            batched_schema.clone(),
+        )
+        .unwrap();
+    canon_batched.certify_canonical_full_row_set();
+    let canon_bcsr = run_zero_host_io(&provider, || {
+        provider
+            .pack_batched_csr_on_stream(&canon_batched, 2, 2, 0, 1, 2, Some(3), stream_a)
+            .unwrap()
+    });
+    assert!(canon_bcsr.csr.orig_edge_indices.is_none());
+    assert_eq!(
+        canon_bcsr.csr.col_indices.device_ptr_value(),
+        *canon_batched.column(2).unwrap().device_ptr()
+    );
+    assert_eq!(
+        canon_bcsr.csr.weights.as_ref().unwrap().device_ptr_value(),
+        *canon_batched.column(3).unwrap().device_ptr()
+    );
+    assert_eq!(
+        sync_read_u32(stream_a, &canon_bcsr.csr.row_offsets),
+        vec![0, 0, 1, 2, 2]
+    );
+    assert_eq!(
+        sync_read_u32(stream_a, &canon_bcsr.csr.d_row_out_of_bounds),
+        vec![0]
+    );
+
+    // 6. Adversarial OOB in batched CSR:
+    //    (a) row >= rows_per_batch in EARLIER batch 0 while later batch 1 is valid -> FLAG_ROW_OUT_OF_BOUNDS.
+    let oob_early_row = provider
+        .create_buffer_from_u32_columns(
+            &[&[0u32, 0, 1], &[1u32, 5, 2], &[10u32, 20, 30]],
+            Schema::new(vec![
+                ("b".to_string(), ScalarType::U32),
+                ("r".to_string(), ScalarType::U32),
+                ("c".to_string(), ScalarType::U32),
+            ]),
+        )
+        .unwrap();
+    let oob_b1 = run_zero_host_io(&provider, || {
+        provider
+            .pack_batched_csr_on_stream(&oob_early_row, 2, 4, 0, 1, 2, None, stream_a)
+            .unwrap()
+    });
+    assert_eq!(
+        sync_read_u32(stream_a, &oob_b1.csr.d_row_out_of_bounds),
+        vec![xlog_cuda::DeviceCsrMatrix::FLAG_ROW_OUT_OF_BOUNDS]
+    );
+
+    //    (b) batch >= num_batches -> FLAG_ROW_OUT_OF_BOUNDS.
+    let oob_batch = provider
+        .create_buffer_from_u32_columns(
+            &[&[0u32, 3], &[1u32, 0], &[10u32, 20]],
+            Schema::new(vec![
+                ("b".to_string(), ScalarType::U32),
+                ("r".to_string(), ScalarType::U32),
+                ("c".to_string(), ScalarType::U32),
+            ]),
+        )
+        .unwrap();
+    let oob_b2 = run_zero_host_io(&provider, || {
+        provider
+            .pack_batched_csr_on_stream(&oob_batch, 2, 4, 0, 1, 2, None, stream_a)
+            .unwrap()
+    });
+    assert_eq!(
+        sync_read_u32(stream_a, &oob_b2.csr.d_row_out_of_bounds),
+        vec![xlog_cuda::DeviceCsrMatrix::FLAG_ROW_OUT_OF_BOUNDS]
+    );
+
+    //    (c) empty zero-capacity batched CSR + empty VJP + host fail-closed validation.
+    let empty_batched = provider.create_empty_buffer(batched_schema).unwrap();
+    let empty_grad = upload_f32(&[]);
+    run_zero_host_io(&provider, || {
+        let eb = provider
+            .pack_batched_csr_on_stream(&empty_batched, 2, 3, 0, 1, 2, Some(3), stream_a)
+            .unwrap();
+        let ev = provider
+            .scatter_csr_weights_vjp_on_stream(&eb.csr, &empty_grad, stream_b)
+            .unwrap();
+        assert_eq!(ev.len(), 0);
+    });
+    assert!(provider
+        .pack_batched_csr_on_stream(&empty_batched, u32::MAX, 2, 0, 1, 2, None, stream_a)
+        .is_err());
+    let short_grad = upload_f32(&[1.0, 2.0]);
+    assert!(provider
+        .scatter_csr_weights_vjp_on_stream(&csr, &short_grad, stream_b)
+        .is_err());
+}

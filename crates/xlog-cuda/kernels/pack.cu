@@ -609,3 +609,150 @@ extern "C" __global__ void pack_csr_row_offsets_u32(
     }
     row_offsets[r] = lo;
 }
+
+__device__ __forceinline__ uint32_t lower_bound_batched_u32(
+    const uint32_t* __restrict__ sorted_batches,
+    const uint32_t* __restrict__ sorted_rows,
+    uint32_t actual,
+    uint32_t target_batch,
+    uint32_t target_row
+) {
+    uint32_t lo = 0u;
+    uint32_t hi = actual;
+    while (lo < hi) {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        uint32_t b = sorted_batches[mid];
+        if (b < target_batch || (b == target_batch && sorted_rows[mid] < target_row)) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+__device__ __forceinline__ void record_batched_csr_terminal_flags(
+    const uint32_t* __restrict__ sorted_batches,
+    uint32_t actual,
+    uint32_t num_batches,
+    bool count_overflow,
+    uint32_t* __restrict__ out_num_edges,
+    uint32_t* __restrict__ out_of_bounds_flag
+) {
+    if (out_num_edges != nullptr) {
+        out_num_edges[0] = actual;
+    }
+    if (out_of_bounds_flag == nullptr) return;
+    uint32_t flags = 0u;
+    if (actual > 0u && (num_batches == 0u || sorted_batches[actual - 1u] >= num_batches)) {
+        flags |= 1u;
+    }
+    if (count_overflow) {
+        flags |= 2u;
+    }
+    if (flags != 0u) {
+        atomicOr(out_of_bounds_flag, flags);
+    }
+}
+
+/**
+ * Build block-diagonal batched CSR row_offsets[0..=num_batches * rows_per_batch]
+ * from lexicographically ascending (sorted_batches, sorted_rows) pairs using the
+ * device-resident logical edge count num_rows_device[0].
+ *
+ * `packed_dims` encodes `(uint64_t)num_batches | ((uint64_t)rows_per_batch << 32)`.
+ * Caller must zero-initialize `out_of_bounds_flag[0]` on the launch stream before
+ * invoking this kernel.
+ *
+ * out_of_bounds_flag[0] bitmask:
+ *   0       = valid (raw_count <= row_cap, all batch < num_batches, all row < rows_per_batch)
+ *   bit 0   = at least one logical edge has batch >= num_batches or row >= rows_per_batch
+ *   bit 1   = raw device count num_rows_device[0] > row_cap
+ */
+extern "C" __global__ void pack_batched_csr_row_offsets_u32(
+    const uint32_t* __restrict__ sorted_batches,
+    const uint32_t* __restrict__ sorted_rows,
+    const uint32_t* __restrict__ num_rows_device,
+    uint32_t row_cap,
+    uint64_t packed_dims,
+    uint32_t* __restrict__ row_offsets,
+    uint32_t* __restrict__ out_num_edges,
+    uint32_t* __restrict__ out_of_bounds_flag
+) {
+    uint32_t num_batches = (uint32_t)(packed_dims & 0xffffffffULL);
+    uint32_t rows_per_batch = (uint32_t)(packed_dims >> 32);
+    uint32_t total_rows = num_batches * rows_per_batch;
+    uint32_t g = blockIdx.x * blockDim.x + threadIdx.x;
+    if (g > total_rows) return;
+
+    uint32_t raw_count = num_rows_device[0];
+    bool count_overflow = (raw_count > row_cap);
+    uint32_t actual = count_overflow ? row_cap : raw_count;
+
+    if (total_rows == 0u) {
+        row_offsets[0] = 0u;
+        record_batched_csr_terminal_flags(
+            sorted_batches, actual, 0u, count_overflow, out_num_edges, out_of_bounds_flag
+        );
+        return;
+    }
+
+    uint32_t target_batch = g / rows_per_batch;
+    uint32_t target_row = g % rows_per_batch;
+    uint32_t pos = lower_bound_batched_u32(
+        sorted_batches, sorted_rows, actual, target_batch, target_row
+    );
+    row_offsets[g] = pos;
+
+    if (g > 0u && target_row == 0u && actual > 0u && out_of_bounds_flag != nullptr) {
+        uint32_t valid_end = lower_bound_batched_u32(
+            sorted_batches, sorted_rows, actual, target_batch - 1u, rows_per_batch
+        );
+        if (valid_end < pos) {
+            atomicOr(out_of_bounds_flag, 1u);
+        }
+    }
+
+    if (g == total_rows) {
+        record_batched_csr_terminal_flags(
+            sorted_batches, actual, num_batches, count_overflow, out_num_edges, out_of_bounds_flag
+        );
+    }
+}
+
+/**
+ * Scatter reverse-mode gradients from packed CSR edge order back to original
+ * input edge order using the permutation recorded during CSR packing.
+ *
+ * For logical edge k < actual = min(num_edges_device[0], edge_capacity):
+ *   dst = has_permutation ? orig_edge_indices[k] : k
+ *   if (dst < actual) grad_input_weights[dst] = grad_csr_weights[k]
+ * For unused padded positions k in [actual, edge_capacity):
+ *   grad_input_weights[k] = 0.0f
+ */
+extern "C" __global__ void scatter_csr_weights_vjp_f32(
+    const float* __restrict__ grad_csr_weights,
+    const uint32_t* __restrict__ orig_edge_indices,
+    const uint32_t* __restrict__ num_edges_device,
+    uint32_t edge_capacity,
+    uint32_t has_permutation,
+    float* __restrict__ grad_input_weights
+) {
+    uint32_t k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= edge_capacity) return;
+
+    uint32_t actual = num_edges_device[0];
+    if (actual > edge_capacity) {
+        actual = edge_capacity;
+    }
+
+    if (k >= actual) {
+        grad_input_weights[k] = 0.0f;
+        return;
+    }
+
+    uint32_t dst = has_permutation ? orig_edge_indices[k] : k;
+    if (dst < actual) {
+        grad_input_weights[dst] = grad_csr_weights[k];
+    }
+}
