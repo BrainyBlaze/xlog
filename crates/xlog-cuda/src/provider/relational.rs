@@ -6284,85 +6284,194 @@ impl super::CudaKernelProvider {
         self.buffer_from_columns(result_columns, num_rows, combined_schema)
     }
 
-    /// Clone a buffer (deep copy) on-device.
-    ///
-    /// This is primarily used when a caller needs owned buffer state for a
-    /// separate runtime object while preserving the original relation store.
+    /// Deep-copy the logical rows, retaining the column capacities needed for
+    /// subsequent in-place updates. Storage beyond the logical count is uninitialized.
     pub fn clone_buffer(&self, buffer: &CudaBuffer) -> Result<CudaBuffer> {
-        // Debug probe (XLOG_DEBUG_VERIFY_CLONES=1): byte-compare every
-        // cloned column against its source immediately after the copy.
-        // Discriminates transport faults (clone wrong at birth) from
-        // source faults (clone faithful, source already corrupt).
-        let verify = {
-            static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            *ENABLED.get_or_init(|| {
-                std::env::var("XLOG_DEBUG_VERIFY_CLONES").map(|v| v == "1") == Ok(true)
-            })
-        };
-
-        let mut result_columns = Vec::with_capacity(buffer.arity());
-        let device = self.device.inner();
-
-        for col_idx in 0..buffer.arity() {
-            let src_col = buffer
-                .column(col_idx)
-                .ok_or_else(|| XlogError::Kernel(format!("Column {} not found", col_idx)))?;
-            let mut dst_col = self.memory.alloc::<u8>(src_col.len())?;
-            if !src_col.is_empty() {
-                device
-                    .dtod_copy_async(src_col, &mut dst_col)
-                    .map_err(|e| XlogError::Kernel(format!("Failed to clone column: {}", e)))?;
-            }
-            if verify && !src_col.is_empty() {
-                self.device.synchronize()?;
-                let mut src_host = vec![0u8; src_col.len()];
-                let mut dst_host = vec![0u8; dst_col.len()];
-                device
-                    .dtoh_sync_copy_into(src_col, &mut src_host)
-                    .map_err(|e| XlogError::Kernel(format!("verify src dtoh: {}", e)))?;
-                device
-                    .dtoh_sync_copy_into(&dst_col, &mut dst_host)
-                    .map_err(|e| XlogError::Kernel(format!("verify dst dtoh: {}", e)))?;
-                if src_host != dst_host {
-                    let first_diff = src_host
-                        .iter()
-                        .zip(dst_host.iter())
-                        .position(|(a, b)| a != b)
-                        .unwrap_or(0);
-                    return Err(XlogError::Kernel(format!(
-                        "CLONE VERIFY FAILED: column {} differs from source at byte {} of {} (clone is wrong at birth)",
-                        col_idx,
-                        first_diff,
-                        src_col.len(),
-                    )));
-                }
-            }
-            result_columns.push(dst_col.into());
+        let mut columns = Vec::with_capacity(buffer.arity());
+        for col in buffer.columns() {
+            columns.push(self.memory.alloc::<u8>(col.len())?.into());
         }
-
-        let mut d_num_rows = self.memory.alloc::<u32>(1)?;
-        device
-            .dtod_copy_async(buffer.num_rows_device(), &mut d_num_rows)
-            .map_err(|e| XlogError::Kernel(format!("Failed to clone row count: {}", e)))?;
-        self.device.synchronize()?;
-
         let mut cloned = CudaBuffer::from_columns(
-            result_columns,
-            buffer.row_cap,
-            d_num_rows,
+            columns,
+            buffer.num_rows(),
+            self.memory.alloc::<u32>(1)?,
             buffer.schema().clone(),
         );
-        // Preserve the host-side row-count cache so downstream code can avoid
-        // a D2H read of num_rows_device() just to learn the row count.
-        if let Some(cached) = buffer.cached_row_count() {
-            cloned.set_cached_row_count_if_unset(cached);
-        }
-        if buffer.canonical_col0_strictly_ascending() {
-            cloned.certify_canonical_col0_strictly_ascending();
-        } else if buffer.canonical_full_row_set_certified() {
-            cloned.certify_canonical_full_row_set();
+        self.copy_buffer_contents(buffer, &mut cloned)?;
+
+        static VERIFY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *VERIFY.get_or_init(|| std::env::var("XLOG_DEBUG_VERIFY_CLONES").as_deref() == Ok("1")) {
+            self.verify_cloned_columns(buffer, &cloned)?;
         }
         Ok(cloned)
+    }
+
+    fn validate_copy_storage(source: &CudaBuffer, target: &CudaBuffer) -> Result<()> {
+        if source.num_rows_device().len() != 1 || target.num_rows_device().len() != 1 {
+            return Err(XlogError::Kernel(
+                "Buffer copy requires scalar row counts".into(),
+            ));
+        }
+        for (index, col) in source.columns().iter().enumerate() {
+            let width = source.schema().columns[index].1.size_bytes();
+            if source.num_rows() > (col.len() / width) as u64 {
+                return Err(XlogError::Kernel(format!(
+                    "Column {index} has {} bytes for capacity {} and width {width}",
+                    col.len(),
+                    source.num_rows()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The caller provides equally sized columns with the same schema and
+    /// capacity. Check all source lengths before overwriting a captured input.
+    pub(super) fn copy_buffer_contents(
+        &self,
+        source: &CudaBuffer,
+        target: &mut CudaBuffer,
+    ) -> Result<()> {
+        let cached = source.cached_row_count();
+        let rows = match cached {
+            Some(live) => {
+                crate::memory::validate_logical_row_count(source.num_rows(), live as usize)?;
+                live
+            }
+            None => u32::try_from(source.num_rows()).map_err(|_| {
+                XlogError::Kernel("Device-counted copy capacity exceeds u32".into())
+            })?,
+        };
+        Self::validate_copy_storage(source, target)?;
+        if rows > 0 && cached.is_none() && source.arity() > 0 {
+            self.copy_device_counted_columns(source, target, rows)
+                .map_err(|e| XlogError::Kernel(format!("Device-counted copy failed: {e}")))?;
+        } else if rows > 0 {
+            for (index, (src, dst)) in source
+                .columns()
+                .iter()
+                .zip(target.columns_mut())
+                .enumerate()
+            {
+                let bytes = rows as usize * source.schema().columns[index].1.size_bytes();
+                let prefix = self.column_bytes_view(src, bytes)?;
+                self.device
+                    .inner()
+                    .dtod_copy_async(&prefix, dst)
+                    .map_err(|e| {
+                        XlogError::Kernel(format!("Failed to copy column {index}: {e}"))
+                    })?;
+            }
+        }
+        // This synchronous scalar copy completes all earlier work on the same
+        // stream. Mutating the count also invalidates the old host metadata.
+        self.device
+            .inner()
+            .dtod_copy(source.num_rows_device(), target.num_rows_device_mut())
+            .map_err(|e| XlogError::Kernel(format!("Failed to copy row count: {e}")))?;
+        if let Some(live) = cached {
+            target.set_cached_row_count_after_device_copy(live);
+        }
+        if source.canonical_col0_strictly_ascending() {
+            target.certify_canonical_col0_strictly_ascending();
+        } else if source.canonical_full_row_set_certified() {
+            target.certify_canonical_full_row_set();
+        }
+        Ok(())
+    }
+
+    /// Admit the count and all column owners together so a producer on a
+    /// different stream completes before the kernel reads any of its rows.
+    fn copy_device_counted_columns(
+        &self,
+        source: &CudaBuffer,
+        target: &mut CudaBuffer,
+        capacity: u32,
+    ) -> crate::device_runtime::ResourceResult<()> {
+        use crate::device_runtime::{resource::MemoryUse, Access, ResourceError};
+        let device = self.device.inner();
+        let context = device.stream().context().cu_ctx() as usize;
+        let mut accesses = Vec::with_capacity(2 * source.arity() + 1);
+        accesses.push(source.num_rows_device().view().access(Access::Read)?);
+        for (src, dst) in source.columns().iter().zip(target.columns()) {
+            MemoryUse::new(*src.device_ptr(), src.len(), Access::Read)?.validate_copy_to(
+                context,
+                MemoryUse::new(*dst.device_ptr(), dst.len(), Access::Write)?,
+                context,
+            )?;
+            accesses.push(src.device_view().access(Access::Read)?);
+            accesses.push(dst.device_view().access(Access::Write)?);
+        }
+        if accesses.iter().any(|a| a.context() != context) {
+            return Err(ResourceError::StreamMisuse(
+                "Device-counted copies require a single CUDA context".into(),
+            ));
+        }
+        let unpack = device
+            .get_func(PACK_MODULE, pack_kernels::UNPACK_COLUMN_COUNTED)
+            .ok_or_else(|| {
+                ResourceError::Driver("unpack_column_counted kernel not found".into())
+            })?;
+        let config = LaunchConfig::for_num_elems(capacity);
+        crate::memory::with_memory_access(Arc::clone(device.stream()), accesses, |memory| {
+            let enqueue = memory.cuda_enqueue()?;
+            for (index, (src, dst)) in source
+                .columns()
+                .iter()
+                .zip(target.columns_mut())
+                .enumerate()
+            {
+                let width = source.schema().columns[index].1.size_bytes() as u32;
+                // SAFETY: Each row is one scalar. The disjoint allocations cover
+                // capacity and the kernel also bounds reads by the device count.
+                unsafe {
+                    unpack.clone().launch_in(
+                        &enqueue,
+                        config,
+                        (
+                            src,
+                            width,
+                            0u32,
+                            width,
+                            source.num_rows_device(),
+                            capacity,
+                            dst,
+                        ),
+                    )
+                }?;
+            }
+            Ok(())
+        })
+    }
+
+    fn verify_cloned_columns(&self, source: &CudaBuffer, cloned: &CudaBuffer) -> Result<()> {
+        // Diagnostic reads must not warm either buffer's row-count cache.
+        let live = match source.cached_row_count() {
+            Some(live) => live,
+            None => self.dtoh_small_metadata_untracked(source.num_rows_device(), 1)?[0],
+        };
+        let rows = crate::memory::validate_logical_row_count(source.num_rows(), live as usize)?;
+        if rows == 0 {
+            return Ok(());
+        }
+        let device = self.device.inner();
+        for (index, (src, dst)) in source.columns().iter().zip(cloned.columns()).enumerate() {
+            let bytes = rows * source.schema().columns[index].1.size_bytes();
+            let mut original = vec![0u8; bytes];
+            let mut copy = vec![0u8; bytes];
+            device
+                .dtoh_sync_copy_into(&self.column_bytes_view(src, bytes)?, &mut original)
+                .map_err(|e| XlogError::Kernel(format!("verify src dtoh: {e}")))?;
+            device
+                .dtoh_sync_copy_into(&self.column_bytes_view(dst, bytes)?, &mut copy)
+                .map_err(|e| XlogError::Kernel(format!("verify dst dtoh: {e}")))?;
+            if let Some(offset) = original.iter().zip(&copy).position(|(a, b)| a != b) {
+                return Err(XlogError::Kernel(format!(
+                    "CLONE VERIFY FAILED: column {index} differs from source at byte {offset} of {bytes}"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Zero-copy shallow retain of a read-only buffer whose columns are all
