@@ -359,6 +359,44 @@ may synchronize the device. Consumer writes to the returned columns or counts
 cannot change later evaluations or other branches. Keep the counts intact to
 preserve the prefix lengths. Evaluation itself may read GPU metadata.
 
+### Reusing a table as logic input
+
+Programs compiled by the same `GpuContext` can pass a `DeviceRelation`
+directly to `evaluate`, session replacements, or relation deltas. The input
+uses the current logical row count. Passing the table also preserves the
+truth value of a relation that has zero columns.
+
+```python
+context = pyxlog.GpuContext(memory_mb=512)
+source = context.compile_logic("""
+    #pragma epistemic_mode = faeel
+    pred edge(u32, u32, u32).
+    pred cyc(u32, u32).
+    cyc(K, X) :- edge(K, X, Y), not know cyc(K, Y).
+    ?- cyc(K, X).
+""").session()
+source.put_relation_rows("edge", [["7", "1", "2"], ["7", "2", "1"], ["19", "2", "1"]])
+source.evaluate()
+rows = source.undefined_buffer("cyc")
+target = context.compile_logic("pred uncertain(u32, u32). ?- uncertain(K, X).")
+result = target.evaluate(dlpack_inputs={"uncertain": rows})
+assert result.queries[0].num_rows == 2
+```
+
+Pass `rows.columns` to keep every column or select and reorder individual
+columns in a sequence. Columns from one table share a count. A sequence of
+ordinary DLPack tensors uses their supplied shapes, including any padding in
+a full-capacity PyTorch view. When mixing native columns with other tensors,
+each native column supplies its live length and all lengths must agree.
+
+Finish external writes before the call and leave the input unchanged until
+it returns. The native view shares the CUDA allocations. Python validates the
+writable count against capacity with a scalar device-to-host read for a shared
+table, or one per independent native column in a mixed sequence. Persistent
+replacements and native insertions take a private device copy so subsequent
+writes cannot change stored facts. A different provider, invalid count or
+incompatible column type raises `RuntimeError` before updating the session.
+
 ### Independent positive and negative evidence
 
 The lower bound is a subset of the upper bound. That gives three

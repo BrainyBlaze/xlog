@@ -1598,8 +1598,7 @@ def _read_device_table(result):
     return sorted(zip(*(column[:n].cpu().tolist() for column in columns)))
 
 
-def test_undefined_buffer_preserves_the_snapshot_and_owns_its_cuda_views():
-    context = pyxlog.GpuContext(memory_mb=512)
+def _cycle_session(context):
     session = context.compile_logic(
         """
         #pragma epistemic_mode = faeel
@@ -1611,6 +1610,12 @@ def test_undefined_buffer_preserves_the_snapshot_and_owns_its_cuda_views():
     ).session()
     edges = [(7, 1, 2), (7, 2, 1), (19, 2, 1)]
     session.put_relation_rows("edge", [list(map(str, row)) for row in edges])
+    return session
+
+
+def test_undefined_buffer_preserves_the_snapshot_and_owns_its_cuda_views():
+    context = pyxlog.GpuContext(memory_mb=512)
+    session = _cycle_session(context)
     with pytest.raises(RuntimeError, match="evaluate"):
         session.undefined_buffer("cyc")
     session.evaluate()
@@ -1654,6 +1659,105 @@ def test_undefined_buffer_preserves_the_snapshot_and_owns_its_cuda_views():
     assert _read_device_table(held) == expected
 
 
+_COPY_PAIRS = """
+pred raw(slot: u32, item: u32).
+pred visible(u32, u32).
+visible(S, X) :- raw(S, X).
+?- visible(S, X).
+"""
+
+
+def _padded_pairs():
+    context = pyxlog.GpuContext(memory_mb=512)
+    session = _cycle_session(context)
+    session.evaluate()
+    table = session.undefined_buffer("cyc")
+    columns, count = _import_device_table(table)
+    assert count.item() == 2 < table.capacity
+    assert _read_device_table((columns, count)) == [(7, 1), (7, 2)]
+    for column in columns:
+        column.view(torch.int32)[2:].fill_(99)
+    torch.cuda.synchronize()
+    return context, table, columns, count
+
+
+def test_native_logic_inputs_preserve_prefix_and_column_order():
+    context, table, columns, _ = _padded_pairs()
+    program = context.compile_logic(_COPY_PAIRS)
+    expected = [(7, 1), (7, 2)]
+    for source, rows in (
+        (table, expected),
+        (table.columns, expected),
+        (table.columns[::-1], [(1, 7), (2, 7)]),
+        ([table.columns[1]] * 2, [(1, 1), (2, 2)]),
+    ):
+        result = program.evaluate(dlpack_inputs={"raw": source})
+        values = [torch.from_dlpack(t).cpu().tolist() for t in result.queries[0].tensors]
+        assert sorted(zip(*values)) == rows
+
+    session = program.session()
+    session.put_relation("raw", [table.columns[0], _witness_column([3, 4])])
+    assert _exported_rows(session, "raw") == [(7, 3), (7, 4)]
+    # Ordinary DLPack tensors have only their explicitly supplied shapes.
+    session.put_relation("raw", columns)
+    assert (99, 99) in _exported_rows(session, "raw")
+
+
+@pytest.mark.parametrize("operation", ["put", "insert", "batch"])
+def test_native_relation_writes_detach_the_live_singleton(operation):
+    context, table, columns, count = _padded_pairs()
+    session = context.compile_logic(_COPY_PAIRS).session()
+    columns[1].view(torch.int32)[0] = 33
+    count.view(torch.int32).fill_(1)
+    torch.cuda.synchronize()
+    if operation == "put":
+        session.put_relation("raw", table)
+    elif operation == "insert":
+        assert session.insert_relation("raw", table.columns)["insert_rows"] == 1
+    else:
+        stats = session.apply_relation_delta_batch([{"name": "raw", "insert_columns": table}])
+        assert stats["coalesced_insert_rows"] == 1
+    columns[0].view(torch.int32).fill_(88)
+    count.zero_()
+    torch.cuda.synchronize()
+    assert _exported_rows(session, "raw") == [(7, 33)]
+    assert session.evaluate().queries[0].num_rows == 1
+    assert session.delete_relation("raw", table)["delete_rows"] == 0
+    assert _exported_rows(session, "raw") == [(7, 33)]
+
+
+def test_invalid_native_input_preserves_session_and_prior_evidence():
+    context, table, _, count = _padded_pairs()
+    session = context.compile_logic(_COPY_PAIRS).session()
+    session.put_relation_with_provenance(
+        "raw",
+        table.columns,
+        roles=[{"name": "slot"}, {"name": "item"}],
+        facts=[_fact((7, 1)), _fact((7, 2))],
+    )
+    session.evaluate()
+    before = session.evidence(), session.delta_stats()
+    events = []
+    session.register_relation_callback(events.append)
+    other = _session(_COPY_PAIRS)
+    with pytest.raises(RuntimeError, match="different provider"):
+        other.put_relation("raw", table)
+    with pytest.raises(RuntimeError, match="row counts do not match"):
+        session.put_relation("raw", [table.columns[0], _witness_column([7])])
+    count.view(torch.int32).fill_(table.capacity + 1)
+    torch.cuda.synchronize()
+    with pytest.raises(RuntimeError, match="exceeds row capacity"):
+        session.put_relation("raw", table)
+    with pytest.raises(RuntimeError, match="exceeds row capacity"):
+        session.apply_relation_delta_batch([
+            {"name": "raw", "delete_columns": [_witness_column([7]), _witness_column([1])]},
+            {"name": "raw", "delete_columns": table.columns},
+        ])
+    assert (session.evidence(), session.delta_stats()) == before
+    assert _exported_rows(session, "raw") == [(7, 1), (7, 2)]
+    assert events == []
+
+
 def test_undefined_buffer_preserves_empty_schemas_and_nullary_truth():
     session = _session(
         """
@@ -1673,19 +1777,28 @@ def test_undefined_buffer_preserves_empty_schemas_and_nullary_truth():
         assert torch.from_dlpack(table.row_count).item() == 0
         assert session.undefined_tuples(name) == []
 
-    nullary = _session(
+    context = pyxlog.GpuContext(memory_mb=256)
+    nullary = context.compile_logic(
         """
         #pragma epistemic_mode = faeel
         pred p().
         p() :- not know p().
         ?- p().
         """
-    )
+    ).session()
     nullary.evaluate()
     result = nullary.undefined_buffer("p")
     assert result.columns == ()
     assert torch.from_dlpack(result.row_count).item() == 1
     assert nullary.undefined_tuples("p") == [()]
+
+    receiver = context.compile_logic("pred flag(). pred seen(). seen() :- flag(). ?- seen().").session()
+    receiver.put_relation("flag", result)
+    torch.from_dlpack(result.row_count).zero_()
+    torch.cuda.synchronize()
+    assert receiver.evaluate().queries[0].num_rows == 1
+    receiver.put_relation("flag", result)
+    assert receiver.evaluate().queries[0].num_rows == 0
 
 
 def test_signed_evidence_keeps_all_four_states_distinct_across_a_fork():

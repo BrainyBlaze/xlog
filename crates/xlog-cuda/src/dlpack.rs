@@ -425,18 +425,52 @@ impl DlpackTable {
             .get(col_idx)
             .zip(source.column_sort_label(col_idx))
             .ok_or_else(|| XlogError::Kernel(format!("Missing column {col_idx} or sort label")))?;
+        let schema = Schema::new(vec![column.clone()])
+            .with_sort_labels(vec![label.to_owned()])
+            .map_err(XlogError::Kernel)?;
+        self.retain_projection(&[col_idx], schema)
+    }
+
+    fn retain_projection(&self, indices: &[usize], schema: Schema) -> Result<CudaBuffer> {
+        check_column_count(&schema, indices.len())?;
+        let count = self.buffer.num_rows_device();
+        if count.len() != 1 {
+            return Err(XlogError::Kernel(
+                "Expected a single device row count".into(),
+            ));
+        }
+        let mut columns = Vec::with_capacity(indices.len());
+        for (position, &index) in indices.iter().enumerate() {
+            let source = self
+                .buffer
+                .schema()
+                .column_type(index)
+                .ok_or_else(|| XlogError::Kernel(format!("Missing column {index}")))?;
+            let physical = dl_dtype_to_scalar(scalar_to_dl_dtype(source))?;
+            check_column_type(&schema, position, physical)?;
+            columns.push(self.retain_data(index, source.size_bytes())?);
+        }
+        Ok(CudaBuffer::from_columns(
+            columns,
+            self.buffer.num_rows(),
+            count.retain(),
+            schema,
+        ))
+    }
+
+    fn retain_data(&self, col_idx: usize, width: usize) -> Result<CudaColumn> {
         let Some(CudaColumn::Owned(data)) = self.buffer.column(col_idx) else {
             return Err(XlogError::Kernel(format!(
                 "Column {col_idx} requires XLOG-owned storage"
             )));
         };
-        let count = self.buffer.num_rows_device();
-        if count.len() != 1 || data.memory_manager_ptr_value() != count.memory_manager_ptr_value() {
+        if data.memory_manager_ptr_value()
+            != self.buffer.num_rows_device().memory_manager_ptr_value()
+        {
             return Err(XlogError::Kernel(
-                "Expected a single row count owned by the column's provider".into(),
+                "Column and row count belong to different providers".into(),
             ));
         }
-        let width = column.1.size_bytes();
         let capacity = self.buffer.num_rows();
         if capacity > (data.len() / width) as u64 || !data.device_ptr().is_multiple_of(width as u64)
         {
@@ -444,15 +478,7 @@ impl DlpackTable {
                 "Invalid storage for column {col_idx} with capacity {capacity}"
             )));
         }
-        let schema = Schema::new(vec![column.clone()])
-            .with_sort_labels(vec![label.to_owned()])
-            .map_err(XlogError::Kernel)?;
-        Ok(CudaBuffer::from_columns(
-            vec![CudaColumn::Owned(data.retain())],
-            capacity,
-            count.retain(),
-            schema,
-        ))
+        Ok(CudaColumn::Owned(data.retain()))
     }
 
     /// Export a column after waiting for its recorded producer uses. This legacy
@@ -613,6 +639,28 @@ impl DlpackTable {
     }
 }
 
+fn check_column_count(schema: &Schema, count: usize) -> Result<()> {
+    if schema.arity() != count {
+        return Err(XlogError::Kernel(format!(
+            "Schema arity {} does not match tensor count {count}",
+            schema.arity(),
+        )));
+    }
+    Ok(())
+}
+
+fn check_column_type(schema: &Schema, index: usize, ty: ScalarType) -> Result<()> {
+    let expected = schema
+        .column_type(index)
+        .ok_or_else(|| XlogError::Kernel(format!("Missing schema type for column {index}")))?;
+    if !expected.dlpack_compatible(ty) {
+        return Err(XlogError::Kernel(format!(
+            "DLPack column {index} dtype {ty:?} does not match schema {expected:?}"
+        )));
+    }
+    Ok(())
+}
+
 impl CudaKernelProvider {
     /// Convert a `CudaBuffer` into a DLPack-exportable table without device↔host copies.
     ///
@@ -674,19 +722,37 @@ impl CudaKernelProvider {
         self.buffer_from_columns(columns, num_rows.unwrap_or(0), schema)
     }
 
+    /// Borrow selected columns and the live row count of a table from this provider.
+    ///
+    /// The selection may repeat or reorder columns. An empty selection preserves
+    /// the device count, including the truth value of a nullary relation. The
+    /// view shares storage, without an ordering certificate or cached host count.
+    /// Order producer writes before this call and keep the view read-only while
+    /// shared. Validate the device count before using it as a host length.
+    pub fn from_dlpack_table_with_schema(
+        &self,
+        schema: Schema,
+        table: &DlpackTable,
+        indices: &[usize],
+    ) -> Result<CudaBuffer> {
+        if table.provider_identity != self.provider_identity()
+            || table.buffer.num_rows_device().memory_manager_ptr_value()
+                != Arc::as_ptr(self.memory()) as usize
+        {
+            return Err(XlogError::Kernel(
+                "DLPack table belongs to a different provider".into(),
+            ));
+        }
+        table.retain_projection(indices, schema)
+    }
+
     /// Import DLPack column tensors with an explicit schema (type-checked).
     pub fn from_dlpack_tensors_with_schema(
         &self,
         schema: xlog_core::Schema,
         tensors: Vec<DlpackManagedTensor>,
     ) -> Result<CudaBuffer> {
-        if schema.arity() != tensors.len() {
-            return Err(XlogError::Kernel(format!(
-                "Schema arity {} does not match tensor count {}",
-                schema.arity(),
-                tensors.len()
-            )));
-        }
+        check_column_count(&schema, tensors.len())?;
 
         if tensors.is_empty() {
             return self.create_empty_buffer(schema);
@@ -698,15 +764,7 @@ impl CudaKernelProvider {
         for (i, tensor) in tensors.into_iter().enumerate() {
             // SAFETY: kernel arguments match the PTX signature; device buffers were allocated with sufficient size
             let (rows, ty, ptr, len_bytes) = unsafe { dlpack_tensor_info(self, &tensor)? };
-            let expected = schema.column_type(i).ok_or_else(|| {
-                XlogError::Kernel(format!("Missing schema type for column {}", i))
-            })?;
-            if !expected.dlpack_compatible(ty) {
-                return Err(XlogError::Kernel(format!(
-                    "DLPack column {} dtype {:?} does not match schema {:?}",
-                    i, ty, expected
-                )));
-            }
+            check_column_type(&schema, i, ty)?;
 
             if let Some(n) = num_rows {
                 if rows != n {

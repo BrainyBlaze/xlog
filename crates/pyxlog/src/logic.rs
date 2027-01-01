@@ -8,7 +8,6 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PySequence, PyTuple};
 
 use xlog_core::{symbol, RuntimeConfig, ScalarType};
-use xlog_cuda::DlpackManagedTensor;
 use xlog_gpu::logic as gpu_logic;
 use xlog_logic::ast::ProbEngine;
 use xlog_neural::{NetworkRegistry, TensorSourceRegistry};
@@ -25,14 +24,15 @@ use super::relation_metadata::{
     RelationEvidence, RelationMetadataStore, RelationReplacementRequest, RelationSnapshot,
 };
 use super::{
-    dlpack_capsule_from_tensor, dlpack_from_py, enforce_call_memory_limit, gpu_config,
-    pack_query_proof_traces, pack_rule_provenance, parse_prob_engine_override,
-    provider_from_config, provider_memory_stats, types, CompiledLogicProgram, CompiledProbProgram,
-    CompiledProgram, LogicDeltaStats, LogicEvalResult, LogicProgram, LogicQueryResult,
-    LogicRelationSession, Program, ProviderSource, RelationChangeCallback,
+    dlpack_capsule_from_tensor, enforce_call_memory_limit, gpu_config, pack_query_proof_traces,
+    pack_rule_provenance, parse_prob_engine_override, provider_from_config, provider_memory_stats,
+    types, CompiledLogicProgram, CompiledProbProgram, CompiledProgram, LogicDeltaStats,
+    LogicEvalResult, LogicProgram, LogicQueryResult, LogicRelationSession, Program, ProviderSource,
+    RelationChangeCallback,
 };
 
 mod device;
+use device::RelationInput;
 pub(crate) use device::{device_columns, DeviceColumn};
 mod provenance;
 pub(crate) mod rows;
@@ -218,18 +218,7 @@ pub(crate) fn parse_logic_dlpack_inputs(
                 ))
             })?;
 
-            let tensors = collect_dlpack_columns(
-                &v,
-                schema.arity(),
-                &format!(
-                    "Input relation {} must be a sequence of DLPack columns",
-                    name
-                ),
-            )?;
-
-            let buffer = provider
-                .from_dlpack_tensors_with_schema(schema.clone(), tensors)
-                .map_err(types::xlog_err)?;
+            let buffer = RelationInput::Argument.import(provider, schema, &name, &v)?;
 
             inputs.insert(name, buffer);
         }
@@ -521,7 +510,7 @@ impl LogicRelationSession {
         facts: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
         self.require_insert_metadata_arity(&name, facts)?;
-        let insert = self.relation_delta_buffer(&name, dlpack_columns)?;
+        let insert = self.relation_delta_buffer(RelationInput::Insert, &name, dlpack_columns)?;
         let insert_evidence = self.prepare_insert_evidence(&name, &insert, facts)?;
         self.apply_single_relation_delta(py, name, Some(insert), None, insert_evidence)
     }
@@ -532,7 +521,7 @@ impl LogicRelationSession {
         name: String,
         dlpack_columns: &Bound<'_, PyAny>,
     ) -> PyResult<Py<PyAny>> {
-        let delete = self.relation_delta_buffer(&name, dlpack_columns)?;
+        let delete = self.relation_delta_buffer(RelationInput::Delete, &name, dlpack_columns)?;
         self.apply_single_relation_delta(py, name, None, Some(delete), None)
     }
 
@@ -557,10 +546,10 @@ impl LogicRelationSession {
         }
         self.require_insert_metadata_arity(&name, insert_facts)?;
         let insert = insert_columns
-            .map(|columns| self.relation_delta_buffer(&name, columns))
+            .map(|columns| self.relation_delta_buffer(RelationInput::Insert, &name, columns))
             .transpose()?;
         let delete = delete_columns
-            .map(|columns| self.relation_delta_buffer(&name, columns))
+            .map(|columns| self.relation_delta_buffer(RelationInput::Delete, &name, columns))
             .transpose()?;
         let insert_evidence = match insert.as_ref() {
             Some(insert) => self.prepare_insert_evidence(&name, insert, insert_facts)?,
@@ -1150,22 +1139,6 @@ impl LogicRelationSession {
         })
     }
 
-    fn relation_replacement_buffer(
-        &self,
-        name: &str,
-        schema: &xlog_core::Schema,
-        dlpack_columns: &Bound<'_, PyAny>,
-    ) -> PyResult<xlog_cuda::CudaBuffer> {
-        let tensors = collect_dlpack_columns(
-            dlpack_columns,
-            schema.arity(),
-            &format!("Relation {name} must be a sequence of DLPack columns"),
-        )?;
-        self.provider
-            .from_dlpack_tensors_with_schema(schema.clone(), tensors)
-            .map_err(types::xlog_err)
-    }
-
     fn lexical_relation_buffer(
         &self,
         name: &str,
@@ -1221,13 +1194,7 @@ impl LogicRelationSession {
         schema: &xlog_core::Schema,
         dlpack_columns: &Bound<'_, PyAny>,
     ) -> PyResult<xlog_cuda::CudaBuffer> {
-        // Persistent sessions own a stable snapshot. Keeping a producer-backed
-        // DLPack pointer here would let later producer writes bypass relation
-        // versions and invalidate whole-fact evidence.
-        let imported = self.relation_replacement_buffer(name, schema, dlpack_columns)?;
-        self.provider
-            .clone_buffer(&imported)
-            .map_err(types::xlog_err)
+        RelationInput::Replacement.import(&self.provider, schema, name, dlpack_columns)
     }
 
     fn parse_relation_delta_batch(
@@ -1268,10 +1235,10 @@ impl LogicRelationSession {
             }
             self.require_insert_metadata_arity(&name, insert_facts.as_ref())?;
             let insert = insert_columns
-                .map(|columns| self.relation_delta_buffer(&name, &columns))
+                .map(|columns| self.relation_delta_buffer(RelationInput::Insert, &name, &columns))
                 .transpose()?;
             let delete = delete_columns
-                .map(|columns| self.relation_delta_buffer(&name, &columns))
+                .map(|columns| self.relation_delta_buffer(RelationInput::Delete, &name, &columns))
                 .transpose()?;
             let insert_evidence = match insert.as_ref() {
                 Some(insert) => {
@@ -1325,21 +1292,12 @@ impl LogicRelationSession {
 
     fn relation_delta_buffer(
         &self,
+        direction: RelationInput,
         name: &str,
         dlpack_columns: &Bound<'_, PyAny>,
     ) -> PyResult<xlog_cuda::CudaBuffer> {
         let schema = self.relation_delta_schema(name)?;
-        let tensors = collect_dlpack_columns(
-            dlpack_columns,
-            schema.arity(),
-            &format!(
-                "Relation {} delta must be a sequence of DLPack columns",
-                name
-            ),
-        )?;
-        self.provider
-            .from_dlpack_tensors_with_schema(schema.clone(), tensors)
-            .map_err(types::xlog_err)
+        direction.import(&self.provider, schema, name, dlpack_columns)
     }
 
     fn relation_delta_schema(&self, name: &str) -> PyResult<&xlog_core::Schema> {
@@ -1604,33 +1562,6 @@ fn pack_delta_planner_telemetry(
     dict.set_item("measured_delta_speedup", telemetry.measured_delta_speedup)?;
     dict.set_item("planner_advice", telemetry.planner_advice.clone())?;
     Ok(dict.into())
-}
-
-fn collect_dlpack_columns(
-    obj: &Bound<'_, PyAny>,
-    expected_arity: usize,
-    type_error_message: &str,
-) -> PyResult<Vec<DlpackManagedTensor>> {
-    let seq = obj
-        .cast::<PySequence>()
-        .map_err(|_| PyValueError::new_err(type_error_message.to_string()))?;
-
-    let mut iterator = seq.try_iter()?;
-    let mut items = Vec::with_capacity(expected_arity);
-    for column in 0..expected_arity {
-        let item = iterator.next().transpose()?.ok_or_else(|| {
-            PyRuntimeError::new_err(format!(
-                "Schema arity {expected_arity} does not match tensor count {column}"
-            ))
-        })?;
-        items.push(item);
-    }
-    if iterator.next().transpose()?.is_some() {
-        return Err(PyRuntimeError::new_err(format!(
-            "Schema arity {expected_arity} does not match tensor count greater than {expected_arity}"
-        )));
-    }
-    items.iter().map(dlpack_from_py).collect()
 }
 
 fn export_buffer_columns(

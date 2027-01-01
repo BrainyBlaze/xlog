@@ -3,15 +3,18 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use pyo3::exceptions::{PyBufferError, PyKeyError, PyValueError};
+use pyo3::exceptions::{PyBufferError, PyKeyError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyTuple};
-use xlog_core::ScalarType;
-use xlog_cuda::{dlpack::K_DLCUDA, CudaBuffer, CudaKernelProvider, DlpackTable};
+use pyo3::types::{PyDict, PySequence, PyTuple};
+use xlog_core::{ScalarType, Schema};
+use xlog_cuda::{
+    dlpack::K_DLCUDA, CudaBuffer, CudaKernelProvider, DlpackManagedTensor, DlpackTable,
+};
 use xlog_runtime::RelationStore;
 
 use crate::{
-    dlpack_capsule_from_tensor, types, LogicRelationSession, DLPACK_CUDA_LEGACY_DEFAULT_STREAM,
+    dlpack_capsule_from_tensor, dlpack_from_py, types, LogicRelationSession,
+    DLPACK_CUDA_LEGACY_DEFAULT_STREAM,
 };
 
 /// One CUDA column, or the logical row count of its table.
@@ -154,6 +157,142 @@ pub(crate) fn device_columns(
         .map(|(i, (_, ty))| column(Some(i), ty, capacity))
         .collect::<PyResult<Vec<_>>>()?;
     Ok((columns, column(None, &ScalarType::U32, 1)?))
+}
+
+/// Read-only arguments and deletions never enter the stored relation. A
+/// replacement always needs independent storage. An insertion must also
+/// detach native views, which a singleton union can otherwise retain.
+#[derive(Clone, Copy)]
+pub(super) enum RelationInput {
+    Argument,
+    Replacement,
+    Insert,
+    Delete,
+}
+
+impl RelationInput {
+    pub(super) fn import(
+        self,
+        provider: &CudaKernelProvider,
+        schema: &Schema,
+        name: &str,
+        input: &Bound<'_, PyAny>,
+    ) -> PyResult<CudaBuffer> {
+        if let Ok(relation) = input.cast::<DeviceRelation>() {
+            let relation = relation.get();
+            let table = &relation.row_count.get().table;
+            let indices = (0..relation.columns.bind(input.py()).len()).collect::<Vec<_>>();
+            return self.import_table(provider, schema, table, &indices);
+        }
+
+        let seq = input.cast::<PySequence>().map_err(|_| {
+            let label = match self {
+                Self::Argument => format!("Input relation {name}"),
+                Self::Replacement => format!("Relation {name}"),
+                Self::Insert | Self::Delete => format!("Relation {name} delta"),
+            };
+            PyValueError::new_err(format!("{label} must be a sequence of DLPack columns"))
+        })?;
+        let items = checked_columns(seq, schema.arity())?;
+        if let Some((table, indices)) = shared_projection(&items) {
+            return self.import_table(provider, schema, table, &indices);
+        }
+
+        let tensors = items
+            .iter()
+            .zip(&schema.columns)
+            .map(|(item, column)| input_tensor(provider, item, column))
+            .collect::<PyResult<_>>()?;
+        let buffer = provider
+            .from_dlpack_tensors_with_schema(schema.clone(), tensors)
+            .map_err(types::xlog_err)?;
+        if matches!(self, Self::Replacement) {
+            return provider.clone_buffer(&buffer).map_err(types::xlog_err);
+        }
+        Ok(buffer)
+    }
+
+    fn import_table(
+        self,
+        provider: &CudaKernelProvider,
+        schema: &Schema,
+        table: &DlpackTable,
+        indices: &[usize],
+    ) -> PyResult<CudaBuffer> {
+        let view = provider
+            .from_dlpack_table_with_schema(schema.clone(), table, indices)
+            .map_err(types::xlog_err)?;
+        // A DLPack recipient can write the count. Validate it once before
+        // accepting any input, even a replacement with no provenance rows.
+        provider
+            .validated_logical_row_count(&view)
+            .map_err(types::xlog_err)?;
+        if matches!(self, Self::Replacement | Self::Insert) {
+            return provider.clone_buffer(&view).map_err(types::xlog_err);
+        }
+        Ok(view)
+    }
+}
+
+fn checked_columns<'py>(
+    seq: &Bound<'py, PySequence>,
+    expected_arity: usize,
+) -> PyResult<Vec<Bound<'py, PyAny>>> {
+    let mut iterator = seq.try_iter()?;
+    let mut items = Vec::with_capacity(expected_arity);
+    for column in 0..expected_arity {
+        let item = iterator.next().transpose()?.ok_or_else(|| {
+            PyRuntimeError::new_err(format!(
+                "Schema arity {expected_arity} does not match tensor count {column}"
+            ))
+        })?;
+        items.push(item);
+    }
+    if iterator.next().transpose()?.is_some() {
+        return Err(PyRuntimeError::new_err(format!(
+            "Schema arity {expected_arity} does not match tensor count greater than {expected_arity}"
+        )));
+    }
+    Ok(items)
+}
+
+fn shared_projection<'a>(items: &'a [Bound<'_, PyAny>]) -> Option<(&'a DlpackTable, Vec<usize>)> {
+    let table = &items.first()?.cast::<DeviceColumn>().ok()?.get().table;
+    let mut indices = Vec::with_capacity(items.len());
+    for item in items {
+        let column = item.cast::<DeviceColumn>().ok()?.get();
+        if !Arc::ptr_eq(table, &column.table) {
+            return None;
+        }
+        indices.push(column.index?);
+    }
+    Some((table, indices))
+}
+
+// Independent producers have no common device count. Expose each native
+// data column at its live length so the DLPack importer checks equal lengths.
+fn input_tensor(
+    provider: &CudaKernelProvider,
+    item: &Bound<'_, PyAny>,
+    target: &(String, ScalarType),
+) -> PyResult<DlpackManagedTensor> {
+    if let Ok(column) = item.cast::<DeviceColumn>() {
+        let column = column.get();
+        if let Some(index) = column.index {
+            let view = provider
+                .from_dlpack_table_with_schema(
+                    Schema::new(vec![target.clone()]),
+                    &column.table,
+                    &[index],
+                )
+                .map_err(types::xlog_err)?;
+            return provider
+                .to_dlpack_table(view)
+                .column_for_stream(0, 0)
+                .map_err(types::xlog_err);
+        }
+    }
+    dlpack_from_py(item)
 }
 
 /// Device-resident lower (true) and upper (possible) relation bounds.
