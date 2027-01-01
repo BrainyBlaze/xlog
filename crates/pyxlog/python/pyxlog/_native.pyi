@@ -3118,6 +3118,8 @@ class _SoftEnsembleKwargs(TypedDict, total=False):
     beta: float
     l1_penalty: float
     return_dlpack_grads: bool
+    return_dlpack_outputs: bool
+    backend: str
 
 class _SoftEnsembleDeviceKwargs(_SoftEnsembleKwargs, total=False):
     device: int
@@ -3129,6 +3131,8 @@ class _FitSoftEnsembleKwargs(TypedDict, total=False):
     learning_rate: float
     steps: int
     l1_penalty: float
+    return_dlpack_outputs: bool
+    backend: str
 
 class _FitSoftEnsembleDeviceKwargs(_FitSoftEnsembleKwargs, total=False):
     device: int

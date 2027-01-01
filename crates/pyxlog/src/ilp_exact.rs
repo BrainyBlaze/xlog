@@ -17,16 +17,23 @@
 //!     `CudaKernelProvider::ilp_exact_score`; native parity is locked by
 //!     `python/tests/test_ilp_exact_induce.py`.
 
-use pyo3::exceptions::PyValueError;
+use std::sync::Arc;
+
+use cudarc::driver::sys;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 
 use xlog_core::{RelId, ScalarType, Schema};
+use xlog_cuda::device_runtime::StreamId;
+use xlog_cuda::launch::LaunchRecorder;
+use xlog_cuda::memory::TrackedCudaSlice;
 use xlog_cuda::{CudaBuffer, CudaKernelProvider};
 use xlog_induce::{
-    evaluate_ensemble_and_grads, evaluate_ensemble_vjp, fit_soft_rule_ensemble,
-    induce_exact as induce_exact_engine, induce_exact_nary as induce_exact_nary_engine,
-    induce_soft_gpu, ExactInductionConfig, ExactInductionResult, InduceExactNaryRequest,
+    evaluate_ensemble_and_grads, evaluate_ensemble_vjp, evaluate_ensemble_vjp_device_gpu,
+    fit_soft_rule_ensemble, fit_soft_rule_ensemble_device_gpu, induce_exact as induce_exact_engine,
+    induce_exact_nary as induce_exact_nary_engine, induce_soft_gpu, EvaluateEnsembleVjpGpuRequest,
+    ExactInductionConfig, ExactInductionResult, FitSoftEnsembleGpuRequest, InduceExactNaryRequest,
     InduceExactRequest, InduceSoftGpuRequest, LabeledPairQuery, NaryEnumerationConfig,
     NaryInductionConfig, NaryInductionResult, PatternVar, SoftCandidateRule,
     SoftEnsembleTrainConfig, SoftLogicSemantics, SoftRuleEnsemble, SoftRuleTopology,
@@ -611,88 +618,54 @@ impl CompiledIlpProgram {
         rules,
         rule_logits,
         upstream_grad_pred,
-        *,
-        semantics = "noisy_or",
-        beta = 10.0,
-        l1_penalty = 0.0,
-        return_dlpack_grads = false,
+        **kwargs
     ))]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the Python binding exposes each soft-ILP VJP input as a named argument"
-    )]
     pub fn evaluate_soft_ensemble_vjp<'py>(
         &self,
-        py: Python<'py>,
         relations: &Bound<'py, PyAny>,
         query_pairs: &Bound<'py, PyAny>,
         rules: &Bound<'py, PyAny>,
         rule_logits: &Bound<'py, PyAny>,
         upstream_grad_pred: &Bound<'py, PyAny>,
-        semantics: &str,
-        beta: f64,
-        l1_penalty: f64,
-        return_dlpack_grads: bool,
+        kwargs: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<Py<PyAny>> {
+        let (opts, _) = parse_soft_vjp_kwargs(kwargs, false)?;
         let mut provider = LazyProvider::Borrowed(&self.provider);
         evaluate_soft_ensemble_vjp_impl(
-            py,
+            relations.py(),
             &mut provider,
-            relations,
-            query_pairs,
-            rules,
-            rule_logits,
-            upstream_grad_pred,
-            semantics,
-            beta,
-            l1_penalty,
-            return_dlpack_grads,
+            SoftVjpPyInputs {
+                relations,
+                query_pairs,
+                rules,
+                rule_logits,
+                upstream_grad_pred,
+            },
+            &opts,
         )
     }
 
-    /// Optimize rule logits of a soft 2-body rule ensemble with Adam over smoothed BCE + L1.
-    #[pyo3(signature = (
-        relations,
-        queries,
-        rules,
-        *,
-        initial_logits = None,
-        semantics = "noisy_or",
-        beta = 10.0,
-        learning_rate = 0.05,
-        steps = 100,
-        l1_penalty = 0.0,
-    ))]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the Python binding exposes each soft-ILP training hyperparameter explicitly"
-    )]
+    /// Optimize rule logits of a soft rule ensemble with Adam over smoothed BCE + L1.
+    #[pyo3(signature = (relations, queries, rules, **kwargs))]
     pub fn fit_soft_rule_ensemble<'py>(
         &self,
-        py: Python<'py>,
         relations: &Bound<'py, PyAny>,
         queries: &Bound<'py, PyAny>,
         rules: &Bound<'py, PyAny>,
-        initial_logits: Option<&Bound<'py, PyAny>>,
-        semantics: &str,
-        beta: f64,
-        learning_rate: f64,
-        steps: usize,
-        l1_penalty: f64,
+        kwargs: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<Py<PyAny>> {
+        let (initial_logits, opts, _) = parse_soft_fit_kwargs(kwargs, false)?;
         let mut provider = LazyProvider::Borrowed(&self.provider);
         fit_soft_rule_ensemble_impl(
-            py,
+            relations.py(),
             &mut provider,
-            relations,
-            queries,
-            rules,
-            initial_logits,
-            semantics,
-            beta,
-            learning_rate,
-            steps,
-            l1_penalty,
+            SoftFitPyInputs {
+                relations,
+                queries,
+                rules,
+                initial_logits: initial_logits.as_ref(),
+            },
+            &opts,
         )
     }
 }
@@ -750,92 +723,54 @@ pub(crate) fn evaluate_soft_ensemble_and_grads<'py>(
     rules,
     rule_logits,
     upstream_grad_pred,
-    *,
-    semantics = "noisy_or",
-    beta = 10.0,
-    l1_penalty = 0.0,
-    return_dlpack_grads = false,
-    device = 0,
+    **kwargs
 ))]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "standalone Python entrypoint exposes each soft-ILP VJP input as a named argument"
-)]
 pub(crate) fn evaluate_soft_ensemble_vjp<'py>(
-    py: Python<'py>,
     relations: &Bound<'py, PyAny>,
     query_pairs: &Bound<'py, PyAny>,
     rules: &Bound<'py, PyAny>,
     rule_logits: &Bound<'py, PyAny>,
     upstream_grad_pred: &Bound<'py, PyAny>,
-    semantics: &str,
-    beta: f64,
-    l1_penalty: f64,
-    return_dlpack_grads: bool,
-    device: usize,
+    kwargs: Option<&Bound<'py, PyDict>>,
 ) -> PyResult<Py<PyAny>> {
+    let (opts, device) = parse_soft_vjp_kwargs(kwargs, true)?;
     let mut provider = LazyProvider::Owned(None, device);
     evaluate_soft_ensemble_vjp_impl(
-        py,
+        relations.py(),
         &mut provider,
-        relations,
-        query_pairs,
-        rules,
-        rule_logits,
-        upstream_grad_pred,
-        semantics,
-        beta,
-        l1_penalty,
-        return_dlpack_grads,
+        SoftVjpPyInputs {
+            relations,
+            query_pairs,
+            rules,
+            rule_logits,
+            upstream_grad_pred,
+        },
+        &opts,
     )
 }
 
-/// Standalone Adam training of a soft 2-body rule ensemble over smoothed BCE + L1.
+/// Standalone Adam training of a soft rule ensemble over smoothed BCE + L1.
 #[pyfunction]
 #[pyo3(name = "fit_soft_rule_ensemble")]
-#[pyo3(signature = (
-    relations,
-    queries,
-    rules,
-    *,
-    initial_logits = None,
-    semantics = "noisy_or",
-    beta = 10.0,
-    learning_rate = 0.05,
-    steps = 100,
-    l1_penalty = 0.0,
-    device = 0,
-))]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "standalone Python entrypoint exposes each soft-ILP training hyperparameter explicitly"
-)]
+#[pyo3(signature = (relations, queries, rules, **kwargs))]
 pub(crate) fn fit_soft_rule_ensemble_py<'py>(
-    py: Python<'py>,
     relations: &Bound<'py, PyAny>,
     queries: &Bound<'py, PyAny>,
     rules: &Bound<'py, PyAny>,
-    initial_logits: Option<&Bound<'py, PyAny>>,
-    semantics: &str,
-    beta: f64,
-    learning_rate: f64,
-    steps: usize,
-    l1_penalty: f64,
-    device: usize,
+    kwargs: Option<&Bound<'py, PyDict>>,
 ) -> PyResult<Py<PyAny>> {
+    let (initial_logits, opts, device) = parse_soft_fit_kwargs(kwargs, true)?;
     let mut provider = LazyProvider::Owned(None, device);
     fit_soft_rule_ensemble_impl(
-        py,
+        relations.py(),
         &mut provider,
-        relations,
-        queries,
-        rules,
-        initial_logits,
-        semantics,
-        beta,
-        learning_rate,
-        steps,
-        l1_penalty,
+        SoftFitPyInputs {
+            relations,
+            queries,
+            rules,
+            initial_logits: initial_logits.as_ref(),
+        },
+        &opts,
     )
 }
 
@@ -1214,13 +1149,13 @@ fn parse_soft_rules(
     };
     let iter = rules.try_iter().map_err(|_| {
         PyValueError::new_err(format!(
-            "{label}: rules must be a sequence of (topology, left_relation, right_relation) or candidate dicts"
+            "{label}: rules must be a sequence of (topology, left_relation[, right_relation]) or candidate dicts"
         ))
     })?;
     let mut out = Vec::new();
     for (rule_idx, item_res) in iter.enumerate() {
         let item = item_res?;
-        let (topo_str, left_name, right_name): (String, String, String) = if let Ok(dict) =
+        let (topo_str, left_name, right_opt): (String, String, Option<String>) = if let Ok(dict) =
             item.cast::<PyDict>()
         {
             let t: String = dict
@@ -1239,25 +1174,32 @@ fn parse_soft_rules(
                     ))
                 })?
                 .extract()?;
-            let r: String = dict
-                .get_item("right_relation")?
-                .ok_or_else(|| {
-                    PyValueError::new_err(format!(
-                        "{label}: rule[{rule_idx}] dict missing 'right_relation'"
-                    ))
-                })?
-                .extract()?;
+            let r: Option<String> = match dict.get_item("right_relation")? {
+                Some(v) if !v.is_none() => Some(v.extract()?),
+                _ => None,
+            };
             (t, l, r)
+        } else if let Ok((t, l, r)) = item.extract::<(String, String, String)>() {
+            (t, l, Some(r))
+        } else if let Ok((t, l)) = item.extract::<(String, String)>() {
+            (t, l, None)
         } else {
-            item.extract().map_err(|_| {
-                    PyValueError::new_err(format!(
-                        "{label}: rule[{rule_idx}] must be (topology, left_relation, right_relation) or candidate dict"
-                    ))
-                })?
+            return Err(PyValueError::new_err(format!(
+                "{label}: rule[{rule_idx}] must be (topology, left_relation[, right_relation]) or candidate dict"
+            )));
         };
         let topology = parse_soft_topology_str(&topo_str, label)?;
         let left_idx = resolve(&left_name, "left", rule_idx)?;
-        let right_idx = resolve(&right_name, "right", rule_idx)?;
+        let right_idx = match right_opt {
+            Some(right_name) => resolve(&right_name, "right", rule_idx)?,
+            None if topology == SoftRuleTopology::DiagProj => left_idx,
+            None => {
+                return Err(PyValueError::new_err(format!(
+                    "{label}: rule[{rule_idx}] topology {:?} requires 'right_relation'",
+                    topology.as_str()
+                )));
+            }
+        };
         out.push(SoftCandidateRule {
             topology,
             head_rel_idx: RelId(0),
@@ -1361,38 +1303,674 @@ fn evaluate_soft_ensemble_and_grads_impl<'py>(
     Ok(d.into())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared implementation for method and standalone Python bindings"
-)]
-fn evaluate_soft_ensemble_vjp_impl<'py>(
-    py: Python<'py>,
-    provider: &mut LazyProvider<'_>,
-    relations: &Bound<'py, PyAny>,
-    query_pairs: &Bound<'py, PyAny>,
-    rules: &Bound<'py, PyAny>,
-    rule_logits: &Bound<'py, PyAny>,
-    upstream_grad_pred: &Bound<'py, PyAny>,
-    semantics: &str,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SoftExecutionBackend {
+    Auto,
+    Gpu,
+    Cpu,
+}
+
+struct SoftVjpPyInputs<'a, 'py> {
+    relations: &'a Bound<'py, PyAny>,
+    query_pairs: &'a Bound<'py, PyAny>,
+    rules: &'a Bound<'py, PyAny>,
+    rule_logits: &'a Bound<'py, PyAny>,
+    upstream_grad_pred: &'a Bound<'py, PyAny>,
+}
+
+struct SoftVjpPyOptions {
+    semantics: String,
     beta: f64,
     l1_penalty: f64,
     return_dlpack_grads: bool,
+    return_dlpack_outputs: bool,
+    backend: String,
+}
+
+struct SoftFitPyInputs<'a, 'py> {
+    relations: &'a Bound<'py, PyAny>,
+    queries: &'a Bound<'py, PyAny>,
+    rules: &'a Bound<'py, PyAny>,
+    initial_logits: Option<&'a Bound<'py, PyAny>>,
+}
+
+struct SoftFitPyOptions {
+    semantics: String,
+    beta: f64,
+    learning_rate: f64,
+    steps: usize,
+    l1_penalty: f64,
+    return_dlpack_outputs: bool,
+    backend: String,
+}
+
+fn parse_soft_vjp_kwargs(
+    kwargs: Option<&Bound<'_, PyDict>>,
+    allow_device: bool,
+) -> PyResult<(SoftVjpPyOptions, usize)> {
+    let mut opts = SoftVjpPyOptions {
+        semantics: "noisy_or".to_string(),
+        beta: 10.0,
+        l1_penalty: 0.0,
+        return_dlpack_grads: false,
+        return_dlpack_outputs: false,
+        backend: "auto".to_string(),
+    };
+    let mut device = 0usize;
+    if let Some(dict) = kwargs {
+        for (k_any, v) in dict.iter() {
+            let k: String = k_any.extract()?;
+            match k.as_str() {
+                "semantics" => opts.semantics = v.extract()?,
+                "beta" => opts.beta = v.extract()?,
+                "l1_penalty" => opts.l1_penalty = v.extract()?,
+                "return_dlpack_grads" => opts.return_dlpack_grads = v.extract()?,
+                "return_dlpack_outputs" => opts.return_dlpack_outputs = v.extract()?,
+                "backend" => opts.backend = v.extract()?,
+                "device" if allow_device => device = v.extract()?,
+                other => {
+                    return Err(PyTypeError::new_err(format!(
+                        "evaluate_soft_ensemble_vjp() got an unexpected keyword argument {other:?}"
+                    )));
+                }
+            }
+        }
+    }
+    Ok((opts, device))
+}
+
+fn parse_soft_fit_kwargs<'py>(
+    kwargs: Option<&Bound<'py, PyDict>>,
+    allow_device: bool,
+) -> PyResult<(Option<Bound<'py, PyAny>>, SoftFitPyOptions, usize)> {
+    let mut initial_logits: Option<Bound<'py, PyAny>> = None;
+    let mut opts = SoftFitPyOptions {
+        semantics: "noisy_or".to_string(),
+        beta: 10.0,
+        learning_rate: 0.05,
+        steps: 100,
+        l1_penalty: 0.0,
+        return_dlpack_outputs: false,
+        backend: "auto".to_string(),
+    };
+    let mut device = 0usize;
+    if let Some(dict) = kwargs {
+        for (k_any, v) in dict.iter() {
+            let k: String = k_any.extract()?;
+            match k.as_str() {
+                "initial_logits" => {
+                    if !v.is_none() {
+                        initial_logits = Some(v);
+                    }
+                }
+                "semantics" => opts.semantics = v.extract()?,
+                "beta" => opts.beta = v.extract()?,
+                "learning_rate" => opts.learning_rate = v.extract()?,
+                "steps" => opts.steps = v.extract()?,
+                "l1_penalty" => opts.l1_penalty = v.extract()?,
+                "return_dlpack_outputs" => opts.return_dlpack_outputs = v.extract()?,
+                "backend" => opts.backend = v.extract()?,
+                "device" if allow_device => device = v.extract()?,
+                other => {
+                    return Err(PyTypeError::new_err(format!(
+                        "fit_soft_rule_ensemble() got an unexpected keyword argument {other:?}"
+                    )));
+                }
+            }
+        }
+    }
+    Ok((initial_logits, opts, device))
+}
+
+fn parse_soft_backend(
+    raw: &str,
+    return_dlpack_outputs: bool,
+    label: &str,
+) -> PyResult<SoftExecutionBackend> {
+    let parsed = match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => SoftExecutionBackend::Auto,
+        "gpu" => SoftExecutionBackend::Gpu,
+        "cpu" => SoftExecutionBackend::Cpu,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "{label}: unsupported backend {other:?}; expected 'auto', 'gpu', or 'cpu'"
+            )));
+        }
+    };
+    if parsed == SoftExecutionBackend::Cpu && return_dlpack_outputs {
+        return Err(PyValueError::new_err(format!(
+            "{label}: return_dlpack_outputs=True is incompatible with backend='cpu'"
+        )));
+    }
+    Ok(parsed)
+}
+
+fn is_dlpack_object(obj: &Bound<'_, PyAny>) -> PyResult<bool> {
+    if obj.is_instance_of::<PyString>() || obj.is_instance_of::<PyBytes>() {
+        return Ok(false);
+    }
+    // SAFETY: PyCapsule_IsValid checks capsule identity without consuming it.
+    if unsafe { pyo3::ffi::PyCapsule_IsValid(obj.as_ptr(), c"dltensor".as_ptr()) } != 0 {
+        return Ok(true);
+    }
+    obj.hasattr("__dlpack__")
+}
+
+fn tuple_cols_are_dlpack(obj: &Bound<'_, PyAny>, expected_len: usize) -> PyResult<bool> {
+    let Ok(tuple) = obj.cast::<PyTuple>() else {
+        return Ok(false);
+    };
+    if tuple.len() != expected_len {
+        return Ok(false);
+    }
+    for i in 0..expected_len {
+        if !is_dlpack_object(&tuple.get_item(i)?)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn relations_are_dlpack(relations: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let Ok(iter) = relations.try_iter() else {
+        return Ok(false);
+    };
+    for entry_res in iter {
+        let entry = entry_res?;
+        let Ok(entry_iter) = entry.try_iter() else {
+            return Ok(false);
+        };
+        let items: Vec<Bound<'_, PyAny>> = entry_iter.collect::<PyResult<Vec<_>>>()?;
+        if items.len() != 4 {
+            return Ok(false);
+        }
+        for col in &items[1..4] {
+            if !is_dlpack_object(col)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn weighted_pair_schema() -> Schema {
+    Schema::new(vec![
+        ("arg0".to_string(), ScalarType::U64),
+        ("arg1".to_string(), ScalarType::U64),
+        ("prob".to_string(), ScalarType::F64),
+    ])
+}
+
+fn u64_pair_schema() -> Schema {
+    Schema::new(vec![
+        ("arg0".to_string(), ScalarType::U64),
+        ("arg1".to_string(), ScalarType::U64),
+    ])
+}
+
+fn f64_column_schema() -> Schema {
+    Schema::new(vec![("col0".to_string(), ScalarType::F64)])
+}
+
+fn import_weighted_relations_gpu(
+    prov: &CudaKernelProvider,
+    relations: &Bound<'_, PyAny>,
+    label: &str,
+) -> PyResult<(Vec<String>, Vec<CudaBuffer>)> {
+    let iter = relations.try_iter().map_err(|_| {
+        PyValueError::new_err(format!(
+            "{label}: relations must be a sequence of (name, arg0, arg1, prob)"
+        ))
+    })?;
+    let schema = weighted_pair_schema();
+    let mut names = Vec::new();
+    let mut bufs = Vec::new();
+    for (rel_idx, entry_res) in iter.enumerate() {
+        let entry = entry_res?;
+        let items: Vec<Bound<'_, PyAny>> = entry
+            .try_iter()
+            .map_err(|_| {
+                PyValueError::new_err(format!(
+                    "{label}: relations[{rel_idx}] must be (name, arg0, arg1, prob)"
+                ))
+            })?
+            .collect::<PyResult<Vec<_>>>()?;
+        if items.len() != 4 {
+            return Err(PyValueError::new_err(format!(
+                "{label}: relations[{rel_idx}] expected 4 items (name, arg0, arg1, prob), got {}",
+                items.len()
+            )));
+        }
+        let name: String = items[0].extract().map_err(|_| {
+            PyValueError::new_err(format!(
+                "{label}: relations[{rel_idx}] name must be a string"
+            ))
+        })?;
+        if names.iter().any(|existing| existing == &name) {
+            return Err(PyValueError::new_err(format!(
+                "{label}: duplicate relation name {name:?}"
+            )));
+        }
+        let buf = prov
+            .from_dlpack_tensors_with_schema(
+                schema.clone(),
+                vec![
+                    dlpack_from_py(&items[1])?,
+                    dlpack_from_py(&items[2])?,
+                    dlpack_from_py(&items[3])?,
+                ],
+            )
+            .map_err(types::xlog_err)?;
+        names.push(name);
+        bufs.push(buf);
+    }
+    Ok((names, bufs))
+}
+
+fn import_f64_dlpack_to_tracked_slice(
+    prov: &CudaKernelProvider,
+    obj: &Bound<'_, PyAny>,
+    label: &str,
+) -> PyResult<TrackedCudaSlice<f64>> {
+    let buf = prov
+        .from_dlpack_tensors_with_schema(f64_column_schema(), vec![dlpack_from_py(obj)?])
+        .map_err(types::xlog_err)?;
+    let len = usize::try_from(buf.num_rows())
+        .map_err(|_| PyValueError::new_err(format!("{label}: tensor length overflows usize")))?;
+    let dst = prov.memory().alloc::<f64>(len).map_err(types::xlog_err)?;
+    if len == 0 {
+        return Ok(dst);
+    }
+    let col0 = buf
+        .column(0)
+        .ok_or_else(|| PyValueError::new_err(format!("{label}: missing DLPack column 0")))?;
+    let runtime = Arc::clone(prov.memory().runtime().ok_or_else(|| {
+        PyValueError::new_err(format!("{label}: CUDA provider requires device runtime"))
+    })?);
+    let mut rec = LaunchRecorder::new_strict(StreamId::DEFAULT);
+    rec.read_column(col0).write(&dst);
+    let bytes = len
+        .checked_mul(std::mem::size_of::<f64>())
+        .ok_or_else(|| PyValueError::new_err(format!("{label}: byte size overflow")))?;
+    // SAFETY: rec retained both col0 and dst on StreamId::DEFAULT for the exact byte range.
+    let enq = unsafe {
+        rec.enqueue(&runtime, |enq| -> std::result::Result<(), String> {
+            let res = sys::cuMemcpyDtoDAsync_v2(
+                dst.device_ptr_value(),
+                *col0.device_ptr(),
+                bytes,
+                enq.stream().cu_stream(),
+            );
+            if res == sys::cudaError_enum::CUDA_SUCCESS {
+                Ok(())
+            } else {
+                Err(format!("{label}: cuMemcpyDtoDAsync_v2 failed: {res:?}"))
+            }
+        })
+    }
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    enq.commit()
+        .map_err(|e| PyValueError::new_err(format!("{label}: stream commit failed: {e}")))?;
+    Ok(dst)
+}
+
+fn upload_host_relations_gpu(
+    prov: &CudaKernelProvider,
+    relations: &[WeightedPairRelation],
+) -> PyResult<Vec<CudaBuffer>> {
+    let schema = weighted_pair_schema();
+    let mut out = Vec::with_capacity(relations.len());
+    for rel in relations {
+        if rel.facts.is_empty() {
+            out.push(
+                prov.create_empty_buffer(schema.clone())
+                    .map_err(types::xlog_err)?,
+            );
+            continue;
+        }
+        let mut col0 = Vec::with_capacity(rel.facts.len() * 8);
+        let mut col1 = Vec::with_capacity(rel.facts.len() * 8);
+        let mut col2 = Vec::with_capacity(rel.facts.len() * 8);
+        for fact in &rel.facts {
+            col0.extend_from_slice(&fact.arg0.to_le_bytes());
+            col1.extend_from_slice(&fact.arg1.to_le_bytes());
+            col2.extend_from_slice(&fact.prob.to_le_bytes());
+        }
+        out.push(
+            prov.create_buffer_from_slices(&[&col0, &col1, &col2], schema.clone())
+                .map_err(types::xlog_err)?,
+        );
+    }
+    Ok(out)
+}
+
+fn upload_host_pairs_gpu(prov: &CudaKernelProvider, pairs: &[(u64, u64)]) -> PyResult<CudaBuffer> {
+    let schema = u64_pair_schema();
+    if pairs.is_empty() {
+        return prov.create_empty_buffer(schema).map_err(types::xlog_err);
+    }
+    let mut col0 = Vec::with_capacity(pairs.len() * 8);
+    let mut col1 = Vec::with_capacity(pairs.len() * 8);
+    for &(x, y) in pairs {
+        col0.extend_from_slice(&x.to_le_bytes());
+        col1.extend_from_slice(&y.to_le_bytes());
+    }
+    prov.create_buffer_from_slices(&[&col0, &col1], schema)
+        .map_err(types::xlog_err)
+}
+
+fn upload_host_f64_slice_gpu(
+    prov: &CudaKernelProvider,
+    values: &[f64],
+) -> PyResult<TrackedCudaSlice<f64>> {
+    let mut dst = prov
+        .memory()
+        .alloc::<f64>(values.len())
+        .map_err(types::xlog_err)?;
+    if !values.is_empty() {
+        prov.htod_sync_copy_into_tracked(values, &mut dst)
+            .map_err(types::xlog_err)?;
+    }
+    Ok(dst)
+}
+
+fn export_f64_slice_as_dlpack_capsule<'py>(
+    py: Python<'py>,
+    prov: &CudaKernelProvider,
+    slice: TrackedCudaSlice<f64>,
 ) -> PyResult<Py<PyAny>> {
-    let label = "evaluate_soft_ensemble_vjp";
-    let parsed_semantics = parse_soft_ilp_semantics(semantics, beta)?;
-    let (rel_names, parsed_relations) = parse_weighted_relations(relations, provider, label)?;
-    let parsed_pairs = parse_query_pairs(query_pairs, provider, label)?;
-    let parsed_rules = parse_soft_rules(rules, &rel_names, label)?;
-    let parsed_logits = extract_f64_column(rule_logits, provider, &format!("{label}.rule_logits"))?;
-    let parsed_upstream = extract_f64_column(
-        upstream_grad_pred,
+    let len = slice.len();
+    let host_count = u32::try_from(len).map_err(|_| {
+        PyValueError::new_err(format!("DLPack output length {len} exceeds u32::MAX"))
+    })?;
+    let mut d_num_rows = prov.memory().alloc::<u32>(1).map_err(types::xlog_err)?;
+    prov.htod_sync_copy_into_tracked(&[host_count], &mut d_num_rows)
+        .map_err(types::xlog_err)?;
+    let buf = CudaBuffer::from_columns_with_host_count(
+        vec![slice.into_bytes().into()],
+        len as u64,
+        d_num_rows,
+        f64_column_schema(),
+        host_count,
+    );
+    let tensor = prov
+        .to_dlpack_table(buf)
+        .column_for_stream(0, 0)
+        .map_err(types::xlog_err)?;
+    dlpack_capsule_from_tensor(py, tensor)
+}
+
+fn export_fact_grad_slices_as_dlpack_dict<'py>(
+    py: Python<'py>,
+    prov: &CudaKernelProvider,
+    rel_names: &[String],
+    grad_fact_probs: &TrackedCudaSlice<f64>,
+    relation_offsets: &[u32],
+) -> PyResult<Bound<'py, PyDict>> {
+    if relation_offsets.len() != rel_names.len() + 1 {
+        return Err(PyValueError::new_err(
+            "internal error: relation_offsets length mismatch during DLPack export",
+        ));
+    }
+    let mut slices: Vec<(usize, TrackedCudaSlice<f64>)> = Vec::with_capacity(rel_names.len());
+    let mut has_non_empty = false;
+    for i in 0..rel_names.len() {
+        let start = relation_offsets[i] as usize;
+        let end = relation_offsets[i + 1] as usize;
+        let len = end.saturating_sub(start);
+        if len > 0 {
+            has_non_empty = true;
+        }
+        let dst = prov.memory().alloc::<f64>(len).map_err(types::xlog_err)?;
+        slices.push((start, dst));
+    }
+    if has_non_empty {
+        let runtime =
+            Arc::clone(prov.memory().runtime().ok_or_else(|| {
+                PyValueError::new_err("DLPack grad export requires device runtime")
+            })?);
+        let mut rec = LaunchRecorder::new_strict(StreamId::DEFAULT);
+        rec.read(grad_fact_probs);
+        for (_, dst) in &slices {
+            if !dst.is_empty() {
+                rec.write(dst);
+            }
+        }
+        // SAFETY: rec retained grad_fact_probs and every non-empty destination slice.
+        let enq = unsafe {
+            rec.enqueue(&runtime, |enq| -> std::result::Result<(), String> {
+                let s = enq.stream().cu_stream();
+                let base_ptr = grad_fact_probs.device_ptr_value();
+                for (start, dst) in &slices {
+                    if dst.is_empty() {
+                        continue;
+                    }
+                    let src_ptr = base_ptr + (*start as u64) * (std::mem::size_of::<f64>() as u64);
+                    let bytes = dst.len() * std::mem::size_of::<f64>();
+                    let res = sys::cuMemcpyDtoDAsync_v2(dst.device_ptr_value(), src_ptr, bytes, s);
+                    if res != sys::cudaError_enum::CUDA_SUCCESS {
+                        return Err(format!("DLPack grad slice copy failed: {res:?}"));
+                    }
+                }
+                Ok(())
+            })
+        }
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        enq.commit()
+            .map_err(|e| PyValueError::new_err(format!("DLPack grad slice commit failed: {e}")))?;
+    }
+    let out = PyDict::new(py);
+    for (name, (_, dst)) in rel_names.iter().zip(slices) {
+        let cap = export_f64_slice_as_dlpack_capsule(py, prov, dst)?;
+        out.set_item(name, cap)?;
+    }
+    Ok(out)
+}
+
+fn download_f64_slice(
+    prov: &CudaKernelProvider,
+    slice: &TrackedCudaSlice<f64>,
+) -> PyResult<Vec<f64>> {
+    let mut host = vec![0.0f64; slice.len()];
+    if !slice.is_empty() {
+        prov.device()
+            .inner()
+            .dtoh_sync_copy_into(slice, &mut host)
+            .map_err(|e| PyValueError::new_err(format!("GPU output D2H failed: {e}")))?;
+    }
+    Ok(host)
+}
+
+fn evaluate_soft_ensemble_vjp_gpu_path<'py>(
+    py: Python<'py>,
+    prov: &CudaKernelProvider,
+    inputs: SoftVjpPyInputs<'_, 'py>,
+    opts: &SoftVjpPyOptions,
+    parsed_semantics: SoftLogicSemantics,
+    all_dlpack: bool,
+) -> PyResult<Py<PyAny>> {
+    const LABEL: &str = "evaluate_soft_ensemble_vjp";
+    let (rel_names, cand_bufs, queries_buf, d_logits, d_upstream, parsed_rules) = if all_dlpack {
+        let (names, bufs) = import_weighted_relations_gpu(prov, inputs.relations, LABEL)?;
+        let q_tuple = inputs.query_pairs.cast::<PyTuple>()?;
+        let q_buf = prov
+            .from_dlpack_tensors_with_schema(
+                u64_pair_schema(),
+                vec![
+                    dlpack_from_py(&q_tuple.get_item(0)?)?,
+                    dlpack_from_py(&q_tuple.get_item(1)?)?,
+                ],
+            )
+            .map_err(types::xlog_err)?;
+        let rules = parse_soft_rules(inputs.rules, &names, LABEL)?;
+        let logits = import_f64_dlpack_to_tracked_slice(
+            prov,
+            inputs.rule_logits,
+            "evaluate_soft_ensemble_vjp.rule_logits",
+        )?;
+        let upstream = import_f64_dlpack_to_tracked_slice(
+            prov,
+            inputs.upstream_grad_pred,
+            "evaluate_soft_ensemble_vjp.upstream_grad_pred",
+        )?;
+        (names, bufs, q_buf, logits, upstream, rules)
+    } else {
+        let mut lazy = LazyProvider::Borrowed(prov);
+        let (names, rels) = parse_weighted_relations(inputs.relations, &mut lazy, LABEL)?;
+        let pairs = parse_query_pairs(inputs.query_pairs, &mut lazy, LABEL)?;
+        let rules = parse_soft_rules(inputs.rules, &names, LABEL)?;
+        let logits_host = extract_f64_column(
+            inputs.rule_logits,
+            &mut lazy,
+            "evaluate_soft_ensemble_vjp.rule_logits",
+        )?;
+        let upstream_host = extract_f64_column(
+            inputs.upstream_grad_pred,
+            &mut lazy,
+            "evaluate_soft_ensemble_vjp.upstream_grad_pred",
+        )?;
+        let bufs = upload_host_relations_gpu(prov, &rels)?;
+        let q_buf = upload_host_pairs_gpu(prov, &pairs)?;
+        let logits = upload_host_f64_slice_gpu(prov, &logits_host)?;
+        let upstream = upload_host_f64_slice_gpu(prov, &upstream_host)?;
+        (names, bufs, q_buf, logits, upstream, rules)
+    };
+
+    let cand_refs: Vec<&CudaBuffer> = cand_bufs.iter().collect();
+    let dev_out = py
+        .detach(|| {
+            evaluate_ensemble_vjp_device_gpu(
+                prov,
+                &EvaluateEnsembleVjpGpuRequest {
+                    candidate_buffers: &cand_refs,
+                    queries: &queries_buf,
+                    upstream_grad_pred: &d_upstream,
+                    rules: &parsed_rules,
+                    rule_logits: &d_logits,
+                    semantics: parsed_semantics,
+                    l1_penalty: opts.l1_penalty,
+                },
+            )
+        })
+        .map_err(types::xlog_err)?;
+
+    let d = PyDict::new(py);
+    if opts.return_dlpack_outputs {
+        let grad_fact_dict = export_fact_grad_slices_as_dlpack_dict(
+            py,
+            prov,
+            &rel_names,
+            &dev_out.grad_fact_probs,
+            &dev_out.relation_offsets,
+        )?;
+        d.set_item(
+            "predictions",
+            export_f64_slice_as_dlpack_capsule(py, prov, dev_out.predictions)?,
+        )?;
+        d.set_item(
+            "rule_weights",
+            export_f64_slice_as_dlpack_capsule(py, prov, dev_out.rule_weights)?,
+        )?;
+        d.set_item(
+            "grad_rule_weights",
+            export_f64_slice_as_dlpack_capsule(py, prov, dev_out.grad_rule_weights)?,
+        )?;
+        d.set_item(
+            "grad_rule_logits",
+            export_f64_slice_as_dlpack_capsule(py, prov, dev_out.grad_rule_logits)?,
+        )?;
+        d.set_item("grad_fact_probs", grad_fact_dict)?;
+        return Ok(d.into());
+    }
+
+    let grad_fact_dict = if opts.return_dlpack_grads {
+        export_fact_grad_slices_as_dlpack_dict(
+            py,
+            prov,
+            &rel_names,
+            &dev_out.grad_fact_probs,
+            &dev_out.relation_offsets,
+        )?
+    } else {
+        prov.device().synchronize().map_err(types::xlog_err)?;
+        let flat = download_f64_slice(prov, &dev_out.grad_fact_probs)?;
+        let out = PyDict::new(py);
+        for (i, name) in rel_names.iter().enumerate() {
+            let start = dev_out.relation_offsets[i] as usize;
+            let end = dev_out.relation_offsets[i + 1] as usize;
+            out.set_item(name, &flat[start..end])?;
+        }
+        out
+    };
+    prov.device().synchronize().map_err(types::xlog_err)?;
+    d.set_item(
+        "predictions",
+        download_f64_slice(prov, &dev_out.predictions)?,
+    )?;
+    d.set_item(
+        "rule_weights",
+        download_f64_slice(prov, &dev_out.rule_weights)?,
+    )?;
+    d.set_item(
+        "grad_rule_weights",
+        download_f64_slice(prov, &dev_out.grad_rule_weights)?,
+    )?;
+    d.set_item(
+        "grad_rule_logits",
+        download_f64_slice(prov, &dev_out.grad_rule_logits)?,
+    )?;
+    d.set_item("grad_fact_probs", grad_fact_dict)?;
+    Ok(d.into())
+}
+
+fn evaluate_soft_ensemble_vjp_impl<'py>(
+    py: Python<'py>,
+    provider: &mut LazyProvider<'_>,
+    inputs: SoftVjpPyInputs<'_, 'py>,
+    opts: &SoftVjpPyOptions,
+) -> PyResult<Py<PyAny>> {
+    const LABEL: &str = "evaluate_soft_ensemble_vjp";
+    let parsed_semantics = parse_soft_ilp_semantics(&opts.semantics, opts.beta)?;
+    let backend = parse_soft_backend(&opts.backend, opts.return_dlpack_outputs, LABEL)?;
+    let all_dlpack = relations_are_dlpack(inputs.relations)?
+        && tuple_cols_are_dlpack(inputs.query_pairs, 2)?
+        && is_dlpack_object(inputs.rule_logits)?
+        && is_dlpack_object(inputs.upstream_grad_pred)?;
+    let use_gpu = match backend {
+        SoftExecutionBackend::Gpu => true,
+        SoftExecutionBackend::Cpu => false,
+        SoftExecutionBackend::Auto => opts.return_dlpack_outputs || all_dlpack,
+    };
+    if use_gpu {
+        let prov = provider.get_or_init()?;
+        return evaluate_soft_ensemble_vjp_gpu_path(
+            py,
+            prov,
+            inputs,
+            opts,
+            parsed_semantics,
+            all_dlpack,
+        );
+    }
+
+    let (rel_names, parsed_relations) =
+        parse_weighted_relations(inputs.relations, provider, LABEL)?;
+    let parsed_pairs = parse_query_pairs(inputs.query_pairs, provider, LABEL)?;
+    let parsed_rules = parse_soft_rules(inputs.rules, &rel_names, LABEL)?;
+    let parsed_logits = extract_f64_column(
+        inputs.rule_logits,
         provider,
-        &format!("{label}.upstream_grad_pred"),
+        "evaluate_soft_ensemble_vjp.rule_logits",
+    )?;
+    let parsed_upstream = extract_f64_column(
+        inputs.upstream_grad_pred,
+        provider,
+        "evaluate_soft_ensemble_vjp.upstream_grad_pred",
     )?;
     let ensemble = SoftRuleEnsemble {
         rules: parsed_rules,
         rule_logits: parsed_logits,
-        l1_penalty,
+        l1_penalty: opts.l1_penalty,
     };
     let result = py
         .detach(|| {
@@ -1410,7 +1988,7 @@ fn evaluate_soft_ensemble_vjp_impl<'py>(
         py,
         &rel_names,
         &result.grad_fact_probs,
-        return_dlpack_grads,
+        opts.return_dlpack_grads,
         provider,
     )?;
     let d = PyDict::new(py);
@@ -1422,37 +2000,167 @@ fn evaluate_soft_ensemble_vjp_impl<'py>(
     Ok(d.into())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared implementation for method and standalone Python bindings"
-)]
+fn fit_soft_rule_ensemble_gpu_path<'py>(
+    py: Python<'py>,
+    prov: &CudaKernelProvider,
+    inputs: SoftFitPyInputs<'_, 'py>,
+    opts: &SoftFitPyOptions,
+    config: SoftEnsembleTrainConfig,
+    all_dlpack: bool,
+) -> PyResult<Py<PyAny>> {
+    const LABEL: &str = "fit_soft_rule_ensemble";
+    let (cand_bufs, queries_buf, d_labels, d_init_logits, parsed_rules) = if all_dlpack {
+        let (names, bufs) = import_weighted_relations_gpu(prov, inputs.relations, LABEL)?;
+        let q_tuple = inputs.queries.cast::<PyTuple>()?;
+        let q_buf = prov
+            .from_dlpack_tensors_with_schema(
+                u64_pair_schema(),
+                vec![
+                    dlpack_from_py(&q_tuple.get_item(0)?)?,
+                    dlpack_from_py(&q_tuple.get_item(1)?)?,
+                ],
+            )
+            .map_err(types::xlog_err)?;
+        let labels = import_f64_dlpack_to_tracked_slice(
+            prov,
+            &q_tuple.get_item(2)?,
+            "fit_soft_rule_ensemble.labels",
+        )?;
+        let rules = parse_soft_rules(inputs.rules, &names, LABEL)?;
+        let init_logits = match inputs.initial_logits {
+            Some(obj) => import_f64_dlpack_to_tracked_slice(
+                prov,
+                obj,
+                "fit_soft_rule_ensemble.initial_logits",
+            )?,
+            None => {
+                let mut z = prov
+                    .memory()
+                    .alloc::<f64>(rules.len())
+                    .map_err(types::xlog_err)?;
+                if !z.is_empty() {
+                    prov.device()
+                        .inner()
+                        .memset_zeros_async(&mut z)
+                        .map_err(|e| PyValueError::new_err(format!("{LABEL}: zero logits: {e}")))?;
+                }
+                z
+            }
+        };
+        (bufs, q_buf, labels, init_logits, rules)
+    } else {
+        let mut lazy = LazyProvider::Borrowed(prov);
+        let (names, rels) = parse_weighted_relations(inputs.relations, &mut lazy, LABEL)?;
+        let queries = parse_labeled_queries(inputs.queries, &mut lazy, LABEL)?;
+        let rules = parse_soft_rules(inputs.rules, &names, LABEL)?;
+        let init_host = match inputs.initial_logits {
+            Some(obj) => {
+                extract_f64_column(obj, &mut lazy, "fit_soft_rule_ensemble.initial_logits")?
+            }
+            None => vec![0.0f64; rules.len()],
+        };
+        let pairs: Vec<(u64, u64)> = queries.iter().map(|q| (q.arg0, q.arg1)).collect();
+        let labels_host: Vec<f64> = queries.iter().map(|q| q.label).collect();
+        let bufs = upload_host_relations_gpu(prov, &rels)?;
+        let q_buf = upload_host_pairs_gpu(prov, &pairs)?;
+        let labels = upload_host_f64_slice_gpu(prov, &labels_host)?;
+        let init_logits = upload_host_f64_slice_gpu(prov, &init_host)?;
+        (bufs, q_buf, labels, init_logits, rules)
+    };
+
+    let cand_refs: Vec<&CudaBuffer> = cand_bufs.iter().collect();
+    let dev_out = py
+        .detach(|| {
+            fit_soft_rule_ensemble_device_gpu(
+                prov,
+                &FitSoftEnsembleGpuRequest {
+                    candidate_buffers: &cand_refs,
+                    queries: &queries_buf,
+                    query_labels: &d_labels,
+                    rules: &parsed_rules,
+                    initial_rule_logits: &d_init_logits,
+                    config,
+                },
+            )
+        })
+        .map_err(types::xlog_err)?;
+
+    let d = PyDict::new(py);
+    if opts.return_dlpack_outputs {
+        d.set_item(
+            "initial_loss",
+            export_f64_slice_as_dlpack_capsule(py, prov, dev_out.initial_loss)?,
+        )?;
+        d.set_item(
+            "final_loss",
+            export_f64_slice_as_dlpack_capsule(py, prov, dev_out.final_loss)?,
+        )?;
+        d.set_item(
+            "rule_logits",
+            export_f64_slice_as_dlpack_capsule(py, prov, dev_out.rule_logits)?,
+        )?;
+        d.set_item(
+            "rule_weights",
+            export_f64_slice_as_dlpack_capsule(py, prov, dev_out.rule_weights)?,
+        )?;
+        return Ok(d.into());
+    }
+
+    prov.device().synchronize().map_err(types::xlog_err)?;
+    let init_loss = download_f64_slice(prov, &dev_out.initial_loss)?;
+    let final_loss = download_f64_slice(prov, &dev_out.final_loss)?;
+    d.set_item("initial_loss", init_loss[0])?;
+    d.set_item("final_loss", final_loss[0])?;
+    d.set_item(
+        "rule_logits",
+        download_f64_slice(prov, &dev_out.rule_logits)?,
+    )?;
+    d.set_item(
+        "rule_weights",
+        download_f64_slice(prov, &dev_out.rule_weights)?,
+    )?;
+    Ok(d.into())
+}
+
 fn fit_soft_rule_ensemble_impl<'py>(
     py: Python<'py>,
     provider: &mut LazyProvider<'_>,
-    relations: &Bound<'py, PyAny>,
-    queries: &Bound<'py, PyAny>,
-    rules: &Bound<'py, PyAny>,
-    initial_logits: Option<&Bound<'py, PyAny>>,
-    semantics: &str,
-    beta: f64,
-    learning_rate: f64,
-    steps: usize,
-    l1_penalty: f64,
+    inputs: SoftFitPyInputs<'_, 'py>,
+    opts: &SoftFitPyOptions,
 ) -> PyResult<Py<PyAny>> {
-    let label = "fit_soft_rule_ensemble";
-    let parsed_semantics = parse_soft_ilp_semantics(semantics, beta)?;
-    let (rel_names, parsed_relations) = parse_weighted_relations(relations, provider, label)?;
-    let parsed_queries = parse_labeled_queries(queries, provider, label)?;
-    let parsed_rules = parse_soft_rules(rules, &rel_names, label)?;
-    let parsed_initial = initial_logits
-        .map(|obj| extract_f64_column(obj, provider, &format!("{label}.initial_logits")))
-        .transpose()?;
+    const LABEL: &str = "fit_soft_rule_ensemble";
+    let parsed_semantics = parse_soft_ilp_semantics(&opts.semantics, opts.beta)?;
+    let backend = parse_soft_backend(&opts.backend, opts.return_dlpack_outputs, LABEL)?;
     let config = SoftEnsembleTrainConfig {
         semantics: parsed_semantics,
-        learning_rate,
-        steps,
-        l1_penalty,
+        learning_rate: opts.learning_rate,
+        steps: opts.steps,
+        l1_penalty: opts.l1_penalty,
     };
+    let all_dlpack = relations_are_dlpack(inputs.relations)?
+        && tuple_cols_are_dlpack(inputs.queries, 3)?
+        && match inputs.initial_logits {
+            Some(obj) => is_dlpack_object(obj)?,
+            None => true,
+        };
+    let use_gpu = match backend {
+        SoftExecutionBackend::Gpu => true,
+        SoftExecutionBackend::Cpu => false,
+        SoftExecutionBackend::Auto => opts.return_dlpack_outputs || all_dlpack,
+    };
+    if use_gpu {
+        let prov = provider.get_or_init()?;
+        return fit_soft_rule_ensemble_gpu_path(py, prov, inputs, opts, config, all_dlpack);
+    }
+
+    let (rel_names, parsed_relations) =
+        parse_weighted_relations(inputs.relations, provider, LABEL)?;
+    let parsed_queries = parse_labeled_queries(inputs.queries, provider, LABEL)?;
+    let parsed_rules = parse_soft_rules(inputs.rules, &rel_names, LABEL)?;
+    let parsed_initial = inputs
+        .initial_logits
+        .map(|obj| extract_f64_column(obj, provider, "fit_soft_rule_ensemble.initial_logits"))
+        .transpose()?;
     let result = py
         .detach(|| {
             fit_soft_rule_ensemble(
@@ -1865,18 +2573,16 @@ mod tests {
             // VJP with columnar query_pairs and arbitrary upstream gradient.
             let q_pairs = py.eval(c"([1, 2], [3, 3])", None, None).unwrap();
             let upstream = py.eval(c"[-0.25, 0.5]", None, None).unwrap();
+            let vjp_kw = PyDict::new(py);
+            vjp_kw.set_item("semantics", "smooth_max").unwrap();
+            vjp_kw.set_item("beta", 8.0).unwrap();
             let vjp_obj = evaluate_soft_ensemble_vjp(
-                py,
                 &rels,
                 &q_pairs,
                 &rules,
                 &logits,
                 &upstream,
-                "smooth_max",
-                8.0,
-                0.0,
-                false,
-                0,
+                Some(&vjp_kw),
             )
             .unwrap();
             let vjp = vjp_obj.bind(py).cast::<PyDict>().unwrap();
@@ -1889,10 +2595,12 @@ mod tests {
             assert_eq!(preds.len(), 2);
 
             // Adam fitting reduces loss.
-            let fit_obj = fit_soft_rule_ensemble_py(
-                py, &rels, &queries, &rules, None, "noisy_or", 10.0, 0.1, 40, 0.01, 0,
-            )
-            .unwrap();
+            let fit_kw = PyDict::new(py);
+            fit_kw.set_item("learning_rate", 0.1).unwrap();
+            fit_kw.set_item("steps", 40usize).unwrap();
+            fit_kw.set_item("l1_penalty", 0.01).unwrap();
+            let fit_obj =
+                fit_soft_rule_ensemble_py(&rels, &queries, &rules, Some(&fit_kw)).unwrap();
             let fit = fit_obj.bind(py).cast::<PyDict>().unwrap();
             let init_l: f64 = fit
                 .get_item("initial_loss")
@@ -1910,6 +2618,57 @@ mod tests {
                 final_l < init_l,
                 "expected loss decrease: {init_l} -> {final_l}"
             );
+
+            // DiagProj accepts 2-tuple and dict without right_relation.
+            let diag_rules = py
+                .eval(
+                    c"[('diag_proj', 'parent'), {'topology': 'diag_proj', 'left_relation': 'other'}]",
+                    None,
+                    None,
+                )
+                .unwrap();
+            let diag_queries = py.eval(c"[(1, 1, 1.0), (1, 3, 0.0)]", None, None).unwrap();
+            let diag_kw = PyDict::new(py);
+            diag_kw.set_item("learning_rate", 0.2).unwrap();
+            diag_kw.set_item("steps", 30usize).unwrap();
+            diag_kw.set_item("l1_penalty", 0.01).unwrap();
+            diag_kw.set_item("backend", "cpu").unwrap();
+            let diag_fit =
+                fit_soft_rule_ensemble_py(&rels, &diag_queries, &diag_rules, Some(&diag_kw))
+                    .unwrap();
+            let diag_fit_dict = diag_fit.bind(py).cast::<PyDict>().unwrap();
+            let d_init: f64 = diag_fit_dict
+                .get_item("initial_loss")
+                .unwrap()
+                .unwrap()
+                .extract()
+                .unwrap();
+            let d_final: f64 = diag_fit_dict
+                .get_item("final_loss")
+                .unwrap()
+                .unwrap()
+                .extract()
+                .unwrap();
+            assert!(d_final < d_init);
+
+            // 2-body topology without right_relation, bad backend, unexpected kwarg, and cpu+dlpack fail closed.
+            let missing_right = py.eval(c"[('chain', 'parent')]", None, None).unwrap();
+            assert!(fit_soft_rule_ensemble_py(&rels, &queries, &missing_right, None).is_err());
+
+            let bad_dlpack = PyDict::new(py);
+            bad_dlpack.set_item("return_dlpack_outputs", true).unwrap();
+            bad_dlpack.set_item("backend", "cpu").unwrap();
+            assert!(fit_soft_rule_ensemble_py(&rels, &queries, &rules, Some(&bad_dlpack)).is_err());
+
+            let bad_backend = PyDict::new(py);
+            bad_backend.set_item("backend", "bogus").unwrap();
+            assert!(
+                fit_soft_rule_ensemble_py(&rels, &queries, &rules, Some(&bad_backend)).is_err()
+            );
+
+            let bad_kwarg = PyDict::new(py);
+            bad_kwarg.set_item("unknown_opt", 1).unwrap();
+            assert!(fit_soft_rule_ensemble_py(&rels, &queries, &rules, Some(&bad_kwarg)).is_err());
 
             // Unknown relation fails closed.
             let bad_rules = py

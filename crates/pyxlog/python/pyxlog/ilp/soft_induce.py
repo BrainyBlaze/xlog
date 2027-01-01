@@ -48,6 +48,8 @@ def evaluate_soft_ensemble_vjp(
     beta: float = 10.0,
     l1_penalty: float = 0.0,
     return_dlpack_grads: bool = False,
+    return_dlpack_outputs: bool = False,
+    backend: str = "auto",
     device: int = 0,
 ) -> dict:
     """Propagate arbitrary upstream cotangents ``dL/dpred[q]`` back into rule logits and fact probs."""
@@ -61,6 +63,8 @@ def evaluate_soft_ensemble_vjp(
         beta=beta,
         l1_penalty=l1_penalty,
         return_dlpack_grads=return_dlpack_grads,
+        return_dlpack_outputs=return_dlpack_outputs,
+        backend=backend,
         device=device,
     )
 
@@ -76,9 +80,11 @@ def fit_soft_rule_ensemble(
     learning_rate: float = 0.05,
     steps: int = 100,
     l1_penalty: float = 0.0,
+    return_dlpack_outputs: bool = False,
+    backend: str = "auto",
     device: int = 0,
 ) -> dict:
-    """Fit soft 2-body rule logits with Adam over smoothed BCE + L1 regularization."""
+    """Fit soft rule logits with Adam over smoothed BCE + L1 regularization."""
     return _native.fit_soft_rule_ensemble(
         relations,
         queries,
@@ -89,6 +95,8 @@ def fit_soft_rule_ensemble(
         learning_rate=learning_rate,
         steps=steps,
         l1_penalty=l1_penalty,
+        return_dlpack_outputs=return_dlpack_outputs,
+        backend=backend,
         device=device,
     )
 
