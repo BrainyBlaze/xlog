@@ -6241,6 +6241,39 @@ impl Executor {
         self.clone_buffer(buffer)
     }
 
+    /// Execute a reduced modal component or recursive stratum using the
+    /// compiler's own scan IDs. Components share named tables, but two
+    /// compilers can assign the same ID to different names. Restore caller
+    /// bindings even when the reduced plan fails.
+    pub fn execute_epistemic_reduced_plan<'a>(
+        &mut self,
+        plan: &xlog_ir::ExecutionPlan,
+        bindings: impl IntoIterator<Item = (&'a String, &'a RelId)> + Copy,
+    ) -> Result<CudaBuffer> {
+        if bindings.into_iter().all(|(name, id)| {
+            self.rel_names.get(id) == Some(name) && self.name_to_rel.get(name) == Some(id)
+        }) {
+            return self.execute_plan(plan);
+        }
+
+        let names = std::mem::take(&mut self.rel_names);
+        let ids = std::mem::take(&mut self.name_to_rel);
+        let stats = std::mem::replace(&mut self.stats, xlog_stats::StatsManager::new());
+        self.join_index_cache.clear();
+        for (name, id) in bindings {
+            self.register_relation(*id, name);
+        }
+        let result = self.execute_plan(plan);
+        self.rel_names = names;
+        self.name_to_rel = ids;
+        self.stats = stats;
+        self.join_index_cache.clear();
+        self.common_subexpression_cache.clear();
+        self.cse_join_index_cache.clear();
+        self.adaptive_join_observations.clear();
+        result
+    }
+
     /// Execute the reduced production runtime plan and capture epistemic GPU evidence.
     pub fn execute_epistemic_gpu_execution(
         &mut self,
@@ -6268,7 +6301,10 @@ impl Executor {
             candidate_count,
         )?;
         let counters_before = self.epistemic_gpu_runtime_counters();
-        let _reduced_return = self.execute_plan(&executable.reduced_runtime_plan)?;
+        let _reduced_return = self.execute_epistemic_reduced_plan(
+            &executable.reduced_runtime_plan,
+            &executable.relation_ids,
+        )?;
         let counters_after = self.epistemic_gpu_runtime_counters();
         let trace = EpistemicGpuRuntimeTrace::try_from_preflight_and_counters(
             prepared.preflight,

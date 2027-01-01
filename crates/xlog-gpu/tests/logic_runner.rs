@@ -1606,6 +1606,84 @@ fn direct_modal_constraints_keep_authored_identity_for_queries_and_evidence() ->
 }
 
 #[test]
+fn modal_components_keep_independent_symbol_bindings() -> Result<()> {
+    use xlog_gpu::logic::{download_logic_rows, LogicProgram, LogicScalarValue};
+
+    let Some(provider) = create_test_provider() else {
+        assert_ne!(std::env::var("XLOG_REQUIRE_CUDA").as_deref(), Ok("1"));
+        return Ok(());
+    };
+
+    for (suffix, expected) in [
+        ("pred a(symbol). b(X) :- seed(X), know a(X). ?- b(B). ?- a(A).", vec![("b", "alice"), ("a", "alice")]),
+        ("z(X) :- other(X), know aux(X). ?- z(Z). ?- a(A).", vec![("z", "bob"), ("a", "alice")]),
+        ("pred a(symbol). z(X) :- other(X), know aux(X). b(X) :- seed(X), know a(X). ?- b(B). ?- z(Z). ?- a(A).",
+            vec![("b", "alice"), ("z", "bob"), ("a", "alice")]),
+    ] {
+        let program = LogicProgram::compile(&format!(
+            r#"
+            #pragma epistemic_mode = faeel
+            seed(alice). seed(bob). gate(alice). other(bob). aux(bob).
+            a(X) :- seed(X), know gate(X).
+            {suffix}
+            "#
+        ))?;
+        for profile in [false, true] {
+            let result = program.evaluate_with_options(provider.clone(), Default::default(), profile)?;
+            assert_eq!(result.queries.len(), expected.len());
+            assert_eq!(result.stats.as_ref().map(|stats| stats.total_output_rows),
+                profile.then_some(expected.len() as u64));
+            for (query, &(name, symbol)) in result.queries.iter().zip(&expected) {
+                assert_eq!(query.relation_name, name);
+                assert_eq!(
+                    download_logic_rows(&provider, &query.buffer)?,
+                    [vec![LogicScalarValue::Symbol(symbol.into())]]
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn recursive_modal_queries_read_gated_rows_during_iteration() -> Result<()> {
+    let Some(provider) = create_test_provider() else {
+        assert_ne!(std::env::var("XLOG_REQUIRE_CUDA").as_deref(), Ok("1"));
+        return Ok(());
+    };
+    let program = xlog_gpu::logic::LogicProgram::compile(
+        r#"
+        #pragma epistemic_mode = faeel
+        pred seed(u32). pred gate(u32). pred next(u32, u32). pred start(u32). pred a(u32).
+        seed(2). seed(3). seed(4). seed(5).
+        next(2, 3). next(3, 4). next(4, 5).
+        gate(2). gate(3). gate(4). start(2).
+        a(X) :- seed(X), know gate(X).
+        b(X) :- start(X), know a(X).
+        b(Y) :- b(X), next(X, Y), know a(Y).
+        ?- b(B). ?- a(A).
+        "#,
+    )?;
+
+    for profile in [false, true] {
+        let result =
+            program.evaluate_with_options(provider.clone(), Default::default(), profile)?;
+        assert_eq!(result.queries.len(), 2);
+        assert_eq!(
+            result.stats.as_ref().map(|stats| stats.total_output_rows),
+            profile.then_some(6)
+        );
+        for (query, name) in result.queries.iter().zip(["b", "a"]) {
+            assert_eq!(query.relation_name, name);
+            let mut rows = provider.download_column::<u32>(&query.buffer, 0)?;
+            rows.sort_unstable();
+            assert_eq!(rows, [2, 3, 4]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn modal_programs_without_queries_keep_final_heads() -> Result<()> {
     let Some(provider) = create_test_provider() else {
         assert_ne!(std::env::var("XLOG_REQUIRE_CUDA").as_deref(), Ok("1"));
